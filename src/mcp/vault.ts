@@ -15,6 +15,8 @@ import { collectTags } from '../core/tags';
 import type { TagSummary } from '../core/tags';
 import { buildGraph, DEFAULT_GRAPH_OPTIONS } from '../core/graph';
 import type { GraphOptions, GraphNode, GraphLink } from '../core/graph';
+import { findUnrepresentableVaultMetadata } from '../core/vault/compatibility';
+import { splitFrontmatter } from '../core/vault/frontmatter';
 import { loadVault } from '../core/vault/load';
 import type { ScannedFile, ScannedFolder, VaultScan, RegistryEntry } from '../core/vault/load';
 import { linkTargets, placePages } from '../core/vault/layout';
@@ -46,6 +48,9 @@ export class McpVaultManager {
   private texts: Map<PageId, string> = new Map();
   private folderOnly: Set<PageId> = new Set();
   private reserved: Set<string> = new Set();
+  private unreadable: Set<PageId> = new Set();
+  private protectedPages: Map<PageId, string> = new Map();
+  private metadataProtected = false;
 
   private constructor(public readonly vaultPath: string) {}
 
@@ -75,6 +80,9 @@ export class McpVaultManager {
 
   public async reload(): Promise<void> {
     const scan = await this.scanDisk();
+    this.metadataProtected =
+      findUnrepresentableVaultMetadata(scan.registry, 'workspace') !== null ||
+      findUnrepresentableVaultMetadata(scan.recent, 'recent') !== null;
     const loaded = loadVault(scan, () => randomUUID().slice(0, 8));
     this.state = {
       pages: Object.fromEntries(loaded.pages.map((p) => [p.id, p])),
@@ -84,9 +92,11 @@ export class McpVaultManager {
     this.sources = loaded.sources;
     this.texts = loaded.texts;
     this.reserved = loaded.reserved;
+    this.unreadable = new Set(loaded.unreadable);
+    this.protectedPages = new Map(loaded.protectedPages);
     this.layout = placePages(this.state, loaded.layout, this.folderOnly, this.reserved);
 
-    if (loaded.registryChanged) {
+    if (loaded.registryChanged && !this.metadataProtected) {
       await this.saveRegistry();
     }
   }
@@ -234,6 +244,9 @@ export class McpVaultManager {
       if (!parentPage) {
         throw new Error(`Parent page "${params.parent}" not found.`);
       }
+      if (this.unreadable.has(parentPage.id)) {
+        throw new Error(this.protectedMessage(parentPage));
+      }
       parentId = parentPage.id;
     }
 
@@ -279,6 +292,9 @@ export class McpVaultManager {
     if (!page) {
       throw new Error(`Page "${params.page}" not found.`);
     }
+    if (this.unreadable.has(page.id)) {
+      throw new Error(this.protectedMessage(page));
+    }
 
     const now = Date.now();
     const doc = markdownToDoc(params.content);
@@ -295,19 +311,19 @@ export class McpVaultManager {
       throw new Error(`Failed to update page: ${applied.error}`);
     }
 
-    this.state = applied.value.state;
     const placement = this.layout.get(page.id);
     if (!placement?.file) {
       throw new Error(`Page ${page.id} has no file placement.`);
     }
 
-    // Invalidate cached source body to ensure fresh render
-    const source = this.sources.get(page.id);
-    if (source) {
-      this.sources.set(page.id, { ...source, body: null });
+    const previousState = this.state;
+    this.state = applied.value.state;
+    try {
+      await this.writePageFile(page.id, params.content, true);
+    } catch (error) {
+      this.state = previousState;
+      throw error;
     }
-
-    await this.writePageFile(page.id, params.content);
     return { page: this.state.pages[page.id]!, path: placement.file };
   }
 
@@ -327,6 +343,9 @@ export class McpVaultManager {
     const page = this.resolvePage(identifier);
     if (!page) {
       throw new Error(`Page "${identifier}" not found.`);
+    }
+    if (this.unreadable.has(page.id)) {
+      throw new Error(this.protectedMessage(page));
     }
 
     const previousPlacement = this.layout.get(page.id);
@@ -427,7 +446,14 @@ export class McpVaultManager {
     };
   }
 
-  private async writePageFile(pageId: PageId, bodyText: string): Promise<void> {
+  private protectedMessage(page: PageMeta): string {
+    const reason = this.protectedPages.get(page.id);
+    return reason
+      ? `Page "${displayTitle(page)}" is protected because Morrow cannot safely represent its content: ${reason}`
+      : `Page "${displayTitle(page)}" could not be read and is protected from changes.`;
+  }
+
+  private async writePageFile(pageId: PageId, bodyText: string, clearSourceBody = false): Promise<void> {
     const page = this.state.pages[pageId];
     const placement = this.layout.get(pageId);
     if (!page || !placement?.file) return;
@@ -436,14 +462,25 @@ export class McpVaultManager {
     const parentDatabase = parent?.kind === 'database' ? parent.database : null;
 
     const managed = managedFrontmatter(page, basename(placement.folder), parentDatabase);
-    const source = this.sources.get(pageId) ?? null;
-    const frontmatter = composeFrontmatter(managed, page.extra, source);
+    const existingSource = this.sources.get(pageId) ?? null;
+    const source = existingSource && clearSourceBody ? { ...existingSource, body: null } : existingSource;
+    const frontmatter = composeFrontmatter(managed, page.extra, source, page);
 
     const fullText = renderPageText(frontmatter, source, bodyText);
     const absolutePath = path.join(this.vaultPath, placement.file);
 
     await this.writeAtomic(absolutePath, fullText);
     this.texts.set(pageId, fullText);
+    if (source) {
+      const written = splitFrontmatter(fullText);
+      this.sources.set(pageId, {
+        ...source,
+        keyOrder: Object.keys(written.data ?? {}),
+        rawData: written.data,
+        rawHead: written.head,
+        rawYaml: written.yaml,
+      });
+    }
   }
 
   private async writeAtomic(absolutePath: string, text: string): Promise<void> {
@@ -455,6 +492,9 @@ export class McpVaultManager {
   }
 
   private async saveRegistry(): Promise<void> {
+    if (this.metadataProtected) {
+      throw new Error('Workspace metadata is protected and cannot be overwritten.');
+    }
     const pages: Record<string, RegistryEntry> = {};
     for (const [id, placement] of [...this.layout].sort(([, a], [, b]) =>
       (a.file ?? a.folder).localeCompare(b.file ?? b.folder),

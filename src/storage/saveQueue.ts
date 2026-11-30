@@ -1,6 +1,7 @@
 import type { Changes } from '../core/commands';
 import type { PageId, Snapshot, WorkspaceState } from '../core/model';
 import { errorMessage } from '../core/result';
+import { WorkspaceWriteError } from './repository';
 import type { WriteBatch } from './repository';
 
 export type SaveState = 'saved' | 'pending' | 'saving' | 'error';
@@ -9,6 +10,7 @@ export interface SaveStatus {
   state: SaveState;
   lastSavedAt: number | null;
   error: string | null;
+  errorCode: string | null;
   failures: number;
 }
 
@@ -31,7 +33,13 @@ export class SaveQueue {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
   private listeners = new Set<() => void>();
-  private current: SaveStatus = { state: 'saved', lastSavedAt: null, error: null, failures: 0 };
+  private current: SaveStatus = {
+    state: 'saved',
+    lastSavedAt: null,
+    error: null,
+    errorCode: null,
+    failures: 0,
+  };
   private readonly delayMs: number;
   private readonly maxRetryMs: number;
   private readonly now: () => number;
@@ -40,6 +48,8 @@ export class SaveQueue {
   // pages whose only change is a quiet one. they are written later, without showing as saving
   private readonly quiet = new Set<PageId>();
   private readonly quietDelayMs: number;
+  private retryBlocked = false;
+  private disposed = false;
 
   constructor(
     private readonly writer: { write(batch: WriteBatch): Promise<void> },
@@ -65,29 +75,50 @@ export class SaveQueue {
 
   // true while the page has changes that are not on disk yet, edits made elsewhere must not replace them
   isDirty(id: PageId): boolean {
-    // a page that was only opened has nothing of its own to keep
-    if (this.quiet.has(id)) return false;
-    return this.dirtyPages.has(id) || this.dirtyDocs.has(id) || this.removed.has(id) || this.writing.has(id);
+    const hasPendingWrite =
+      this.dirtyPages.has(id) || this.dirtyDocs.has(id) || this.removed.has(id) || this.writing.has(id);
+    if (!hasPendingWrite) return false;
+    const quietOnly =
+      this.quiet.has(id) &&
+      this.dirtyPages.has(id) &&
+      !this.dirtyDocs.has(id) &&
+      !this.removed.has(id) &&
+      !this.writing.has(id) &&
+      this.current.state !== 'error';
+    return !quietOnly;
+  }
+
+  isQuietPending(id: PageId): boolean {
+    return this.quiet.has(id) && this.dirtyPages.has(id) && !this.isDirty(id);
   }
 
   hasPending(): boolean {
     return this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0 || this.inFlight !== null;
   }
 
+  private hasNonQuietPendingChanges(): boolean {
+    return (
+      this.dirtyDocs.size + this.removed.size > 0 || [...this.dirtyPages].some((id) => !this.quiet.has(id))
+    );
+  }
+
   // a quiet change, like a page being opened, is written with the next real save or after a while, and the
   // save status never shows it, opening pages is not editing them
   enqueue(changes: Changes, quiet = false): void {
+    if (this.disposed) return;
     if (quiet) {
       let added = false;
       for (const id of changes.pages)
-        if (!this.isDirty(id)) {
+        if (!this.isDirty(id) && !this.quiet.has(id)) {
           this.dirtyPages.add(id);
           this.quiet.add(id);
           added = true;
         }
-      if (added && this.timer === null && this.inFlight === null) this.schedule(this.quietDelayMs);
+      if (added && this.timer === null && this.inFlight === null && !this.retryBlocked)
+        this.schedule(this.current.state === 'error' ? this.retryDelay() : this.quietDelayMs);
       return;
     }
+    this.retryBlocked = false;
     for (const id of [...changes.pages, ...changes.docs, ...changes.removed]) this.quiet.delete(id);
     for (const id of changes.pages) this.dirtyPages.add(id);
     for (const id of changes.docs) this.dirtyDocs.add(id);
@@ -113,6 +144,7 @@ export class SaveQueue {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.clearTimer();
     this.listeners.clear();
   }
@@ -124,13 +156,21 @@ export class SaveQueue {
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
     this.removed.clear();
-    this.writing = new Set([...pages, ...docs, ...removed]);
-    const quietOnly = docs.length === 0 && removed.length === 0 && pages.every((id) => this.quiet.has(id));
+    const quietPages = new Set(pages.filter((id) => this.quiet.has(id)));
+    const quietOnly =
+      pages.length > 0 && docs.length === 0 && removed.length === 0 && quietPages.size === pages.length;
     this.quiet.clear();
+    this.writing = new Set([...pages, ...docs, ...removed]);
     if (!quietOnly) this.setStatus({ ...this.current, state: 'saving' });
 
     const state = this.getState();
-    const batch: WriteBatch = { pages: [], docs: [], removed: [], state };
+    const batch: WriteBatch = {
+      pages: [],
+      docs: [],
+      removed: [],
+      quietPageIds: [...quietPages].filter((id) => state.pages[id]),
+      state,
+    };
     for (const id of pages) {
       const page = state.pages[id];
       if (page) batch.pages.push(page);
@@ -151,28 +191,45 @@ export class SaveQueue {
       this.writing.clear();
       this.inFlight = null;
       const more = this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0;
+      const moreReal = this.hasNonQuietPendingChanges();
       if (!quietOnly || this.current.state === 'error')
         this.setStatus({
-          state: more ? 'pending' : 'saved',
-          lastSavedAt: this.now(),
+          state: moreReal ? 'pending' : 'saved',
+          lastSavedAt: quietOnly ? this.current.lastSavedAt : this.now(),
           error: null,
+          errorCode: null,
           failures: 0,
         });
-      if (more) this.schedule(this.delayMs);
+      this.retryBlocked = false;
+      if (more && this.timer === null) this.schedule(moreReal ? this.delayMs : this.quietDelayMs);
     } catch (error) {
       // put the ids back so the next attempt writes the latest version of each record
-      for (const id of pages) if (!this.removed.has(id)) this.dirtyPages.add(id);
       for (const id of docs) if (!this.removed.has(id)) this.dirtyDocs.add(id);
       for (const id of removed) this.removed.add(id);
+      for (const id of pages) {
+        if (this.removed.has(id)) {
+          this.dirtyPages.delete(id);
+          this.quiet.delete(id);
+          continue;
+        }
+        const newerNonQuiet =
+          (this.dirtyPages.has(id) && !this.quiet.has(id)) || this.dirtyDocs.has(id);
+        this.dirtyPages.add(id);
+        if (quietPages.has(id) && !newerNonQuiet) this.quiet.add(id);
+        else this.quiet.delete(id);
+      }
       this.writing.clear();
       this.inFlight = null;
+      const nonRetryable = error instanceof WorkspaceWriteError && !error.retryable;
+      this.retryBlocked = nonRetryable;
       this.setStatus({
         ...this.current,
         state: 'error',
         error: errorMessage(error),
+        errorCode: error instanceof WorkspaceWriteError ? error.code : 'save-failed',
         failures: this.current.failures + 1,
       });
-      this.schedule(this.retryDelay());
+      if (!nonRetryable) this.schedule(this.retryDelay());
     }
   }
 

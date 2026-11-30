@@ -1,8 +1,9 @@
 import { Maximize2 } from 'lucide-react';
 import { displayTitle } from '../../../core/model';
 import type { PageId } from '../../../core/model';
+import { isEffectivelyTrashed } from '../../../core/tree';
 import { openPage } from '../../router';
-import { useWorkspace } from '../../workspace';
+import { getSession, useWorkspace } from '../../workspace';
 import { PageIcon } from '../Sidebar';
 import { DatabaseView } from './DatabaseView';
 import { t } from '../../i18n';
@@ -25,6 +26,8 @@ export function EmbeddedDatabase({
   const state = useWorkspace();
   const page = state.pages[pageId];
   if (!page?.database) return null;
+  const databaseEditable =
+    editable && !getSession().unreadable.has(pageId) && !isEffectivelyTrashed(state.pages, pageId);
   const views = page.database.views;
   return (
     <div className="inline-database">
@@ -33,7 +36,7 @@ export function EmbeddedDatabase({
           <PageIcon page={page} />
           <span>{displayTitle(page)}</span>
         </button>
-        {editable && onPickView && views.length > 1 && (
+        {databaseEditable && onPickView && views.length > 1 && (
           <select
             className="text-input small inline-database-view"
             aria-label={t('database.showInPage')}
@@ -62,7 +65,7 @@ export function EmbeddedDatabase({
           <Maximize2 size={14} />
         </button>
       </div>
-      <DatabaseView page={page} editable={editable} onlyView={viewId} />
+      <DatabaseView page={page} editable={databaseEditable} onlyView={viewId} />
     </div>
   );
 }

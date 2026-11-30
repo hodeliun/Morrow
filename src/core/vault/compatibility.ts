@@ -1,0 +1,1022 @@
+// Detect Markdown data the 2.3.0 model cannot represent before pageFile normalizes it.
+import MarkdownIt from 'markdown-it';
+import { isRecord, validateDoc, walk } from '../doc';
+import { markdownToDoc } from '../markdown/parse';
+import { toggleLevel } from '../markdown/serialize';
+import {
+  COLORS,
+  MAX_DOC_DEPTH,
+  MAX_ICON_LENGTH,
+  MAX_TITLE_LENGTH,
+  PROP_TYPES,
+  validCover,
+  VIEW_TYPES,
+  WIDGET_KINDS,
+} from '../model';
+import type { DocNode } from '../model';
+import { isUnambiguousFrontmatter, MANAGED_KEYS, normalizeExtra, readTags, splitFrontmatter } from './frontmatter';
+
+const markerMarkdown = new MarkdownIt('commonmark', { html: true }).enable(['table', 'strikethrough']);
+
+const PAGE_KINDS = new Set(['page', 'journal', 'templates', 'database']);
+const FILTER_OPS = new Set([
+  'contains',
+  'notContains',
+  'is',
+  'isNot',
+  'empty',
+  'notEmpty',
+  'gt',
+  'lt',
+  'checked',
+  'unchecked',
+]);
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+const DATABASE_KEYS = new Set(['properties', 'views', 'automations']);
+const PROPERTY_KEYS = new Set([
+  'id',
+  'name',
+  'type',
+  'options',
+  'formula',
+  'display',
+  'max',
+  'wrap',
+  'relation',
+  'notify',
+  'notifyWhen',
+]);
+const OPTION_KEYS = new Set(['id', 'name', 'color']);
+const VIEW_KEYS = new Set([
+  'id',
+  'name',
+  'type',
+  'filters',
+  'sorts',
+  'groupBy',
+  'dateProp',
+  'endProp',
+  'hidden',
+  'widths',
+  'columns',
+  'groupOrder',
+  'hiddenGroups',
+  'collapsedGroups',
+  'hideEmptyGroups',
+  'limit',
+  'frozen',
+  'widgets',
+]);
+const WIDGET_KEYS = new Set(['id', 'kind', 'prop', 'title', 'wide']);
+const FILTER_KEYS = new Set(['id', 'prop', 'op', 'value']);
+const SORT_KEYS = new Set(['prop', 'dir']);
+const AUTOMATION_KEYS = new Set(['id', 'when', 'then']);
+const AUTOMATION_CLAUSE_KEYS = new Set(['prop', 'value']);
+const REGISTRY_ENTRY_KEYS = new Set([
+  'id',
+  'created',
+  'order',
+  'favorite',
+  'archived',
+  'hideTasks',
+  'trashed',
+  'parent',
+  'icon',
+]);
+const REGISTRY_KEYS = new Set(['version', 'pages']);
+const RECENT_KEYS = new Set(['version', 'opened', 'activity']);
+const MAX_RECENT = 300;
+const MAX_ACTIVITY_DAYS = 400;
+const MAX_COLUMNS_IN_GROUP = 5;
+
+export interface PageContentSafetyOptions {
+  /** Reserved hook for attachment-aware representability checks. */
+  resolveAttachmentHref?: (href: string) => boolean;
+}
+
+/**
+ * Returns a readable reason when saving this Markdown through the 2.3.0 model
+ * could drop or change data. This must run on the file text before readPageText.
+ */
+export function findUnrepresentablePageContent(
+  text: string,
+  _options: PageContentSafetyOptions = {},
+): string | null {
+  const split = splitFrontmatter(text);
+  if (split.error) return null; // The normal loader already protects malformed YAML.
+
+  const data = split.data;
+  if (data) {
+    const metadataIssue = pageMetadataIssue(data, split.yaml);
+    if (metadataIssue) return metadataIssue;
+    const extraIssue = unknownFrontmatterIssue(data);
+    if (extraIssue) return extraIssue;
+  }
+
+  return unsupportedMarkerIssue(split.body);
+}
+
+export function hasUnrepresentableDatabaseSchema(text: string): boolean {
+  const split = splitFrontmatter(text);
+  const data = split.data;
+  if (!data || data.kind !== 'database') return false;
+  return databaseMetadataIssue(data, split.yaml) !== null;
+}
+
+/** The readers for these files keep only the fields listed below. */
+export function findUnrepresentableVaultMetadata(raw: unknown, kind: 'workspace' | 'recent'): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (!isRecord(raw)) return `The Morrow ${kind} metadata is not a supported object.`;
+
+  if (kind === 'workspace') {
+    if (
+      unknownKey(raw, REGISTRY_KEYS) ||
+      (raw.version !== undefined && raw.version !== 1) ||
+      !isRecord(raw.pages)
+    ) {
+      return 'The Morrow workspace registry has fields this version cannot preserve.';
+    }
+    const seen = new Set<string>();
+    for (const entry of Object.values(raw.pages)) {
+      if (!isRecord(entry) || unknownKey(entry, REGISTRY_ENTRY_KEYS)) {
+        return 'The Morrow workspace registry contains an unsupported page record.';
+      }
+      if (typeof entry.id !== 'string' || !ID.test(entry.id) || seen.has(entry.id)) {
+        return 'The Morrow workspace registry contains an unsupported or duplicate page ID.';
+      }
+      seen.add(entry.id);
+      for (const field of ['created', 'order', 'archived', 'trashed'] as const) {
+        if (
+          entry[field] !== undefined &&
+          (typeof entry[field] !== 'number' || !Number.isFinite(entry[field]))
+        ) {
+          return 'The Morrow workspace registry contains a number this version cannot preserve.';
+        }
+      }
+      for (const field of ['favorite', 'hideTasks'] as const) {
+        if (entry[field] !== undefined && typeof entry[field] !== 'boolean') {
+          return 'The Morrow workspace registry contains a flag this version cannot preserve.';
+        }
+      }
+      if (
+        entry.parent !== undefined &&
+        entry.parent !== null &&
+        (typeof entry.parent !== 'string' || !ID.test(entry.parent))
+      ) {
+        return 'The Morrow workspace registry contains a parent ID this version cannot preserve.';
+      }
+      if (entry.icon !== undefined && (typeof entry.icon !== 'string' || [...entry.icon].length > MAX_ICON_LENGTH)) {
+        return 'The Morrow workspace registry contains an icon this version cannot preserve.';
+      }
+    }
+    return null;
+  }
+
+  if (unknownKey(raw, RECENT_KEYS) || (raw.version !== undefined && raw.version !== 1)) {
+    return 'The Morrow recent-items file has fields this version cannot preserve.';
+  }
+  if (raw.opened !== undefined) {
+    if (!isRecord(raw.opened) || Object.keys(raw.opened).length > MAX_RECENT) {
+      return 'The Morrow recent-items list is not supported.';
+    }
+    for (const [id, time] of Object.entries(raw.opened)) {
+      if (!ID.test(id) || typeof time !== 'number' || !Number.isFinite(time)) {
+        return 'The Morrow recent-items list contains a value this version cannot preserve.';
+      }
+    }
+  }
+  if (raw.activity !== undefined) {
+    if (!isRecord(raw.activity) || Object.keys(raw.activity).length > MAX_ACTIVITY_DAYS) {
+      return 'The Morrow activity history is not supported.';
+    }
+    for (const [day, count] of Object.entries(raw.activity)) {
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+        typeof count !== 'number' ||
+        !Number.isFinite(count) ||
+        count <= 0
+      ) {
+        return 'The Morrow activity history contains a value this version cannot preserve.';
+      }
+    }
+  }
+  return null;
+}
+
+function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string | null {
+  if (Object.hasOwn(data, 'title')) {
+    const title = data.title;
+    if (
+      title !== null &&
+      title !== '' &&
+      (typeof title !== 'string' || title !== title.replace(/[\r\n\t]+/g, ' ').slice(0, MAX_TITLE_LENGTH))
+    ) {
+      return 'The title uses a value this version cannot preserve.';
+    }
+  }
+
+  if (Object.hasOwn(data, 'icon')) {
+    const icon = data.icon;
+    if (icon !== null && icon !== '' && (typeof icon !== 'string' || [...icon].length > MAX_ICON_LENGTH)) {
+      return 'The page icon uses a format this version cannot preserve.';
+    }
+  }
+
+  if (Object.hasOwn(data, 'cover')) {
+    const cover = data.cover;
+    if (cover !== null && cover !== '' && (typeof cover !== 'string' || validCover(cover) !== cover)) {
+      return 'The page cover uses a format this version cannot preserve.';
+    }
+  }
+
+  if (Object.hasOwn(data, 'kind')) {
+    const kind = data.kind;
+    if (kind !== null && kind !== 'page' && (typeof kind !== 'string' || !PAGE_KINDS.has(kind))) {
+      return 'The page kind is not supported by this version.';
+    }
+  }
+
+  const tagsKey = Object.hasOwn(data, 'tags') ? 'tags' : Object.hasOwn(data, 'tag') ? 'tag' : null;
+  if (tagsKey) {
+    const tags = data[tagsKey];
+    if (!representableTags(tags)) return 'The page tags contain values this version cannot preserve.';
+    if (Object.hasOwn(data, 'tags') && Object.hasOwn(data, 'tag')) {
+      const primary = readTags(data.tags).join('\n');
+      const legacy = readTags(data.tag).join('\n');
+      if (primary !== legacy) return 'The page has two different tag fields.';
+    }
+  }
+
+  const databaseReason = databaseMetadataIssue(data, yaml);
+  if (databaseReason) return databaseReason;
+
+  return null;
+}
+
+function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): string | null {
+  const hasDatabase = Object.hasOwn(data, 'database');
+  const hasMarker = Object.hasOwn(data, 'polarisDados');
+  const kind = data.kind;
+
+  if (hasMarker) {
+    return 'The Polaris Dados database metadata is not supported by this version.';
+  }
+  if (hasDatabase && kind !== 'database') {
+    return 'Database metadata is attached to a page that is not a database.';
+  }
+  if (kind === 'database' && hasDatabase) {
+    if (!isUnambiguousFrontmatter(yaml, data)) {
+      return 'The database schema has ambiguous YAML frontmatter.';
+    }
+    const reason = databaseIssue(data.database);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function representableTags(raw: unknown): boolean {
+  if (typeof raw === 'string') return true;
+  if (!Array.isArray(raw)) return false;
+  return raw.every((tag) => {
+    if (typeof tag !== 'string' && typeof tag !== 'number') return false;
+    const normalized = readTags([tag]);
+    return normalized.length === 1;
+  });
+}
+
+function unknownFrontmatterIssue(data: Record<string, unknown>): string | null {
+  const extras = Object.fromEntries(Object.entries(data).filter(([key]) => !MANAGED_KEYS.has(key)));
+  const normalized = normalizeExtra(extras);
+  try {
+    if (JSON.stringify(extras) !== JSON.stringify(normalized)) {
+      return 'The page has frontmatter values this version cannot safely preserve when editing.';
+    }
+  } catch {
+    return 'The page has frontmatter values this version cannot safely preserve when editing.';
+  }
+  const managedNames = new Set([...MANAGED_KEYS].map((key) => key.toLowerCase()));
+  if (Object.keys(extras).some((key) => managedNames.has(key.toLowerCase()))) {
+    return 'The page has frontmatter fields that conflict with Morrow-managed properties.';
+  }
+  return null;
+}
+
+function databaseIssue(raw: unknown): string | null {
+  if (!isRecord(raw)) return 'The database schema is not a supported object.';
+  if (unknownKey(raw, DATABASE_KEYS)) return 'The database schema has unsupported fields.';
+  if (raw.properties !== undefined && !Array.isArray(raw.properties)) {
+    return 'The database properties are not in a supported format.';
+  }
+  if (raw.views !== undefined && !Array.isArray(raw.views)) {
+    return 'The database views are not in a supported format.';
+  }
+  if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
+    return 'The database automations are not in a supported format.';
+  }
+
+  for (const property of raw.properties ?? []) {
+    const reason = propertyIssue(property);
+    if (reason) return reason;
+  }
+  for (const view of raw.views ?? []) {
+    const reason = viewIssue(view);
+    if (reason) return reason;
+  }
+  if (raw.automations !== undefined) {
+    if (raw.automations.length > 50) {
+      return 'The database has more automations than this version can preserve.';
+    }
+    for (const automation of raw.automations) {
+      const reason = automationIssue(automation);
+      if (reason) return reason;
+    }
+  }
+  return null;
+}
+
+function automationIssue(raw: unknown): string | null {
+  if (!isRecord(raw) || unknownKey(raw, AUTOMATION_KEYS)) {
+    return 'A database automation has fields this version cannot preserve.';
+  }
+  if (typeof raw.id !== 'string' || !isRecord(raw.when) || !isRecord(raw.then)) {
+    return 'A database automation uses a shape this version cannot preserve.';
+  }
+  for (const clause of [raw.when, raw.then]) {
+    if (unknownKey(clause, AUTOMATION_CLAUSE_KEYS) || typeof clause.prop !== 'string') {
+      return 'A database automation rule uses a shape this version cannot preserve.';
+    }
+    if (!representableScalarValue(clause.value)) {
+      return 'A database automation value is not supported by this version.';
+    }
+  }
+  return null;
+}
+
+function propertyIssue(raw: unknown): string | null {
+  if (!isRecord(raw)) return 'A database property is not a supported object.';
+  if (unknownKey(raw, PROPERTY_KEYS)) return 'A database property has fields this version cannot preserve.';
+  if (typeof raw.id !== 'string' || !ID.test(raw.id) || typeof raw.name !== 'string') {
+    return 'A database property has an unsupported identifier or name.';
+  }
+  if (!PROP_TYPES.includes(raw.type as never))
+    return 'A database property type is not supported by this version.';
+  if (raw.name.length > 200) return 'A database property name is too long to preserve.';
+
+  if (raw.options !== undefined) {
+    if (!Array.isArray(raw.options)) return 'A database property option list is not supported.';
+    for (const option of raw.options) {
+      if (!isRecord(option) || unknownKey(option, OPTION_KEYS)) {
+        return 'A database property option has fields this version cannot preserve.';
+      }
+      if (
+        typeof option.id !== 'string' ||
+        !ID.test(option.id) ||
+        typeof option.name !== 'string' ||
+        option.name.length > 200 ||
+        (option.color !== undefined && !COLORS.includes(option.color as never))
+      ) {
+        return 'A database property option contains values this version cannot preserve.';
+      }
+    }
+  }
+
+  if (Object.hasOwn(raw, 'formula')) {
+    if (raw.type !== 'formula' || typeof raw.formula !== 'string' || raw.formula.length > 2000) {
+      return 'A database property formula uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'display') && raw.display !== 'bar') {
+    return 'A database property display mode is not supported by this version.';
+  }
+  if (Object.hasOwn(raw, 'max')) {
+    if (
+      typeof raw.max !== 'number' ||
+      !Number.isFinite(raw.max) ||
+      raw.max <= 0 ||
+      raw.display !== 'bar' ||
+      raw.max === 100
+    ) {
+      return 'A database property maximum uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'wrap') && (raw.type !== 'text' || typeof raw.wrap !== 'boolean')) {
+    return 'A database text wrapping setting uses a format this version cannot preserve.';
+  }
+  if (Object.hasOwn(raw, 'relation')) {
+    if (raw.type !== 'relation' || typeof raw.relation !== 'string' || !ID.test(raw.relation)) {
+      return 'A database relation setting uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'notify')) {
+    if (raw.type !== 'formula' || raw.notify !== true) {
+      return 'A database formula notification setting uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'notifyWhen')) {
+    if (
+      raw.type !== 'formula' ||
+      raw.notify !== true ||
+      typeof raw.notifyWhen !== 'string' ||
+      !raw.notifyWhen.trim() ||
+      raw.notifyWhen.length > 100
+    ) {
+      return 'A database formula notification condition uses a format this version cannot preserve.';
+    }
+  }
+  return null;
+}
+
+function viewIssue(raw: unknown): string | null {
+  if (!isRecord(raw)) return 'A database view is not a supported object.';
+  if (unknownKey(raw, VIEW_KEYS)) return 'A database view has fields this version cannot preserve.';
+  if (
+    typeof raw.id !== 'string' ||
+    !ID.test(raw.id) ||
+    typeof raw.name !== 'string' ||
+    raw.name.length > 200 ||
+    !VIEW_TYPES.includes(raw.type as never)
+  ) {
+    return 'A database view identifier, name, or type is not supported by this version.';
+  }
+
+  for (const field of ['filters', 'sorts'] as const) {
+    if (raw[field] !== undefined && !Array.isArray(raw[field])) {
+      return `A database view ${field} list is not supported.`;
+    }
+  }
+  const filters = Array.isArray(raw.filters) ? raw.filters : [];
+  for (const filter of filters) {
+    if (!isRecord(filter) || unknownKey(filter, FILTER_KEYS)) {
+      return 'A database filter has fields this version cannot preserve.';
+    }
+    if (
+      typeof filter.id !== 'string' ||
+      !ID.test(filter.id) ||
+      typeof filter.prop !== 'string' ||
+      !filter.prop ||
+      filter.prop.length > 64 ||
+      !FILTER_OPS.has(String(filter.op)) ||
+      !representablePropertyValue(filter.value)
+    ) {
+      return 'A database filter uses values this version cannot preserve.';
+    }
+  }
+  const sorts = Array.isArray(raw.sorts) ? raw.sorts : [];
+  for (const sort of sorts) {
+    if (!isRecord(sort) || unknownKey(sort, SORT_KEYS)) {
+      return 'A database sort has fields this version cannot preserve.';
+    }
+    if (
+      typeof sort.prop !== 'string' ||
+      !sort.prop ||
+      sort.prop.length > 64 ||
+      (sort.dir !== 'asc' && sort.dir !== 'desc')
+    ) {
+      return 'A database sort uses values this version cannot preserve.';
+    }
+  }
+
+  for (const field of ['groupBy', 'dateProp', 'endProp'] as const) {
+    if (Object.hasOwn(raw, field) && raw[field] !== null && raw[field] !== undefined) {
+      if (typeof raw[field] !== 'string' || raw[field].length > 64) {
+        return `A database view ${field} is not supported.`;
+      }
+    }
+  }
+  if (Object.hasOwn(raw, 'hidden')) {
+    if (!Array.isArray(raw.hidden) || raw.hidden.some((id) => typeof id !== 'string' || id.length > 64)) {
+      return 'A database view column list is not supported.';
+    }
+  }
+  if (Object.hasOwn(raw, 'columns')) {
+    if (!Array.isArray(raw.columns) || raw.columns.length === 0 || raw.columns.length > 200) {
+      return 'A database view column order is not supported.';
+    }
+    const seen = new Set<string>();
+    for (const id of raw.columns) {
+      if (typeof id !== 'string' || id.length === 0 || id.length > 64 || seen.has(id)) {
+        return 'A database view column order contains values this version cannot preserve.';
+      }
+      seen.add(id);
+    }
+  }
+  if (Object.hasOwn(raw, 'widths')) {
+    if (!isRecord(raw.widths) || Object.keys(raw.widths).length > 200) {
+      return 'A database view width map is not supported.';
+    }
+    for (const [id, width] of Object.entries(raw.widths)) {
+      if (
+        id.length > 64 ||
+        typeof width !== 'number' ||
+        !Number.isFinite(width) ||
+        !Number.isInteger(width) ||
+        width < 80 ||
+        width > 1200
+      ) {
+        return 'A database view width uses values this version cannot preserve.';
+      }
+    }
+  }
+
+  for (const field of ['groupOrder', 'hiddenGroups', 'collapsedGroups'] as const) {
+    const value = raw[field];
+    if (
+      Object.hasOwn(raw, field) &&
+      (!Array.isArray(value) ||
+        value.length > 200 ||
+        value.some((key) => typeof key !== 'string' || key.length === 0 || key.length > 64))
+    ) {
+      return `A database view ${field} list contains values this version cannot preserve.`;
+    }
+  }
+  if (Object.hasOwn(raw, 'hideEmptyGroups') && typeof raw.hideEmptyGroups !== 'boolean') {
+    return 'A database view empty-group setting is not supported.';
+  }
+  if (
+    Object.hasOwn(raw, 'limit') &&
+    (typeof raw.limit !== 'number' || !Number.isInteger(raw.limit) || raw.limit < 0 || raw.limit > 10_000)
+  ) {
+    return 'A database view row limit is not supported.';
+  }
+  if (
+    Object.hasOwn(raw, 'frozen') &&
+    (typeof raw.frozen !== 'number' || !Number.isInteger(raw.frozen) || raw.frozen <= 0 || raw.frozen > 20)
+  ) {
+    return 'A database view frozen-column count is not supported.';
+  }
+  if (Object.hasOwn(raw, 'widgets')) {
+    if (!Array.isArray(raw.widgets) || raw.widgets.length > 40) {
+      return 'A database view widget list is not supported.';
+    }
+    const ids = new Set<string>();
+    for (const widget of raw.widgets) {
+      if (!isRecord(widget) || unknownKey(widget, WIDGET_KEYS)) {
+        return 'A dashboard widget has fields this version cannot preserve.';
+      }
+      if (
+        typeof widget.id !== 'string' ||
+        !ID.test(widget.id) ||
+        ids.has(widget.id) ||
+        !WIDGET_KINDS.includes(widget.kind as never) ||
+        (widget.prop !== undefined &&
+          widget.prop !== null &&
+          (typeof widget.prop !== 'string' || widget.prop.length > 64))
+      ) {
+        return 'A dashboard widget uses a shape this version cannot preserve.';
+      }
+      ids.add(widget.id);
+      if (
+        Object.hasOwn(widget, 'title') &&
+        (typeof widget.title !== 'string' || widget.title.trim().length === 0 || widget.title.length > 80)
+      ) {
+        return 'A dashboard widget title uses a format this version cannot preserve.';
+      }
+      if (Object.hasOwn(widget, 'wide') && typeof widget.wide !== 'boolean') {
+        return 'A dashboard widget width setting is not supported.';
+      }
+    }
+  }
+  return null;
+}
+
+function representableScalarValue(raw: unknown): boolean {
+  return (
+    raw === null ||
+    typeof raw === 'string' ||
+    typeof raw === 'boolean' ||
+    (typeof raw === 'number' && Number.isFinite(raw))
+  );
+}
+
+function representablePropertyValue(raw: unknown): boolean {
+  return (
+    representableScalarValue(raw) ||
+    (Array.isArray(raw) && raw.every((item) => typeof item === 'string'))
+  );
+}
+
+function unknownKey(raw: Record<string, unknown>, accepted: ReadonlySet<string>): boolean {
+  return Object.keys(raw).some((key) => !accepted.has(key));
+}
+
+function unsupportedMarkerIssue(body: string): string | null {
+  for (const token of markerTokens(body)) {
+    if (/<!--[ \t\r\n]*morrow:[a-z][\w-]*/i.test(token.content)) {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
+  }
+  if (rawMorrowComments(body).length > 0) {
+    return 'The page contains a Morrow block marker this version cannot safely edit.';
+  }
+
+  const columnIssue = columnLayoutIssue(body);
+  if (columnIssue) return columnIssue;
+
+  const toggleIssue = toggleMarkupIssue(body);
+  if (toggleIssue) return toggleIssue;
+
+  const outsideCode = markdownOutsideFences(body);
+  if (
+    /\bdata-morrow-[\w-]+\b/i.test(outsideCode) ||
+    /\bdata-block-background\b/i.test(outsideCode) ||
+    /\bdata-widths\b/i.test(outsideCode) ||
+    /\bdata-block-id\b/i.test(outsideCode)
+  ) {
+    return 'The page contains a layout, formula, or block attribute this version cannot safely edit.';
+  }
+
+  return null;
+}
+
+function toggleMarkupIssue(body: string): string | null {
+  const tokens = markerMarkdown.parse(body, {});
+  let openToggles = 0;
+
+  for (const token of tokens) {
+    if (token.type === 'inline') {
+      for (const child of token.children ?? []) {
+        if (child.type !== 'html_inline') continue;
+        if (/^<(?:details|summary)\b[^>]*\s+[^>]*>/i.test(child.content.trim())) {
+          return 'Toggle attributes are supported only on a direct summary or details HTML block.';
+        }
+      }
+      continue;
+    }
+    if (token.type !== 'html_block') continue;
+
+    const html = token.content.trim();
+    if (openToggles === 0 && isSelfContainedOrdinaryDivTree(html)) continue;
+
+    const detailsOpen = /^<details\b([^>]*)>/i.exec(html);
+    if (detailsOpen) {
+      const attrs = detailsOpen[1]!.trim();
+      if (attrs !== '' && !/^open$/i.test(attrs)) {
+        return 'A details block uses attributes this version cannot safely preserve.';
+      }
+      const summary = /<summary\b([^>]*)>([\s\S]*?)<\/summary>/i.exec(html);
+      if (summary) {
+        if (summary[1]!.trim() !== '') {
+          return 'A toggle summary uses attributes this version cannot safely preserve.';
+        }
+        const inner = summary[2]!;
+        const heading = /^\s*<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>\s*$/i.exec(inner);
+        if (heading) {
+          if (heading[2]!.trim() !== '' || !toggleLevel(Number(heading[1]))) {
+            return 'A toggle heading uses attributes this version cannot safely preserve.';
+          }
+          if (/<[^>]+>/.test(heading[3]!)) {
+            return 'A toggle summary uses inline HTML this version cannot safely preserve.';
+          }
+        } else if (/<[^>]+>/.test(inner)) {
+          return 'A toggle summary uses inline HTML this version cannot safely preserve.';
+        }
+      }
+      const after = html.slice(summary ? summary.index + summary[0].length : detailsOpen[0].length);
+      const closed = /<\/details>\s*$/i.test(after);
+      if (!closed) openToggles++;
+      continue;
+    }
+
+    if (/^<\/details>/i.test(html)) {
+      if (openToggles > 0) openToggles--;
+      if (html.replace(/^<\/details\s*>/i, '').trim() !== '') {
+        return 'A toggle close tag has trailing HTML this version cannot safely preserve.';
+      }
+    }
+  }
+  return null;
+}
+
+function isSelfContainedOrdinaryDivTree(fragment: string): boolean {
+  const scanFragment = fragment.replace(/<!--[\s\S]*?-->/g, '');
+  if (/<!--|-->/.test(scanFragment)) return false;
+
+  const divTags = [...scanFragment.matchAll(/<\/?div\b[^>]*>/gi)];
+  if (divTags.length < 2) return false;
+
+  const attributePattern = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g;
+  let depth = 0;
+  let previousEnd = 0;
+
+  for (const match of divTags) {
+    const start = match.index!;
+    const tag = match[0]!.trim();
+    if (/^<\//.test(tag)) {
+      if (!/^<\/div\s*>$/i.test(tag) || depth === 0) return false;
+      depth--;
+    } else {
+      if (/\/\s*>$/.test(tag)) return false;
+      const attributeSource = /^<div\b([\s\S]*?)\s*>$/i.exec(tag)?.[1];
+      if (attributeSource === undefined) return false;
+      const attributes = [...attributeSource.matchAll(attributePattern)];
+      if (
+        attributeSource.replace(attributePattern, '').trim() !== '' ||
+        new Set(attributes.map((attribute) => attribute[1]!.toLowerCase())).size !== attributes.length ||
+        attributes.some((attribute) => ['data-columns', 'data-column'].includes(attribute[1]!.toLowerCase()))
+      ) {
+        return false;
+      }
+      depth++;
+    }
+
+    previousEnd = start + match[0]!.length;
+  }
+
+  return (
+    depth === 0 &&
+    scanFragment.slice(0, divTags[0]!.index!).trim() === '' &&
+    scanFragment.slice(previousEnd).trim() === ''
+  );
+}
+
+function columnLayoutIssue(body: string): string | null {
+  if (!/<div\b[^>]*\bdata-columns?\b/i.test(body)) return null;
+
+  type ColumnFrame = { kind: 'columns'; count: number };
+  type Frame = ColumnFrame | { kind: 'column' | 'other' };
+  const frames: Frame[] = [];
+  let groupCount = 0;
+  let columnCount = 0;
+  const opaqueColumnFragments: string[] = [];
+  const tokens = markerMarkdown.parse(body, {});
+
+  for (const token of tokens) {
+    if (token.type === 'inline') {
+      const inlineTags = token.children?.filter((child) => child.type === 'html_inline') ?? [];
+      if (inlineTags.some((child) => /<div\b[^>]*\bdata-columns?\b/i.test(child.content))) {
+        return 'A column layout is embedded in inline HTML this version cannot preserve.';
+      }
+      continue;
+    }
+    if (token.type !== 'html_block') continue;
+
+    const fragment = token.content;
+    if (
+      frames.some((frame) => frame.kind === 'columns' || frame.kind === 'column') &&
+      isSelfContainedOrdinaryDivTree(fragment)
+    ) {
+      opaqueColumnFragments.push(fragment.replace(/\n+$/, ''));
+      continue;
+    }
+
+    const html = fragment.replace(/<!--[\s\S]*?-->/g, '');
+    const divTags = [...html.matchAll(/<\/?div\b[^>]*>/gi)];
+    const consumedDivTags = [...fragment.matchAll(/<\/?div\b[^>]*>/gi)];
+    const codecConsumesLayoutTags =
+      consumedDivTags.length > 0 &&
+      consumedDivTags.every((match) => /^<(?:div data-columns|div data-column|\/div)>$/i.test(match[0]!.trim())) &&
+      fragment.replace(/<div data-columns>|<div data-column>|<\/div>/gi, '').trim() === '';
+    let closedLayoutGroupInToken = false;
+
+    for (const match of divTags) {
+      const tag = match[0]!.trim();
+      if (/^<\//.test(tag)) {
+        const frame = frames.pop();
+        if (frame?.kind === 'columns') closedLayoutGroupInToken = true;
+        if (!frame && closedLayoutGroupInToken && codecConsumesLayoutTags) {
+          return 'A column group has an extra closing wrapper this version cannot preserve.';
+        }
+        if (frame?.kind === 'columns' && (frame.count < 2 || frame.count > MAX_COLUMNS_IN_GROUP)) {
+          return 'A column group must contain between two and five columns.';
+        }
+        continue;
+      }
+
+      const isColumns = /\bdata-columns\b/i.test(tag);
+      const isColumn = /\bdata-column\b/i.test(tag);
+      if (isColumns || isColumn) {
+        if (isColumns && !/^<div data-columns>$/i.test(tag)) {
+          return 'A column layout uses wrapper attributes or markup this version cannot preserve.';
+        }
+        if (isColumn && !/^<div data-column>$/i.test(tag)) {
+          return 'A column layout uses wrapper attributes or markup this version cannot preserve.';
+        }
+        if (isColumns) {
+          const parent = frames.at(-1);
+          if (parent && parent.kind !== 'column') {
+            return 'A column group is nested in an unsupported HTML wrapper.';
+          }
+          groupCount++;
+          frames.push({ kind: 'columns', count: 0 });
+        } else {
+          const parent = frames.at(-1);
+          if (!parent || parent.kind !== 'columns') {
+            return 'A column wrapper is not a direct child of a column group.';
+          }
+          parent.count++;
+          columnCount++;
+          frames.push({ kind: 'column' });
+        }
+        continue;
+      }
+
+      if (frames.some((frame) => frame.kind === 'columns' || frame.kind === 'column')) {
+        return 'A column layout contains a nested div this version cannot preserve.';
+      }
+      frames.push({ kind: 'other' });
+    }
+  }
+
+  if (frames.some((frame) => frame.kind === 'columns' || frame.kind === 'column')) {
+    return 'A column layout has unmatched wrappers this version cannot preserve.';
+  }
+
+  if (groupCount > 0) {
+    let parsed: DocNode;
+    try {
+      parsed = markdownToDoc(body);
+    } catch {
+      return 'A column layout could not be represented by this version.';
+    }
+    let parsedGroups = 0;
+    let parsedColumns = 0;
+    let invalidParsedGroup = false;
+    const columnDescendants = new WeakSet<DocNode>();
+    const rawBlockCountsInColumns = new Map<string, number>();
+    walk(parsed, (node, parent) => {
+      const insideColumn = node.type === 'column' || (parent !== null && columnDescendants.has(parent));
+      if (insideColumn) columnDescendants.add(node);
+
+      if (node.type === 'columns') {
+        parsedGroups++;
+        const children = node.content ?? [];
+        if (
+          children.length < 2 ||
+          children.length > MAX_COLUMNS_IN_GROUP ||
+          children.some((child) => child.type !== 'column')
+        ) {
+          invalidParsedGroup = true;
+        }
+      }
+      if (node.type === 'column') parsedColumns++;
+      if (node.type === 'rawBlock' && insideColumn) {
+        const text = String(node.attrs?.text ?? '');
+        rawBlockCountsInColumns.set(text, (rawBlockCountsInColumns.get(text) ?? 0) + 1);
+      }
+    });
+    let preservesOpaqueFragments = true;
+    for (const fragment of opaqueColumnFragments) {
+      const count = rawBlockCountsInColumns.get(fragment) ?? 0;
+      if (count === 0) {
+        preservesOpaqueFragments = false;
+        break;
+      }
+      if (count === 1) rawBlockCountsInColumns.delete(fragment);
+      else rawBlockCountsInColumns.set(fragment, count - 1);
+    }
+    if (
+      invalidParsedGroup ||
+      parsedGroups !== groupCount ||
+      parsedColumns !== columnCount ||
+      !preservesOpaqueFragments ||
+      !validateDoc(parsed).ok
+    ) {
+      return 'A column layout could not be represented by this version.';
+    }
+  }
+
+  return null;
+}
+
+function rawMorrowComments(body: string): Array<{ name: string; comment: string; closed: boolean }> {
+  const visible = markdownOutsideFences(body);
+  const comments: Array<{ name: string; comment: string; closed: boolean }> = [];
+  const openings = /<!--[ \t\r\n]*morrow:([a-z][\w-]*)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = openings.exec(visible))) {
+    const end = visible.indexOf('-->', match.index);
+    comments.push({
+      name: match[1]!.toLowerCase(),
+      comment: (end === -1 ? visible.slice(match.index) : visible.slice(match.index, end + 3)).trim(),
+      closed: end !== -1,
+    });
+  }
+  return comments;
+}
+
+function markdownOutsideFences(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const output: string[] = [];
+  let fence: { character: '`' | '~'; length: number } | null = null;
+  for (const line of lines) {
+    const content = stripContainerMarkers(line);
+    const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+    if (fence) {
+      if (run && run[1]![0] === fence.character && run[1]!.length >= fence.length && run[2]!.trim() === '') {
+        fence = null;
+      }
+      output.push('');
+      continue;
+    }
+    if (run && !(run[1]![0] === '`' && run[2]!.includes('`'))) {
+      fence = { character: run[1]![0] as '`' | '~', length: run[1]!.length };
+      output.push('');
+      continue;
+    }
+    if (/^(?: {4,}|\t)/.test(content)) {
+      output.push('');
+      continue;
+    }
+    output.push(withoutInlineCode(content));
+  }
+  return output.join('\n');
+}
+
+function stripContainerMarkers(line: string): string {
+  let content = line;
+  for (let depth = 0; depth < MAX_DOC_DEPTH; depth++) {
+    const quote = /^ {0,3}>[ \t]?/.exec(content);
+    if (quote) {
+      content = content.slice(quote[0].length);
+      continue;
+    }
+    const list = /^ {0,3}(?:[-+*]|\d+[.)])(?:[ \t]+|$)/.exec(content);
+    if (list) {
+      content = content.slice(list[0].length);
+      continue;
+    }
+    break;
+  }
+  return content;
+}
+
+function withoutInlineCode(line: string): string {
+  let output = '';
+  for (let index = 0; index < line.length;) {
+    if (line[index] !== '`') {
+      output += line[index]!;
+      index++;
+      continue;
+    }
+    let end = index + 1;
+    while (line[end] === '`') end++;
+    const delimiterLength = end - index;
+    let close = end;
+    let matched = false;
+    while (close < line.length) {
+      if (line[close] !== '`') {
+        close++;
+        continue;
+      }
+      let runEnd = close + 1;
+      while (line[runEnd] === '`') runEnd++;
+      if (runEnd - close === delimiterLength) {
+        index = runEnd;
+        matched = true;
+        break;
+      }
+      close = runEnd;
+    }
+    if (!matched) {
+      output += line.slice(index, end);
+      index = end;
+    }
+  }
+  return output;
+}
+
+function markerTokens(body: string, depth = 0): Array<{ type: string; content: string }> {
+  const found: Array<{ type: string; content: string }> = [];
+  for (const token of markerMarkdown.parse(body, {})) {
+    if (token.type === 'html_block') {
+      const nested = depth < MAX_DOC_DEPTH ? nestedHtmlMarkdown(token.content) : null;
+      if (nested) {
+        if (/<!--[ \t\r\n]*morrow:/i.test(nested.outside)) {
+          found.push({ type: token.type, content: token.content });
+        } else {
+          found.push(...markerTokens(nested.body, depth + 1));
+        }
+      } else {
+        found.push({ type: token.type, content: token.content });
+      }
+    }
+    if (token.type === 'inline') {
+      for (const child of token.children ?? []) {
+        if (child.type === 'html_inline') {
+          found.push({ type: child.type, content: child.content });
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function nestedHtmlMarkdown(source: string): { body: string; outside: string } | null {
+  const html = source.trim();
+  const details = /^<details[^>]*>/i.exec(html);
+  const aside = /^<aside[^>]*>/i.exec(html);
+  if (!details && !aside) return null;
+
+  let bodyStart = details?.[0].length ?? aside![0].length;
+  const summary = details ? /<summary[^>]*>[\s\S]*?<\/summary>/i.exec(html) : null;
+  if (summary) bodyStart = summary.index + summary[0].length;
+  const after = html.slice(bodyStart);
+  const inner = details ? after.replace(/<\/details>\s*$/i, '') : after.replace(/<\/aside>\s*$/i, '');
+  const body = inner.trim();
+  if (!body || !/<!--[ \t\r\n]*morrow:/i.test(body)) return null;
+
+  const innerStart = html.indexOf(inner, bodyStart);
+  if (innerStart < 0) return null;
+  const outside = html.slice(0, innerStart) + html.slice(innerStart + inner.length);
+  return { body, outside };
+}

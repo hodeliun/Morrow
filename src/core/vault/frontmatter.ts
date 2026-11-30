@@ -1,4 +1,4 @@
-import { parse, parseDocument, stringify } from 'yaml';
+import { isMap, parse, parseDocument, stringify } from 'yaml';
 import { isRecord } from '../doc';
 
 // frontmatter keys morrow reads and writes, every other key is kept exactly as it was
@@ -171,6 +171,15 @@ export function joinFrontmatter(data: Record<string, unknown> | null, body: stri
   return `---\n${yaml}---\n${body}`;
 }
 
+export function isUnambiguousFrontmatter(yaml: string, expected: Record<string, unknown>): boolean {
+  try {
+    const parsed = parse(yaml, { maxAliasCount: 100, uniqueKeys: true }) ?? {};
+    return isRecord(parsed) && same(parsed, expected);
+  } catch {
+    return false;
+  }
+}
+
 // changes only the keys whose values changed, so every other line keeps its exact formatting and comments.
 // null when the yaml can not be edited that way, then the whole block is written again
 export function updateFrontmatter(
@@ -178,15 +187,24 @@ export function updateFrontmatter(
   before: Record<string, unknown>,
   after: Record<string, unknown>,
   body: string,
+  verifyUnchangedValues = false,
 ): string | null {
-  if (Object.keys(after).length === 0) return body;
+  if (Object.keys(after).length === 0 && !verifyUnchangedValues) return body;
   const order = Object.keys(after);
   const kept = Object.keys(before).filter((key) => Object.hasOwn(after, key));
   // a key that moved, such as one renamed into another's place, is easier to get right by writing it all
   if (kept.some((key, index) => order[index] !== key)) return null;
   try {
+    if (verifyUnchangedValues) {
+      // Existing metadata must have one unambiguous effective value before it can be patched.
+      // This is deliberately a write-time check; the normal reader still accepts legacy YAML.
+      if (!isUnambiguousFrontmatter(yaml, before)) return null;
+    }
+    if (Object.keys(after).length === 0) return body;
     const document = parseDocument(yaml, { uniqueKeys: false });
-    if (document.errors.length > 0 || !document.contents) return null;
+    if (document.errors.length > 0) return null;
+    if (!document.contents && (verifyUnchangedValues ? Object.keys(before).length > 0 : true)) return null;
+    if (verifyUnchangedValues && document.contents && !isMap(document.contents)) return null;
     for (const key of Object.keys(before)) if (!Object.hasOwn(after, key)) document.delete(key);
     for (const [key, value] of Object.entries(after)) {
       if (Object.hasOwn(before, key) && same(before[key], value)) continue;
@@ -194,12 +212,17 @@ export function updateFrontmatter(
       const blank = before[key] === '' || before[key] === null;
       document.set(key, blank ? document.createNode(value) : value);
     }
+    if (verifyUnchangedValues && !isMap(document.contents)) return null;
     const text = document.toString({
       lineWidth: 0,
       defaultStringType: 'PLAIN',
       defaultKeyType: 'PLAIN',
       flowCollectionPadding: false,
     });
+    if (verifyUnchangedValues) {
+      // Equality checks presence and the effective value of every key, including untouched aliases.
+      if (!isUnambiguousFrontmatter(text, after)) return null;
+    }
     return `---\n${text}${text.endsWith('\n') ? '' : '\n'}---\n${body}`;
   } catch {
     return null;

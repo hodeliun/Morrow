@@ -13,9 +13,23 @@ export interface WriteBatch {
   pages: PageMeta[];
   docs: Array<{ id: PageId; doc: DocNode }>;
   removed: PageId[];
+  /** Pages whose only queued change is navigation metadata such as lastOpenedAt. */
+  quietPageIds?: PageId[];
   snapshots?: Snapshot[];
   // the whole workspace at the time of the write, file based storage lays out pages from it
   state?: WorkspaceState;
+}
+
+/** A storage failure with retry semantics the save queue can preserve across its timer. */
+export class WorkspaceWriteError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = 'WorkspaceWriteError';
+  }
 }
 
 // pages changed by another app while morrow was open
@@ -25,6 +39,11 @@ export interface ExternalPatch {
   removed: PageId[];
   unreadable: PageId[];
   readable: PageId[];
+  protectedPages?: Record<PageId, string>;
+  /** Clears stale protection messages without making a still-unreadable page readable. */
+  clearProtected?: PageId[];
+  /** A page is applied only if every listed page was accepted from this patch first. */
+  requiresAccepted?: Record<PageId, PageId[]>;
 }
 
 export interface StoredFile {
@@ -39,6 +58,8 @@ export interface FilePlace {
 
 export interface WorkspaceRepository {
   load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>>;
+  // an optional synchronous preflight lets file storage reject indirect path changes before state commits
+  validateWrite?(batch: WriteBatch): string | null;
   // resolves only after the transaction commits, rejects on any failure
   write(batch: WriteBatch): Promise<void>;
   markInitialized(): Promise<void>;

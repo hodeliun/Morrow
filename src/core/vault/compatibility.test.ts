@@ -1,0 +1,236 @@
+import { describe, expect, it } from 'vitest';
+import { stringify } from 'yaml';
+import { markdownToDoc } from '../markdown/parse';
+import { docToMarkdown } from '../markdown/serialize';
+import {
+  findUnrepresentablePageContent,
+  findUnrepresentableVaultMetadata,
+  hasUnrepresentableDatabaseSchema,
+} from './compatibility';
+
+function columnLayout(count: number, emptyColumn = -1, widths?: string): string {
+  const columns = Array.from({ length: count }, (_, index) => {
+    const body = index === emptyColumn ? '' : `Column ${index + 1} ^column-${index + 1}`;
+    return `<div data-column>\n\n${body}\n\n</div>`;
+  });
+  const widthAttribute = widths === undefined ? '' : ` data-widths="${widths}"`;
+  return `<div data-columns${widthAttribute}>\n${columns.join('\n')}\n</div>`;
+}
+
+function databaseNote(database: unknown, extra: Record<string, unknown> = {}): string {
+  const yaml = stringify({
+    kind: 'database',
+    ...extra,
+    database,
+  });
+  return `---\n${yaml}---\nInventory body\n`;
+}
+
+describe('vault representability guard for Morrow 2.3.0', () => {
+  it('accepts official 2.3.0 database schemas including timeline, form, relation, notify, frozen, and automations', () => {
+    const note = databaseNote({
+      properties: [
+        { id: 'name', name: 'Name', type: 'text', wrap: true },
+        { id: 'start', name: 'Start', type: 'date' },
+        { id: 'end', name: 'End', type: 'date' },
+        {
+          id: 'status',
+          name: 'Status',
+          type: 'select',
+          options: [{ id: 'done', name: 'Done', color: 'green' }],
+        },
+        { id: 'project', name: 'Project', type: 'relation', relation: 'projects-db' },
+        { id: 'progress', name: 'Progress', type: 'number', display: 'bar', max: 10 },
+        {
+          id: 'alert',
+          name: 'Alert',
+          type: 'formula',
+          formula: 'if(Status == "Done", "OK", "Due")',
+          notify: true,
+          notifyWhen: 'Due',
+        },
+      ],
+      views: [
+        {
+          id: 'tbl',
+          name: 'Table',
+          type: 'table',
+          frozen: 2,
+          widths: { name: 240 },
+          columns: ['name', 'status', 'start'],
+          filters: [{ id: 'f1', prop: 'status', op: 'isNot', value: 'done' }],
+          sorts: [{ prop: 'start', dir: 'asc' }],
+        },
+        { id: 'tl', name: 'Timeline', type: 'timeline', dateProp: 'start', endProp: 'end' },
+        { id: 'frm', name: 'Intake', type: 'form', hidden: ['alert'] },
+        {
+          id: 'dash',
+          name: 'Dashboard',
+          type: 'dashboard',
+          widgets: [{ id: 'w1', kind: 'count', prop: null, title: 'Total', wide: true }],
+        },
+      ],
+      automations: [
+        {
+          id: 'auto-1',
+          when: { prop: 'status', value: 'done' },
+          then: { prop: 'end', value: 'today' },
+        },
+      ],
+    });
+
+    expect(findUnrepresentablePageContent(note)).toBeNull();
+    expect(hasUnrepresentableDatabaseSchema(note)).toBe(false);
+  });
+
+  it('accepts official 2.3.0 codecs: synced blocks, anchors, toggle headings, 2-5 columns, RTL, and official comments', () => {
+    const body = [
+      '<!-- toc -->',
+      '',
+      '<!-- align: right -->',
+      'مرحبا بالعالم',
+      '',
+      'Shared synced block ^sync-1',
+      '',
+      '![[Target#^sync-1]] and [[Target#Section]]',
+      '',
+      '<details open>',
+      '<summary><h2>Toggle heading</h2></summary>',
+      '',
+      'Inside toggle',
+      '',
+      '</details>',
+      '',
+      '<!-- embed: no title -->',
+      '![[Notes]]',
+      '',
+      '<!-- bookmark: Summary -->',
+      '[Example](https://example.org)',
+      '',
+      '- One <!-- background: blue -->',
+      '- [ ] Two <!-- background: green -->',
+      '',
+      '<!-- column-widths: 240 0 -->',
+      '| Name | Note |',
+      '| --- | --- |',
+      '| A | B |',
+      '',
+      columnLayout(5, 4),
+      '',
+      '```markdown',
+      '<!-- morrow:future-marker:v1 -->',
+      '<span data-morrow-control="year">Year</span>',
+      '```',
+      '',
+      'Inline `<!-- morrow:future-inline -->` and `data-morrow-control`.',
+      '',
+    ].join('\n');
+
+    expect(findUnrepresentablePageContent(body)).toBeNull();
+    const parsed = markdownToDoc(body);
+    const serialized = docToMarkdown(parsed);
+    expect(findUnrepresentablePageContent(serialized)).toBeNull();
+    expect(serialized).toContain('Shared synced block ^sync-1');
+    expect(serialized).toContain('<summary><h2>Toggle heading</h2></summary>');
+    expect(serialized).toContain('مرحبا بالعالم');
+  });
+
+  it('rejects unsupported column layouts outside 2.3.0 limits (1 or 6+ columns, data-widths, nested wrappers)', () => {
+    expect(findUnrepresentablePageContent(columnLayout(1))).toMatch(/column/i);
+    expect(findUnrepresentablePageContent(columnLayout(6))).toMatch(/between two and five columns/i);
+    expect(findUnrepresentablePageContent(columnLayout(2, -1, '50,50'))).toMatch(/column layout/i);
+    expect(
+      findUnrepresentablePageContent('<div data-columns><div data-column>One</div>\n\nTwo</div>'),
+    ).toMatch(/column/i);
+  });
+
+  it('rejects legacy fork markers, pilot markers, future fields, and unsafe frontmatter metadata', () => {
+    expect(
+      findUnrepresentablePageContent('<span data-morrow-control="year">Year</span>\n'),
+    ).toMatch(/attribute/i);
+    expect(
+      findUnrepresentablePageContent('<!-- morrow:polaris-dados-view:v1:abc -->\n'),
+    ).toMatch(/block marker/i);
+    expect(
+      findUnrepresentablePageContent('<p data-block-background="#112233">Block</p>\n'),
+    ).toMatch(/attribute/i);
+    expect(
+      findUnrepresentablePageContent('<p data-block-id="b1">Block</p>\n'),
+    ).toMatch(/attribute/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(
+          { properties: [{ id: 'name', name: 'Name', type: 'text' }], views: [] },
+          { polarisDados: { version: 1, provider: 'polaris-dados' } },
+        ),
+      ),
+    ).toMatch(/Polaris Dados/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote({
+          displayPropertyId: 'name',
+          properties: [{ id: 'name', name: 'Name', type: 'text' }],
+          views: [],
+        }),
+      ),
+    ).toMatch(/unsupported fields/i);
+    expect(
+      findUnrepresentablePageContent('---\ntags: [a]\ntag: b\n---\nBody\n'),
+    ).toMatch(/two different tag fields/i);
+    expect(
+      findUnrepresentablePageContent('---\nTitle: Uppercase conflict\n---\nBody\n'),
+    ).toMatch(/conflict with Morrow-managed/i);
+  });
+
+  it('rejects unsupported toggle markup attributes and malformed summaries while allowing h1-h6 toggle headings', () => {
+    expect(
+      findUnrepresentablePageContent(
+        '<details open>\n<summary><h4>Level 4 heading</h4></summary>\n\nBody\n\n</details>\n',
+      ),
+    ).toBeNull();
+    expect(
+      findUnrepresentablePageContent(
+        '<details open>\n<summary data-block-background="#112233">Title</summary>\n\nBody\n\n</details>\n',
+      ),
+    ).toMatch(/summary uses attributes/i);
+    expect(
+      findUnrepresentablePageContent(
+        '<details data-extra="1">\n<summary>Title</summary>\n\nBody\n\n</details>\n',
+      ),
+    ).toMatch(/details block uses attributes/i);
+    expect(
+      findUnrepresentablePageContent(
+        '<details open>\n<summary><h2 class="custom">Heading</h2></summary>\n\nBody\n\n</details>\n',
+      ),
+    ).toMatch(/toggle heading/i);
+    expect(
+      findUnrepresentablePageContent(
+        '<details open>\n<summary><h2><span>Inline</span></h2></summary>\n\nBody\n\n</details>\n',
+      ),
+    ).toMatch(/inline HTML/i);
+  });
+
+  it('validates workspace and recent registry metadata', () => {
+    expect(
+      findUnrepresentableVaultMetadata(
+        { version: 1, pages: { 'Note.md': { id: 'page-1', icon: 'book', favorite: true } } },
+        'workspace',
+      ),
+    ).toBeNull();
+    expect(
+      findUnrepresentableVaultMetadata(
+        { version: 1, opened: { 'page-1': 20 }, activity: { '2026-11-30': 3 } },
+        'recent',
+      ),
+    ).toBeNull();
+    expect(
+      findUnrepresentableVaultMetadata(
+        { version: 1, pages: { 'Note.md': { id: 'page-1', futureFlag: true } } },
+        'workspace',
+      ),
+    ).toMatch(/registry/i);
+    expect(
+      findUnrepresentableVaultMetadata({ version: 2, opened: {} }, 'recent'),
+    ).toMatch(/recent-items/i);
+  });
+});

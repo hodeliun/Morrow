@@ -21,6 +21,11 @@ import type {
 import { errorMessage, fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { childrenOf } from '../core/tree';
+import {
+  findUnrepresentablePageContent,
+  findUnrepresentableVaultMetadata,
+  hasUnrepresentableDatabaseSchema,
+} from '../core/vault/compatibility';
 import { linkTargets, placePages } from '../core/vault/layout';
 import type { Placement } from '../core/vault/layout';
 import {
@@ -39,9 +44,11 @@ import {
   readPageText,
   takeProperties,
   renderPageText,
+  sameValue,
+  UnsafeFrontmatterUpdateError,
 } from '../core/vault/pageFile';
 import type { PageSource } from '../core/vault/pageFile';
-import { splitFrontmatter } from '../core/vault/frontmatter';
+import { isUnambiguousFrontmatter, splitFrontmatter } from '../core/vault/frontmatter';
 import {
   ATTACHMENTS_DIR,
   basename,
@@ -62,8 +69,14 @@ import {
 import { movedPath, planMoves, replayRename, withFolderMove } from '../core/vault/plan';
 import type { FolderMoves, VaultOp, VaultOpResult } from '../core/vault/plan';
 import type { LoadedWorkspace } from '../core/migrations';
+import { WorkspaceWriteError } from './repository';
 import type { ExternalPatch, FilePlace, StoredFile, WorkspaceRepository, WriteBatch } from './repository';
 import type { VaultBridge, VaultChange } from './vaultBridge';
+
+interface RenderedPage {
+  text: string | null;
+  source: PageSource | null;
+}
 
 export const REGISTRY_PATH = `${MORROW_DIR}/workspace.json`;
 export const RECENT_PATH = `${MORROW_DIR}/recent.json`;
@@ -87,6 +100,7 @@ export class VaultRepository implements WorkspaceRepository {
   private reserved = new Set<string>();
   // pages that could not be read, their files are never rewritten
   private locked = new Set<PageId>();
+  private protectedReasons = new Map<PageId, string>();
   private others = new Set<string>();
   // folders renamed with their pages since the vault was read. pages still name the files inside by where
   // they were, so each is looked up through these until the vault is read again
@@ -137,13 +151,46 @@ export class VaultRepository implements WorkspaceRepository {
 
   async load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>> {
     try {
-      const scan = await this.bridge.scan();
-      const loaded = loadVault(scan, this.newId);
+      const [scan, registryText, recentText] = await Promise.all([
+        this.bridge.scan(),
+        this.bridge.readText(REGISTRY_PATH),
+        this.bridge.readText(RECENT_PATH),
+      ]);
+      const parseMetadata = (
+        text: string | null,
+        scanned: unknown,
+        kind: 'workspace' | 'recent',
+      ): { value: unknown; problem: string | null } => {
+        if (text === null)
+          return { value: scanned, problem: findUnrepresentableVaultMetadata(scanned, kind) };
+        let value: unknown;
+        try {
+          value = JSON.parse(text) as unknown;
+        } catch {
+          return {
+            value: null,
+            problem: `The Morrow ${kind} metadata could not be read and was left untouched.`,
+          };
+        }
+        if (value === null) {
+          return { value, problem: `The Morrow ${kind} metadata is not a supported object.` };
+        }
+        return { value, problem: findUnrepresentableVaultMetadata(value, kind) };
+      };
+      const registry = parseMetadata(registryText, scan.registry, 'workspace');
+      const recent = parseMetadata(recentText, scan.recent, 'recent');
+      if (registry.problem || recent.problem) {
+        return fail(
+          `${registry.problem ?? recent.problem} Opening this vault was stopped before any file could be changed.`,
+        );
+      }
+      const guardedScan = { ...scan, registry: registry.value, recent: recent.value };
+      const loaded = loadVault(guardedScan, this.newId);
       this.adopt(loaded);
       this.others = new Set(scan.others);
-      this.registryText = scan.registry === null ? null : JSON.stringify(scan.registry);
-      this.recentText = scan.recent === null ? null : JSON.stringify(scan.recent);
-      const activity = (scan.recent as { activity?: unknown } | null)?.activity;
+      this.registryText = registryText ?? (registry.value === null ? null : JSON.stringify(registry.value));
+      this.recentText = recentText ?? (recent.value === null ? null : JSON.stringify(recent.value));
+      const activity = (recent.value as { activity?: unknown } | null)?.activity;
       if (activity && typeof activity === 'object') {
         for (const [day, count] of Object.entries(activity as Record<string, unknown>)) {
           if (/^\d{4}-\d{2}-\d{2}$/.test(day) && typeof count === 'number' && count > 0)
@@ -158,13 +205,14 @@ export class VaultRepository implements WorkspaceRepository {
       this.stopWatching = this.bridge.onChange((changes) => this.onChanges(changes));
       const firstRun =
         scan.files.length === 0 &&
-        scan.registry === null &&
+        registry.value === null &&
         scan.folders.every((folder) => isHiddenPath(folder.path) || folder.path === TRASH_DIR);
       return ok({
         pages: loaded.pages,
         docs: loaded.docs,
         problems: loaded.problems,
         unreadable: loaded.unreadable,
+        protectedPages: Object.fromEntries(loaded.protectedPages),
         firstRun,
       });
     } catch (error) {
@@ -179,6 +227,89 @@ export class VaultRepository implements WorkspaceRepository {
     this.texts = loaded.texts;
     this.reserved = loaded.reserved;
     this.locked = new Set(loaded.unreadable);
+    this.protectedReasons = new Map(loaded.protectedPages);
+  }
+
+  validateWrite(batch: WriteBatch): string | null {
+    const state = batch.state ?? this.lastState;
+    if (!state) return 'Nothing to write yet.';
+    const touched = new Set<PageId>([
+      ...batch.pages.map((page) => page.id),
+      ...batch.docs.map((record) => record.id),
+      ...batch.removed,
+      ...(batch.snapshots ?? []).map((snapshot) => snapshot.pageId),
+    ]);
+    for (const id of touched) if (this.locked.has(id)) return this.protectionMessage(id);
+
+    // Adding or moving a child under a read-only page changes its directory contents and, for
+    // databases, the set of rows. Keep the whole parent boundary read only as well.
+    for (const id of touched) {
+      const page = state.pages[id];
+      if (page?.parentId && this.locked.has(page.parentId)) {
+        return this.protectionMessage(page.parentId);
+      }
+    }
+
+    for (const id of this.locked) {
+      const beforePage = this.lastState?.pages[id];
+      const afterPage = state.pages[id];
+      const beforeDoc = this.lastState?.docs[id];
+      const afterDoc = state.docs[id];
+      if (!sameValue(beforePage, afterPage) || !sameValue(beforeDoc, afterDoc)) {
+        return this.protectionMessage(id);
+      }
+    }
+
+    const removed = new Set(batch.removed.filter((id) => !state.pages[id]));
+    const previous = new Map([...this.layout].filter(([id]) => !removed.has(id)));
+    const next = placePages(state, previous, this.folderOnly, this.reserved);
+    for (const id of this.locked) {
+      const before = this.layout.get(id);
+      const after = next.get(id);
+      if (before && (!after || before.file !== after.file || before.folder !== after.folder)) {
+        return this.protectionMessage(id);
+      }
+    }
+    return null;
+  }
+
+  private protectionMessage(id: PageId): string {
+    const reason = this.protectedReasons.get(id);
+    return reason
+      ? `This page is protected because Morrow cannot safely represent its content: ${reason}`
+      : 'This page could not be read and is protected from changes.';
+  }
+
+  private async validateMetadataBeforeWrite(): Promise<string | null> {
+    for (const [path, kind, baseline] of [
+      [REGISTRY_PATH, 'workspace', this.registryText],
+      [RECENT_PATH, 'recent', this.recentText],
+    ] as const) {
+      let current: string | null;
+      try {
+        current = await this.bridge.readText(path);
+      } catch {
+        return `The Morrow ${kind} metadata could not be checked; no files were changed.`;
+      }
+      if (current === null) {
+        if (baseline !== null) {
+          return `The Morrow ${kind} metadata changed after opening; reopen this vault before saving.`;
+        }
+        continue;
+      }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(current) as unknown;
+      } catch {
+        return `The Morrow ${kind} metadata could not be read and was left untouched.`;
+      }
+      const issue = findUnrepresentableVaultMetadata(raw, kind);
+      if (issue) return `${issue} No files were changed.`;
+      if (current !== baseline) {
+        return `The Morrow ${kind} metadata changed after opening; reopen this vault before saving.`;
+      }
+    }
+    return null;
   }
 
   async markInitialized(): Promise<void> {
@@ -189,19 +320,29 @@ export class VaultRepository implements WorkspaceRepository {
   async write(batch: WriteBatch): Promise<void> {
     const state = batch.state ?? this.lastState;
     if (!state) throw new Error('Nothing to write yet.');
-    this.lastState = state;
+    const refusal = this.validateWrite(batch);
+    if (refusal) throw new Error(refusal);
+    const metadataRefusal = await this.validateMetadataBeforeWrite();
+    if (metadataRefusal) throw new Error(metadataRefusal);
+
     const docChanged = new Set(batch.docs.map((record) => record.id));
     const metaChanged = new Set(batch.pages.map((page) => page.id));
+    const quietPageIds = new Set(batch.quietPageIds ?? []);
+    const nonQuietMetaChanged = new Set([...metaChanged].filter((id) => !quietPageIds.has(id)));
     const removed = new Set(batch.removed.filter((id) => !state.pages[id]));
 
     // a folder that gains content or properties gets a note of its own
-    for (const id of [...docChanged, ...metaChanged]) {
+    for (const id of [...docChanged, ...nonQuietMetaChanged]) {
       if (this.folderOnly.has(id) && this.wantsFile(state, id)) this.folderOnly.delete(id);
     }
 
     const previous = new Map([...this.layout].filter(([id]) => !removed.has(id)));
     const next = placePages(state, previous, this.folderOnly, this.reserved);
-    const ops: VaultOp[] = [];
+    // Put non-mutating metadata checks ahead of moves/removals.
+    const ops: VaultOp[] = [
+      { op: 'check', path: REGISTRY_PATH, expect: this.registryText },
+      { op: 'check', path: RECENT_PATH, expect: this.recentText },
+    ];
 
     for (const id of removed) {
       const before = this.layout.get(id);
@@ -235,31 +376,52 @@ export class VaultRepository implements WorkspaceRepository {
     }
 
     const candidates = new Set<PageId>([...docChanged, ...metaChanged]);
+    const structuralCandidates = new Set<PageId>(docChanged);
     for (const [id, placement] of next)
-      if (!previous.has(id) || movedPages.has(id) || (placement.file && !this.texts.has(id)))
+      if (!previous.has(id) || movedPages.has(id) || (placement.file && !this.texts.has(id))) {
         candidates.add(id);
+        structuralCandidates.add(id);
+      }
     if (retargeted.size > 0 || movedPages.size > 0) {
       for (const [id, doc] of Object.entries(state.docs)) {
-        if (linksTo(doc, retargeted) || (state.pages[id]?.kind === 'canvas' && linksTo(doc, movedPages)))
+        if (linksTo(doc, retargeted) || (state.pages[id]?.kind === 'canvas' && linksTo(doc, movedPages))) {
           candidates.add(id);
+          structuralCandidates.add(id);
+        }
       }
     }
-    for (const id of metaChanged) {
+    for (const id of nonQuietMetaChanged) {
       if (state.pages[id]?.kind === 'database')
-        for (const child of childrenOf(state.pages, id, true)) candidates.add(child.id);
+        for (const child of childrenOf(state.pages, id, true)) {
+          candidates.add(child.id);
+          structuralCandidates.add(child.id);
+        }
     }
     // pages anywhere that show a file which moves in this save are written again with its new place
     if (planned !== this.fileMoves)
       for (const [id, page] of Object.entries(state.pages)) {
         const refs = fileRefsOf(state.docs[id], page.cover, page.kind === 'canvas');
-        if (refs.some((fileId) => fileAt(fileId) !== fileWas(fileId))) candidates.add(id);
+        if (refs.some((fileId) => fileAt(fileId) !== fileWas(fileId))) {
+          candidates.add(id);
+          structuralCandidates.add(id);
+        }
       }
 
     const resolveOld = retargeted.size > 0 ? makeResolver(state, previous, this.sources) : null;
+    const plannedSources = new Map<PageId, PageSource>();
     for (const id of candidates) {
       const placement = next.get(id);
       if (!state.pages[id] || !placement?.file || this.locked.has(id)) continue;
-      const text = this.render(
+      if (
+        quietPageIds.has(id) &&
+        !nonQuietMetaChanged.has(id) &&
+        !structuralCandidates.has(id) &&
+        !movedPages.has(id) &&
+        !retargeted.has(id)
+      ) {
+        continue;
+      }
+      const rendered = this.render(
         state,
         next,
         newTargets,
@@ -271,6 +433,7 @@ export class VaultRepository implements WorkspaceRepository {
         fileWas,
         fileAt,
       );
+      const text = rendered.text;
       if (text === null) continue;
       let written = text;
       if (state.pages[id]!.encrypted) {
@@ -282,6 +445,7 @@ export class VaultRepository implements WorkspaceRepository {
         written = await encryptPage(text, pageKey);
         this.pendingPlain.set(id, text);
       } else if (text === this.texts.get(id)) continue;
+      if (rendered.source) plannedSources.set(id, rendered.source);
       ops.push({
         op: 'write',
         path: placement.file,
@@ -291,7 +455,7 @@ export class VaultRepository implements WorkspaceRepository {
       });
     }
     // turning encryption on removes the plain versions kept in page history
-    for (const id of metaChanged) {
+    for (const id of nonQuietMetaChanged) {
       if (
         state.pages[id]?.encrypted &&
         this.layout.has(id) &&
@@ -338,7 +502,8 @@ export class VaultRepository implements WorkspaceRepository {
       if (!folderPages.has(folder.toLowerCase())) ops.push({ op: 'rmdir', path: folder });
     }
 
-    await this.run(ops, next);
+    await this.run(ops, next, plannedSources);
+    this.lastState = state;
     this.registryText = registry.workspace;
     this.recentText = registry.recent;
     this.registryDirty = false;
@@ -370,7 +535,7 @@ export class VaultRepository implements WorkspaceRepository {
     retargeted: Set<PageId>,
     fileWas: (fileId: string) => string = (fileId) => fileId,
     fileAt: (fileId: string) => string = (fileId) => fileId,
-  ): string | null {
+  ): RenderedPage {
     const page = state.pages[id]!;
     const placement = layout.get(id)!;
     if (page.kind === 'canvas') {
@@ -378,7 +543,10 @@ export class VaultRepository implements WorkspaceRepository {
       const nodes = canvas.nodes.map((node) =>
         node.type === 'file' ? { ...node, file: fileAt(node.file) } : node,
       );
-      return writeCanvas({ ...canvas, nodes }, (pageId) => layout.get(pageId)?.file ?? null);
+      return {
+        text: writeCanvas({ ...canvas, nodes }, (pageId) => layout.get(pageId)?.file ?? null),
+        source: null,
+      };
     }
     // a folder that just got a note of its own, for its tags, properties or kind, has no text yet
     const doc = state.docs[id] ?? emptyDoc();
@@ -393,7 +561,6 @@ export class VaultRepository implements WorkspaceRepository {
     );
     if (source && source.body !== null && (edited || linksChange)) {
       source = { ...source, body: null };
-      this.sources.set(id, source);
     }
     let body: string;
     if (source && source.body !== null) {
@@ -405,7 +572,6 @@ export class VaultRepository implements WorkspaceRepository {
         : source.body;
       if (body !== source.body) {
         source = { ...source, body };
-        this.sources.set(id, source);
       }
     } else {
       body = docToMarkdown(doc, {
@@ -422,28 +588,41 @@ export class VaultRepository implements WorkspaceRepository {
       basename(placement.folder),
       parent?.kind === 'database' ? parent.database : null,
     );
-    const text = renderPageText(composeFrontmatter(managed, page.extra, source), source, body);
-    // the next save starts from what this one wrote, so keys added in morrow keep their spelling and order
+    let text: string;
+    try {
+      text = renderPageText(composeFrontmatter(managed, page.extra, source, page), source, body);
+    } catch (error) {
+      if (error instanceof UnsafeFrontmatterUpdateError) {
+        throw new WorkspaceWriteError('unsafe-frontmatter', error.message, false);
+      }
+      throw error;
+    }
+    // Keep this candidate local until its corresponding file write succeeds.
+    let writtenSource: PageSource | null = null;
     if (source) {
       const written = splitFrontmatter(text);
-      this.sources.set(id, {
+      writtenSource = {
         ...source,
         keyOrder: Object.keys(written.data ?? {}),
         rawData: written.data,
         rawHead: written.head,
         rawYaml: written.yaml,
-      });
+      };
     }
-    return text;
+    return { text, source: writtenSource };
   }
 
   // carries out the operations and keeps track of what reached the disk, even when something fails halfway
-  private async run(ops: VaultOp[], next: Map<PageId, Placement>): Promise<void> {
+  private async run(
+    ops: VaultOp[],
+    next: Map<PageId, Placement>,
+    plannedSources: ReadonlyMap<PageId, PageSource>,
+  ): Promise<void> {
     const started = Date.now();
     for (const op of ops) if (op.op === 'write') this.wroteAt.set(op.path.toLowerCase(), started);
     this.saving++;
     try {
-      await this.runOps(ops, next);
+      await this.runOps(ops, next, plannedSources);
     } finally {
       this.saving--;
       if (this.saving === 0 && this.held.length > 0) {
@@ -454,7 +633,11 @@ export class VaultRepository implements WorkspaceRepository {
     }
   }
 
-  private async runOps(ops: VaultOp[], next: Map<PageId, Placement>): Promise<void> {
+  private async runOps(
+    ops: VaultOp[],
+    next: Map<PageId, Placement>,
+    plannedSources: ReadonlyMap<PageId, PageSource>,
+  ): Promise<void> {
     let pending = ops;
     const layout = new Map(this.layout);
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -462,7 +645,7 @@ export class VaultRepository implements WorkspaceRepository {
       const results: VaultOpResult[] = await this.bridge.apply(pending);
       let failedAt = -1;
       for (let i = 0; i < results.length; i++) {
-        if (results[i]!.ok) this.applied(pending[i]!, layout, next);
+        if (results[i]!.ok) this.applied(pending[i]!, layout, next, plannedSources);
         else {
           failedAt = i;
           break;
@@ -476,6 +659,33 @@ export class VaultRepository implements WorkspaceRepository {
       const failed = results[failedAt]!;
       const op = pending[failedAt]!;
       if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
+        const currentSplit = failed.current === null ? null : splitFrontmatter(failed.current);
+        const ambiguousFrontmatter =
+          currentSplit !== null &&
+          currentSplit.head !== '' &&
+          currentSplit.error === null &&
+          currentSplit.data !== null &&
+          !isUnambiguousFrontmatter(currentSplit.yaml, currentSplit.data);
+        const reason =
+          failed.current === null
+            ? null
+            : (findUnrepresentablePageContent(failed.current) ??
+              currentSplit?.error ??
+              (ambiguousFrontmatter ? 'The current file contains ambiguous YAML frontmatter.' : null) ??
+              (isEncryptedText(failed.current) ? 'The current file is encrypted.' : null));
+        if (reason) {
+          this.layout = layout;
+          if (ambiguousFrontmatter) {
+            throw new WorkspaceWriteError(
+              'unsafe-frontmatter',
+              'The external page now contains ambiguous YAML frontmatter. Its bytes and the staged edit were kept; history capture and automatic retry were skipped.',
+              false,
+            );
+          }
+          throw new Error(
+            `The page changed on disk and contains content this version cannot safely represent. It was left untouched: ${reason}`,
+          );
+        }
         // the file changed on disk in the meantime, that version is kept in page history before it is replaced
         if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current);
         pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
@@ -491,11 +701,18 @@ export class VaultRepository implements WorkspaceRepository {
     this.layout = new Map(next);
   }
 
-  private applied(op: VaultOp, layout: Map<PageId, Placement>, next: Map<PageId, Placement>): void {
+  private applied(
+    op: VaultOp,
+    layout: Map<PageId, Placement>,
+    next: Map<PageId, Placement>,
+    plannedSources: ReadonlyMap<PageId, PageSource>,
+  ): void {
     switch (op.op) {
       case 'write':
         if (op.id) {
           this.texts.set(op.id, op.text);
+          const source = plannedSources.get(op.id);
+          if (source) this.sources.set(op.id, source);
           const plain = this.pendingPlain.get(op.id);
           if (plain !== undefined) {
             this.plainTexts.set(op.id, plain);
@@ -522,6 +739,7 @@ export class VaultRepository implements WorkspaceRepository {
           this.sources.delete(id);
           this.folderOnly.delete(id);
           this.locked.delete(id);
+          this.protectedReasons.delete(id);
         }
         break;
       default:
@@ -655,11 +873,18 @@ export class VaultRepository implements WorkspaceRepository {
     const opened = await decryptPage(text, password);
     if (!opened) return fail('That password is not right.');
     const read = this.readFile(placement.file, opened.plain, base, state, this.layout);
-    if (!read.ok) return fail('The page was decrypted but could not be read.');
+    if (!read.ok) {
+      return fail(
+        read.reason
+          ? `This encrypted page is protected because Morrow cannot safely represent its content: ${read.reason}`
+          : 'The page was decrypted but could not be read.',
+      );
+    }
     this.keys.set(id, opened.pageKey);
     this.plainTexts.set(id, opened.plain);
     if (read.source) this.sources.set(id, read.source);
     this.locked.delete(id);
+    this.protectedReasons.delete(id);
     return ok({ page: { ...read.page, encrypted: true }, doc: read.doc });
   }
 
@@ -818,6 +1043,12 @@ export class VaultRepository implements WorkspaceRepository {
   }
 
   async deleteFiles(ids: FileId[]): Promise<void> {
+    if (ids.length > 0 && this.locked.size > 0) {
+      const id = this.locked.values().next().value as PageId;
+      throw new Error(
+        `Files could not be deleted because a protected page may reference them: ${this.protectionMessage(id)}`,
+      );
+    }
     const paths = ids.map((id) => this.currentFileId(id));
     const results = await this.bridge.apply(paths.map((path) => ({ op: 'remove', path })));
     for (const path of paths) this.others.delete(path);
@@ -893,6 +1124,11 @@ export class VaultRepository implements WorkspaceRepository {
     const removed = new Set<PageId>();
     const unreadable = new Set<PageId>();
     const readable = new Set<PageId>();
+    const protectedPages = new Map<PageId, string>();
+    const clearProtected = new Set<PageId>();
+    const protectedDatabases = new Set<PageId>();
+    const recoveredDatabases = new Set<PageId>();
+    const requiresAccepted = new Map<PageId, PageId[]>();
     const texts = new Map<PageId, string>();
     const sources = new Map<PageId, PageSource | null>();
     const becameFolders = new Set<PageId>();
@@ -984,6 +1220,8 @@ export class VaultRepository implements WorkspaceRepository {
         id = folderPage && layout.get(folderPage)?.file === null ? folderPage : this.newId();
       }
       const current = pageOf(id);
+      const wasStructurallyProtectedDatabase =
+        this.locked.has(id) && hasUnrepresentableDatabaseSchema(this.texts.get(id) ?? '');
       const parentId = parentFolder === TRASH_DIR ? (current?.parentId ?? null) : ensureFolder(parentFolder);
       const base =
         current ??
@@ -1007,9 +1245,95 @@ export class VaultRepository implements WorkspaceRepository {
         docs[id] = read.doc;
         sources.set(id, read.source);
         if (this.locked.has(id)) readable.add(id);
+        if (wasStructurallyProtectedDatabase && read.page.kind === 'database' && read.page.database) {
+          recoveredDatabases.add(id);
+        }
       } else {
         pages.set(id, { ...page, encrypted: isEncryptedText(text) || page.encrypted });
         unreadable.add(id);
+        if (read.reason) {
+          protectedPages.set(id, read.reason);
+          docs[id] = { type: 'doc', content: [{ type: 'rawBlock', attrs: { text } }] };
+          if (hasUnrepresentableDatabaseSchema(text)) protectedDatabases.add(id);
+        } else if (this.protectedReasons.has(id)) {
+          clearProtected.add(id);
+        }
+      }
+    }
+
+    if (protectedDatabases.size > 0) {
+      const allPages = new Map(
+        [...Object.values(state.pages), ...pages.values()].map((page) => [page.id, page]),
+      );
+      for (const databaseId of protectedDatabases) {
+        const reason = `The parent database is protected: ${protectedPages.get(databaseId)}`;
+        for (const row of allPages.values()) {
+          if (row.parentId !== databaseId || removed.has(row.id)) continue;
+          requiresAccepted.set(row.id, [databaseId]);
+          protectedPages.set(row.id, reason);
+          unreadable.add(row.id);
+          readable.delete(row.id);
+          pages.set(row.id, row);
+          const raw = texts.get(row.id) ?? this.texts.get(row.id);
+          if (raw !== undefined)
+            docs[row.id] = { type: 'doc', content: [{ type: 'rawBlock', attrs: { text: raw } }] };
+        }
+      }
+    }
+
+    if (recoveredDatabases.size > 0) {
+      for (const databaseId of recoveredDatabases) {
+        const mergedPages = { ...state.pages, ...Object.fromEntries(pages) };
+        const readState: WorkspaceState = { ...state, pages: mergedPages };
+        const rows = Object.values(mergedPages).filter(
+          (page) => page.parentId === databaseId && !removed.has(page.id),
+        );
+        for (const row of rows) {
+          if (row.parentId !== databaseId || removed.has(row.id)) continue;
+          requiresAccepted.set(row.id, [databaseId]);
+          const base = pages.get(row.id) ?? row;
+          const placement = layout.get(row.id);
+          const text = texts.get(row.id) ?? this.texts.get(row.id);
+          if (!placement?.file || text === undefined) {
+            pages.set(row.id, base);
+            if (this.locked.has(row.id)) {
+              unreadable.delete(row.id);
+              readable.add(row.id);
+              clearProtected.add(row.id);
+            }
+            continue;
+          }
+          const wasUnreadable = this.locked.has(row.id) || unreadable.has(row.id);
+          const read = this.readFile(placement.file, text, base, readState, layout);
+          if (read.ok) {
+            pages.set(row.id, read.page);
+            mergedPages[row.id] = read.page;
+            if (read.database) {
+              pages.set(read.database.id, read.database);
+              mergedPages[read.database.id] = read.database;
+            }
+            docs[row.id] = read.doc;
+            sources.set(row.id, read.source);
+            unreadable.delete(row.id);
+            protectedPages.delete(row.id);
+            clearProtected.delete(row.id);
+            if (wasUnreadable) readable.add(row.id);
+          } else {
+            const unreadablePage = { ...base, encrypted: isEncryptedText(text) || base.encrypted };
+            pages.set(row.id, unreadablePage);
+            mergedPages[row.id] = unreadablePage;
+            unreadable.add(row.id);
+            readable.delete(row.id);
+            if (read.reason) {
+              protectedPages.set(row.id, read.reason);
+              clearProtected.delete(row.id);
+              docs[row.id] = { type: 'doc', content: [{ type: 'rawBlock', attrs: { text } }] };
+            } else {
+              protectedPages.delete(row.id);
+              if (this.protectedReasons.has(row.id) || clearProtected.has(row.id)) clearProtected.add(row.id);
+            }
+          }
+        }
       }
     }
 
@@ -1020,6 +1344,9 @@ export class VaultRepository implements WorkspaceRepository {
       removed: [...removed],
       unreadable: [...unreadable],
       readable: [...readable],
+      ...(protectedPages.size > 0 ? { protectedPages: Object.fromEntries(protectedPages) } : {}),
+      ...(clearProtected.size > 0 ? { clearProtected: [...clearProtected] } : {}),
+      ...(requiresAccepted.size > 0 ? { requiresAccepted: Object.fromEntries(requiresAccepted) } : {}),
     };
     return {
       patch,
@@ -1031,6 +1358,7 @@ export class VaultRepository implements WorkspaceRepository {
             this.sources.delete(id);
             this.folderOnly.delete(id);
             this.locked.delete(id);
+            this.protectedReasons.delete(id);
             continue;
           }
           const placement = layout.get(id);
@@ -1040,10 +1368,19 @@ export class VaultRepository implements WorkspaceRepository {
           if (texts.has(id)) this.texts.set(id, texts.get(id)!);
           else if (becameFolders.has(id)) this.texts.delete(id);
           const source = sources.get(id);
-          if (source) this.sources.set(id, source);
+          if (sources.has(id)) {
+            if (source) this.sources.set(id, source);
+            else this.sources.delete(id);
+          }
+          if (clearProtected.has(id)) this.protectedReasons.delete(id);
           if (unreadable.has(id)) this.locked.add(id);
-          if (readable.has(id)) this.locked.delete(id);
+          if (protectedPages.has(id)) this.protectedReasons.set(id, protectedPages.get(id)!);
+          if (readable.has(id)) {
+            this.locked.delete(id);
+            this.protectedReasons.delete(id);
+          }
         }
+        this.lastState = this.currentState() ?? this.lastState;
         // registry ids for new pages are written with the next save
         if (patch.pages.some((page) => !this.registryHas(page.id))) this.registryDirty = true;
       },
@@ -1089,7 +1426,7 @@ export class VaultRepository implements WorkspaceRepository {
     layout: Map<PageId, Placement>,
   ):
     | { ok: true; page: PageMeta; doc: DocNode; source: PageSource | null; database?: PageMeta }
-    | { ok: false } {
+    | { ok: false; reason?: string } {
     if (text.length > MAX_PAGE_BYTES || isEncryptedText(text)) return { ok: false };
     const folder = stripExtension(path);
     const name = basename(folder);
@@ -1113,6 +1450,8 @@ export class VaultRepository implements WorkspaceRepository {
         return { ok: false };
       }
     }
+    const protectionReason = findUnrepresentablePageContent(text);
+    if (protectionReason) return { ok: false, reason: protectionReason };
     const read = readPageText(text);
     if (read.error) return { ok: false };
     const page: PageMeta = {
