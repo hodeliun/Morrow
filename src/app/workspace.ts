@@ -11,9 +11,14 @@ import type { WorkspaceSession } from '../storage/session';
 import { toast } from './ui';
 
 let session: WorkspaceSession | null = null;
+let sessionGeneration = 0;
+const sessionListeners = new Set<() => void>();
 
 export function setSession(next: WorkspaceSession): void {
+  if (session === next) return;
   session = next;
+  sessionGeneration += 1;
+  for (const listener of [...sessionListeners]) listener();
   // a formula's rollup() finds a relation's rows in the workspace open now
   setRelatedLookup((titles, databaseId) => {
     const state = next.getState();
@@ -34,6 +39,15 @@ export function setSession(next: WorkspaceSession): void {
 export function getSession(): WorkspaceSession {
   if (!session) throw new Error('Workspace is not open yet.');
   return session;
+}
+
+export function getWorkspaceSessionGeneration(): number {
+  return sessionGeneration;
+}
+
+export function subscribeWorkspaceSession(listener: () => void): () => void {
+  sessionListeners.add(listener);
+  return () => sessionListeners.delete(listener);
 }
 
 export function getState(): WorkspaceState {

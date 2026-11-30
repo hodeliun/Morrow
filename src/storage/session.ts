@@ -14,7 +14,9 @@ import type { SaveQueueOptions, SaveStatus } from './saveQueue';
 // the single place where commands run, state lives and changes are queued for disk
 export class WorkspaceSession {
   private state: WorkspaceState;
+  private closed = false;
   private readonly listeners = new Set<() => void>();
+  private readonly closeListeners = new Set<() => void>();
   private readonly lastSnapshot = new Map<PageId, number>();
   // what each page held when it was last kept as a version, or when it was opened. a page saved with
   // nothing really different, such as only its edit time, gets no new version
@@ -249,6 +251,19 @@ export class WorkspaceSession {
 
   getState = (): WorkspaceState => this.state;
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  onClose(listener: () => void): () => void {
+    if (this.closed) {
+      listener();
+      return () => {};
+    }
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -460,6 +475,16 @@ export class WorkspaceSession {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const listener of [...this.closeListeners]) {
+      try {
+        listener();
+      } catch {
+        // closing listeners must not block session teardown
+      }
+    }
+    this.closeListeners.clear();
     await this.queue.flush();
     this.queue.dispose();
     this.repository.close();

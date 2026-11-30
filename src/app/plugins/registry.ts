@@ -32,19 +32,23 @@ export function pluginBlocks(): PluginBlock[] {
 }
 
 export function addPluginAction(owner: string, action: Action): () => void {
-  actions.set(action.id, { owner, action });
+  const entry = { owner, action };
+  actions.set(action.id, entry);
   changed();
   return () => {
-    if (actions.get(action.id)?.owner === owner) actions.delete(action.id);
+    if (actions.get(action.id) !== entry) return;
+    actions.delete(action.id);
     changed();
   };
 }
 
 export function addPluginBlock(owner: string, block: PluginBlock): () => void {
-  blocks.set(block.id, { owner, block });
+  const entry = { owner, block };
+  blocks.set(block.id, entry);
   changed();
   return () => {
-    if (blocks.get(block.id)?.owner === owner) blocks.delete(block.id);
+    if (blocks.get(block.id) !== entry) return;
+    blocks.delete(block.id);
     changed();
   };
 }
