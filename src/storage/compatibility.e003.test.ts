@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -529,6 +529,101 @@ describe('E003 legacy YAML, Pilot 2.2, native 2.3.0 codecs, and safe refusal', (
       expect(splitFrontmatter(updated).head).toBe(splitFrontmatter(E003_ELECTRON_EDITABLE).head);
       expect(updated).toContain('Edited via MCP.');
       expect(updated).toContain('Preserved paragraph ^legacy-block-1');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses createPage, todaysNote, and trashPage before any I/O when .morrow/workspace.json has unsupported future fields', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'morrow-e003-g58-mcp-meta-'));
+    try {
+      mkdirSync(join(dir, '.morrow'), { recursive: true });
+      const noteText = '# Existing Note\n\nSafe body.\n';
+      const registryText = JSON.stringify({
+        version: 1,
+        pages: { 'Existing Note.md': { id: 'note-1', futureRegistryField: 'opaque' } },
+      });
+      writeFileSync(join(dir, 'Existing Note.md'), noteText, 'utf8');
+      writeFileSync(join(dir, '.morrow', 'workspace.json'), registryText, 'utf8');
+
+      const manager = await McpVaultManager.open(dir);
+      const stateBefore = structuredClone(manager.getState());
+
+      await expect(manager.createPage({ title: 'Orphan Attempt', content: 'Should not exist' })).rejects.toThrow(
+        /metadata is protected/i,
+      );
+      await expect(manager.todaysNote()).rejects.toThrow(/metadata is protected/i);
+      await expect(manager.trashPage('Existing Note')).rejects.toThrow(/metadata is protected/i);
+
+      expect(manager.getState()).toEqual(stateBefore);
+      expect(readdirSync(dir).sort()).toEqual(['.morrow', 'Existing Note.md']);
+      expect(existsSync(join(dir, '.trash'))).toBe(false);
+      expect(readFileSync(join(dir, 'Existing Note.md'), 'utf8')).toBe(noteText);
+      expect(readFileSync(join(dir, '.morrow', 'workspace.json'), 'utf8')).toBe(registryText);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves corrupted .morrow/workspace.json bytes on open and refuses mutating MCP operations without disk writes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'morrow-e003-g58-mcp-corrupt-'));
+    try {
+      mkdirSync(join(dir, '.morrow'), { recursive: true });
+      const noteText = '# Existing Note\n\nSafe body.\n';
+      const corruptedRegistry = '{corrupted';
+      writeFileSync(join(dir, 'Existing Note.md'), noteText, 'utf8');
+      writeFileSync(join(dir, '.morrow', 'workspace.json'), corruptedRegistry, 'utf8');
+
+      const manager = await McpVaultManager.open(dir);
+      expect(readFileSync(join(dir, '.morrow', 'workspace.json'), 'utf8')).toBe(corruptedRegistry);
+      const stateBefore = structuredClone(manager.getState());
+
+      await expect(manager.createPage({ title: 'Should Fail' })).rejects.toThrow(/metadata is protected/i);
+      await expect(manager.todaysNote()).rejects.toThrow(/metadata is protected/i);
+      await expect(manager.trashPage('Existing Note')).rejects.toThrow(/metadata is protected/i);
+
+      expect(manager.getState()).toEqual(stateBefore);
+      expect(readdirSync(dir).sort()).toEqual(['.morrow', 'Existing Note.md']);
+      expect(existsSync(join(dir, '.trash'))).toBe(false);
+      expect(readFileSync(join(dir, 'Existing Note.md'), 'utf8')).toBe(noteText);
+      expect(readFileSync(join(dir, '.morrow', 'workspace.json'), 'utf8')).toBe(corruptedRegistry);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses trashPage on an editable parent when a descendant is protected/unreadable without moving files or mutating state', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'morrow-e003-g58-mcp-desc-'));
+    try {
+      mkdirSync(join(dir, '.morrow'), { recursive: true });
+      mkdirSync(join(dir, 'Parent'), { recursive: true });
+      const parentText = '# Parent\n\nEditable parent note.\n';
+      const childText = E003_FUTURE_MARKER;
+      const registryText = `${JSON.stringify(
+        {
+          version: 1,
+          pages: {
+            'Parent.md': { id: 'parent-1', created: 1, order: 0 },
+            'Parent/Child.md': { id: 'child-1', created: 2, order: 0 },
+          },
+        },
+        null,
+        2,
+      )}\n`;
+      writeFileSync(join(dir, 'Parent.md'), parentText, 'utf8');
+      writeFileSync(join(dir, 'Parent', 'Child.md'), childText, 'utf8');
+      writeFileSync(join(dir, '.morrow', 'workspace.json'), registryText, 'utf8');
+
+      const manager = await McpVaultManager.open(dir);
+      const stateBefore = structuredClone(manager.getState());
+
+      await expect(manager.trashPage('parent-1')).rejects.toThrow(/protected/i);
+
+      expect(manager.getState()).toEqual(stateBefore);
+      expect(existsSync(join(dir, '.trash'))).toBe(false);
+      expect(readFileSync(join(dir, 'Parent.md'), 'utf8')).toBe(parentText);
+      expect(readFileSync(join(dir, 'Parent', 'Child.md'), 'utf8')).toBe(childText);
+      expect(readFileSync(join(dir, '.morrow', 'workspace.json'), 'utf8')).toBe(registryText);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

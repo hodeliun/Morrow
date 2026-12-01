@@ -79,8 +79,9 @@ export class McpVaultManager {
   }
 
   public async reload(): Promise<void> {
-    const scan = await this.scanDisk();
+    const { scan, metadataInvalid } = await this.scanDisk();
     this.metadataProtected =
+      metadataInvalid ||
       findUnrepresentableVaultMetadata(scan.registry, 'workspace') !== null ||
       findUnrepresentableVaultMetadata(scan.recent, 'recent') !== null;
     const loaded = loadVault(scan, () => randomUUID().slice(0, 8));
@@ -101,7 +102,7 @@ export class McpVaultManager {
     }
   }
 
-  private async scanDisk(): Promise<VaultScan> {
+  private async scanDisk(): Promise<{ scan: VaultScan; metadataInvalid: boolean }> {
     const files: ScannedFile[] = [];
     const folders: ScannedFolder[] = [];
     const others: string[] = [];
@@ -157,21 +158,33 @@ export class McpVaultManager {
 
     await walk(this.vaultPath, 0);
 
-    const readJson = async (rel: string): Promise<unknown> => {
+    const readMetadata = async (rel: string): Promise<{ value: unknown; invalid: boolean }> => {
       try {
         const text = await readFile(path.join(this.vaultPath, rel), 'utf8');
-        return JSON.parse(text);
-      } catch {
-        return null;
+        const value = JSON.parse(text) as unknown;
+        return { value, invalid: value === null };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return { value: null, invalid: false };
+        }
+        return { value: null, invalid: true };
       }
     };
 
+    const [registry, recent] = await Promise.all([
+      readMetadata(`${MORROW_DIR}/workspace.json`),
+      readMetadata(`${MORROW_DIR}/recent.json`),
+    ]);
+
     return {
-      files,
-      folders,
-      others,
-      registry: await readJson(`${MORROW_DIR}/workspace.json`),
-      recent: await readJson(`${MORROW_DIR}/recent.json`),
+      scan: {
+        files,
+        folders,
+        others,
+        registry: registry.value,
+        recent: recent.value,
+      },
+      metadataInvalid: registry.invalid || recent.invalid,
     };
   }
 
@@ -237,6 +250,7 @@ export class McpVaultManager {
   }): Promise<{ page: PageMeta; path: string }> {
     const title = params.title.trim();
     if (!title) throw new Error('Page title cannot be empty.');
+    this.assertMetadataWritable();
 
     let parentId: PageId | null = null;
     if (params.parent) {
@@ -269,15 +283,16 @@ export class McpVaultManager {
       throw new Error(`Failed to create page: ${applied.error}`);
     }
 
-    this.state = applied.value.state;
-    this.layout = placePages(this.state, this.layout, this.folderOnly, this.reserved);
-
-    const page = this.state.pages[id]!;
-    const placement = this.layout.get(id);
+    const nextState = applied.value.state;
+    const nextLayout = placePages(nextState, this.layout, this.folderOnly, this.reserved);
+    const page = nextState.pages[id]!;
+    const placement = nextLayout.get(id);
     if (!placement?.file) {
       throw new Error(`Failed to calculate file placement for new page ${id}.`);
     }
 
+    this.state = nextState;
+    this.layout = nextLayout;
     await this.writePageFile(id, params.content ?? '');
     await this.saveRegistry();
 
@@ -347,6 +362,7 @@ export class McpVaultManager {
     if (this.unreadable.has(page.id)) {
       throw new Error(this.protectedMessage(page));
     }
+    this.assertMetadataWritable();
 
     const previousPlacement = this.layout.get(page.id);
     const now = Date.now();
@@ -361,8 +377,23 @@ export class McpVaultManager {
       throw new Error(`Failed to trash page: ${applied.error}`);
     }
 
-    this.state = applied.value.state;
-    this.layout = placePages(this.state, this.layout, this.folderOnly, this.reserved);
+    const nextState = applied.value.state;
+    const nextLayout = placePages(nextState, this.layout, this.folderOnly, this.reserved);
+    for (const protectedId of this.unreadable) {
+      const before = this.layout.get(protectedId);
+      const after = nextLayout.get(protectedId);
+      if (before && (!after || before.file !== after.file || before.folder !== after.folder)) {
+        const protectedPage = this.state.pages[protectedId];
+        throw new Error(
+          protectedPage
+            ? this.protectedMessage(protectedPage)
+            : 'A protected descendant prevents moving this page.',
+        );
+      }
+    }
+
+    this.state = nextState;
+    this.layout = nextLayout;
 
     // Move file to .trash directory
     const newPlacement = this.layout.get(page.id);
@@ -385,7 +416,11 @@ export class McpVaultManager {
       return this.readPage(existing.id);
     }
 
+    this.assertMetadataWritable();
     let journal = findJournal(this.state);
+    if (journal && this.unreadable.has(journal.id)) {
+      throw new Error(this.protectedMessage(journal));
+    }
     const now = Date.now();
 
     if (!journal) {
@@ -446,6 +481,12 @@ export class McpVaultManager {
     };
   }
 
+  private assertMetadataWritable(): void {
+    if (this.metadataProtected) {
+      throw new Error('Workspace metadata is protected and cannot be overwritten.');
+    }
+  }
+
   private protectedMessage(page: PageMeta): string {
     const reason = this.protectedPages.get(page.id);
     return reason
@@ -492,9 +533,7 @@ export class McpVaultManager {
   }
 
   private async saveRegistry(): Promise<void> {
-    if (this.metadataProtected) {
-      throw new Error('Workspace metadata is protected and cannot be overwritten.');
-    }
+    this.assertMetadataWritable();
     const pages: Record<string, RegistryEntry> = {};
     for (const [id, placement] of [...this.layout].sort(([, a], [, b]) =>
       (a.file ?? a.folder).localeCompare(b.file ?? b.folder),

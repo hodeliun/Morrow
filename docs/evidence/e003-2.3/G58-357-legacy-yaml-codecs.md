@@ -71,3 +71,12 @@ Execução final de `npm run check`:
 
 1. **Ausência local de `rustc` / `cargo`:** Conforme registrado no baseline `#355`, `rustc` e `cargo` não estão instalados nesta máquina Windows. O acréscimo de `VaultOp::Check` / `check_path` e seus testes unitários em `src-tauri/src/vault.rs` é fiel ao port validado no piloto (`690a100` / `68fad1c`), porém `cargo fmt --check`, `cargo clippy` e `cargo test` não puderam ser executados localmente e dependem de runner com toolchain Rust.
 2. **Sem abertura de app desktop ou cofre pessoal:** Toda validação foi executada via Vitest (`MemoryVault` / `happy-dom`) e `McpVaultManager` sobre cofre sintético descartável em `os.tmpdir()`.
+
+---
+
+## 5. Adendo Pós-Revisão — Recusa Segura Pré-I/O em `src/mcp/vault.ts`
+
+1. **`assertMetadataWritable()` pré-I/O:** Adicionada guarda `private assertMetadataWritable(): void` executada antes de `applyCommand`, mutação de `this.state`/`this.layout` ou escrita/rename em `createPage`, `todaysNote` (após o retorno read-only de nota já existente e incluindo verificação de `journal` protegido em `this.unreadable`) e `trashPage`.
+2. **Detecção de JSON corrompido/ilegível ou `null` em `.morrow/*.json`:** `scanDisk()` agora distingue `ENOENT` de erros de leitura, `JSON.parse` inválido ou literal `null`, ativando `metadataProtected = true` sem sobrescrever bytes em `reload()`.
+3. **Bloqueio de `trashPage` sobre descendente protegido:** `trashPage` calcula `nextLayout = placePages(...)` antes de mutar `this.state`/`this.layout` ou renomear arquivos e recusa se qualquer `id` em `this.unreadable` mudar de `file` ou `folder`.
+4. **Regressões adicionadas e verificação final:** 3 novos testes em `src/storage/compatibility.e003.test.ts` (total de 10 testes no arquivo). `npm run check` completo executado após as alterações com exit `0` (`typecheck`, `lint`, `vitest run` com **48 arquivos / 410 testes passados**, `vite build` e `build:mcp` com `dist-mcp/index.js` `1,952.52 kB`).
