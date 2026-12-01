@@ -1,12 +1,15 @@
 import { REPEAT_MARK } from '../repeat';
 import { BACKGROUND_HEX, COLORS, TEXT_HEX } from '../model';
 import type { ColorName, DocMark, DocNode, PageId } from '../model';
+import { scanMarkdownDestination } from './markdownLinkDestination';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
   titleOf?: (id: PageId) => string | null;
   // how a wiki link names its page, a file name or a vault path, defaults to the title
   linkTarget?: (id: PageId) => string | null;
+  // current path for a Markdown page link, relative to the source note unless root-relative
+  markdownLinkTarget?: (id: PageId, originalHref: string) => string | null;
   // relative path an exported file is written to, null when it is not exported
   filePath?: (fileId: string) => string | null;
 }
@@ -389,7 +392,14 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
     }
     if (node.type === 'pageLink') {
       closeTo(0);
-      out += pendingSpace + wikiLink(node, options, inTable);
+      const markdownHref = node.attrs?.markdownHref;
+      if (typeof markdownHref === 'string') {
+        const label = String(node.attrs?.alias ?? node.attrs?.label ?? '');
+        const id = typeof node.attrs?.id === 'string' ? node.attrs.id : null;
+        const target = id ? options.markdownLinkTarget?.(id, markdownHref) : null;
+        const href = target ? retargetMarkdownHref(markdownHref, target) : markdownHref;
+        out += `${pendingSpace}[${formatLinkLabel(label, inTable)}](${formatMarkdownHref(href)})`;
+      } else out += pendingSpace + wikiLink(node, options, inTable);
       pendingSpace = '';
       continue;
     }
@@ -528,6 +538,75 @@ function escapeLineStart(text: string): string {
 
 function formatHref(href: string): string {
   return /[\s()<>]/.test(href) ? `<${href.replace(/[<>]/g, encodeURIComponent)}>` : href;
+}
+
+function formatMarkdownHref(href: string): string {
+  const source = `[link](${href})`;
+  const openingParen = '[link]'.length;
+  const destination = scanMarkdownDestination(source, openingParen, 16_384);
+  if (
+    destination &&
+    destination.start === openingParen + 1 &&
+    destination.end === openingParen + 1 + href.length &&
+    destination.close === source.length - 1
+  )
+    return href;
+  return `<${escapeAngleDestination(href)}>`;
+}
+
+/** Replaces only the path of a stored Markdown href, preserving its query and fragment verbatim. */
+export function retargetMarkdownHref(originalHref: string, targetPath: string): string {
+  const suffixStart = originalHref.search(/[?#]/);
+  const originalPath = suffixStart === -1 ? originalHref : originalHref.slice(0, suffixStart);
+  const suffix = suffixStart === -1 ? '' : originalHref.slice(suffixStart);
+  const rootRelative =
+    targetPath.startsWith('/') || (originalPath.startsWith('/') && !originalPath.startsWith('//'));
+  const explicitRelative = originalPath.startsWith('./') || targetPath.startsWith('./');
+  const cleanTarget = targetPath.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+  const prefix = rootRelative ? '/' : explicitRelative && !cleanTarget.startsWith('../') ? './' : '';
+  return `${prefix}${encodeMarkdownPath(cleanTarget)}${suffix}`;
+}
+
+function encodeMarkdownPath(path: string): string {
+  return path
+    .split('/')
+    .map((segment) =>
+      encodeURIComponent(segment).replace(
+        /[!'()*]/g,
+        (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+      ),
+    )
+    .join('/');
+}
+
+function escapeAngleDestination(href: string): string {
+  let out = '';
+  for (let index = 0; index < href.length; index++) {
+    const char = href[index]!;
+    if (char === '\\' && index + 1 < href.length) out += char + href[++index]!;
+    else out += char === '<' || char === '>' ? `\\${char}` : char;
+  }
+  return out;
+}
+
+function formatLinkLabel(label: string, inTable = false): string {
+  let out = '';
+  for (let index = 0; index < label.length; index++) {
+    const entity = /^&(?:#?\w+;)/.exec(label.slice(index));
+    if (entity) {
+      out += escapeText(entity[0]);
+      index += entity[0].length - 1;
+      continue;
+    }
+    const char = label[index]!;
+    if (char === '\n' || char === '\r') {
+      out += ' ';
+      continue;
+    }
+    if ('\\[]`*_~=$<'.includes(char) || (inTable && char === '|')) out += '\\';
+    out += char;
+  }
+  return out;
 }
 
 function prefixLines(text: string, prefix: string, emptyPrefix: string): string {

@@ -4,9 +4,13 @@ import { decryptPage, encryptPage, isEncryptedText, newPageKey } from '../core/c
 import type { PageKey } from '../core/crypto';
 import { fileIdsInDoc, isDocEmpty, isRecord, validateDoc, walk } from '../core/doc';
 import { snapshotsToPrune } from '../core/history';
-import { parseWikiLink } from '../core/markdown/parse';
-import { docToMarkdown } from '../core/markdown/serialize';
-import { markdownToDoc } from '../core/markdown/parse';
+import {
+  markdownHrefPath,
+  markdownRetargetSpans,
+  markdownToDoc,
+  parseWikiLink,
+} from '../core/markdown/parse';
+import { docToMarkdown, retargetMarkdownHref } from '../core/markdown/serialize';
 import { displayTitle, emptyDoc, newPageMeta } from '../core/model';
 import type {
   DocNode,
@@ -35,6 +39,7 @@ import {
   parseOptions,
   readRegistry,
   resolveFile,
+  resolveMarkdownPageLink,
 } from '../core/vault/load';
 import type { LoadedVault, RegistryEntry, Resolver } from '../core/vault/load';
 import {
@@ -62,6 +67,7 @@ import {
   joinPath,
   MORROW_DIR,
   relativePath,
+  resolveRelative,
   safeFileName,
   stripExtension,
   TRASH_DIR,
@@ -76,6 +82,111 @@ import type { VaultBridge, VaultChange } from './vaultBridge';
 interface RenderedPage {
   text: string | null;
   source: PageSource | null;
+  linksChange?: boolean;
+}
+
+interface PendingLinkRetarget {
+  kind: 'markdown' | 'wiki';
+  destination: string;
+  targetId: PageId;
+  sourcePathBefore: string | null;
+  sourcePathAfter: string | null;
+  targetPathBefore: string | null;
+  targetPathAfter: string | null;
+  sourcePathConfirmed: string | null;
+  targetPathConfirmed: string | null;
+}
+
+interface PendingLinkTargets {
+  markdown: Map<string, PageId>;
+  wiki: Map<string, PageId>;
+}
+
+function retargetKey(kind: PendingLinkRetarget['kind'], destination: string, targetId: PageId): string {
+  return `${kind}\0${destination}\0${targetId}`;
+}
+
+function pendingTargetsForSource(
+  body: string | null,
+  doc: DocNode | undefined,
+  pending: ReadonlyMap<string, PendingLinkRetarget> | undefined,
+): PendingLinkTargets {
+  const targets: PendingLinkTargets = { markdown: new Map(), wiki: new Map() };
+  if (!pending?.size) return targets;
+
+  const sourceKeys: Record<PendingLinkRetarget['kind'], Set<string>> = {
+    markdown: new Set(),
+    wiki: new Set(),
+  };
+  const currentMarkdown = new Map<string, PageId>();
+  const blocked: Record<PendingLinkRetarget['kind'], Set<string>> = {
+    markdown: new Set(),
+    wiki: new Set(),
+  };
+  const blockedCurrentMarkdown = new Set<string>();
+  const addUnique = (kind: PendingLinkRetarget['kind'], destination: string, targetId: PageId) => {
+    if (blocked[kind].has(destination)) return;
+    const targetMap = targets[kind];
+    const existing = targetMap.get(destination);
+    if (existing === undefined) targetMap.set(destination, targetId);
+    else if (existing !== targetId) {
+      targetMap.delete(destination);
+      blocked[kind].add(destination);
+    }
+  };
+
+  if (body !== null) {
+    for (const span of markdownRetargetSpans(body)) {
+      if (span.kind === 'markdown') {
+        const destination = markdownHrefPath(span.raw);
+        if (destination) sourceKeys.markdown.add(destination.path);
+      } else if (span.target) {
+        sourceKeys.wiki.add(span.target);
+      }
+    }
+  } else if (doc) {
+    walk(doc, (node) => {
+      if (
+        node.type !== 'pageLink' ||
+        typeof node.attrs?.id !== 'string' ||
+        typeof node.attrs?.markdownHref !== 'string'
+      )
+        return true;
+      const destination = markdownHrefPath(node.attrs.markdownHref);
+      if (!destination) return true;
+      if (blockedCurrentMarkdown.has(destination.path)) return true;
+      const existing = currentMarkdown.get(destination.path);
+      if (existing === undefined) currentMarkdown.set(destination.path, node.attrs.id);
+      else if (existing !== node.attrs.id) {
+        currentMarkdown.delete(destination.path);
+        blockedCurrentMarkdown.add(destination.path);
+      }
+      return true;
+    });
+  }
+
+  for (const intention of pending.values()) {
+    if (body !== null) {
+      if (!sourceKeys[intention.kind].has(intention.destination)) continue;
+    } else if (
+      intention.kind !== 'markdown' ||
+      currentMarkdown.get(intention.destination) !== intention.targetId
+    ) {
+      continue;
+    }
+    addUnique(intention.kind, intention.destination, intention.targetId);
+  }
+  return targets;
+}
+
+function affectedPlacements(layout: Map<PageId, Placement>, from: string): Map<PageId, Placement> {
+  const affected = new Map<PageId, Placement>();
+  const containsPath = (path: string) => path === from || path.startsWith(`${from}/`);
+  for (const [id, placement] of layout) {
+    if (containsPath(placement.folder) || (placement.file !== null && containsPath(placement.file)))
+      affected.set(id, { ...placement });
+  }
+  return affected;
 }
 
 export const REGISTRY_PATH = `${MORROW_DIR}/workspace.json`;
@@ -89,7 +200,6 @@ function localDay(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 const DATE_NAME = /^\d{4}-\d{2}-\d{2}$/;
-const WIKI_LINK = /(!?)\[\[([^[\]\n]{0,400}?)\]\]/g;
 
 export class VaultRepository implements WorkspaceRepository {
   private layout = new Map<PageId, Placement>();
@@ -112,6 +222,10 @@ export class VaultRepository implements WorkspaceRepository {
   // the plain text last encrypted for each page, to tell whether anything changed
   private readonly plainTexts = new Map<PageId, string>();
   private readonly pendingPlain = new Map<PageId, string>();
+  // retarget intent kept only in memory when a confirmed move outlives its referrer's failed write
+  private readonly pendingLinkRetargets = new Map<PageId, Map<string, PendingLinkRetarget>>();
+  // pages whose attachment, cover or canvas file references still need to catch up after a partial save
+  private readonly pendingFileRetargets = new Set<PageId>();
   // when morrow last wrote each path, lower case. a page moved and rewritten is renamed first and written
   // after, and the file watcher can catch it in between, still holding the text from before the move. such
   // a file is older than morrow's write, so it is not taken for an edit made elsewhere
@@ -338,27 +452,11 @@ export class VaultRepository implements WorkspaceRepository {
 
     const previous = new Map([...this.layout].filter(([id]) => !removed.has(id)));
     const next = placePages(state, previous, this.folderOnly, this.reserved);
-    // Put non-mutating metadata checks ahead of moves/removals.
-    const ops: VaultOp[] = [
-      { op: 'check', path: REGISTRY_PATH, expect: this.registryText },
-      { op: 'check', path: RECENT_PATH, expect: this.recentText },
-    ];
-
-    for (const id of removed) {
-      const before = this.layout.get(id);
-      if (before?.file) ops.push({ op: 'remove', path: before.file });
-      // a page deleted for good takes its history with it, which would otherwise keep its pictures and
-      // files in the attachments folder for ever
-      if (before) {
-        ops.push({ op: 'delete', path: this.historyPath(id) });
-        this.history.delete(id);
-      }
-    }
-    ops.push(...planMoves(previous, next));
+    const moveOps = planMoves(previous, next);
     // a folder renamed with its page takes the pictures and files inside with it, such as a folder of
     // attachments beside its notes. links to them are written to where they will be after this save
     let planned = this.fileMoves;
-    for (const op of ops)
+    for (const op of moveOps)
       if (op.op === 'rename' && !isPageFile(op.from)) planned = withFolderMove(planned, op.from, op.to);
     const fileWas = (fileId: string) => movedPath(this.fileMoves, fileId);
     const fileAt = (fileId: string) => movedPath(planned, fileId);
@@ -377,6 +475,8 @@ export class VaultRepository implements WorkspaceRepository {
 
     const candidates = new Set<PageId>([...docChanged, ...metaChanged]);
     const structuralCandidates = new Set<PageId>(docChanged);
+    const linkReferrers = new Set<PageId>();
+    const plannedFileRetargets = new Set<PageId>();
     for (const [id, placement] of next)
       if (!previous.has(id) || movedPages.has(id) || (placement.file && !this.texts.has(id))) {
         candidates.add(id);
@@ -384,11 +484,24 @@ export class VaultRepository implements WorkspaceRepository {
       }
     if (retargeted.size > 0 || movedPages.size > 0) {
       for (const [id, doc] of Object.entries(state.docs)) {
-        if (linksTo(doc, retargeted) || (state.pages[id]?.kind === 'canvas' && linksTo(doc, movedPages))) {
+        if (this.locked.has(id)) continue;
+        const retargetedWiki = linksTo(doc, retargeted);
+        const linksToMovedMarkdownPage = linksToMarkdownPage(doc, movedPages);
+        const movedMarkdownSource = movedPages.has(id) && hasMarkdownPageLink(doc);
+        const structurallyAffectedCanvas = state.pages[id]?.kind === 'canvas' && linksTo(doc, movedPages);
+        if (retargetedWiki || linksToMovedMarkdownPage || movedMarkdownSource || structurallyAffectedCanvas) {
           candidates.add(id);
           structuralCandidates.add(id);
+          if (linksToMovedMarkdownPage || movedMarkdownSource || retargetedWiki) linkReferrers.add(id);
+          if (structurallyAffectedCanvas) plannedFileRetargets.add(id);
         }
       }
+    }
+    for (const id of this.pendingLinkRetargets.keys()) {
+      if (!state.pages[id] || removed.has(id) || this.locked.has(id)) continue;
+      candidates.add(id);
+      structuralCandidates.add(id);
+      linkReferrers.add(id);
     }
     for (const id of nonQuietMetaChanged) {
       if (state.pages[id]?.kind === 'database')
@@ -400,15 +513,82 @@ export class VaultRepository implements WorkspaceRepository {
     // pages anywhere that show a file which moves in this save are written again with its new place
     if (planned !== this.fileMoves)
       for (const [id, page] of Object.entries(state.pages)) {
+        if (this.locked.has(id)) continue;
         const refs = fileRefsOf(state.docs[id], page.cover, page.kind === 'canvas');
         if (refs.some((fileId) => fileAt(fileId) !== fileWas(fileId))) {
           candidates.add(id);
           structuralCandidates.add(id);
+          plannedFileRetargets.add(id);
         }
       }
+    for (const id of this.pendingFileRetargets) {
+      if (!state.pages[id] || removed.has(id) || this.locked.has(id)) continue;
+      candidates.add(id);
+      structuralCandidates.add(id);
+      plannedFileRetargets.add(id);
+    }
 
-    const resolveOld = retargeted.size > 0 ? makeResolver(state, previous, this.sources) : null;
+    // Put non-mutating metadata and link-referrer checks ahead of moves/removals so a known external
+    // edit cannot leave a partially moved target followed by a failed referrer write.
+    const ops: VaultOp[] = [
+      { op: 'check', path: REGISTRY_PATH, expect: this.registryText },
+      { op: 'check', path: RECENT_PATH, expect: this.recentText },
+    ];
+    for (const id of linkReferrers) {
+      const file = previous.get(id)?.file;
+      if (!file || !this.texts.has(id) || this.locked.has(id)) continue;
+      ops.push({ op: 'check', path: file, expect: this.texts.get(id)!, id });
+    }
+
+    for (const id of removed) {
+      const before = this.layout.get(id);
+      if (before?.file) ops.push({ op: 'remove', path: before.file });
+      // a page deleted for good takes its history with it, which would otherwise keep its pictures and
+      // files in the attachments folder for ever
+      if (before) {
+        ops.push({ op: 'delete', path: this.historyPath(id) });
+        this.history.delete(id);
+      }
+    }
+    ops.push(...moveOps);
+
+    const resolveOld =
+      retargeted.size > 0 || movedPages.size > 0 ? makeResolver(state, previous, this.sources) : null;
+    const resolveCurrent = makeResolver(state, next, this.sources);
     const plannedSources = new Map<PageId, PageSource>();
+    const plannedLinkRetargets = new Map<PageId, Map<string, PendingLinkRetarget>>();
+    const replacedPendingRetargets = new Set(
+      [...this.pendingLinkRetargets.keys()].filter((id) => docChanged.has(id)),
+    );
+    const noOpPendingRetargets = new Set<PageId>();
+    const noOpPendingFileRetargets = new Set<PageId>();
+    const rememberLinkRetarget = (
+      referrerId: PageId,
+      targetId: PageId,
+      kind: PendingLinkRetarget['kind'],
+      rawDestination: string,
+    ) => {
+      const destination = kind === 'markdown' ? markdownHrefPath(rawDestination)?.path : rawDestination;
+      if (!destination) return;
+      const key = retargetKey(kind, destination, targetId);
+      const old = this.pendingLinkRetargets.get(referrerId)?.get(key);
+      let plannedForReferrer = plannedLinkRetargets.get(referrerId);
+      if (!plannedForReferrer) {
+        plannedForReferrer = new Map();
+        plannedLinkRetargets.set(referrerId, plannedForReferrer);
+      }
+      plannedForReferrer.set(key, {
+        kind,
+        destination,
+        targetId,
+        sourcePathBefore: old?.sourcePathBefore ?? previous.get(referrerId)?.file ?? null,
+        sourcePathAfter: next.get(referrerId)?.file ?? null,
+        targetPathBefore: old?.targetPathBefore ?? previous.get(targetId)?.file ?? null,
+        targetPathAfter: next.get(targetId)?.file ?? null,
+        sourcePathConfirmed: old?.sourcePathConfirmed ?? this.layout.get(referrerId)?.file ?? null,
+        targetPathConfirmed: old?.targetPathConfirmed ?? this.layout.get(targetId)?.file ?? null,
+      });
+    };
     for (const id of candidates) {
       const placement = next.get(id);
       if (!state.pages[id] || !placement?.file || this.locked.has(id)) continue;
@@ -421,6 +601,13 @@ export class VaultRepository implements WorkspaceRepository {
       ) {
         continue;
       }
+      const pendingLinks = docChanged.has(id)
+        ? { markdown: new Map<string, PageId>(), wiki: new Map<string, PageId>() }
+        : pendingTargetsForSource(
+            this.sources.get(id)?.body ?? null,
+            state.docs[id],
+            this.pendingLinkRetargets.get(id),
+          );
       const rendered = this.render(
         state,
         next,
@@ -429,10 +616,16 @@ export class VaultRepository implements WorkspaceRepository {
         docChanged.has(id),
         previous.get(id),
         resolveOld,
+        resolveCurrent,
         retargeted,
+        movedPages,
+        pendingLinks,
+        this.pendingFileRetargets.has(id),
+        (targetId, kind, destination) => rememberLinkRetarget(id, targetId, kind, destination),
         fileWas,
         fileAt,
       );
+      if (rendered.linksChange) plannedFileRetargets.add(id);
       const text = rendered.text;
       if (text === null) continue;
       let written = text;
@@ -440,11 +633,22 @@ export class VaultRepository implements WorkspaceRepository {
         // encrypted pages are compared before encryption, a fresh nonce makes every encrypted copy differ
         const pageKey = this.keys.get(id);
         if (!pageKey) continue;
-        if (text === this.plainTexts.get(id) && this.texts.has(id) && isEncryptedText(this.texts.get(id)!))
+        if (text === this.plainTexts.get(id) && this.texts.has(id) && isEncryptedText(this.texts.get(id)!)) {
+          plannedLinkRetargets.delete(id);
+          if (this.pendingLinkRetargets.has(id)) noOpPendingRetargets.add(id);
+          plannedFileRetargets.delete(id);
+          if (this.pendingFileRetargets.has(id)) noOpPendingFileRetargets.add(id);
           continue;
+        }
         written = await encryptPage(text, pageKey);
         this.pendingPlain.set(id, text);
-      } else if (text === this.texts.get(id)) continue;
+      } else if (text === this.texts.get(id)) {
+        plannedLinkRetargets.delete(id);
+        if (this.pendingLinkRetargets.has(id)) noOpPendingRetargets.add(id);
+        plannedFileRetargets.delete(id);
+        if (this.pendingFileRetargets.has(id)) noOpPendingFileRetargets.add(id);
+        continue;
+      }
       if (rendered.source) plannedSources.set(id, rendered.source);
       ops.push({
         op: 'write',
@@ -502,7 +706,17 @@ export class VaultRepository implements WorkspaceRepository {
       if (!folderPages.has(folder.toLowerCase())) ops.push({ op: 'rmdir', path: folder });
     }
 
-    await this.run(ops, next, plannedSources);
+    await this.run(
+      ops,
+      next,
+      linkReferrers,
+      plannedSources,
+      plannedLinkRetargets,
+      replacedPendingRetargets,
+      plannedFileRetargets,
+    );
+    for (const id of noOpPendingRetargets) this.pendingLinkRetargets.delete(id);
+    for (const id of noOpPendingFileRetargets) this.pendingFileRetargets.delete(id);
     this.lastState = state;
     this.registryText = registry.workspace;
     this.recentText = registry.recent;
@@ -532,7 +746,12 @@ export class VaultRepository implements WorkspaceRepository {
     edited: boolean,
     before: Placement | undefined,
     resolveOld: Resolver | null,
+    resolveCurrent: Resolver,
     retargeted: Set<PageId>,
+    movedPages: Set<PageId>,
+    pendingTargets: PendingLinkTargets,
+    pendingFileRetarget: boolean,
+    rememberLinkRetarget: (targetId: PageId, kind: PendingLinkRetarget['kind'], destination: string) => void,
     fileWas: (fileId: string) => string = (fileId) => fileId,
     fileAt: (fileId: string) => string = (fileId) => fileId,
   ): RenderedPage {
@@ -551,6 +770,36 @@ export class VaultRepository implements WorkspaceRepository {
     // a folder that just got a note of its own, for its tags, properties or kind, has no text yet
     const doc = state.docs[id] ?? emptyDoc();
     const dir = dirname(placement.file!);
+    const beforeDir = before?.file ? dirname(before.file) : before ? dirname(before.folder) : dir;
+    const markdownTarget = (href: string): string | null => {
+      const hrefPath = markdownHrefPath(href)?.path;
+      const pendingTargetId = hrefPath ? pendingTargets.markdown.get(hrefPath) : undefined;
+      if (pendingTargetId) {
+        const targetPath = markdownPageTargetPath(pendingTargetId, href, dir, layout, resolveCurrent);
+        if (targetPath) rememberLinkRetarget(pendingTargetId, 'markdown', href);
+        return targetPath;
+      }
+      if (!resolveOld) return null;
+      const targetId = resolveMarkdownPageLink(href, beforeDir, resolveOld);
+      if (!targetId || (!movedPages.has(id) && !movedPages.has(targetId))) return null;
+      const targetPath = markdownPageTargetPath(targetId, href, dir, layout, resolveCurrent);
+      if (targetPath) rememberLinkRetarget(targetId, 'markdown', href);
+      return targetPath;
+    };
+    const wikiTarget = (target: string): string | null => {
+      const pendingTargetId = pendingTargets.wiki.get(target);
+      if (pendingTargetId) {
+        const targetName = targets.get(pendingTargetId) ?? null;
+        if (targetName) rememberLinkRetarget(pendingTargetId, 'wiki', target);
+        return targetName;
+      }
+      if (!resolveOld) return null;
+      const targetId = resolveOld.resolve(target, beforeDir);
+      if (!targetId || !retargeted.has(targetId)) return null;
+      const targetName = targets.get(targetId) ?? null;
+      if (targetName) rememberLinkRetarget(targetId, 'wiki', target);
+      return targetName;
+    };
     let source = this.sources.get(id) ?? null;
     // the note's own words are kept as they are unless a link to a picture or file in them would now lead
     // somewhere else, because the note moved away from it or it moved away from the note. a note moved
@@ -559,23 +808,30 @@ export class VaultRepository implements WorkspaceRepository {
     const linksChange = fileRefsOf(doc, null, false).some(
       (fileId) => relativePath(dirBefore, fileWas(fileId)) !== relativePath(dir, fileAt(fileId)),
     );
-    if (source && source.body !== null && (edited || linksChange)) {
+    const needsDocBodyForPendingFiles = pendingFileRetarget && fileRefsOf(doc, null, false).length > 0;
+    if (source && source.body !== null && (edited || linksChange || needsDocBodyForPendingFiles)) {
       source = { ...source, body: null };
     }
     let body: string;
     if (source && source.body !== null) {
-      body = resolveOld
-        ? retargetLinks(source.body, (target) => {
-            const found = resolveOld.resolve(target, before ? dirname(before.folder) : dir);
-            return found && retargeted.has(found) ? (targets.get(found) ?? null) : null;
-          })
-        : source.body;
+      body =
+        resolveOld || pendingTargets.markdown.size > 0 || pendingTargets.wiki.size > 0
+          ? retargetLinks(source.body, wikiTarget, markdownTarget)
+          : source.body;
       if (body !== source.body) {
         source = { ...source, body };
       }
     } else {
       body = docToMarkdown(doc, {
         linkTarget: (pageId) => targets.get(pageId) ?? null,
+        markdownLinkTarget: (pageId, href) => {
+          const targetPath = markdownPageTargetPath(pageId, href, dir, layout, resolveCurrent);
+          const hrefPath = markdownHrefPath(href)?.path;
+          const pendingTargetId = hrefPath ? pendingTargets.markdown.get(hrefPath) : undefined;
+          if (targetPath && (movedPages.has(id) || movedPages.has(pageId) || pendingTargetId === pageId))
+            rememberLinkRetarget(pageId, 'markdown', href);
+          return targetPath;
+        },
         titleOf: (pageId) => (state.pages[pageId] ? displayTitle(state.pages[pageId]) : null),
         filePath: (fileId) =>
           fileId.includes('/') || fileId.includes('.') ? relativePath(dir, fileAt(fileId)) : null,
@@ -609,20 +865,32 @@ export class VaultRepository implements WorkspaceRepository {
         rawYaml: written.yaml,
       };
     }
-    return { text, source: writtenSource };
+    return { text, source: writtenSource, linksChange };
   }
 
   // carries out the operations and keeps track of what reached the disk, even when something fails halfway
   private async run(
     ops: VaultOp[],
     next: Map<PageId, Placement>,
+    guardedLinkReferrers: ReadonlySet<PageId>,
     plannedSources: ReadonlyMap<PageId, PageSource>,
+    plannedLinkRetargets: ReadonlyMap<PageId, ReadonlyMap<string, PendingLinkRetarget>>,
+    replacedPendingRetargets: ReadonlySet<PageId>,
+    plannedFileRetargets: ReadonlySet<PageId>,
   ): Promise<void> {
     const started = Date.now();
     for (const op of ops) if (op.op === 'write') this.wroteAt.set(op.path.toLowerCase(), started);
     this.saving++;
     try {
-      await this.runOps(ops, next, plannedSources);
+      await this.runOps(
+        ops,
+        next,
+        guardedLinkReferrers,
+        plannedSources,
+        plannedLinkRetargets,
+        replacedPendingRetargets,
+        plannedFileRetargets,
+      );
     } finally {
       this.saving--;
       if (this.saving === 0 && this.held.length > 0) {
@@ -636,69 +904,184 @@ export class VaultRepository implements WorkspaceRepository {
   private async runOps(
     ops: VaultOp[],
     next: Map<PageId, Placement>,
+    guardedLinkReferrers: ReadonlySet<PageId>,
     plannedSources: ReadonlyMap<PageId, PageSource>,
+    plannedLinkRetargets: ReadonlyMap<PageId, ReadonlyMap<string, PendingLinkRetarget>>,
+    replacedPendingRetargets: ReadonlySet<PageId>,
+    plannedFileRetargets: ReadonlySet<PageId>,
   ): Promise<void> {
     let pending = ops;
     const layout = new Map(this.layout);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (pending.length === 0) break;
-      const results: VaultOpResult[] = await this.bridge.apply(pending);
-      let failedAt = -1;
-      for (let i = 0; i < results.length; i++) {
-        if (results[i]!.ok) this.applied(pending[i]!, layout, next, plannedSources);
-        else {
-          failedAt = i;
+    const preAppliedLayout = new Map(layout);
+    const fileMovesBefore = this.fileMoves;
+    const confirmedMovedPages = new Set<PageId>();
+    const writtenReferrers = new Set<PageId>();
+    const writtenFileReferrers = new Set<PageId>();
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (pending.length === 0) break;
+        const results: VaultOpResult[] = await this.bridge.apply(pending);
+        let failedAt = -1;
+        for (let i = 0; i < results.length; i++) {
+          const op = pending[i]!;
+          const beforeRename = op.op === 'rename' ? affectedPlacements(layout, op.from) : null;
+          if (results[i]!.ok) {
+            this.applied(op, layout, next, plannedSources);
+            if (op.op === 'write' && op.id) {
+              if (guardedLinkReferrers.has(op.id)) writtenReferrers.add(op.id);
+              if (plannedFileRetargets.has(op.id)) writtenFileReferrers.add(op.id);
+            }
+            if (beforeRename) {
+              for (const [id, before] of beforeRename) {
+                const after = layout.get(id);
+                if (after && (after.file !== before.file || after.folder !== before.folder))
+                  confirmedMovedPages.add(id);
+              }
+            }
+          } else {
+            failedAt = i;
+            break;
+          }
+        }
+        if (failedAt === -1 && results.length === pending.length) {
+          pending = [];
           break;
         }
-      }
-      if (failedAt === -1 && results.length === pending.length) {
-        pending = [];
-        break;
-      }
-      if (failedAt === -1) throw new Error('The desktop shell stopped before finishing the save.');
-      const failed = results[failedAt]!;
-      const op = pending[failedAt]!;
-      if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
-        const currentSplit = failed.current === null ? null : splitFrontmatter(failed.current);
-        const ambiguousFrontmatter =
-          currentSplit !== null &&
-          currentSplit.head !== '' &&
-          currentSplit.error === null &&
-          currentSplit.data !== null &&
-          !isUnambiguousFrontmatter(currentSplit.yaml, currentSplit.data);
-        const reason =
-          failed.current === null
-            ? null
-            : (findUnrepresentablePageContent(failed.current) ??
-              currentSplit?.error ??
-              (ambiguousFrontmatter ? 'The current file contains ambiguous YAML frontmatter.' : null) ??
-              (isEncryptedText(failed.current) ? 'The current file is encrypted.' : null));
-        if (reason) {
-          this.layout = layout;
-          if (ambiguousFrontmatter) {
+        if (failedAt === -1) throw new Error('The desktop shell stopped before finishing the save.');
+        const failed = results[failedAt]!;
+        const op = pending[failedAt]!;
+        if (
+          !failed.ok &&
+          failed.code === 'conflict' &&
+          op.op === 'check' &&
+          op.id &&
+          guardedLinkReferrers.has(op.id)
+        ) {
+          throw new WorkspaceWriteError(
+            'save-conflict',
+            'A page-link referrer changed on disk; its bytes were preserved and the retarget was refused. Reopen the vault to review the external version.',
+            false,
+          );
+        }
+        if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
+          if (guardedLinkReferrers.has(op.id)) {
             throw new WorkspaceWriteError(
-              'unsafe-frontmatter',
-              'The external page now contains ambiguous YAML frontmatter. Its bytes and the staged edit were kept; history capture and automatic retry were skipped.',
+              'save-conflict',
+              'A page-link referrer changed during retargeting; its bytes were preserved and automatic retry was refused. Reopen the vault to review the external version.',
               false,
             );
           }
-          throw new Error(
-            `The page changed on disk and contains content this version cannot safely represent. It was left untouched: ${reason}`,
-          );
+          const currentSplit = failed.current === null ? null : splitFrontmatter(failed.current);
+          const ambiguousFrontmatter =
+            currentSplit !== null &&
+            currentSplit.head !== '' &&
+            currentSplit.error === null &&
+            currentSplit.data !== null &&
+            !isUnambiguousFrontmatter(currentSplit.yaml, currentSplit.data);
+          const reason =
+            failed.current === null
+              ? null
+              : (findUnrepresentablePageContent(failed.current) ??
+                currentSplit?.error ??
+                (ambiguousFrontmatter ? 'The current file contains ambiguous YAML frontmatter.' : null) ??
+                (isEncryptedText(failed.current) ? 'The current file is encrypted.' : null));
+          if (reason) {
+            if (ambiguousFrontmatter) {
+              throw new WorkspaceWriteError(
+                'unsafe-frontmatter',
+                'The external page now contains ambiguous YAML frontmatter. Its bytes and the staged edit were kept; history capture and automatic retry were skipped.',
+                false,
+              );
+            }
+            throw new Error(
+              `The page changed on disk and contains content this version cannot safely represent. It was left untouched: ${reason}`,
+            );
+          }
+          // the file changed on disk in the meantime, that version is kept in page history before it is replaced
+          if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current);
+          pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
+          continue;
         }
-        // the file changed on disk in the meantime, that version is kept in page history before it is replaced
-        if (failed.current !== null) await this.keepDiskVersion(op.id, failed.current);
-        pending = [{ ...op, expect: failed.current }, ...pending.slice(failedAt + 1)];
-        continue;
+        throw new Error(failed.ok ? 'Unknown error' : failed.message);
+      }
+      if (pending.length > 0) {
+        throw new Error('The file kept changing on disk while Morrow tried to save it.');
+      }
+    } catch (error) {
+      this.rememberFailedLinkRetargets(
+        plannedLinkRetargets,
+        replacedPendingRetargets,
+        guardedLinkReferrers,
+        confirmedMovedPages,
+        writtenReferrers,
+        preAppliedLayout,
+        layout,
+      );
+      if (confirmedMovedPages.size > 0 || this.fileMoves !== fileMovesBefore) {
+        for (const id of plannedFileRetargets) {
+          if (!writtenFileReferrers.has(id)) this.pendingFileRetargets.add(id);
+        }
       }
       this.layout = layout;
-      throw new Error(failed.ok ? 'Unknown error' : failed.message);
-    }
-    if (pending.length > 0) {
-      this.layout = layout;
-      throw new Error('The file kept changing on disk while Morrow tried to save it.');
+      throw error;
     }
     this.layout = new Map(next);
+  }
+
+  private rememberFailedLinkRetargets(
+    planned: ReadonlyMap<PageId, ReadonlyMap<string, PendingLinkRetarget>>,
+    replaced: ReadonlySet<PageId>,
+    guardedReferrers: ReadonlySet<PageId>,
+    confirmedMovedPages: ReadonlySet<PageId>,
+    writtenReferrers: ReadonlySet<PageId>,
+    preAppliedLayout: Map<PageId, Placement>,
+    confirmedLayout: Map<PageId, Placement>,
+  ): void {
+    const beforeLinkTargets = linkTargets(preAppliedLayout);
+    const confirmedLinkTargets = linkTargets(confirmedLayout);
+    const wikiProjectionChanged = new Set<PageId>();
+    for (const [id, target] of confirmedLinkTargets) {
+      if (beforeLinkTargets.get(id) !== target) wikiProjectionChanged.add(id);
+    }
+    const referrers = new Set([...guardedReferrers, ...planned.keys()]);
+    for (const referrerId of referrers) {
+      if (writtenReferrers.has(referrerId)) continue;
+      const intentions = planned.get(referrerId);
+      const sourceMoved = confirmedMovedPages.has(referrerId);
+      const targetMoved =
+        intentions !== undefined &&
+        [...intentions.values()].some((item) => confirmedMovedPages.has(item.targetId));
+      const targetProjectionChanged =
+        intentions !== undefined &&
+        [...intentions.values()].some(
+          (item) => item.kind === 'wiki' && wikiProjectionChanged.has(item.targetId),
+        );
+      const existing = this.pendingLinkRetargets.get(referrerId);
+      const replacing = replaced.has(referrerId) && existing !== undefined;
+      if (!sourceMoved && !targetMoved && !targetProjectionChanged && !replacing) continue;
+
+      const pending = existing ?? new Map<string, PendingLinkRetarget>();
+      if (replacing) pending.clear();
+      for (const [key, intention] of intentions ?? []) {
+        if (
+          !sourceMoved &&
+          !confirmedMovedPages.has(intention.targetId) &&
+          !(intention.kind === 'wiki' && wikiProjectionChanged.has(intention.targetId))
+        )
+          continue;
+        const old = pending.get(key);
+        pending.set(key, {
+          ...intention,
+          sourcePathBefore: old?.sourcePathBefore ?? intention.sourcePathBefore,
+          sourcePathAfter: intention.sourcePathAfter,
+          targetPathBefore: old?.targetPathBefore ?? intention.targetPathBefore,
+          targetPathAfter: intention.targetPathAfter,
+          sourcePathConfirmed: confirmedLayout.get(referrerId)?.file ?? null,
+          targetPathConfirmed: confirmedLayout.get(intention.targetId)?.file ?? null,
+        });
+      }
+      this.pendingLinkRetargets.set(referrerId, pending);
+    }
   }
 
   private applied(
@@ -709,7 +1092,11 @@ export class VaultRepository implements WorkspaceRepository {
   ): void {
     switch (op.op) {
       case 'write':
+        if (op.path === REGISTRY_PATH) this.registryText = op.text;
+        if (op.path === RECENT_PATH) this.recentText = op.text;
         if (op.id) {
+          this.pendingLinkRetargets.delete(op.id);
+          this.pendingFileRetargets.delete(op.id);
           this.texts.set(op.id, op.text);
           const source = plannedSources.get(op.id);
           if (source) this.sources.set(op.id, source);
@@ -737,6 +1124,8 @@ export class VaultRepository implements WorkspaceRepository {
           layout.delete(id);
           this.texts.delete(id);
           this.sources.delete(id);
+          this.pendingLinkRetargets.delete(id);
+          this.pendingFileRetargets.delete(id);
           this.folderOnly.delete(id);
           this.locked.delete(id);
           this.protectedReasons.delete(id);
@@ -1101,8 +1490,15 @@ export class VaultRepository implements WorkspaceRepository {
       }
     }
     // a path that disappeared may have been a folder of pages
+    const pendingReferrerPaths = new Set<string>();
+    for (const id of this.pendingLinkRetargets.keys()) {
+      const current = this.layout.get(id)?.file;
+      if (current) pendingReferrerPaths.add(current.toLowerCase());
+    }
     const pageChanges = [...latest.values()].filter(
-      (change) => (change.dir && change.text === null) || (!change.other && isPageFile(change.path)),
+      (change) =>
+        !pendingReferrerPaths.has(change.path.toLowerCase()) &&
+        ((change.dir && change.text === null) || (!change.other && isPageFile(change.path))),
     );
     // sync brings files one at a time, so a picture can arrive after the note showing it. a note naming a
     // file that just arrived is read again from the text it already has, to find it
@@ -1356,6 +1752,8 @@ export class VaultRepository implements WorkspaceRepository {
             this.layout.delete(id);
             this.texts.delete(id);
             this.sources.delete(id);
+            this.pendingLinkRetargets.delete(id);
+            this.pendingFileRetargets.delete(id);
             this.folderOnly.delete(id);
             this.locked.delete(id);
             this.protectedReasons.delete(id);
@@ -1519,33 +1917,91 @@ function fileRefsOf(doc: DocNode | undefined, cover: string | null, canvas: bool
   return [...refs, ...fileIdsInDoc(doc).filter(Boolean)];
 }
 
-// rewrites [[links]] in a file morrow has not otherwise touched, outside code
-export function retargetLinks(body: string, newTarget: (target: string) => string | null): string {
-  let fenced = false;
-  return body
-    .split('\n')
-    .map((line) => {
-      if (/^\s*(```|~~~)/.test(line)) {
-        fenced = !fenced;
-        return line;
+function linksToMarkdownPage(doc: DocNode | undefined, ids: Set<PageId>): boolean {
+  if (!doc || ids.size === 0) return false;
+  let found = false;
+  walk(doc, (node) => {
+    if (
+      node.type === 'pageLink' &&
+      typeof node.attrs?.id === 'string' &&
+      typeof node.attrs?.markdownHref === 'string' &&
+      ids.has(node.attrs.id)
+    ) {
+      found = true;
+    }
+    return !found;
+  });
+  return found;
+}
+
+function hasMarkdownPageLink(doc: DocNode | undefined): boolean {
+  if (!doc) return false;
+  let found = false;
+  walk(doc, (node) => {
+    if (node.type === 'pageLink' && typeof node.attrs?.markdownHref === 'string') found = true;
+    return !found;
+  });
+  return found;
+}
+
+function markdownPageTargetPath(
+  id: PageId,
+  href: string,
+  sourceDir: string,
+  layout: Map<PageId, Placement>,
+  resolver: Resolver,
+): string | null {
+  const destination = markdownHrefPath(href);
+  if (!destination || !/\.(md|canvas)$/i.test(destination.path)) return null;
+  const target = layout.get(id);
+  if (!target?.file || isInTrash(target.folder)) return null;
+  if (resolveMarkdownPageLink(href, sourceDir, resolver) === id) return null;
+
+  const currentPath = destination.path.startsWith('/')
+    ? destination.path.slice(1)
+    : resolveRelative(sourceDir, destination.path);
+  if (currentPath === target.file) return null;
+  return destination.path.startsWith('/') ? `/${target.file}` : relativePath(sourceDir, target.file);
+}
+
+// rewrites only source ranges emitted by Morrow's configured Markdown parser
+export function retargetLinks(
+  body: string,
+  newWikiTarget: (target: string) => string | null,
+  newMarkdownTarget?: (href: string) => string | null,
+): string {
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const span of markdownRetargetSpans(body)) {
+    if (span.kind === 'wiki') {
+      const bang = span.raw.startsWith('!') ? '!' : '';
+      const inner = span.raw.slice(bang.length + 2, -2);
+      const originalTarget = span.target ?? parseWikiLink(inner, bang === '!').target;
+      const target = newWikiTarget(originalTarget);
+      if (!target || target === originalTarget) continue;
+      if (span.targetStart !== undefined && span.targetEnd !== undefined) {
+        edits.push({ start: span.targetStart, end: span.targetEnd, text: target });
+        continue;
       }
-      if (fenced || !line.includes('[[')) return line;
-      return line
-        .split(/(`[^`]*`)/)
-        .map((part, index) =>
-          index % 2 === 1
-            ? part
-            : part.replace(WIKI_LINK, (match, bang: string, inner: string) => {
-                const link = parseWikiLink(inner, bang === '!');
-                const target = newTarget(link.target);
-                if (!target || target === link.target) return match;
-                const rest = inner.slice(inner.indexOf(link.target) + link.target.length);
-                return `${bang}[[${target}${rest}]]`;
-              }),
-        )
-        .join('');
-    })
-    .join('\n');
+      const rest = inner.slice(inner.indexOf(originalTarget) + originalTarget.length);
+      edits.push({ start: span.start, end: span.end, text: bang + '[[' + target + rest + ']]' });
+      continue;
+    }
+
+    const targetPath = newMarkdownTarget?.(span.raw);
+    if (!targetPath) continue;
+    const href = retargetMarkdownHref(span.raw, targetPath);
+    if (href !== span.raw) edits.push({ start: span.start, end: span.end, text: href });
+  }
+
+  edits.sort((left, right) => right.start - left.start);
+  let result = body;
+  let nextStart = body.length + 1;
+  for (const edit of edits) {
+    if (edit.end > nextStart) continue;
+    result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
+    nextStart = edit.start;
+  }
+  return result;
 }
 
 function safeCanvas(text: string): DocNode | null {
