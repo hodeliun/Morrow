@@ -1,4 +1,5 @@
 import { Node } from '@tiptap/core';
+import type { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { Plugin } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
@@ -14,6 +15,8 @@ import type { PolarisDadosViewData } from '../../core/polarisDadosView';
 import type { WorkspaceSession } from '../../storage/session';
 import { getPreferences, subscribePreferences } from '../platform/preferences';
 import { ensureBuiltinDadosProvider, POLARIS_DADOS_PROVIDER_ID } from '../dados/builtinDados';
+import { registerLinkedViewEditorBridge, removeLinkedViewEmbed } from '../dados/linkedViewHost';
+import { providerMessages } from '../dados/locale';
 import { createLinkedViewApi } from '../plugins/linkedViewApi';
 import type { LinkedViewApi } from '../plugins/linkedViewApi';
 import { createProviderDataScope } from '../plugins/providerDataScope';
@@ -56,6 +59,7 @@ interface ActiveProviderMount {
   active: boolean;
   cleanupProvider: (() => void) | null;
   unregisterRoot: (() => void) | null;
+  unregisterEditorBridge: (() => void) | null;
 }
 
 function sameMountKey(a: ProviderMountKey, b: ProviderMountKey): boolean {
@@ -120,8 +124,9 @@ function mountLinkedViewProvider(
   dom: HTMLElement,
   initialData: PolarisDadosViewData,
   context: PolarisDadosViewMountContext,
-  editor: { readonly isEditable: boolean },
+  editor: Editor,
   editorView: EditorView,
+  getPos: () => number | undefined,
 ): { update(data: PolarisDadosViewData): void; destroy(): void } {
   const document = editorView.dom.ownerDocument;
   let data = initialData;
@@ -138,10 +143,81 @@ function mountLinkedViewProvider(
   const transientState = createProviderMountState();
   let hostSessionChanged = sessionGeneration !== 0 && getSession() !== context.session;
 
-  const renderFallback = (message?: string) => {
-    dom.replaceChildren(
-      fallbackElement(document, data.title, data.sourceDatabaseId, message, data.hideTitle === true),
+  const isHostWritable = (): boolean => {
+    if (disposed || hostSessionChanged || getWorkspaceSessionGeneration() !== sessionGeneration) return false;
+    if (context.session.isClosed || !editor.isEditable || getPreferences().readingMode) return false;
+    const state = context.session.getState();
+    const owner = state.pages[context.pageId];
+    return Boolean(
+      owner &&
+      !owner.encrypted &&
+      !isEffectivelyTrashed(state.pages, context.pageId) &&
+      !context.session.unreadable.has(context.pageId) &&
+      !context.session.protectedReasons.has(context.pageId),
     );
+  };
+
+  const removeViewNodeFromEditor = (): boolean => {
+    if (!isHostWritable() || editor.isDestroyed) return false;
+    const pos = getPos();
+    let targetPos: number | null = null;
+    let targetSize = 0;
+    if (typeof pos === 'number' && pos >= 0) {
+      const candidate = editor.state.doc.nodeAt(pos);
+      if (candidate?.type.name === 'polarisDadosView' && candidate.attrs?.viewId === data.viewId) {
+        targetPos = pos;
+        targetSize = candidate.nodeSize;
+      }
+    }
+    if (targetPos === null) {
+      editor.state.doc.descendants((candidate, candidatePos) => {
+        if (targetPos !== null) return false;
+        if (candidate.type.name === 'polarisDadosView' && candidate.attrs?.viewId === data.viewId) {
+          targetPos = candidatePos;
+          targetSize = candidate.nodeSize;
+          return false;
+        }
+        return true;
+      });
+    }
+    if (targetPos === null) return false;
+    editorView.dispatch(editor.state.tr.delete(targetPos, targetPos + targetSize));
+    return true;
+  };
+
+  const renderFallback = (message?: string) => {
+    const fallback = fallbackElement(
+      document,
+      data.title,
+      data.sourceDatabaseId,
+      message,
+      data.hideTitle === true,
+    );
+    if (isHostWritable()) {
+      const state = context.session.getState();
+      if (hasBoundView(state.docs[context.pageId], data.viewId, data.sourceDatabaseId)) {
+        const msg = providerMessages(getPreferences().locale);
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'button small danger';
+        removeBtn.dataset.action = 'fallback-remove-view';
+        removeBtn.textContent = msg.removeThisView;
+        removeBtn.addEventListener('click', () => {
+          if (!isHostWritable()) return;
+          if (!removeViewNodeFromEditor()) {
+            void removeLinkedViewEmbed({
+              session: context.session,
+              pageId: context.pageId,
+              viewId: data.viewId,
+              isHostReadonly: () => !isHostWritable(),
+            });
+          }
+          void context.session.flush();
+        });
+        fallback.append(removeBtn);
+      }
+    }
+    dom.replaceChildren(fallback);
   };
 
   const stopMount = (mount: ActiveProviderMount, showFallback = true) => {
@@ -149,6 +225,12 @@ function mountLinkedViewProvider(
     activeMount = null;
     mount.active = false;
     mount.controller.abort();
+    try {
+      mount.unregisterEditorBridge?.();
+    } catch {
+      // Bridge cleanup is isolated to this root.
+    }
+    mount.unregisterEditorBridge = null;
     try {
       mount.disposeScope();
     } catch {
@@ -388,6 +470,7 @@ function mountLinkedViewProvider(
       active: true,
       cleanupProvider: null,
       unregisterRoot: null,
+      unregisterEditorBridge: null,
     };
     mountRef.current = mount;
     activeMount = mount;
@@ -436,6 +519,10 @@ function mountLinkedViewProvider(
       return;
     }
     mount.unregisterRoot = unregisterRoot;
+    mount.unregisterEditorBridge = registerLinkedViewEditorBridge(element, {
+      isEditable: isHostWritable,
+      removeViewNode: removeViewNodeFromEditor,
+    });
 
     try {
       const mountTransientState = transientState.bind(
@@ -629,14 +716,21 @@ export const PolarisDadosView = Node.create<PolarisDadosViewOptions>({
   },
 
   addNodeView() {
-    return ({ node, editor, view }) => {
+    return ({ node, editor, view, getPos }) => {
       const ownerDocument = view.dom.ownerDocument;
       const dom = ownerDocument.createElement('div');
       dom.className = 'polaris-dados-view-node';
       let data = isPolarisDadosViewData(node.attrs) ? node.attrs : null;
       let providerMount: ReturnType<typeof mountLinkedViewProvider> | null = null;
       if (data && this.options.mountContext) {
-        providerMount = mountLinkedViewProvider(dom, data, this.options.mountContext, editor, view);
+        providerMount = mountLinkedViewProvider(
+          dom,
+          data,
+          this.options.mountContext,
+          editor,
+          view,
+          getPos,
+        );
       } else {
         dom.append(
           fallbackElement(

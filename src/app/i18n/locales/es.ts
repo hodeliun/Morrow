@@ -2155,6 +2155,25 @@ export const es: TranslationSchema = {
     tableOptionsState: 'Opciones de vista. Filtros: {filters}; ordenaciones: {sorts}; búsqueda {search}',
     searchActive: 'activa',
     searchInactive: 'inactiva',
+    dependencies: 'Dependencias',
+    dependenciesTitle: 'Mapa de dependencias',
+    dependenciesNone: 'No se encontraron vistas vinculadas, incrustaciones, relaciones ni fórmulas dependientes.',
+    dependenciesLinkedViews: 'Vistas vinculadas',
+    dependenciesOfficialEmbeds: 'Incrustaciones oficiales',
+    dependenciesIncomingRelations: 'Relaciones entrantes',
+    dependenciesOutgoingRelations: 'Relaciones salientes',
+    dependenciesFormulas: 'Fórmulas dependientes',
+    dependenciesOpenPage: 'Abrir nota',
+    dependenciesDeleteWarning:
+      'Eliminar o mover esta base a la papelera afecta a {count} elemento(s) dependiente(s): {summary}.',
+    dependenciesPropertyWarning:
+      'Referenciada por {linked} vista(s) vinculada(s), {views} vista(s) de la base y {formulas} fórmula(s).',
+    dependenciesPropertyDeleteConfirmTitle: '¿Eliminar propiedad “{name}”?',
+    dependenciesPropertyDeleteConfirmBody:
+      'Esta propiedad está referenciada por: {summary}. Eliminarla puede afectar filtros, columnas o fórmulas.',
+    dependenciesTrashConfirmTitle: '¿Mover la base “{title}” a la papelera?',
+    dependenciesTrashConfirmBody:
+      'Esta base tiene dependencias activas: {summary}. Las vistas vinculadas e incrustaciones dejarán de estar disponibles.',
   },
   colors: {
     gray: 'Gris',

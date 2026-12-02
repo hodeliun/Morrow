@@ -13,6 +13,7 @@ import {
   Filter,
   GalleryVerticalEnd,
   GanttChart,
+  GitFork,
   LayoutDashboard,
   LayoutList,
   Maximize2,
@@ -29,6 +30,8 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
+import { inspectDatabaseDependencies } from '../../../core/databaseDependencies';
+import type { DatabaseDependencyMap } from '../../../core/databaseDependencies';
 import {
   filterOpsFor,
   arrangeGroups,
@@ -584,7 +587,7 @@ function ViewSettings({
   );
 }
 
-type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations';
+type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations' | 'dependencies';
 
 // the frontmatter keys rows already have but no column shows yet, such as the properties of notes that
 // came from obsidian, offered once until they are added or dismissed
@@ -661,7 +664,9 @@ function Toolbar({
   onSearchCancel: () => void;
   onClearFilters: () => void;
 }) {
+  const state = useWorkspace();
   const unclaimed = useMemo(() => unclaimedKeys(database, rows), [database, rows]);
+  const dependencyMap = useMemo(() => inspectDatabaseDependencies(state, dbId), [state, dbId]);
   const [panel, setPanel] = useState<{ kind: ToolPanel; anchor: HTMLElement } | null>(null);
   const optionsAnchorRef = useRef<HTMLButtonElement>(null);
   const open = (kind: ToolPanel) => (event: React.MouseEvent<HTMLElement>) =>
@@ -828,6 +833,20 @@ function Toolbar({
               <Eye size={14} />
               <span>{t('database.properties')}</span>
             </button>
+            <button
+              type="button"
+              className="db-options-item"
+              data-action="db-dependencies"
+              onClick={() =>
+                setPanel({ kind: 'dependencies', anchor: optionsAnchorRef.current ?? panel.anchor })
+              }
+            >
+              <GitFork size={14} />
+              <span>{t('database.dependencies')}</span>
+              {dependencyMap.totalImpactCount > 0 && (
+                <span className="db-options-item-badge">{dependencyMap.totalImpactCount}</span>
+              )}
+            </button>
             {editable && (
               <button
                 type="button"
@@ -871,6 +890,23 @@ function Toolbar({
           className="db-panel is-wide"
         >
           <AutomationsPanel dbId={dbId} database={database} />
+        </Popover>
+      )}
+      {panel?.kind === 'dependencies' && (
+        <Popover
+          anchor={panel.anchor}
+          onClose={() => setPanel(null)}
+          label={t('database.dependenciesTitle')}
+          className="db-panel is-wide"
+        >
+          <DatabaseDependenciesPanel
+            database={database}
+            map={dependencyMap}
+            onOpenPage={(pageId) => {
+              setPanel(null);
+              openPage(pageId);
+            }}
+          />
         </Popover>
       )}
       {panel?.kind === 'filter' && (
@@ -2063,6 +2099,162 @@ function GalleryView({
       {rows.map((row) => (
         <Card key={row.id} row={row} props={props} database={database} cover />
       ))}
+    </div>
+  );
+}
+
+function DatabaseDependenciesPanel({
+  database,
+  map,
+  onOpenPage,
+}: {
+  database: DatabaseDef;
+  map: DatabaseDependencyMap;
+  onOpenPage: (pageId: PageId) => void;
+}) {
+  const propNames = useMemo(
+    () => new Map(database.properties.map((prop) => [prop.id, prop.name])),
+    [database.properties],
+  );
+  const summaryParts = [
+    map.linkedViews.length > 0 ? `${t('database.dependenciesLinkedViews')}: ${map.linkedViews.length}` : null,
+    map.officialEmbeds.length > 0
+      ? `${t('database.dependenciesOfficialEmbeds')}: ${map.officialEmbeds.length}`
+      : null,
+    map.incomingRelations.length > 0
+      ? `${t('database.dependenciesIncomingRelations')}: ${map.incomingRelations.length}`
+      : null,
+    map.formulas.length > 0 ? `${t('database.dependenciesFormulas')}: ${map.formulas.length}` : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="db-dependencies-popover" data-db-dependencies-panel="true">
+      <p className="db-dependency-title">
+        <strong>{t('database.dependenciesTitle')}</strong>
+      </p>
+      {!map.hasDependencies ? (
+        <p className="muted small">{t('database.dependenciesNone')}</p>
+      ) : (
+        <>
+          {map.hasExternalImpact && (
+            <p className="db-dependency-alert" role="status" data-db-dependencies-warning="true">
+              {t('database.dependenciesDeleteWarning', {
+                count: map.totalImpactCount,
+                summary: summaryParts.join(' · '),
+              })}
+            </p>
+          )}
+          {map.linkedViews.length > 0 && (
+            <div className="db-dependency-group" data-dependency-section="linked-views">
+              <strong className="db-dependency-heading">
+                {t('database.dependenciesLinkedViews')} ({map.linkedViews.length})
+              </strong>
+              <ul className="db-dependency-list">
+                {map.linkedViews.map((item) => {
+                  const refs = item.referencedPropertyIds
+                    .map((id) => propNames.get(id) ?? id)
+                    .join(', ');
+                  return (
+                    <li key={`${item.pageId}:${item.viewId}`} className="db-dependency-row">
+                      <span>
+                        {item.pageTitle} → {item.title || item.viewId}
+                        {refs ? ` [${refs}]` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        className="link-button"
+                        onClick={() => onOpenPage(item.pageId)}
+                      >
+                        {t('database.dependenciesOpenPage')}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+          {map.officialEmbeds.length > 0 && (
+            <div className="db-dependency-group" data-dependency-section="official-embeds">
+              <strong className="db-dependency-heading">
+                {t('database.dependenciesOfficialEmbeds')} ({map.officialEmbeds.length})
+              </strong>
+              <ul className="db-dependency-list">
+                {map.officialEmbeds.map((item, idx) => (
+                  <li key={`${item.pageId}:${item.anchor ?? idx}`} className="db-dependency-row">
+                    <span>
+                      {item.pageTitle} → ![[{item.label}
+                      {item.anchor ? `#${item.anchor}` : ''}]]
+                    </span>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => onOpenPage(item.pageId)}
+                    >
+                      {t('database.dependenciesOpenPage')}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {map.incomingRelations.length > 0 && (
+            <div className="db-dependency-group" data-dependency-section="incoming-relations">
+              <strong className="db-dependency-heading">
+                {t('database.dependenciesIncomingRelations')} ({map.incomingRelations.length})
+              </strong>
+              <ul className="db-dependency-list">
+                {map.incomingRelations.map((rel) => (
+                  <li key={`${rel.databaseId}:${rel.propertyId}`} className="db-dependency-row">
+                    <span>
+                      {rel.databaseTitle}.{rel.propertyName} → {map.databaseTitle}
+                    </span>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => onOpenPage(rel.databaseId)}
+                    >
+                      {t('database.dependenciesOpenPage')}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {map.outgoingRelations.length > 0 && (
+            <div className="db-dependency-group" data-dependency-section="outgoing-relations">
+              <strong className="db-dependency-heading">
+                {t('database.dependenciesOutgoingRelations')} ({map.outgoingRelations.length})
+              </strong>
+              <ul className="db-dependency-list">
+                {map.outgoingRelations.map((rel) => (
+                  <li key={`${rel.databaseId}:${rel.propertyId}`} className="db-dependency-row">
+                    <span>
+                      {rel.propertyName} → {rel.targetDatabaseId}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {map.formulas.length > 0 && (
+            <div className="db-dependency-group" data-dependency-section="formulas">
+              <strong className="db-dependency-heading">
+                {t('database.dependenciesFormulas')} ({map.formulas.length})
+              </strong>
+              <ul className="db-dependency-list">
+                {map.formulas.map((formula) => (
+                  <li key={`${formula.databaseId}:${formula.propertyId}`} className="db-dependency-row">
+                    <span>
+                      {formula.scope === 'cross-database' ? `${formula.databaseTitle}.` : ''}
+                      {formula.propertyName}: <code>{formula.formula}</code>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

@@ -106,6 +106,35 @@ export interface ProviderMessages {
   readonly inlineFormulaNotConfigured: string;
   readonly inlineFormulaUnsupported: string;
   readonly inlineFormulaErrorDetail: (detail: string) => string;
+  readonly dependencies: string;
+  readonly changeSource: string;
+  readonly removeThisView: string;
+  readonly dependenciesTitle: string;
+  readonly dependenciesLinkedViews: string;
+  readonly dependenciesOfficialEmbeds: string;
+  readonly dependenciesRelations: string;
+  readonly dependenciesFormulas: string;
+  readonly dependenciesNone: string;
+  readonly dependenciesCurrentTag: string;
+  readonly dependenciesProtectedTag: string;
+  readonly dependenciesMissingTag: string;
+  readonly dependenciesSourceSummary: (title: string, rows: number, props: number) => string;
+  readonly sourceTargetLabel: string;
+  readonly sourceConfirmChange: string;
+  readonly sourceCompatibleHint: (title: string) => string;
+  readonly sourceSameNotice: string;
+  readonly sourceBlockedHost: string;
+  readonly sourceBlockedProtected: (title: string) => string;
+  readonly sourceBlockedNotDatabase: (title: string) => string;
+  readonly sourceBlockedMissing: string;
+  readonly sourceBlockedIncompatible: (reasons: readonly string[]) => string;
+  readonly sourceNoOtherDatabases: string;
+  readonly sourceChangedNotice: (title: string) => string;
+  readonly removeViewTitle: string;
+  readonly removeViewImpactSummary: (viewTitle: string, hostTitle: string, sourceTitle: string) => string;
+  readonly removeViewSiblingsPreserved: (count: number) => string;
+  readonly removeViewConfirm: string;
+  readonly removeViewBlockedHost: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -218,6 +247,40 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     inlineFormulaNotConfigured: 'Fórmula sem configuração',
     inlineFormulaUnsupported: 'Não foi possível calcular este formato; o texto original foi preservado.',
     inlineFormulaErrorDetail: (detail) => `Erro de fórmula: ${detail}. O texto original foi preservado.`,
+    dependencies: 'Dependências',
+    changeSource: 'Mudar fonte',
+    removeThisView: 'Remover esta visualização',
+    dependenciesTitle: 'Mapa de dependências',
+    dependenciesLinkedViews: 'Visualizações vinculadas',
+    dependenciesOfficialEmbeds: 'Incorporações oficiais',
+    dependenciesRelations: 'Relações dependentes',
+    dependenciesFormulas: 'Fórmulas dependentes',
+    dependenciesNone: 'Nenhuma dependência adicional encontrada.',
+    dependenciesCurrentTag: 'atual',
+    dependenciesProtectedTag: 'protegido',
+    dependenciesMissingTag: 'ausente',
+    dependenciesSourceSummary: (title, rows, props) => `${title} · ${rows} linhas · ${props} propriedades`,
+    sourceTargetLabel: 'Banco de destino',
+    sourceConfirmChange: 'Confirmar troca de fonte',
+    sourceCompatibleHint: (title) =>
+      `Compatível com “${title}”. Apenas esta visualização será conectada ao novo banco; linhas e outras visualizações permanecem intactas.`,
+    sourceSameNotice: 'Esta visualização já usa este banco como origem.',
+    sourceBlockedHost: 'A nota hospedeira está protegida ou em modo somente leitura.',
+    sourceBlockedProtected: (title) =>
+      `Troca recusada: o banco de destino “${title}” está protegido ou ilegível.`,
+    sourceBlockedNotDatabase: (title) => `Troca recusada: “${title}” não é um banco de dados.`,
+    sourceBlockedMissing: 'Troca recusada: o banco de destino não existe ou está na lixeira.',
+    sourceBlockedIncompatible: (reasons) => `Troca recusada por incompatibilidade: ${reasons.join(' ')}`,
+    sourceNoOtherDatabases: 'Nenhum outro banco de dados disponível.',
+    sourceChangedNotice: (title) => `Fonte alterada para “${title}”.`,
+    removeViewTitle: 'Remover esta visualização',
+    removeViewImpactSummary: (viewTitle, hostTitle, sourceTitle) =>
+      `Remove apenas o bloco “${viewTitle}” da nota “${hostTitle}”. As linhas, o esquema e as fórmulas de “${sourceTitle}” permanecem 100% intactos.`,
+    removeViewSiblingsPreserved: (count) =>
+      `${count} outra(s) visualização(ões) ou incorporação(ões) deste banco também permanecem intactas.`,
+    removeViewConfirm: 'Confirmar remoção',
+    removeViewBlockedHost:
+      'Não é possível remover esta visualização porque a nota hospedeira está protegida ou em modo somente leitura.',
   },
   en: {
     region: 'Polaris Data',
@@ -325,6 +388,39 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     inlineFormulaNotConfigured: 'Formula not configured',
     inlineFormulaUnsupported: 'This result format cannot be calculated; the original text was preserved.',
     inlineFormulaErrorDetail: (detail) => `Formula error: ${detail}. The original text was preserved.`,
+    dependencies: 'Dependencies',
+    changeSource: 'Change source',
+    removeThisView: 'Remove this view',
+    dependenciesTitle: 'Dependency map',
+    dependenciesLinkedViews: 'Linked views',
+    dependenciesOfficialEmbeds: 'Official embeds',
+    dependenciesRelations: 'Dependent relations',
+    dependenciesFormulas: 'Dependent formulas',
+    dependenciesNone: 'No additional dependencies found.',
+    dependenciesCurrentTag: 'current',
+    dependenciesProtectedTag: 'protected',
+    dependenciesMissingTag: 'missing',
+    dependenciesSourceSummary: (title, rows, props) => `${title} · ${rows} rows · ${props} properties`,
+    sourceTargetLabel: 'Target database',
+    sourceConfirmChange: 'Confirm source change',
+    sourceCompatibleHint: (title) =>
+      `Compatible with “${title}”. Only this view will switch sources; rows and other views remain intact.`,
+    sourceSameNotice: 'This view already uses this source database.',
+    sourceBlockedHost: 'The host note is protected or read-only.',
+    sourceBlockedProtected: (title) =>
+      `Source change refused: target database “${title}” is protected or unreadable.`,
+    sourceBlockedNotDatabase: (title) => `Source change refused: “${title}” is not a database.`,
+    sourceBlockedMissing: 'Source change refused: target database does not exist or is in the trash.',
+    sourceBlockedIncompatible: (reasons) => `Source change refused (incompatible): ${reasons.join(' ')}`,
+    sourceNoOtherDatabases: 'No other database available.',
+    sourceChangedNotice: (title) => `Source changed to “${title}”.`,
+    removeViewTitle: 'Remove this view',
+    removeViewImpactSummary: (viewTitle, hostTitle, sourceTitle) =>
+      `Removes only the “${viewTitle}” block from “${hostTitle}”. All rows, schema, and formulas of “${sourceTitle}” stay 100% intact.`,
+    removeViewSiblingsPreserved: (count) =>
+      `${count} other view(s) or embed(s) of this database also remain intact.`,
+    removeViewConfirm: 'Confirm removal',
+    removeViewBlockedHost: 'Cannot remove this view because the host note is protected or read-only.',
   },
   es: {
     region: 'Polaris Datos',
@@ -437,6 +533,40 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     inlineFormulaNotConfigured: 'Fórmula sin configurar',
     inlineFormulaUnsupported: 'No se pudo calcular este formato; se conservó el texto original.',
     inlineFormulaErrorDetail: (detail) => `Error de fórmula: ${detail}. Se conservó el texto original.`,
+    dependencies: 'Dependencias',
+    changeSource: 'Cambiar origen',
+    removeThisView: 'Quitar esta vista',
+    dependenciesTitle: 'Mapa de dependencias',
+    dependenciesLinkedViews: 'Vistas vinculadas',
+    dependenciesOfficialEmbeds: 'Incrustaciones oficiales',
+    dependenciesRelations: 'Relaciones dependientes',
+    dependenciesFormulas: 'Fórmulas dependientes',
+    dependenciesNone: 'No se encontraron dependencias adicionales.',
+    dependenciesCurrentTag: 'actual',
+    dependenciesProtectedTag: 'protegida',
+    dependenciesMissingTag: 'ausente',
+    dependenciesSourceSummary: (title, rows, props) => `${title} · ${rows} filas · ${props} propiedades`,
+    sourceTargetLabel: 'Base de destino',
+    sourceConfirmChange: 'Confirmar cambio de origen',
+    sourceCompatibleHint: (title) =>
+      `Compatible con “${title}”. Solo esta vista cambiará de origen; las filas y demás vistas permanecen intactas.`,
+    sourceSameNotice: 'Esta vista ya utiliza esta base como origen.',
+    sourceBlockedHost: 'La nota anfitriona está protegida o en modo de solo lectura.',
+    sourceBlockedProtected: (title) =>
+      `Cambio rechazado: la base de destino “${title}” está protegida o ilegible.`,
+    sourceBlockedNotDatabase: (title) => `Cambio rechazado: “${title}” no es una base de datos.`,
+    sourceBlockedMissing: 'Cambio rechazado: la base de destino no existe o está en la papelera.',
+    sourceBlockedIncompatible: (reasons) => `Cambio rechazado por incompatibilidad: ${reasons.join(' ')}`,
+    sourceNoOtherDatabases: 'No hay otra base de datos disponible.',
+    sourceChangedNotice: (title) => `Origen cambiado a “${title}”.`,
+    removeViewTitle: 'Quitar esta vista',
+    removeViewImpactSummary: (viewTitle, hostTitle, sourceTitle) =>
+      `Quita solo el bloque “${viewTitle}” de la nota “${hostTitle}”. Las filas, el esquema y las fórmulas de “${sourceTitle}” permanecen 100% intactos.`,
+    removeViewSiblingsPreserved: (count) =>
+      `Otras ${count} vista(s) o incrustación(es) de esta base también permanecen intactas.`,
+    removeViewConfirm: 'Confirmar eliminación',
+    removeViewBlockedHost:
+      'No se puede quitar esta vista porque la nota anfitriona está protegida o en modo de solo lectura.',
   },
 };
 

@@ -42,6 +42,7 @@ import {
   safeFileName,
   workspaceMarkdownFiles,
 } from '../core/portability';
+import { inspectDatabaseDependencies } from '../core/databaseDependencies';
 import type { BackupFile } from '../core/portability';
 import { childrenOf, descendantsOf, isEffectivelyTrashed, livePages } from '../core/tree';
 import { commitEditors } from './editor/commits';
@@ -455,31 +456,69 @@ function panesShowing(match: (route: Route) => boolean): PaneId[] {
   return panes;
 }
 
+function databaseDependencySummary(state: ReturnType<typeof getState>, id: PageId): string | null {
+  const page = state.pages[id];
+  if (!page || page.kind !== 'database') return null;
+  const map = inspectDatabaseDependencies(state, id);
+  if (!map.hasExternalImpact) return null;
+  const parts = [
+    map.linkedViews.length > 0 ? `${t('database.dependenciesLinkedViews')}: ${map.linkedViews.length}` : null,
+    map.officialEmbeds.length > 0
+      ? `${t('database.dependenciesOfficialEmbeds')}: ${map.officialEmbeds.length}`
+      : null,
+    map.incomingRelations.length > 0
+      ? `${t('database.dependenciesIncomingRelations')}: ${map.incomingRelations.length}`
+      : null,
+    map.formulas.some((f) => f.scope === 'cross-database')
+      ? `${t('database.dependenciesFormulas')}: ${map.formulas.filter((f) => f.scope === 'cross-database').length}`
+      : null,
+  ].filter(Boolean);
+  return parts.join(' · ');
+}
+
 export function trashPage(id: PageId): void {
   const state = getState();
   const page = state.pages[id];
   if (!page) return;
-  const affected = panesShowing(
-    (route) =>
-      route.name === 'page' &&
-      (route.id === id || descendantsOf(state.pages, id).some((child) => child.id === route.id)),
-  );
-  const result = run({ type: 'page.trash', id, now: Date.now() });
-  if (!result.ok) return;
-  for (const pane of affected) {
-    if (page.parentId && !isEffectivelyTrashed(result.value.pages, page.parentId))
-      navigate({ name: 'page', id: page.parentId, find: null }, { pane });
-    else navigate({ name: 'home' }, { pane });
-  }
-  toast(t('toasts.movedToTrash', { title: displayTitle(page) }), {
-    action: {
-      label: t('toasts.undo'),
-      run: () => {
-        const restored = run({ type: 'page.restore', id });
-        if (restored.ok) for (const pane of affected) navigate({ name: 'page', id, find: null }, { pane });
+  const executeTrash = () => {
+    const latestState = getState();
+    const latestPage = latestState.pages[id];
+    if (!latestPage) return;
+    const affected = panesShowing(
+      (route) =>
+        route.name === 'page' &&
+        (route.id === id || descendantsOf(latestState.pages, id).some((child) => child.id === route.id)),
+    );
+    const result = run({ type: 'page.trash', id, now: Date.now() });
+    if (!result.ok) return;
+    for (const pane of affected) {
+      if (latestPage.parentId && !isEffectivelyTrashed(result.value.pages, latestPage.parentId))
+        navigate({ name: 'page', id: latestPage.parentId, find: null }, { pane });
+      else navigate({ name: 'home' }, { pane });
+    }
+    toast(t('toasts.movedToTrash', { title: displayTitle(latestPage) }), {
+      action: {
+        label: t('toasts.undo'),
+        run: () => {
+          const restored = run({ type: 'page.restore', id });
+          if (restored.ok) for (const pane of affected) navigate({ name: 'page', id, find: null }, { pane });
+        },
       },
-    },
-  });
+    });
+  };
+
+  const summary = databaseDependencySummary(state, id);
+  if (summary) {
+    confirmAction({
+      title: t('database.dependenciesTrashConfirmTitle', { title: displayTitle(page) }),
+      body: t('database.dependenciesTrashConfirmBody', { summary }),
+      confirmLabel: t('pageMenu.moveToTrash'),
+      danger: true,
+      onConfirm: executeTrash,
+    });
+    return;
+  }
+  executeTrash();
 }
 
 export function restorePage(id: PageId): void {
@@ -497,14 +536,19 @@ export function deleteForever(id: PageId): void {
   const page = state.pages[id];
   if (!page) return;
   const count = descendantsOf(state.pages, id).length;
+  const baseBody =
+    count > 0
+      ? count === 1
+        ? t('dialogs.confirmDelete.bodySubpagesSingle')
+        : t('dialogs.confirmDelete.bodySubpagesPlural', { count })
+      : t('dialogs.confirmDelete.bodyNoSubpages');
+  const depSummary = databaseDependencySummary(state, id);
+  const body = depSummary
+    ? `${baseBody} ${t('database.dependenciesTrashConfirmBody', { summary: depSummary })}`
+    : baseBody;
   confirmAction({
     title: t('dialogs.confirmDelete.title', { title: displayTitle(page) }),
-    body:
-      count > 0
-        ? count === 1
-          ? t('dialogs.confirmDelete.bodySubpagesSingle')
-          : t('dialogs.confirmDelete.bodySubpagesPlural', { count })
-        : t('dialogs.confirmDelete.bodyNoSubpages'),
+    body,
     confirmLabel: t('dialogs.confirmDelete.confirmButton'),
     danger: true,
     onConfirm: () => {

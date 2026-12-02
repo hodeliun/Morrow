@@ -2135,6 +2135,25 @@ export const en = {
     tableOptionsState: 'View options. Filters: {filters}; sorts: {sorts}; search {search}',
     searchActive: 'active',
     searchInactive: 'inactive',
+    dependencies: 'Dependencies',
+    dependenciesTitle: 'Dependency map',
+    dependenciesNone: 'No linked views, embeds, relations, or dependent formulas found.',
+    dependenciesLinkedViews: 'Linked views',
+    dependenciesOfficialEmbeds: 'Official embeds',
+    dependenciesIncomingRelations: 'Incoming relations',
+    dependenciesOutgoingRelations: 'Outgoing relations',
+    dependenciesFormulas: 'Dependent formulas',
+    dependenciesOpenPage: 'Open note',
+    dependenciesDeleteWarning:
+      'Deleting or moving this database to trash affects {count} dependent item(s): {summary}.',
+    dependenciesPropertyWarning:
+      'Used by {linked} linked view(s), {views} database view(s), and {formulas} formula(s).',
+    dependenciesPropertyDeleteConfirmTitle: 'Delete property “{name}”?',
+    dependenciesPropertyDeleteConfirmBody:
+      'This property is referenced by: {summary}. Deleting it may break filters, columns, or formulas.',
+    dependenciesTrashConfirmTitle: 'Move database “{title}” to trash?',
+    dependenciesTrashConfirmBody:
+      'This database has active dependencies: {summary}. Existing linked views and embeds will become unavailable.',
   },
   colors: {
     gray: 'Grey',

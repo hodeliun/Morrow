@@ -1,3 +1,7 @@
+import {
+  inspectLinkedViewDependencies,
+  inspectSourceChangeCompatibility,
+} from '../../core/databaseDependencies';
 import { displayTitle } from '../../core/model';
 import { isEffectivelyTrashed } from '../../core/tree';
 import type { WorkspaceSession } from '../../storage/session';
@@ -14,6 +18,11 @@ import {
   subscribeWorkspaceSession,
 } from '../workspace';
 import { createLinkedViewInsertPicker } from './insertView';
+import {
+  changeLinkedViewSource,
+  removeLinkedViewEmbed,
+  type LinkedViewHostActions,
+} from './linkedViewHost';
 import { mountPolarisDados } from './mount';
 
 export const POLARIS_DADOS_PROVIDER_ID = 'polaris-dados';
@@ -132,6 +141,120 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
       registerCleanup: (cleanup) => cleanups.push(cleanup),
     });
 
+    const createHostActions = (context: Parameters<typeof mountPolarisDados>[0]): LinkedViewHostActions | undefined => {
+      if (!context.view) return undefined;
+      let boundPageId: string;
+      let boundViewId: string;
+      let boundSourceId: string;
+      try {
+        const snap = context.view.snapshot();
+        boundPageId = snap.pageId;
+        boundViewId = snap.viewId;
+        boundSourceId = snap.sourceDatabaseId;
+      } catch {
+        return undefined;
+      }
+
+      const isHostWritable = () => {
+        if (session.isClosed || getPreferences().readingMode) return false;
+        const state = session.getState();
+        const owner = state.pages[boundPageId];
+        return Boolean(
+          owner &&
+          !owner.encrypted &&
+          !isEffectivelyTrashed(state.pages, boundPageId) &&
+          !session.unreadable.has(boundPageId) &&
+          !session.protectedReasons.has(boundPageId),
+        );
+      };
+
+      const buildAssessment = (
+        viewConfig: Parameters<LinkedViewHostActions['previewSourceChange']>[0],
+        targetDatabaseId: string,
+      ) => {
+        const state = session.getState();
+        return inspectSourceChangeCompatibility({
+          state,
+          viewConfig,
+          currentSourceDatabaseId: boundSourceId,
+          targetSourceDatabaseId: targetDatabaseId,
+          hostPageId: boundPageId,
+          protectedIds: new Set(session.protectedReasons.keys()),
+          unreadableIds: session.unreadable,
+        });
+      };
+
+      return {
+        inspectDependencies: () =>
+          inspectLinkedViewDependencies(session.getState(), boundPageId, boundViewId),
+        listSourceCandidates: (viewConfig) => {
+          const state = session.getState();
+          return Object.values(state.pages)
+            .filter((page) => page.kind === 'database' && !isEffectivelyTrashed(state.pages, page.id))
+            .sort((a, b) => displayTitle(a).localeCompare(displayTitle(b)))
+            .map((page) => {
+              const isProtected =
+                page.encrypted ||
+                session.unreadable.has(page.id) ||
+                session.protectedReasons.has(page.id);
+              return {
+                id: page.id,
+                title: displayTitle(page),
+                protected: isProtected,
+                assessment: buildAssessment(viewConfig, page.id),
+              };
+            });
+        },
+        previewSourceChange: buildAssessment,
+        changeSource: async (targetDatabaseId) => {
+          const res = changeLinkedViewSource({
+            session,
+            pageId: boundPageId,
+            viewId: boundViewId,
+            targetDatabaseId,
+            isHostReadonly: () => getPreferences().readingMode,
+          });
+          if (!res.ok) {
+            return { ok: false, message: res.message, assessment: res.assessment };
+          }
+          if (res.status === 'no-op') {
+            return { ok: true, assessment: res.assessment };
+          }
+          const flushed = await session.flush();
+          if (!flushed) {
+            return {
+              ok: false,
+              message: session.saveStatus.error ?? 'Could not save workspace changes.',
+              assessment: res.assessment,
+            };
+          }
+          return { ok: true, assessment: res.assessment };
+        },
+        removeView: async () => {
+          const res = removeLinkedViewEmbed({
+            session,
+            pageId: boundPageId,
+            viewId: boundViewId,
+            element: context.element,
+            isHostReadonly: () => getPreferences().readingMode,
+          });
+          if (!res.ok) {
+            return { ok: false, message: res.message };
+          }
+          const flushed = await session.flush();
+          if (!flushed) {
+            return {
+              ok: false,
+              message: session.saveStatus.error ?? 'Could not save workspace changes.',
+            };
+          }
+          return { ok: true };
+        },
+        isHostWritable,
+        openPage: (pageId) => openPage(pageId),
+      };
+    };
+
     const unregisterProvider = registerDatabaseProvider(BUILTIN_OWNER, isActive, data, {
       id: POLARIS_DADOS_PROVIDER_ID,
       apiVersion: 1,
@@ -143,6 +266,7 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
               .filter((page) => !isEffectivelyTrashed(session.getState().pages, page.id))
               .map((page) => ({ id: page.id, title: displayTitle(page), kind: page.kind })),
           (pageId) => openPage(pageId),
+          createHostActions(context),
         ),
     });
     cleanups.push(unregisterProvider);

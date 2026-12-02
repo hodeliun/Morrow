@@ -1,4 +1,6 @@
+import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
 import type { PolarisDadosViewLayout } from '../../core/polarisDadosView';
+import type { LinkedViewHostActions } from './linkedViewHost';
 import type {
   DataApi,
   DataApiDiagnostic,
@@ -328,6 +330,7 @@ export function mountPolarisDados(
   context: DatabaseProviderContext,
   readDatabasePages?: () => readonly FormulaDatabasePage[],
   openPage?: (pageId: string) => void,
+  hostActions?: LinkedViewHostActions,
 ): () => void {
   const { element, databaseId, data, locale, editable, signal } = context;
   const transientState = context.transientState;
@@ -372,6 +375,10 @@ export function mountPolarisDados(
   let draft: Draft | null = null;
   let viewDraft: LinkedViewDraft | null = null;
   let viewPanelOpen = false;
+  let viewSubpanel: null | 'dependencies' | 'source' | 'remove' = null;
+  let selectedSourceTargetId: string | null = null;
+  let sourceChangeError: string | null = null;
+  let removeViewError: string | null = null;
   let viewPendingFlush: PendingViewFlush | null = null;
   let viewBusy = false;
   let viewMutationInFlight = false;
@@ -1297,10 +1304,89 @@ export function mountPolarisDados(
       optionsMenu.append(clearBtn);
     }
 
+    if (hostActions) {
+      const depSeparator = document.createElement('div');
+      depSeparator.className = 'db-options-separator';
+      optionsMenu.append(depSeparator);
+
+      const inspection = hostActions.inspectDependencies();
+      const impactCount = inspection
+        ? inspection.siblingLinkedViews.length +
+          inspection.officialEmbeds.length +
+          inspection.sourceMap.incomingRelations.length +
+          inspection.sourceMap.formulas.length
+        : 0;
+      const hostWritable = hostActions.isHostWritable();
+
+      const depsBtn = document.createElement('button');
+      depsBtn.type = 'button';
+      depsBtn.className = `db-options-item${viewSubpanel === 'dependencies' ? ' is-active' : ''}`;
+      depsBtn.dataset.action = 'view-dependencies-toggle';
+      depsBtn.dataset.focusKey = 'view-dependencies-toggle';
+      depsBtn.setAttribute('aria-expanded', String(viewSubpanel === 'dependencies'));
+      depsBtn.disabled = lockOptions;
+      const depsLabel = document.createElement('span');
+      depsLabel.textContent = messages.dependencies;
+      depsBtn.append(depsLabel);
+      if (impactCount > 0) {
+        const badge = document.createElement('span');
+        badge.className = 'db-options-item-badge';
+        badge.textContent = String(impactCount);
+        depsBtn.append(badge);
+      }
+      depsBtn.addEventListener('click', () => {
+        viewSubpanel = viewSubpanel === 'dependencies' ? null : 'dependencies';
+        sourceChangeError = null;
+        removeViewError = null;
+        render(false, 'view-dependencies-toggle');
+      });
+      optionsMenu.append(depsBtn);
+
+      const sourceBtn = document.createElement('button');
+      sourceBtn.type = 'button';
+      sourceBtn.className = `db-options-item${viewSubpanel === 'source' ? ' is-active' : ''}`;
+      sourceBtn.dataset.action = 'view-change-source-toggle';
+      sourceBtn.dataset.focusKey = 'view-change-source-toggle';
+      sourceBtn.setAttribute('aria-expanded', String(viewSubpanel === 'source'));
+      sourceBtn.textContent = messages.changeSource;
+      sourceBtn.disabled = lockOptions || !hostWritable;
+      sourceBtn.addEventListener('click', () => {
+        viewSubpanel = viewSubpanel === 'source' ? null : 'source';
+        sourceChangeError = null;
+        removeViewError = null;
+        render(false, 'view-change-source-toggle');
+      });
+      optionsMenu.append(sourceBtn);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = `db-options-item is-danger${viewSubpanel === 'remove' ? ' is-active' : ''}`;
+      removeBtn.dataset.action = 'view-remove-toggle';
+      removeBtn.dataset.focusKey = 'view-remove-toggle';
+      removeBtn.setAttribute('aria-expanded', String(viewSubpanel === 'remove'));
+      removeBtn.textContent = messages.removeThisView;
+      removeBtn.disabled = lockOptions || !hostWritable;
+      removeBtn.addEventListener('click', () => {
+        viewSubpanel = viewSubpanel === 'remove' ? null : 'remove';
+        sourceChangeError = null;
+        removeViewError = null;
+        render(false, 'view-remove-toggle');
+      });
+      optionsMenu.append(removeBtn);
+    }
+
     const separator = document.createElement('div');
     separator.className = 'db-options-separator';
     optionsMenu.append(separator);
     panel.append(optionsMenu);
+
+    if (hostActions && viewSubpanel === 'dependencies') {
+      panel.append(renderDependenciesSubpanel(hostActions.inspectDependencies(), properties));
+    } else if (hostActions && viewSubpanel === 'source') {
+      panel.append(renderChangeSourceSubpanel(hostActions, config, lockOptions));
+    } else if (hostActions && viewSubpanel === 'remove') {
+      panel.append(renderRemoveViewSubpanel(hostActions, config, lockOptions));
+    }
 
     const form = document.createElement('form');
     form.dataset.viewSettingsForm = 'true';
@@ -1473,6 +1559,367 @@ export function mountPolarisDados(
     form.append(actions);
     panel.append(form);
     return panel;
+  };
+
+  const renderDependencyListBlock = (
+    heading: string,
+    sectionKey: string,
+    items: readonly string[],
+  ): HTMLElement | null => {
+    if (items.length === 0) return null;
+    const block = document.createElement('div');
+    block.className = 'db-dependency-group';
+    block.dataset.dependencySection = sectionKey;
+    const title = document.createElement('strong');
+    title.className = 'db-dependency-heading';
+    title.textContent = `${heading} (${items.length})`;
+    const list = document.createElement('ul');
+    list.className = 'db-dependency-list';
+    for (const entry of items) {
+      const li = document.createElement('li');
+      li.textContent = entry;
+      list.append(li);
+    }
+    block.append(title, list);
+    return block;
+  };
+
+  const renderDependenciesSubpanel = (
+    inspection: LinkedViewDependencyInspection | null,
+    properties: readonly ProviderProperty[],
+  ): HTMLElement => {
+    const box = document.createElement('section');
+    box.className = 'db-dependency-subpanel';
+    box.dataset.viewDependenciesPanel = 'true';
+    box.setAttribute('aria-label', messages.dependenciesTitle);
+
+    const heading = document.createElement('h4');
+    heading.className = 'db-dependency-title';
+    heading.textContent = messages.dependenciesTitle;
+    box.append(heading);
+
+    if (!inspection) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = messages.dependenciesNone;
+      box.append(empty);
+      return box;
+    }
+
+    const propNames = new Map(properties.map((p) => [p.id, p.name]));
+    const summary = document.createElement('p');
+    summary.className = 'muted small';
+    summary.textContent = messages.dependenciesSourceSummary(
+      inspection.sourceMap.databaseTitle,
+      inspection.sourceMap.rowCount,
+      inspection.sourceMap.propertyCount,
+    );
+    box.append(summary);
+
+    const linkedItems = inspection.sourceMap.linkedViews.map((item) => {
+      const isCurrent = item.pageId === inspection.pageId && item.viewId === inspection.viewId;
+      const refs = item.referencedPropertyIds
+        .map((id) => propNames.get(id) ?? id)
+        .join(', ');
+      const suffix = refs ? ` [${refs}]` : '';
+      return `${item.pageTitle} → ${item.title || item.viewId}${isCurrent ? ` (${messages.dependenciesCurrentTag})` : ''}${suffix}`;
+    });
+    const embedItems = inspection.officialEmbeds.map((item) =>
+      `${item.pageTitle} → ![[${item.label}${item.anchor ? `#${item.anchor}` : ''}]]`,
+    );
+    const relationItems = [
+      ...inspection.sourceMap.incomingRelations.map(
+        (rel) => `${rel.databaseTitle}.${rel.propertyName} → ${inspection.sourceMap.databaseTitle}`,
+      ),
+      ...inspection.sourceMap.outgoingRelations.map(
+        (rel) => `${inspection.sourceMap.databaseTitle}.${rel.propertyName} → ${rel.targetDatabaseId}`,
+      ),
+    ];
+    const formulaItems = inspection.sourceMap.formulas.map(
+      (formula) =>
+        `${formula.scope === 'cross-database' ? `${formula.databaseTitle}.` : ''}${formula.propertyName}: ${formula.formula}`,
+    );
+
+    const blocks = [
+      renderDependencyListBlock(messages.dependenciesLinkedViews, 'linked-views', linkedItems),
+      renderDependencyListBlock(messages.dependenciesOfficialEmbeds, 'official-embeds', embedItems),
+      renderDependencyListBlock(messages.dependenciesRelations, 'relations', relationItems),
+      renderDependencyListBlock(messages.dependenciesFormulas, 'formulas', formulaItems),
+    ].filter((node): node is HTMLElement => node !== null);
+
+    if (blocks.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = messages.dependenciesNone;
+      box.append(empty);
+    } else {
+      for (const block of blocks) box.append(block);
+    }
+    return box;
+  };
+
+  const formatSourceAssessmentMessage = (
+    assessment: ReturnType<LinkedViewHostActions['previewSourceChange']>,
+  ): string => {
+    if (assessment.blocker === 'host-protected') return messages.sourceBlockedHost;
+    if (assessment.blocker === 'target-protected') {
+      return messages.sourceBlockedProtected(assessment.targetTitle ?? assessment.targetDatabaseId);
+    }
+    if (assessment.blocker === 'target-not-database') {
+      return messages.sourceBlockedNotDatabase(assessment.targetTitle ?? assessment.targetDatabaseId);
+    }
+    if (assessment.blocker === 'target-missing' || assessment.blocker === 'target-trashed') {
+      return messages.sourceBlockedMissing;
+    }
+    if (assessment.blocker === 'incompatible-schema' || assessment.blocker === 'target-unsupported') {
+      return messages.sourceBlockedIncompatible(assessment.reasons);
+    }
+    if (assessment.sameSource) return messages.sourceSameNotice;
+    return messages.sourceCompatibleHint(assessment.targetTitle ?? assessment.targetDatabaseId);
+  };
+
+  const renderChangeSourceSubpanel = (
+    actions: LinkedViewHostActions,
+    config: LinkedViewConfig,
+    lockOptions: boolean,
+  ): HTMLElement => {
+    const box = document.createElement('section');
+    box.className = 'db-dependency-subpanel';
+    box.dataset.viewSourcePanel = 'true';
+    box.setAttribute('aria-label', messages.changeSource);
+
+    const heading = document.createElement('h4');
+    heading.className = 'db-dependency-title';
+    heading.textContent = messages.changeSource;
+    box.append(heading);
+
+    const inspection = actions.inspectDependencies();
+    if (inspection) {
+      const siblingCount = inspection.siblingLinkedViews.length + inspection.officialEmbeds.length;
+      if (siblingCount > 0) {
+        const impactNote = document.createElement('p');
+        impactNote.className = 'muted small';
+        impactNote.dataset.viewSourceImpact = 'true';
+        impactNote.textContent = messages.removeViewSiblingsPreserved(siblingCount);
+        box.append(impactNote);
+      }
+    }
+
+    const candidates = actions.listSourceCandidates(config);
+    if (candidates.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = messages.sourceNoOtherDatabases;
+      box.append(empty);
+      return box;
+    }
+
+    const defaultCandidate =
+      candidates.find((c) => c.id === selectedSourceTargetId)?.id ??
+      candidates.find((c) => c.id !== databaseId)?.id ??
+      candidates[0]!.id;
+    selectedSourceTargetId = defaultCandidate;
+
+    const targetLabel = document.createElement('label');
+    targetLabel.className = 'db-dependency-field';
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = messages.sourceTargetLabel;
+    const select = document.createElement('select');
+    select.className = 'text-input small';
+    select.dataset.action = 'view-source-target';
+    select.dataset.focusKey = 'view-source-target';
+    select.disabled = lockOptions;
+    for (const candidate of candidates) {
+      const option = document.createElement('option');
+      option.value = candidate.id;
+      const tags: string[] = [];
+      if (candidate.id === databaseId) tags.push(messages.dependenciesCurrentTag);
+      if (candidate.protected) tags.push(messages.dependenciesProtectedTag);
+      option.textContent = tags.length > 0 ? `${candidate.title} (${tags.join(', ')})` : candidate.title;
+      select.append(option);
+    }
+    select.value = defaultCandidate;
+    targetLabel.append(labelSpan, select);
+    box.append(targetLabel);
+
+    const preview = document.createElement('p');
+    preview.dataset.viewSourcePreview = 'true';
+    box.append(preview);
+
+    const buttonsRow = document.createElement('div');
+    buttonsRow.className = 'db-dependency-actions';
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.className = 'button small';
+    confirmBtn.dataset.action = 'view-source-confirm';
+    confirmBtn.dataset.focusKey = 'view-source-confirm';
+    confirmBtn.textContent = messages.sourceConfirmChange;
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'button small';
+    cancelBtn.dataset.action = 'view-source-cancel';
+    cancelBtn.dataset.focusKey = 'view-source-cancel';
+    cancelBtn.textContent = messages.cancel;
+    cancelBtn.disabled = lockOptions;
+    cancelBtn.addEventListener('click', () => {
+      viewSubpanel = null;
+      sourceChangeError = null;
+      render(false, 'view-change-source-toggle');
+    });
+
+    const syncPreview = () => {
+      const targetId = select.value;
+      selectedSourceTargetId = targetId;
+      const assessment = actions.previewSourceChange(config, targetId);
+      const hostWritable = actions.isHostWritable();
+      preview.className = assessment.allowed && hostWritable ? 'muted small' : 'db-dependency-alert';
+      preview.setAttribute('role', assessment.allowed && hostWritable ? 'status' : 'alert');
+      if (!hostWritable) {
+        preview.dataset.viewSourceBlocked = 'true';
+        preview.textContent = messages.sourceBlockedHost;
+      } else if (sourceChangeError) {
+        preview.dataset.viewSourceBlocked = 'true';
+        preview.textContent = sourceChangeError;
+      } else {
+        if (!assessment.allowed && !assessment.sameSource) preview.dataset.viewSourceBlocked = 'true';
+        else delete preview.dataset.viewSourceBlocked;
+        preview.textContent = formatSourceAssessmentMessage(assessment);
+      }
+      const allowed = hostWritable && assessment.allowed && !lockOptions;
+      confirmBtn.disabled = !allowed;
+      confirmBtn.dataset.compatibleDisabled = String(!hostWritable || !assessment.allowed);
+    };
+
+    select.addEventListener('change', () => {
+      sourceChangeError = null;
+      syncPreview();
+    });
+
+    confirmBtn.addEventListener('click', () => {
+      void (async () => {
+        if (viewBusy || lockOptions) return;
+        const targetId = select.value;
+        viewBusy = true;
+        refreshViewFormState();
+        const result = await actions.changeSource(targetId);
+        if (signal.aborted || disposed) return;
+        viewBusy = false;
+        if (!result.ok) {
+          sourceChangeError = result.message ?? messages.saveError('');
+          notice = { kind: 'error', message: sourceChangeError, detail: result.message };
+          refreshCurrentNotice();
+          syncPreview();
+          refreshViewFormState();
+          return;
+        }
+        viewSubpanel = null;
+        sourceChangeError = null;
+        viewPanelOpen = false;
+        viewDraft = null;
+        notice = {
+          kind: 'status',
+          message: messages.sourceChangedNotice(result.assessment?.targetTitle ?? targetId),
+        };
+        render();
+      })();
+    });
+
+    syncPreview();
+    buttonsRow.append(confirmBtn, cancelBtn);
+    box.append(buttonsRow);
+    return box;
+  };
+
+  const renderRemoveViewSubpanel = (
+    actions: LinkedViewHostActions,
+    config: LinkedViewConfig,
+    lockOptions: boolean,
+  ): HTMLElement => {
+    const box = document.createElement('section');
+    box.className = 'db-dependency-subpanel';
+    box.dataset.viewRemovePanel = 'true';
+    box.setAttribute('aria-label', messages.removeViewTitle);
+
+    const heading = document.createElement('h4');
+    heading.className = 'db-dependency-title';
+    heading.textContent = messages.removeViewTitle;
+    box.append(heading);
+
+    const inspection = actions.inspectDependencies();
+    const preview = document.createElement('p');
+    preview.className = 'muted small';
+    preview.dataset.viewRemovePreview = 'true';
+    preview.textContent = messages.removeViewImpactSummary(
+      config.title || messages.unnamedDatabase,
+      inspection?.pageTitle ?? '',
+      inspection?.sourceMap.databaseTitle ?? databaseId,
+    );
+    box.append(preview);
+
+    if (inspection) {
+      const siblingCount = inspection.siblingLinkedViews.length + inspection.officialEmbeds.length;
+      if (siblingCount > 0) {
+        const siblingNote = document.createElement('p');
+        siblingNote.className = 'muted small';
+        siblingNote.dataset.viewRemoveSiblings = 'true';
+        siblingNote.textContent = messages.removeViewSiblingsPreserved(siblingCount);
+        box.append(siblingNote);
+      }
+    }
+
+    const hostWritable = actions.isHostWritable();
+    if (!hostWritable || removeViewError) {
+      const alert = document.createElement('p');
+      alert.className = 'db-dependency-alert';
+      alert.setAttribute('role', 'alert');
+      alert.dataset.viewRemoveBlocked = 'true';
+      alert.textContent = removeViewError ?? messages.removeViewBlockedHost;
+      box.append(alert);
+    }
+
+    const buttonsRow = document.createElement('div');
+    buttonsRow.className = 'db-dependency-actions';
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.className = 'button small danger';
+    confirmBtn.dataset.action = 'view-remove-confirm';
+    confirmBtn.dataset.focusKey = 'view-remove-confirm';
+    confirmBtn.textContent = messages.removeViewConfirm;
+    confirmBtn.disabled = lockOptions || !hostWritable;
+    confirmBtn.addEventListener('click', () => {
+      void (async () => {
+        if (viewBusy || lockOptions) return;
+        viewBusy = true;
+        refreshViewFormState();
+        const result = await actions.removeView();
+        if (signal.aborted || disposed) return;
+        viewBusy = false;
+        if (!result.ok) {
+          removeViewError = result.message ?? messages.removeViewBlockedHost;
+          notice = { kind: 'error', message: removeViewError, detail: result.message };
+          refreshCurrentNotice();
+          render(false, 'view-remove-toggle');
+        }
+      })();
+    });
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'button small';
+    cancelBtn.dataset.action = 'view-remove-cancel';
+    cancelBtn.dataset.focusKey = 'view-remove-cancel';
+    cancelBtn.textContent = messages.cancel;
+    cancelBtn.disabled = lockOptions;
+    cancelBtn.addEventListener('click', () => {
+      viewSubpanel = null;
+      removeViewError = null;
+      render(false, 'view-remove-toggle');
+    });
+
+    buttonsRow.append(confirmBtn, cancelBtn);
+    box.append(buttonsRow);
+    return box;
   };
 
   const renderPriorityItems = (
@@ -1722,6 +2169,10 @@ export function mountPolarisDados(
     if (viewPanelOpen && viewDraft && isViewDraftDirty()) return;
     if (viewPanelOpen && viewDraft) {
       viewPanelOpen = false;
+      viewSubpanel = null;
+      selectedSourceTargetId = null;
+      sourceChangeError = null;
+      removeViewError = null;
       viewDraft = null;
       notice = null;
     } else if (!viewPanelOpen) {
@@ -1735,6 +2186,10 @@ export function mountPolarisDados(
     if (!viewDraft || viewDraft.staged || viewBusy || disposed) return;
     viewDraft = null;
     viewPanelOpen = false;
+    viewSubpanel = null;
+    selectedSourceTargetId = null;
+    sourceChangeError = null;
+    removeViewError = null;
     notice = null;
     render(false, 'view-settings-toggle');
   };
@@ -2059,9 +2514,21 @@ export function mountPolarisDados(
         action === 'view-quick-search' ||
         action === 'view-clear-filters' ||
         action === 'view-options-clear-filters' ||
-        action === 'view-settings-toggle'
+        action === 'view-settings-toggle' ||
+        action === 'view-dependencies-toggle'
       ) {
         control.disabled = toolbarLocked;
+      } else if (action === 'view-change-source-toggle' || action === 'view-remove-toggle' || action === 'view-remove-confirm') {
+        control.disabled = viewBusy || !!viewPendingFlush || !!draft || !(hostActions?.isHostWritable() ?? false);
+      } else if (action === 'view-source-target' || action === 'view-source-cancel' || action === 'view-remove-cancel') {
+        control.disabled = viewBusy || !!viewPendingFlush || !!draft;
+      } else if (action === 'view-source-confirm') {
+        control.disabled =
+          viewBusy ||
+          !!viewPendingFlush ||
+          !!draft ||
+          !(hostActions?.isHostWritable() ?? false) ||
+          control.dataset.compatibleDisabled === 'true';
       } else if (action === 'view-hide-title') {
         control.disabled = isLinkedReadOnly() || viewBusy || !!viewPendingFlush || !!draft;
       } else if (action === 'view-inline-title') {

@@ -1,12 +1,13 @@
 import { EyeOff, Trash2, X } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { Command } from '../../../core/commands';
 import { convertValue, formatValue, formulaResult, optionsFromValues, rowsOf } from '../../../core/database';
+import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
 import { COLORS, displayTitle, PROP_TYPES } from '../../../core/model';
 import type { ColorName, DatabaseDef, PageId, PropDef, PropType, ViewDef } from '../../../core/model';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
-import { toast } from '../../ui';
+import { confirmAction, toast } from '../../ui';
 import { runAll, useWorkspace } from '../../workspace';
 import { Popover } from '../Popover';
 import { Select } from '../Select';
@@ -37,6 +38,10 @@ export function PropertySettings({
   const state = useWorkspace();
   // the panel stays open while the property changes, so it reads the latest version of it
   const prop = database.properties.find((item) => item.id === opened.id) ?? opened;
+  const impact = useMemo(
+    () => inspectPropertyDeletionImpact(state, dbId, prop.id),
+    [state, dbId, prop.id],
+  );
   const changeType = (type: PropType) => {
     if (type === prop.type) return;
     const rows = rowsOf(state, dbId);
@@ -264,6 +269,15 @@ export function PropertySettings({
           ))}
         </ul>
       )}
+      {impact.hasDependencies && (
+        <p className="db-dependency-alert" role="status" data-property-dependencies="true">
+          {t('database.dependenciesPropertyWarning', {
+            linked: impact.linkedViews.length,
+            views: impact.sourceViews.length,
+            formulas: impact.formulas.length,
+          })}
+        </p>
+      )}
       <div className="popover-actions">
         {view && (
           <>
@@ -299,18 +313,36 @@ export function PropertySettings({
           type="button"
           className="button small danger"
           onClick={() => {
-            updateDatabase(dbId, (current) => ({
-              properties: current.properties.filter((item) => item.id !== prop.id),
-              views: current.views.map((item) => ({
-                ...item,
-                filters: item.filters.filter((rule) => rule.prop !== prop.id),
-                sorts: item.sorts.filter((sort) => sort.prop !== prop.id),
-                hidden: item.hidden.filter((id) => id !== prop.id),
-                groupBy: item.groupBy === prop.id ? null : item.groupBy,
-                dateProp: item.dateProp === prop.id ? null : item.dateProp,
-              })),
-            }));
-            onClose();
+            const performDelete = () => {
+              updateDatabase(dbId, (current) => ({
+                properties: current.properties.filter((item) => item.id !== prop.id),
+                views: current.views.map((item) => ({
+                  ...item,
+                  filters: item.filters.filter((rule) => rule.prop !== prop.id),
+                  sorts: item.sorts.filter((sort) => sort.prop !== prop.id),
+                  hidden: item.hidden.filter((id) => id !== prop.id),
+                  groupBy: item.groupBy === prop.id ? null : item.groupBy,
+                  dateProp: item.dateProp === prop.id ? null : item.dateProp,
+                })),
+              }));
+              onClose();
+            };
+            if (!impact.hasDependencies) {
+              performDelete();
+              return;
+            }
+            const summary = [
+              ...impact.linkedViews.map((item) => `${item.pageTitle} → ${item.title || item.viewId}`),
+              ...impact.sourceViews.map((item) => item.viewName),
+              ...impact.formulas.map((item) => item.propertyName),
+            ].join(', ');
+            confirmAction({
+              title: t('database.dependenciesPropertyDeleteConfirmTitle', { name: prop.name }),
+              body: t('database.dependenciesPropertyDeleteConfirmBody', { summary }),
+              confirmLabel: t('common.delete'),
+              danger: true,
+              onConfirm: performDelete,
+            });
           }}
         >
           <Trash2 size={13} /> {t('common.delete')}

@@ -2153,6 +2153,25 @@ export const pt: TranslationSchema = {
     tableOptionsState: 'Opções da visualização. Filtros: {filters}; ordenações: {sorts}; busca {search}',
     searchActive: 'ativa',
     searchInactive: 'inativa',
+    dependencies: 'Dependências',
+    dependenciesTitle: 'Mapa de dependências',
+    dependenciesNone: 'Nenhuma visualização vinculada, incorporação, relação ou fórmula dependente encontrada.',
+    dependenciesLinkedViews: 'Visualizações vinculadas',
+    dependenciesOfficialEmbeds: 'Incorporações oficiais',
+    dependenciesIncomingRelations: 'Relações recebidas',
+    dependenciesOutgoingRelations: 'Relações enviadas',
+    dependenciesFormulas: 'Fórmulas dependentes',
+    dependenciesOpenPage: 'Abrir nota',
+    dependenciesDeleteWarning:
+      'Excluir ou mover este banco para a lixeira afeta {count} item(ns) dependente(s): {summary}.',
+    dependenciesPropertyWarning:
+      'Referenciada por {linked} visualização(ões) vinculada(s), {views} visualização(ões) do banco e {formulas} fórmula(s).',
+    dependenciesPropertyDeleteConfirmTitle: 'Excluir propriedade “{name}”?',
+    dependenciesPropertyDeleteConfirmBody:
+      'Esta propriedade é referenciada por: {summary}. Excluí-la pode afetar filtros, colunas ou fórmulas.',
+    dependenciesTrashConfirmTitle: 'Mover banco “{title}” para a lixeira?',
+    dependenciesTrashConfirmBody:
+      'Este banco possui dependências ativas: {summary}. Visualizações vinculadas e incorporações ficarão indisponíveis.',
   },
   colors: {
     gray: 'Cinza',
