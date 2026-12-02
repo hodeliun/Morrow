@@ -39,10 +39,16 @@
   - Round-trip `v1` com `frozenColumns` (`1..4`) e `rowHeight` (`compact`/`tall`), omissão canônica de defaults (`0` / `normal`), rejeição de payloads não-canônicos e valores inválidos, e retrocompatibilidade `v1`.
 - `src/core/vault/compatibility.test.ts` (**6 testes**, asserções ampliadas):
   - Aceita `ViewDef.rowHeight` (`compact`/`normal`/`tall`) no guarda 2.3.0 e rejeita valores inválidos (`giant`).
-- `src/app/dados/linkedViewFrozenAndRowHeight.e003.test.ts` (**3 testes**, `+3` novos, `happy-dom` + `MemoryVault` + `VaultRepository` + `WorkspaceSession`):
+- `src/app/dados/linkedViewFrozenAndRowHeight.e003.test.ts` (**5 testes**, `+5` novos, `happy-dom` + `MemoryVault` + `VaultRepository` + `WorkspaceSession`):
   1. Origem (`DatabaseView`): congelamento `frozen = 3`, offsets `left` crescentes (`0px`, `34px`, `254px`, `454px`), `zIndex` distinto (`3` vs `2`), `rowHeight = 'tall'`, expansão de linha por clique e `Shift+Enter` com preservação de foco, isolamento entre `tbl-1` e `tbl-2` e persistência após `flush` e reabertura.
   2. View vinculada (`PolarisDadosView`): `frozenColumns = 3` (também validando `1`, `2` e reset para `0` com omissão canônica) após reordenação e redimensionamento de colunas, atualização dinâmica de `left` em arraste de largura, rolagem horizontal, `rowHeight = 'compact'`, expansão de célula/linha por clique e `Shift+Enter` preservando foco e navegação por setas, isolamento completo frente a `lv-2` e origem, e persistência após salvar/reabrir.
   3. Localização `pt`/`en`/`es`, bloqueio de mutações em `readonly` permitindo expansão visual local sem sujar a sessão, e layout em viewport estreito (`720px` / zoom `125%`) com 4 colunas congeladas.
+  4. **Regressão Bug 1 (`DatabaseView`):** `Shift+Enter` em célula `text` sem `wrap: true` (`td[data-prop-type="text"]` com `<DraftInput>`) não dispara `toggleExpandedRow`, mantendo `<DraftInput>` montado, rascunho não confirmado e foco preservados.
+  5. **Regressão Bug 2 (`PolarisDadosView`):** recolher via `Shift+Enter` uma célula encurtada (`< 24` chars) enquanto o foco estava em `button[data-action="toggle-expand"]` aciona `restoreGridFocus(gridFocus)` em `render()`, devolvendo o foco para a célula / botão `edit` em vez de cair para `document.body`.
+
+### Adendo de Correção pós-Revisão (Bugs 1 e 2)
+- `src/app/components/database/DatabaseView.tsx`: adiciona `data-prop-type={column.type}` nas células `<td>` de propriedades e ignora `Shift+Enter` em `tr.onKeyDown` quando `target instanceof HTMLInputElement && target.closest('td')?.dataset.propType === 'text'`.
+- `src/app/dados/mount.ts`: em `render()`, substitui `if (!focusOverride && gridFocus)` por `if (gridFocus)` para restaurar foco na célula de origem quando o botão de `focusOverride` desaparece após recolher célula `< 24` chars.
 
 ---
 
@@ -51,7 +57,7 @@
 Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public Fork-worktrees\e003-2.3`:
 - `npm run typecheck` (`tsc -p tsconfig.json`): **PASS** (exit `0`).
 - `npm run lint` (`eslint .`): **PASS** (exit `0`).
-- `npm test` (`vitest run`): **PASS** (exit `0`) — **56 arquivos de teste passados (56)**, **445 testes passados (445)**, 0 falhos, 0 pulados.
+- `npm test` (`vitest run`): **PASS** (exit `0`) — **57 arquivos de teste passados (57)**, **450 testes passados (450)**, 0 falhos, 0 pulados.
 - `npm run build:web` (`tsc -p tsconfig.json && vite build && npm run build:mcp`): **PASS** (exit `0`; `4620` módulos transformados no renderer; `466` módulos transformados no MCP, `dist-mcp/index.js` `1,974.00 kB` | gzip `544.05 kB`).
 
 ---

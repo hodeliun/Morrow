@@ -1792,13 +1792,17 @@ function TableView({
                 data-row-id={row.id}
                 data-expanded={isExpanded ? 'true' : undefined}
                 onKeyDown={(event) => {
+                  const target = event.target;
+                  const inPlainTextInput =
+                    target instanceof HTMLInputElement && target.closest('td')?.dataset.propType === 'text';
                   if (
                     event.shiftKey &&
                     event.key === 'Enter' &&
                     !event.ctrlKey &&
                     !event.metaKey &&
                     !event.altKey &&
-                    !(event.target instanceof HTMLTextAreaElement)
+                    !(target instanceof HTMLTextAreaElement) &&
+                    !inPlainTextInput
                   ) {
                     event.preventDefault();
                     toggleExpandedRow(row.id);
@@ -1837,6 +1841,7 @@ function TableView({
                   ) : (
                     <td
                       key={column.id}
+                      data-prop-type={column.type}
                       className={
                         // a tick box sits in the middle of its column, against the left edge it looked cramped
                         `${column.type === 'checkbox' ? 'db-col-checkbox' : ''}${stuckClass(index)}`.trim() ||

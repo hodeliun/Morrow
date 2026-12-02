@@ -926,7 +926,7 @@ export function mountPolarisDados(
         restoreFocusSelection(focusedTarget, focus);
         return;
       }
-      if (!focusOverride && gridFocus) {
+      if (gridFocus) {
         const restored = restoreGridFocus(gridFocus);
         if (restored) restoreFocusSelection(restored, focus);
       }

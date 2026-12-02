@@ -46,6 +46,18 @@ function setSelectValue(select: HTMLSelectElement, value: string): void {
   select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+function setInputValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function setTextAreaValue(textarea: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+  setter?.call(textarea, value);
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function createSampleVault(lv1Override?: Partial<PolarisDadosViewData>) {
   const dbId = 'db-roadmap';
   const hostId = 'note-overview';
@@ -654,5 +666,108 @@ describe('frozen columns (1-4), row height, expansion, focus, and zoom layout (#
     // Origin in readonly mode disables Options -> Layout mutation controls
     const roOriginTable = await waitForSelector<HTMLTableElement>(readonlyOrigin, 'table.db-table');
     expect(roOriginTable.querySelector('.db-col-select')).toBeNull();
+  });
+
+  it('preserves uncommitted DraftInput draft and focus on Shift+Enter in non-wrapped text cells in native TableView (regression #370 Bug 1)', async () => {
+    const { vault, dbId, rowIds } = createSampleVault();
+    await openSession(vault);
+    const originHost = mountOrigin(dbId, true);
+
+    const originTable = await waitForSelector<HTMLTableElement>(originHost, 'table.db-table');
+    const row = originTable.querySelector<HTMLTableRowElement>(`tbody tr[data-row-id="${rowIds.alpha}"]`)!;
+    const textCell = row.querySelector<HTMLTableCellElement>('td[data-prop-type="text"]')!;
+    const draftInput = textCell.querySelector<HTMLInputElement>('input.prop-input')!;
+
+    await act(async () => {
+      draftInput.focus();
+      setInputValue(draftInput, 'Unsaved draft text');
+    });
+    expect(document.activeElement).toBe(draftInput);
+    expect(draftInput.value).toBe('Unsaved draft text');
+
+    await act(async () => {
+      draftInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }));
+    });
+    await flushTicks(2);
+
+    const updatedRow = originTable.querySelector<HTMLTableRowElement>(`tbody tr[data-row-id="${rowIds.alpha}"]`)!;
+    const updatedCell = updatedRow.querySelector<HTMLTableCellElement>('td[data-prop-type="text"]')!;
+    const activeInput = updatedCell.querySelector<HTMLInputElement>('input.prop-input');
+    expect(updatedRow.dataset.expanded).toBeUndefined();
+    expect(updatedCell.querySelector('textarea.prop-wrap')).toBeNull();
+    expect(activeInput).not.toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(activeInput);
+    expect(activeInput!.value).toBe('Unsaved draft text');
+  });
+
+  it('restores focus to the cell or edit button when collapsing a shortened (< 24 chars) cell whose toggle-expand button disappears (regression #370 Bug 2)', async () => {
+    const { vault, hostId, rowIds } = createSampleVault();
+    const { session } = await openSession(vault);
+    const editorHost = mountEditor(session, hostId, true);
+
+    await waitForSelector<HTMLElement>(editorHost, '.polaris-dados-linked-provider-root');
+    const lv1Root = editorHost.querySelectorAll<HTMLElement>('.polaris-dados-linked-provider-root')[0]!;
+    const table = await waitForSelector<HTMLTableElement>(lv1Root, 'table.polaris-dados-grid');
+
+    // Expand the long Notes cell first
+    const alphaRow = table.querySelector<HTMLTableRowElement>(`tbody tr[data-row-id="${rowIds.alpha}"]`)!;
+    const notesCell = alphaRow.querySelector<HTMLTableCellElement>('td[data-col-id="notes"]')!;
+    const expandBtn = notesCell.querySelector<HTMLButtonElement>('button[data-action="toggle-expand"]')!;
+    await act(async () => {
+      expandBtn.focus();
+      expandBtn.click();
+    });
+    await flushTicks(2);
+    expect(
+      lv1Root.querySelector<HTMLTableCellElement>(`tbody tr[data-row-id="${rowIds.alpha}"] td[data-col-id="notes"]`)
+        ?.dataset.cellExpanded,
+    ).toBe('true');
+
+    // Shorten the Notes cell text to < 24 chars while keeping it expanded
+    const editBtn = lv1Root.querySelector<HTMLButtonElement>(
+      `tbody tr[data-row-id="${rowIds.alpha}"] td[data-col-id="notes"] button[data-action="edit"]`,
+    )!;
+    await act(async () => {
+      editBtn.click();
+    });
+    const textarea = await waitForSelector<HTMLTextAreaElement>(
+      lv1Root,
+      `tbody tr[data-row-id="${rowIds.alpha}"] td[data-col-id="notes"] textarea[data-field="notes"]`,
+    );
+    await act(async () => {
+      setTextAreaValue(textarea, 'Short text');
+    });
+    const saveBtn = lv1Root.querySelector<HTMLButtonElement>(
+      `tbody tr[data-row-id="${rowIds.alpha}"] td[data-col-id="notes"] button[data-action="save"]`,
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushTicks(6);
+
+    // Focus toggle-expand button (still present because cell is expanded) and press Shift+Enter to collapse
+    const expandedCell = lv1Root.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${rowIds.alpha}"] td[data-col-id="notes"]`,
+    )!;
+    const expandBtnAfterEdit = expandedCell.querySelector<HTMLButtonElement>('button[data-action="toggle-expand"]')!;
+    await act(async () => {
+      expandBtnAfterEdit.focus();
+      expandBtnAfterEdit.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }),
+      );
+    });
+    await flushTicks(4);
+
+    const collapsedCell = lv1Root.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${rowIds.alpha}"] td[data-col-id="notes"]`,
+    )!;
+    expect(collapsedCell.dataset.cellExpanded).toBeUndefined();
+    expect(collapsedCell.querySelector('button[data-action="toggle-expand"]')).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    const cellEditButton = collapsedCell.querySelector<HTMLButtonElement>('button[data-action="edit"]');
+    expect(
+      document.activeElement === collapsedCell || (cellEditButton !== null && document.activeElement === cellEditButton),
+    ).toBe(true);
   });
 });
