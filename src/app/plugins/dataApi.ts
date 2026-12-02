@@ -123,12 +123,28 @@ export interface DataApi {
     value: string | null;
     expectedRevision: string;
   }): DataApiPatchResult;
-  /** Stages one boolean edit for an opted-in checkbox property. */
+  /** Stages one boolean or null (empty) edit for an opted-in checkbox property. */
   patchCheckboxCell?(input: {
     databaseId: PageId;
     rowId: PageId;
     propertyId: string;
-    value: boolean;
+    value: boolean | null;
+    expectedRevision: string;
+  }): DataApiPatchResult;
+  /** Stages one exact contact string or null edit for an opted-in url, email, or phone property. */
+  patchContactCell?(input: {
+    databaseId: PageId;
+    rowId: PageId;
+    propertyId: string;
+    value: string | null;
+    expectedRevision: string;
+  }): DataApiPatchResult;
+  /** Stages one select option ID, multiSelect ID array, or null edit for an opted-in choice property. */
+  patchChoiceCell?(input: {
+    databaseId: PageId;
+    rowId: PageId;
+    propertyId: string;
+    value: string | readonly string[] | null;
     expectedRevision: string;
   }): DataApiPatchResult;
   /** Restores one contextual data-cell edit in memory; the caller must flush to persist it. */
@@ -188,7 +204,10 @@ export function createDataApi(options: {
     dispose();
   });
 
-  const patch = (input: unknown, expectedValueType: 'number' | 'text' | 'checkbox'): DataApiPatchResult => {
+  const patch = (
+    input: unknown,
+    expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice',
+  ): DataApiPatchResult => {
     if (!isActive()) return apiError('owner-inactive', 'This plugin data API handle is no longer active.');
     if (options.isHostReadonly()) return apiError('host-readonly', 'Morrow is in read-only mode.');
     const captured = captureCellPatchInput(input, expectedValueType);
@@ -199,7 +218,7 @@ export function createDataApi(options: {
     if (!parsed)
       return apiError(
         'invalid-value',
-        'The cell patch contains an invalid identifier, revision, or scalar value.',
+        'The cell patch contains an invalid identifier, revision, or value.',
       );
     const snapshot = backend.snapshot(parsed.databaseId);
     if (snapshot.status === 'missing') return apiError('not-opted-in', 'That database is not opted in.');
@@ -218,6 +237,23 @@ export function createDataApi(options: {
     }
     if (expectedValueType === 'text' && parsed.value === null && property?.type === 'checkbox') {
       return apiError('read-only', 'Checkbox values must be edited with the checkbox API method.');
+    }
+    if (
+      expectedValueType === 'contact' &&
+      property &&
+      property.type !== 'url' &&
+      property.type !== 'email' &&
+      property.type !== 'phone'
+    ) {
+      return apiError('read-only', 'Only url, email, and phone properties can be edited by this API method.');
+    }
+    if (
+      expectedValueType === 'choice' &&
+      property &&
+      property.type !== 'select' &&
+      property.type !== 'multiSelect'
+    ) {
+      return apiError('read-only', 'Only select and multiSelect properties can be edited by this API method.');
     }
     const result = backend.patchCell(parsed);
     if (!result.ok) return apiError(result.code as DataApiErrorCode, result.message);
@@ -255,10 +291,28 @@ export function createDataApi(options: {
       databaseId: PageId;
       rowId: PageId;
       propertyId: string;
-      value: boolean;
+      value: boolean | null;
       expectedRevision: string;
     }): DataApiPatchResult {
       return patch(input, 'checkbox');
+    },
+    patchContactCell(input: {
+      databaseId: PageId;
+      rowId: PageId;
+      propertyId: string;
+      value: string | null;
+      expectedRevision: string;
+    }): DataApiPatchResult {
+      return patch(input, 'contact');
+    },
+    patchChoiceCell(input: {
+      databaseId: PageId;
+      rowId: PageId;
+      propertyId: string;
+      value: string | readonly string[] | null;
+      expectedRevision: string;
+    }): DataApiPatchResult {
+      return patch(input, 'choice');
     },
     history(input: {
       databaseId: PageId;
@@ -352,7 +406,7 @@ function apiError(code: DataApiErrorCode, message: string): DataApiPatchResult &
   return { status: 'error', code, message };
 }
 
-export interface DataApiCellPatch<Value extends number | string | boolean | null> {
+export interface DataApiCellPatch<Value extends number | string | boolean | readonly string[] | null> {
   databaseId: PageId;
   rowId: PageId;
   propertyId: string;
@@ -360,7 +414,9 @@ export interface DataApiCellPatch<Value extends number | string | boolean | null
   expectedRevision: string;
 }
 
-export interface CapturedDataApiCellPatch<Value extends number | string | boolean | null> {
+export interface CapturedDataApiCellPatch<
+  Value extends number | string | boolean | readonly string[] | null,
+> {
   /** A valid, own data property captured once, even when another field is invalid. */
   databaseId: PageId | null;
   /** A plain canonical DTO with every field validated for the selected method. */
@@ -388,24 +444,29 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<number>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'text',
+  expectedValueType: 'text' | 'contact',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<string | null>;
 export function captureCellPatchInput(
   input: unknown,
   expectedValueType: 'checkbox',
   revisionValidation?: RevisionValidation,
-): CapturedDataApiCellPatch<boolean>;
+): CapturedDataApiCellPatch<boolean | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox',
+  expectedValueType: 'choice',
   revisionValidation?: RevisionValidation,
-): CapturedDataApiCellPatch<number | string | boolean | null>;
+): CapturedDataApiCellPatch<string | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox',
+  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice',
+  revisionValidation?: RevisionValidation,
+): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null>;
+export function captureCellPatchInput(
+  input: unknown,
+  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice',
   revisionValidation: RevisionValidation = 'native',
-): CapturedDataApiCellPatch<number | string | boolean | null> {
+): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null> {
   const captured = ownDataFields(input, ['databaseId', 'rowId', 'propertyId', 'value', 'expectedRevision']);
   const values = captured?.values;
   const databaseId = values && isValidId(values.databaseId) ? values.databaseId : null;
@@ -420,19 +481,32 @@ export function captureCellPatchInput(
   ) {
     return { databaseId, patch: null };
   }
+  const validChoice =
+    value === null ||
+    (typeof value === 'string' && value.length <= 200) ||
+    (Array.isArray(value) &&
+      value.length <= 200 &&
+      value.every((item) => typeof item === 'string' && item.length <= 200));
   if (
     (expectedValueType === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) ||
-    (expectedValueType === 'text' &&
+    ((expectedValueType === 'text' || expectedValueType === 'contact') &&
       !(value === null || (typeof value === 'string' && value.length <= 10_000))) ||
-    (expectedValueType === 'checkbox' && typeof value !== 'boolean')
+    (expectedValueType === 'checkbox' && !(typeof value === 'boolean' || value === null)) ||
+    (expectedValueType === 'choice' && !validChoice)
   ) {
     return { databaseId, patch: null };
   }
+  const normalizedValue =
+    expectedValueType === 'choice' && Array.isArray(value) ? [...value] : value;
   return {
     databaseId,
-    patch: { databaseId, rowId, propertyId, value, expectedRevision } as DataApiCellPatch<
-      number | string | boolean | null
-    >,
+    patch: {
+      databaseId,
+      rowId,
+      propertyId,
+      value: normalizedValue,
+      expectedRevision,
+    } as DataApiCellPatch<number | string | boolean | readonly string[] | null>,
   };
 }
 

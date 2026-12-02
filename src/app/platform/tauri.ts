@@ -337,7 +337,7 @@ function setupWindow(platform: string, run: (id: string) => Promise<unknown>): v
     (event) => {
       const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
       const href = link?.getAttribute('href') ?? '';
-      if (!link || link.getAttribute('target') !== '_blank' || !/^(https?:|mailto:)/i.test(href)) return;
+      if (!link || link.getAttribute('target') !== '_blank' || !/^(https?:|mailto:|tel:)/i.test(href)) return;
       event.preventDefault();
       void invoke('open_external', { url: href });
     },
@@ -346,7 +346,7 @@ function setupWindow(platform: string, run: (id: string) => Promise<unknown>): v
   const open = window.open.bind(window);
   window.open = (url?: string | URL, ...rest) => {
     const href = String(url ?? '');
-    if (/^(https?:|mailto:)/i.test(href)) {
+    if (/^(https?:|mailto:|tel:)/i.test(href)) {
       void invoke('open_external', { url: href });
       return null;
     }

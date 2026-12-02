@@ -253,7 +253,19 @@ fn set_background_settings<R: Runtime>(app: AppHandle<R>, settings: BackgroundSe
 
 fn is_web_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("tel:") {
+        let mut chars = rest.chars();
+        let first_ok = match chars.next() {
+            Some('+') => chars.clone().next().is_some_and(|c| c.is_ascii_digit()),
+            Some(c) => c.is_ascii_digit(),
+            None => false,
+        };
+        return first_ok && chars.all(|c| c.is_ascii_digit());
+    }
+    false
 }
 
 // blocking work, files above all, runs off the threads that answer the interface

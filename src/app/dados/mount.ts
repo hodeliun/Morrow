@@ -1,4 +1,12 @@
+import {
+  contactHref,
+  formatContactStoredValue,
+  isContactPropType,
+  parseContactValue,
+} from '../../core/contacts';
+import type { ContactPropType } from '../../core/contacts';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
+import { openExternal } from '../platform/desktop';
 import {
   POLARIS_DADOS_MAX_COLUMN_WIDTH,
   POLARIS_DADOS_MAX_FROZEN_COLUMNS,
@@ -103,11 +111,26 @@ interface CheckboxDraft extends DraftBase {
   readonly initialValue: CheckboxInitialValue;
   readonly schemaSignature: string;
   checked: boolean;
+  cleared: boolean;
   touched: boolean;
   focused: boolean;
 }
 
-type Draft = NumberDraft | TextDraft | CheckboxDraft;
+interface ContactDraft extends DraftBase {
+  readonly kind: 'contact';
+  readonly propType: ContactPropType;
+  targetValue: string;
+  labelValue: string;
+}
+
+interface ChoiceDraft extends DraftBase {
+  readonly kind: 'choice';
+  readonly multi: boolean;
+  selectedIds: string[];
+  searchQuery: string;
+}
+
+type Draft = NumberDraft | TextDraft | CheckboxDraft | ContactDraft | ChoiceDraft;
 
 interface PendingFlush {
   readonly kind: 'cell' | 'history';
@@ -157,6 +180,7 @@ interface StoredCheckboxDraft {
   readonly schemaSignature: string;
   readonly initialValue: CheckboxInitialValue;
   readonly checked: boolean;
+  readonly cleared?: boolean;
   readonly touched: boolean;
   readonly blocked: DraftBase['blocked'];
   readonly errorDetail: string | null;
@@ -300,6 +324,7 @@ function restoreCheckboxDraft(serialized: string, databaseId: string): RestoredC
         schemaSignature: stored.schemaSignature,
         initialValue: stored.initialValue,
         checked: stored.checked,
+        cleared: stored.cleared === true,
         touched: stored.touched,
         blocked,
         errorCode: blocked === 'stale' ? 'stale-revision' : blocked === 'readonly' ? 'host-readonly' : null,
@@ -602,6 +627,7 @@ export function mountPolarisDados(
       schemaSignature: draft.schemaSignature,
       initialValue: draft.initialValue,
       checked: draft.checked,
+      ...(draft.cleared ? { cleared: true } : {}),
       touched: draft.touched,
       blocked: draft.blocked,
       errorDetail: draft.errorDetail,
@@ -694,13 +720,21 @@ export function mountPolarisDados(
     typeof data.patchCheckboxCell !== 'function';
 
   const checkboxDraftIndeterminate = (activeDraft: CheckboxDraft) =>
-    activeDraft.initialValue.kind !== 'boolean' && !activeDraft.touched;
+    activeDraft.cleared || (activeDraft.initialValue.kind !== 'boolean' && !activeDraft.touched);
 
   const checkboxDraftWriteBlocked = () =>
-    checkboxDraftReadonly() || (draft?.kind === 'checkbox' && checkboxDraftIndeterminate(draft));
+    checkboxDraftReadonly() ||
+    (draft?.kind === 'checkbox' &&
+      !draft.cleared &&
+      draft.initialValue.kind !== 'boolean' &&
+      !draft.touched);
 
   const checkboxDraftStatus = (activeDraft: CheckboxDraft) => {
-    const selected = activeDraft.checked ? messages.trueValue : messages.falseValue;
+    const selected = activeDraft.cleared
+      ? messages.blank
+      : activeDraft.checked
+        ? messages.trueValue
+        : messages.falseValue;
     if (activeDraft.blocked !== null) {
       const value = activeDraft.touched
         ? selected
@@ -3469,6 +3503,7 @@ export function mountPolarisDados(
     const textarea = editor?.querySelector<HTMLTextAreaElement>('textarea[data-field]');
     const checkbox = editor?.querySelector<HTMLInputElement>('input[type="checkbox"][data-field]');
     const checkboxStatus = editor?.querySelector<HTMLElement>('[data-checkbox-status]');
+    const checkboxClear = editor?.querySelector<HTMLButtonElement>('[data-action="checkbox-clear"]');
     const save = editor?.querySelector<HTMLButtonElement>('[data-action="save"]');
     const cancel = editor?.querySelector<HTMLButtonElement>('[data-action="cancel"]');
     if (textarea) {
@@ -3480,6 +3515,12 @@ export function mountPolarisDados(
       checkbox.checked = draft.checked;
       checkbox.indeterminate = checkboxDraftIndeterminate(draft);
       if (checkboxStatus) checkboxStatus.textContent = checkboxDraftStatus(draft);
+      if (checkboxClear) {
+        checkboxClear.disabled =
+          checkboxDraftReadonly() ||
+          draft.cleared ||
+          (draft.initialValue.kind !== 'boolean' && !draft.touched);
+      }
     }
     if (save) save.disabled = draft?.kind === 'checkbox' ? checkboxDraftWriteBlocked() : draftWriteBlocked();
     if (cancel) cancel.disabled = busy || pendingFlush?.kind === 'cell';
@@ -4166,13 +4207,12 @@ export function mountPolarisDados(
           editable &&
           !snapshot.readonly &&
           !draft &&
-          (column.property.type === 'number' ||
-            (column.property.type === 'text' && typeof data.patchTextCell === 'function') ||
-            (column.property.type === 'checkbox' && typeof data.patchCheckboxCell === 'function')) &&
+          canEditProperty(column.property) &&
           !busy &&
           !pendingFlush &&
           !viewDraft;
-        if (canEdit) valueCell.append(renderEditButton(row, column.property, value, snapshot.revision));
+        if (canEdit)
+          valueCell.append(renderEditableCellControl(row, column.property, value, snapshot.revision));
         else valueCell.append(renderCellValue(column.property, value));
       }
       item.append(label, valueCell);
@@ -4419,13 +4459,11 @@ export function mountPolarisDados(
         editable &&
         !snapshot.readonly &&
         !draft &&
-        (property.type === 'number' ||
-          (property.type === 'text' && typeof data.patchTextCell === 'function') ||
-          (property.type === 'checkbox' && typeof data.patchCheckboxCell === 'function')) &&
+        canEditProperty(property) &&
         !busy &&
         !pendingFlush &&
         !viewDraft;
-      if (canEdit) cell.append(renderEditButton(row, property, value, snapshot.revision));
+      if (canEdit) cell.append(renderEditableCellControl(row, property, value, snapshot.revision));
       else cell.append(renderCellValue(property, value));
     }
     return cell;
@@ -4467,6 +4505,7 @@ export function mountPolarisDados(
           const textarea = cell.querySelector<HTMLTextAreaElement>('textarea[data-field]');
           const checkbox = cell.querySelector<HTMLInputElement>('input[type="checkbox"][data-field]');
           const checkboxStatus = cell.querySelector<HTMLElement>('[data-checkbox-status]');
+          const checkboxClear = cell.querySelector<HTMLButtonElement>('button[data-action="checkbox-clear"]');
           const save = cell.querySelector<HTMLButtonElement>('button[data-action="save"]');
           const cancel = cell.querySelector<HTMLButtonElement>('button[data-action="cancel"]');
           if (textarea) {
@@ -4478,6 +4517,12 @@ export function mountPolarisDados(
             checkbox.checked = draft.checked;
             checkbox.indeterminate = checkboxDraftIndeterminate(draft);
             if (checkboxStatus) checkboxStatus.textContent = checkboxDraftStatus(draft);
+            if (checkboxClear) {
+              checkboxClear.disabled =
+                checkboxDraftReadonly() ||
+                draft.cleared ||
+                (draft.initialValue.kind !== 'boolean' && !draft.touched);
+            }
           }
           if (save)
             save.disabled = draft?.kind === 'checkbox' ? checkboxDraftWriteBlocked() : draftWriteBlocked();
@@ -4598,6 +4643,7 @@ export function mountPolarisDados(
           const textarea = cell.querySelector<HTMLTextAreaElement>('textarea[data-field]');
           const checkbox = cell.querySelector<HTMLInputElement>('input[type="checkbox"][data-field]');
           const checkboxStatus = cell.querySelector<HTMLElement>('[data-checkbox-status]');
+          const checkboxClear = cell.querySelector<HTMLButtonElement>('button[data-action="checkbox-clear"]');
           const save = cell.querySelector<HTMLButtonElement>('button[data-action="save"]');
           const cancel = cell.querySelector<HTMLButtonElement>('button[data-action="cancel"]');
           if (textarea) {
@@ -4609,6 +4655,13 @@ export function mountPolarisDados(
             checkbox.checked = draft.checked;
             checkbox.indeterminate = checkboxDraftIndeterminate(draft);
             if (checkboxStatus) checkboxStatus.textContent = checkboxDraftStatus(draft);
+            if (checkboxClear) {
+              checkboxClear.disabled =
+                checkboxDraftReadonly() ||
+                !!viewDraft ||
+                draft.cleared ||
+                (draft.initialValue.kind !== 'boolean' && !draft.touched);
+            }
           }
           if (save)
             save.disabled =
@@ -4660,6 +4713,168 @@ export function mountPolarisDados(
     if (gridFocus && nextTable) restoreGridFocus(gridFocus, nextTable);
   };
 
+  const canEditProperty = (property: ProviderProperty): boolean =>
+    property.type === 'number' ||
+    (property.type === 'text' && typeof data.patchTextCell === 'function') ||
+    (property.type === 'checkbox' && typeof data.patchCheckboxCell === 'function') ||
+    (isContactPropType(property.type) && typeof data.patchContactCell === 'function') ||
+    ((property.type === 'select' || property.type === 'multiSelect') &&
+      typeof data.patchChoiceCell === 'function');
+
+  const openCellEditor = (
+    row: DataApiRow,
+    property: ProviderProperty,
+    value: CellDisplay,
+    revision: string,
+    seedText: string | null,
+  ): boolean => {
+    if (busy || pendingFlush || draft || disposed || signal.aborted || !editable || viewDraft) return false;
+    let latest: DataApiSnapshot;
+    try {
+      latest = data.snapshot(databaseId);
+    } catch {
+      return false;
+    }
+    if (latest.status !== 'ready' || latest.readonly || latest.revision !== revision) {
+      snapshotUpdated(latest);
+      return false;
+    }
+    const latestRow = latest.rows.find((candidate) => candidate.id === row.id);
+    const latestProperty = latest.schema.properties.find((candidate) => candidate.id === property.id);
+    if (!latestRow || latestProperty?.type !== property.type) {
+      snapshotUpdated(latest);
+      return false;
+    }
+    const latestValue = latestRow.properties[property.id];
+    const base = {
+      rowId: row.id,
+      propertyId: property.id,
+      expectedRevision: latest.revision,
+      blocked: null,
+      errorCode: null,
+      errorDetail: null,
+    } as const;
+    if (property.type === 'text') {
+      if (typeof data.patchTextCell !== 'function') return false;
+      const originalRawValue = typeof latestValue === 'string' ? latestValue : '';
+      const rawValue = seedText ?? originalRawValue;
+      draft = {
+        ...base,
+        kind: 'text',
+        initialRawValue: originalRawValue,
+        rawValue,
+        initialVisibleValue: normalizeTextAreaValue(originalRawValue),
+        schemaSignature: textSchemaSignature(latest),
+        focused: false,
+        composing: false,
+        selectionStart: seedText === null ? 0 : rawValue.length,
+        selectionEnd: seedText === null ? 0 : rawValue.length,
+      };
+      checkpointDraft();
+    } else if (property.type === 'checkbox') {
+      if (typeof data.patchCheckboxCell !== 'function') return false;
+      const initialValue = readCheckboxInitialValue(latestRow.properties, property.id);
+      if (!initialValue) return false;
+      draft = {
+        ...base,
+        kind: 'checkbox',
+        initialValue,
+        schemaSignature: textSchemaSignature(latest),
+        checked: initialValue.kind === 'boolean' ? initialValue.value : false,
+        cleared: false,
+        touched: false,
+        focused: false,
+      };
+      checkpointDraft();
+    } else if (isContactPropType(property.type)) {
+      if (seedText !== null || typeof data.patchContactCell !== 'function') return false;
+      const raw = typeof latestValue === 'string' ? latestValue : '';
+      const parsed = raw ? parseContactValue(property.type, raw) : { raw: '', label: null, target: '' };
+      draft = {
+        ...base,
+        kind: 'contact',
+        propType: property.type,
+        targetValue: parsed.target,
+        labelValue: parsed.label ?? '',
+      };
+    } else if (property.type === 'select' || property.type === 'multiSelect') {
+      if (seedText !== null || typeof data.patchChoiceCell !== 'function') return false;
+      const selectedIds =
+        property.type === 'multiSelect'
+          ? Array.isArray(latestValue)
+            ? latestValue.filter((item): item is string => typeof item === 'string')
+            : []
+          : typeof latestValue === 'string' && latestValue
+            ? [latestValue]
+            : [];
+      draft = {
+        ...base,
+        kind: 'choice',
+        multi: property.type === 'multiSelect',
+        selectedIds,
+        searchQuery: '',
+      };
+    } else if (property.type === 'number') {
+      if (seedText !== null) return false;
+      draft = {
+        ...base,
+        kind: 'number',
+        rawValue: value.kind === 'number' ? String(value.value) : '',
+      };
+    } else return false;
+    notice = null;
+    render(false, focusKey('input', row.id, property.id));
+    if (seedText !== null && draft?.kind === 'text') {
+      const textarea = [...container.querySelectorAll<HTMLTextAreaElement>('textarea[data-field]')].find(
+        (candidate) => candidate.dataset.rowId === row.id && candidate.dataset.field === property.id,
+      );
+      if (textarea) {
+        const caret = textarea.value.length;
+        try {
+          textarea.setSelectionRange(caret, caret);
+        } catch {
+          // Keep the seeded draft usable when a host textarea cannot expose its selection.
+        }
+        draft.selectionStart = caret;
+        draft.selectionEnd = caret;
+        checkpointDraft();
+      }
+    }
+    return true;
+  };
+
+  const renderEditableCellControl = (
+    row: DataApiRow,
+    property: ProviderProperty,
+    value: CellDisplay,
+    revision: string,
+  ): HTMLElement => {
+    if (isContactPropType(property.type) && value.kind === 'text') {
+      const href = contactHref(property.type, value.value);
+      if (href) {
+        const wrap = document.createElement('div');
+        wrap.className = 'polaris-dados-contact-cell';
+        const link = renderCellValue(property, value);
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'icon-button tiny';
+        editBtn.dataset.action = 'edit';
+        editBtn.dataset.rowId = row.id;
+        editBtn.dataset.field = property.id;
+        editBtn.dataset.focusKey = focusKey('edit', row.id, property.id);
+        editBtn.setAttribute('aria-label', messages.editCell(property.name, row.title));
+        editBtn.textContent = '✎';
+        editBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          openCellEditor(row, property, value, revision, null);
+        });
+        wrap.append(link, editBtn);
+        return wrap;
+      }
+    }
+    return renderEditButton(row, property, value, revision);
+  };
+
   const renderEditButton = (
     row: DataApiRow,
     property: ProviderProperty,
@@ -4683,94 +4898,8 @@ export function mountPolarisDados(
     button.style.whiteSpace = 'inherit';
     button.style.cursor = 'pointer';
     button.append(renderCellValue(property, value));
-    const openEditor = (seedText: string | null): boolean => {
-      if (busy || pendingFlush || draft || disposed || signal.aborted || !editable || viewDraft) return false;
-      let latest: DataApiSnapshot;
-      try {
-        latest = data.snapshot(databaseId);
-      } catch {
-        return false;
-      }
-      if (latest.status !== 'ready' || latest.readonly || latest.revision !== revision) {
-        snapshotUpdated(latest);
-        return false;
-      }
-      const latestRow = latest.rows.find((candidate) => candidate.id === row.id);
-      const latestProperty = latest.schema.properties.find((candidate) => candidate.id === property.id);
-      if (!latestRow || latestProperty?.type !== property.type) {
-        snapshotUpdated(latest);
-        return false;
-      }
-      const latestValue = latestRow.properties[property.id];
-      const base = {
-        rowId: row.id,
-        propertyId: property.id,
-        expectedRevision: latest.revision,
-        blocked: null,
-        errorCode: null,
-        errorDetail: null,
-      } as const;
-      if (property.type === 'text') {
-        if (typeof data.patchTextCell !== 'function') return false;
-        const originalRawValue = typeof latestValue === 'string' ? latestValue : '';
-        const rawValue = seedText ?? originalRawValue;
-        draft = {
-          ...base,
-          kind: 'text',
-          initialRawValue: originalRawValue,
-          rawValue,
-          initialVisibleValue: normalizeTextAreaValue(originalRawValue),
-          schemaSignature: textSchemaSignature(latest),
-          focused: false,
-          composing: false,
-          selectionStart: seedText === null ? 0 : rawValue.length,
-          selectionEnd: seedText === null ? 0 : rawValue.length,
-        };
-        checkpointDraft();
-      } else if (property.type === 'checkbox') {
-        if (typeof data.patchCheckboxCell !== 'function') return false;
-        const initialValue = readCheckboxInitialValue(latestRow.properties, property.id);
-        if (!initialValue) return false;
-        draft = {
-          ...base,
-          kind: 'checkbox',
-          initialValue,
-          schemaSignature: textSchemaSignature(latest),
-          checked: initialValue.kind === 'boolean' ? initialValue.value : false,
-          touched: false,
-          focused: false,
-        };
-        checkpointDraft();
-      } else if (property.type === 'number') {
-        if (seedText !== null) return false;
-        draft = {
-          ...base,
-          kind: 'number',
-          rawValue: value.kind === 'number' ? String(value.value) : '',
-        };
-      } else return false;
-      notice = null;
-      render(false, focusKey('input', row.id, property.id));
-      if (seedText !== null && draft?.kind === 'text') {
-        const textarea = [...container.querySelectorAll<HTMLTextAreaElement>('textarea[data-field]')].find(
-          (candidate) => candidate.dataset.rowId === row.id && candidate.dataset.field === property.id,
-        );
-        if (textarea) {
-          const caret = textarea.value.length;
-          try {
-            textarea.setSelectionRange(caret, caret);
-          } catch {
-            // Keep the seeded draft usable when a host textarea cannot expose its selection.
-          }
-          draft.selectionStart = caret;
-          draft.selectionEnd = caret;
-          checkpointDraft();
-        }
-      }
-      return true;
-    };
     button.addEventListener('click', () => {
-      openEditor(null);
+      openCellEditor(row, property, value, revision, null);
     });
     if (property.type === 'text') {
       button.addEventListener('keydown', (event) => {
@@ -4790,7 +4919,7 @@ export function mountPolarisDados(
           isComposing: event.isComposing,
           keyCode: event.keyCode,
         });
-        if (startKey.kind !== 'text' || !openEditor(startKey.text)) return;
+        if (startKey.kind !== 'text' || !openCellEditor(row, property, value, revision, startKey.text)) return;
         event.preventDefault();
         event.stopPropagation();
       });
@@ -4801,6 +4930,8 @@ export function mountPolarisDados(
   const renderEditor = (row: DataApiRow, property: ProviderProperty): HTMLElement => {
     if (draft?.kind === 'text') return renderTextEditor(row, property, draft);
     if (draft?.kind === 'checkbox') return renderCheckboxEditor(row, property, draft);
+    if (draft?.kind === 'contact') return renderContactEditor(row, property, draft);
+    if (draft?.kind === 'choice') return renderChoiceEditor(row, property, draft);
     const editor = document.createElement('div');
     editor.dataset.editor = property.id;
     const input = document.createElement('input');
@@ -4913,6 +5044,7 @@ export function mountPolarisDados(
         return;
       }
       draft.checked = checkbox.checked;
+      draft.cleared = false;
       draft.touched = true;
       draft.focused = document.activeElement === checkbox;
       draft.errorCode = null;
@@ -4947,6 +5079,33 @@ export function mountPolarisDados(
     save.textContent = messages.save;
     save.disabled = checkboxDraftWriteBlocked();
     save.addEventListener('click', () => void saveDraft());
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.dataset.action = 'checkbox-clear';
+    clearBtn.dataset.focusKey = focusKey('clear', row.id, property.id);
+    clearBtn.textContent = messages.checkboxClear;
+    clearBtn.disabled =
+      checkboxDraftReadonly() ||
+      activeDraft.cleared ||
+      (activeDraft.initialValue.kind !== 'boolean' && !activeDraft.touched);
+    clearBtn.addEventListener('click', () => {
+      if (draft?.kind !== 'checkbox' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      if (checkboxDraftReadonly()) return;
+      draft.cleared = true;
+      draft.checked = false;
+      draft.touched = true;
+      draft.errorCode = null;
+      draft.errorDetail = null;
+      notice = null;
+      checkbox.checked = false;
+      checkbox.indeterminate = true;
+      status.textContent = checkboxDraftStatus(draft);
+      checkpointDraft();
+      if (currentSnapshot?.status === 'ready') {
+        if (view) refreshCellDraftControls();
+        else updateGridInPlace(currentSnapshot);
+      }
+    });
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.dataset.action = 'cancel';
@@ -4954,7 +5113,216 @@ export function mountPolarisDados(
     cancel.textContent = messages.cancel;
     cancel.disabled = busy || pendingFlush?.kind === 'cell';
     cancel.addEventListener('click', cancelDraft);
-    actions.append(save, cancel);
+    actions.append(save, clearBtn, cancel);
+    editor.append(actions);
+    return editor;
+  };
+
+  const renderContactEditor = (
+    row: DataApiRow,
+    property: ProviderProperty,
+    activeDraft: ContactDraft,
+  ): HTMLElement => {
+    const editor = document.createElement('div');
+    editor.dataset.editor = property.id;
+    const targetInput = document.createElement('input');
+    targetInput.type = 'text';
+    targetInput.autocomplete = 'off';
+    targetInput.value = activeDraft.targetValue;
+    targetInput.dataset.field = property.id;
+    targetInput.dataset.rowId = row.id;
+    targetInput.dataset.contactTarget = 'true';
+    targetInput.dataset.focusKey = focusKey('input', row.id, property.id);
+    targetInput.setAttribute('aria-label', messages.editorCell(property.name, row.title));
+    targetInput.addEventListener('input', () => {
+      if (draft?.kind !== 'contact' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.targetValue = targetInput.value;
+      if (draft.errorCode === 'stale-revision') return;
+      draft.errorCode = null;
+      draft.errorDetail = null;
+      notice = null;
+    });
+
+    const labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.autocomplete = 'off';
+    labelInput.value = activeDraft.labelValue;
+    labelInput.placeholder = messages.contactLabelPlaceholder;
+    labelInput.dataset.field = property.id;
+    labelInput.dataset.rowId = row.id;
+    labelInput.dataset.contactLabel = 'true';
+    labelInput.dataset.focusKey = focusKey('contact-label', row.id, property.id);
+    labelInput.setAttribute('aria-label', messages.contactLabel(property.name));
+    labelInput.addEventListener('input', () => {
+      if (draft?.kind !== 'contact' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.labelValue = labelInput.value;
+      if (draft.errorCode === 'stale-revision') return;
+      draft.errorCode = null;
+      draft.errorDetail = null;
+      notice = null;
+    });
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        void saveDraft();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelDraft();
+      }
+    };
+    targetInput.addEventListener('keydown', onKeyDown);
+    labelInput.addEventListener('keydown', onKeyDown);
+    editor.append(targetInput, labelInput);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '0.35rem';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.dataset.action = 'save';
+    save.dataset.focusKey = focusKey('save', row.id, property.id);
+    save.textContent = messages.save;
+    save.disabled = draftWriteBlocked();
+    save.addEventListener('click', () => void saveDraft());
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.dataset.action = 'contact-clear';
+    clearBtn.dataset.focusKey = focusKey('clear', row.id, property.id);
+    clearBtn.textContent = messages.clearValue;
+    clearBtn.disabled = draftWriteBlocked();
+    clearBtn.addEventListener('click', () => {
+      if (draft?.kind !== 'contact' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.targetValue = '';
+      draft.labelValue = '';
+      void saveDraft();
+    });
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.dataset.action = 'cancel';
+    cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
+    cancel.textContent = messages.cancel;
+    cancel.disabled = busy;
+    cancel.addEventListener('click', cancelDraft);
+    actions.append(save, clearBtn, cancel);
+    editor.append(actions);
+    return editor;
+  };
+
+  const renderChoiceEditor = (
+    row: DataApiRow,
+    property: ProviderProperty,
+    activeDraft: ChoiceDraft,
+  ): HTMLElement => {
+    const editor = document.createElement('div');
+    editor.dataset.editor = property.id;
+    const search = document.createElement('input');
+    search.type = 'text';
+    search.autocomplete = 'off';
+    search.value = activeDraft.searchQuery;
+    search.placeholder = messages.choiceSearchPlaceholder;
+    search.dataset.choiceSearch = 'true';
+    search.dataset.field = property.id;
+    search.dataset.rowId = row.id;
+    search.dataset.focusKey = focusKey('input', row.id, property.id);
+    search.setAttribute('aria-label', messages.editorCell(property.name, row.title));
+
+    const listbox = document.createElement('div');
+    listbox.className = 'polaris-dados-choice-list';
+    listbox.setAttribute('role', 'listbox');
+    listbox.setAttribute('aria-label', messages.editorCell(property.name, row.title));
+    listbox.setAttribute('aria-multiselectable', activeDraft.multi ? 'true' : 'false');
+
+    const rebuildOptions = () => {
+      const needle = activeDraft.searchQuery.trim().toLowerCase();
+      const filtered = property.options.filter((option) => option.name.toLowerCase().includes(needle));
+      if (filtered.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'muted small';
+        empty.textContent = messages.choiceNoOptions;
+        listbox.replaceChildren(empty);
+        return;
+      }
+      const buttons = filtered.map((option) => {
+        const selected = activeDraft.selectedIds.includes(option.id);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'polaris-dados-choice-option';
+        btn.setAttribute('role', 'option');
+        btn.dataset.optionId = option.id;
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+        const chip = document.createElement('span');
+        chip.className = `chip color-${option.color}`;
+        chip.textContent = option.name;
+        const mark = document.createElement('span');
+        mark.textContent = selected ? '✓' : '';
+        btn.append(chip, mark);
+        btn.addEventListener('click', () => {
+          if (draft?.kind !== 'choice' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+          if (draft.multi) {
+            draft.selectedIds = draft.selectedIds.includes(option.id)
+              ? draft.selectedIds.filter((id) => id !== option.id)
+              : [...draft.selectedIds, option.id];
+          } else {
+            draft.selectedIds = draft.selectedIds[0] === option.id ? [] : [option.id];
+          }
+          rebuildOptions();
+        });
+        return btn;
+      });
+      listbox.replaceChildren(...buttons);
+    };
+
+    search.addEventListener('input', () => {
+      if (draft?.kind !== 'choice' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.searchQuery = search.value;
+      rebuildOptions();
+    });
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelDraft();
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        void saveDraft();
+      }
+    });
+    rebuildOptions();
+    editor.append(search, listbox);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '0.35rem';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.dataset.action = 'save';
+    save.dataset.focusKey = focusKey('save', row.id, property.id);
+    save.textContent = messages.save;
+    save.disabled = draftWriteBlocked();
+    save.addEventListener('click', () => void saveDraft());
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.dataset.action = 'choice-clear';
+    clearBtn.dataset.focusKey = focusKey('clear', row.id, property.id);
+    clearBtn.textContent = messages.clearValue;
+    clearBtn.disabled = draftWriteBlocked();
+    clearBtn.addEventListener('click', () => {
+      if (draft?.kind !== 'choice' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.selectedIds = [];
+      rebuildOptions();
+    });
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.dataset.action = 'cancel';
+    cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
+    cancel.textContent = messages.cancel;
+    cancel.disabled = busy;
+    cancel.addEventListener('click', cancelDraft);
+    actions.append(save, clearBtn, cancel);
     editor.append(actions);
     return editor;
   };
@@ -5175,7 +5543,54 @@ export function mountPolarisDados(
       label.className = 'prop-progress-label';
       label.textContent = `${Math.round(percent)}%`;
       output.append(track, label);
+    } else if (isContactPropType(property.type) && value.kind === 'text') {
+      const parsed = parseContactValue(property.type, value.value);
+      const href = contactHref(property.type, value.value);
+      const text = parsed.label ?? parsed.target;
+      if (href) {
+        const link = document.createElement('a');
+        link.className = 'prop-link';
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.title = parsed.target;
+        link.dataset.valueKind = value.kind;
+        link.dataset.propertyId = property.id;
+        link.textContent = text;
+        link.setAttribute('aria-label', `${property.name}: ${text}`);
+        link.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openExternal(href);
+        });
+        return link;
+      }
+      output.textContent = text;
+      output.setAttribute('aria-label', `${property.name}: ${text || messages.blank}`);
+    } else if (property.type === 'select' && value.kind === 'text' && value.value) {
+      const opt = property.options.find((candidate) => candidate.name === value.value);
+      const chip = document.createElement('span');
+      chip.className = `chip color-${opt?.color ?? 'gray'}`;
+      if (opt) chip.dataset.optionId = opt.id;
+      chip.textContent = value.value;
+      output.append(chip);
+      output.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
+    } else if (property.type === 'multiSelect' && value.kind === 'list') {
+      output.className = 'polaris-dados-chips';
+      value.value.forEach((item) => {
+        const name = String(item);
+        const opt = property.options.find((candidate) => candidate.name === name);
+        const chip = document.createElement('span');
+        chip.className = `chip color-${opt?.color ?? 'gray'}`;
+        if (opt) chip.dataset.optionId = opt.id;
+        chip.textContent = name;
+        output.append(chip);
+      });
+      output.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
     } else {
+      if (property.type === 'text' && value.kind === 'text' && value.value.includes('\n')) {
+        output.style.whiteSpace = 'pre-wrap';
+      }
       output.textContent = value.text;
       output.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
     }
@@ -5500,12 +5915,16 @@ export function mountPolarisDados(
         staleReason = 'The checkbox property for this draft is no longer available.';
       } else if (snapshot.revision !== activeDraft.expectedRevision) {
         if (
-          currentValue?.kind === 'boolean' &&
-          currentValue.value === activeDraft.checked &&
-          !sameCheckboxInitialValue(activeDraft.initialValue, {
-            kind: 'boolean',
-            value: activeDraft.checked,
-          })
+          (activeDraft.cleared &&
+            (currentValue?.kind === 'missing' || currentValue?.kind === 'null') &&
+            activeDraft.initialValue.kind === 'boolean') ||
+          (!activeDraft.cleared &&
+            currentValue?.kind === 'boolean' &&
+            currentValue.value === activeDraft.checked &&
+            !sameCheckboxInitialValue(activeDraft.initialValue, {
+              kind: 'boolean',
+              value: activeDraft.checked,
+            }))
         ) {
           // The selected boolean replaced the captured state, so only its flush can be retried.
           pendingFlush = { kind: 'cell', errorDetail: null, retryAvailable: true };
@@ -5725,7 +6144,7 @@ export function mountPolarisDados(
       captureFocus().key === focusKey('input', activeDraft.rowId, activeDraft.propertyId)
         ? focusKey('edit', activeDraft.rowId, activeDraft.propertyId)
         : null;
-    if (activeDraft.kind === 'checkbox' && checkboxDraftIndeterminate(activeDraft)) return;
+    if (activeDraft.kind === 'checkbox' && !activeDraft.cleared && checkboxDraftIndeterminate(activeDraft)) return;
     const refreshDraftUi = () => {
       if (view) {
         refreshCurrentNotice();
@@ -5778,6 +6197,20 @@ export function mountPolarisDados(
       refreshDraftUi();
       return;
     }
+    if (activeDraft.kind === 'contact' && typeof data.patchContactCell !== 'function') {
+      activeDraft.blocked = 'readonly';
+      activeDraft.errorDetail = 'Contact editing is not available in this host.';
+      notice = { kind: 'status', message: messages.readonly, detail: activeDraft.errorDetail };
+      refreshDraftUi();
+      return;
+    }
+    if (activeDraft.kind === 'choice' && typeof data.patchChoiceCell !== 'function') {
+      activeDraft.blocked = 'readonly';
+      activeDraft.errorDetail = 'Choice editing is not available in this host.';
+      notice = { kind: 'status', message: messages.readonly, detail: activeDraft.errorDetail };
+      refreshDraftUi();
+      return;
+    }
 
     let numberValue: number | null = null;
     if (activeDraft.kind === 'number') {
@@ -5826,13 +6259,37 @@ export function mountPolarisDados(
                 value: activeDraft.rawValue,
                 expectedRevision: activeDraft.expectedRevision,
               })
-            : data.patchCheckboxCell!({
-                databaseId,
-                rowId: activeDraft.rowId,
-                propertyId: activeDraft.propertyId,
-                value: activeDraft.checked,
-                expectedRevision: activeDraft.expectedRevision,
-              });
+            : activeDraft.kind === 'contact'
+              ? data.patchContactCell!({
+                  databaseId,
+                  rowId: activeDraft.rowId,
+                  propertyId: activeDraft.propertyId,
+                  value: formatContactStoredValue(
+                    activeDraft.propType,
+                    activeDraft.targetValue,
+                    activeDraft.labelValue,
+                  ),
+                  expectedRevision: activeDraft.expectedRevision,
+                })
+              : activeDraft.kind === 'choice'
+                ? data.patchChoiceCell!({
+                    databaseId,
+                    rowId: activeDraft.rowId,
+                    propertyId: activeDraft.propertyId,
+                    value: activeDraft.multi
+                      ? activeDraft.selectedIds.length
+                        ? [...activeDraft.selectedIds]
+                        : null
+                      : (activeDraft.selectedIds[0] ?? null),
+                    expectedRevision: activeDraft.expectedRevision,
+                  })
+                : data.patchCheckboxCell!({
+                    databaseId,
+                    rowId: activeDraft.rowId,
+                    propertyId: activeDraft.propertyId,
+                    value: activeDraft.cleared ? null : activeDraft.checked,
+                    expectedRevision: activeDraft.expectedRevision,
+                  });
     } catch (error) {
       result = {
         status: 'error' as const,

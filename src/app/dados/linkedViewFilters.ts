@@ -1,3 +1,4 @@
+import { contactDisplayText, contactSearchableText, parseContactValue } from '../../core/contacts';
 import type { PropType } from '../../core/model';
 import {
   POLARIS_DADOS_ROW_TITLE_COLUMN,
@@ -267,8 +268,27 @@ export function matchesFilterRule(
     case 'multiSelect':
     case 'relation':
       return { matched: matchSelectLike(property, raw, rule.op, rule.value), unavailable: false };
-    case 'text':
     case 'url':
+    case 'email':
+    case 'phone': {
+      const rawText = raw === undefined || raw === null ? '' : String(raw);
+      if (rule.op === 'is_empty') return { matched: rawText === '', unavailable: false };
+      if (rule.op === 'is_not_empty') return { matched: rawText !== '', unavailable: false };
+      if (rule.op === 'eq' || rule.op === 'neq') {
+        const needle = rule.value === undefined || rule.value === null ? '' : String(rule.value).toLowerCase();
+        const parsed = parseContactValue(property.type, rawText);
+        const display = contactDisplayText(property.type, rawText).toLowerCase();
+        const exact =
+          rawText !== '' &&
+          (display === needle ||
+            parsed.target.trim().toLowerCase() === needle ||
+            rawText.trim().toLowerCase() === needle);
+        return { matched: rule.op === 'eq' ? exact : !exact, unavailable: false };
+      }
+      const searchable = rawText ? contactSearchableText(property.type, rawText) : '';
+      return { matched: matchText(searchable, rule.op, rule.value), unavailable: false };
+    }
+    case 'text':
     default: {
       const text = raw === undefined || raw === null ? '' : String(raw);
       return { matched: matchText(text, rule.op, rule.value), unavailable: false };

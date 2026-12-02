@@ -1,5 +1,11 @@
 // databases are pages whose subpages are rows, each row keeps its values in its frontmatter
 import type { Command } from './commands';
+import {
+  contactDisplayText,
+  contactSearchableText,
+  isContactPropType,
+  parseContactValue,
+} from './contacts';
 import { COLORS, displayTitle } from './model';
 import type {
   ColorName,
@@ -44,7 +50,7 @@ export function filterOpsFor(type: PropType | 'title'): FilterOp[] {
     case 'date':
       return ['is', 'isNot', 'gt', 'lt', 'empty', 'notEmpty'];
     case 'checkbox':
-      return ['checked', 'unchecked'];
+      return ['checked', 'unchecked', 'empty', 'notEmpty'];
     case 'select':
     case 'multiSelect':
       return ['is', 'isNot', 'empty', 'notEmpty'];
@@ -304,6 +310,10 @@ export function formatValue(prop: PropDef | undefined, value: PropValue): string
         .join(', ');
     case 'checkbox':
       return value === true ? 'Yes' : 'No';
+    case 'url':
+    case 'email':
+    case 'phone':
+      return typeof value === 'string' ? contactDisplayText(prop.type, value) : String(value);
     case 'relation':
       return (Array.isArray(value) ? value : [value]).join(', ');
     case 'formula':
@@ -346,20 +356,24 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
   const prop = database.properties.find((candidate) => candidate.id === rule.prop);
   const value = valueOf(page, rule.prop, database);
   const text = formatValue(prop, value).toLowerCase();
+  const searchable =
+    prop && isContactPropType(prop.type) && typeof value === 'string'
+      ? contactSearchableText(prop.type, value).toLowerCase()
+      : text;
   const wanted = rule.value;
   switch (rule.op) {
     case 'empty':
-      return isEmpty(value);
+      return prop?.type === 'checkbox' ? value === null || value === undefined : isEmpty(value);
     case 'notEmpty':
-      return !isEmpty(value);
+      return prop?.type === 'checkbox' ? typeof value === 'boolean' : !isEmpty(value);
     case 'checked':
       return value === true;
     case 'unchecked':
       return value !== true;
     case 'contains':
-      return text.includes(String(wanted ?? '').toLowerCase());
+      return searchable.includes(String(wanted ?? '').toLowerCase());
     case 'notContains':
-      return !text.includes(String(wanted ?? '').toLowerCase());
+      return !searchable.includes(String(wanted ?? '').toLowerCase());
     case 'gt':
     case 'lt': {
       if (isEmpty(value) || wanted === null || wanted === '') return false;
@@ -375,7 +389,14 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
       else if (typeof value === 'number') same = value === Number(wanted);
       else if (prop?.type === 'select' || rule.prop === TITLE_PROP || prop?.type === 'date')
         same = String(value ?? '').toLowerCase() === String(wanted).toLowerCase();
-      else same = text === String(wanted).toLowerCase();
+      else if (prop && isContactPropType(prop.type) && typeof value === 'string') {
+        const needle = String(wanted).toLowerCase();
+        const parsed = parseContactValue(prop.type, value);
+        same =
+          text === needle ||
+          parsed.target.trim().toLowerCase() === needle ||
+          value.trim().toLowerCase() === needle;
+      } else same = text === String(wanted).toLowerCase();
       return rule.op === 'is' ? same : !same;
     }
     default:
@@ -402,9 +423,15 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   if (displayTitle(page).toLowerCase().includes(needle)) return true;
-  return database.properties.some((prop) =>
-    formatValue(prop, valueOf(page, prop.id, database)).toLowerCase().includes(needle),
-  );
+  return database.properties.some((prop) => {
+    const raw = valueOf(page, prop.id, database);
+    const formatted = formatValue(prop, raw).toLowerCase();
+    if (formatted.includes(needle)) return true;
+    if (isContactPropType(prop.type) && typeof raw === 'string') {
+      return contactSearchableText(prop.type, raw).toLowerCase().includes(needle);
+    }
+    return false;
+  });
 }
 
 export function visibleRows(rows: PageMeta[], view: ViewDef, database: DatabaseDef): PageMeta[] {
@@ -513,10 +540,14 @@ export function convertValue(from: PropDef, to: PropDef, value: PropValue): Prop
       return to.options.find((option) => option.name.toLowerCase() === first)?.id ?? null;
     }
     case 'multiSelect': {
-      const names = text.split(',').map((name) => name.trim().toLowerCase());
-      const ids = to.options
-        .filter((option) => names.includes(option.name.toLowerCase()))
-        .map((option) => option.id);
+      const names = text.split(',').map((name) => name.trim().toLowerCase()).filter(Boolean);
+      const ids = [
+        ...new Set(
+          names
+            .map((name) => to.options.find((option) => option.name.toLowerCase() === name)?.id)
+            .filter((id): id is string => typeof id === 'string'),
+        ),
+      ];
       return ids.length ? ids : null;
     }
     case 'relation':
@@ -529,6 +560,9 @@ export function convertValue(from: PropDef, to: PropDef, value: PropValue): Prop
     case 'formula':
       return null;
     default:
+      if (to.type === 'text' && isContactPropType(from.type) && typeof value === 'string') {
+        return value || null;
+      }
       return text || null;
   }
 }

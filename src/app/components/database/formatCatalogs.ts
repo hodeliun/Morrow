@@ -19,7 +19,9 @@ const TYPE_KEYWORDS: Record<PropType, string> = {
   multiSelect: 'multiSelect multi-select multipla seleção selección múltiple tags',
   date: 'date data fecha calendar day time',
   checkbox: 'checkbox caixa selecao casilla boolean check tick',
-  url: 'url link enlace website http',
+  url: 'url link enlace website http https contato contact',
+  email: 'email e-mail correo mail address contato contact',
+  phone: 'phone telefone telefono tel call mobile celular contato contact',
   relation: 'relation relacao relação relacion relación reference',
   formula: 'formula fórmula expression calculation rollup',
 };

@@ -179,6 +179,12 @@ export interface ProviderMessages {
   readonly expandCell: (column: string, row: string) => string;
   readonly collapseCell: (column: string, row: string) => string;
   readonly displayPropertyIndicator: string;
+  readonly contactLabel: (property: string) => string;
+  readonly contactLabelPlaceholder: string;
+  readonly clearValue: string;
+  readonly checkboxClear: string;
+  readonly choiceSearchPlaceholder: string;
+  readonly choiceNoOptions: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -383,6 +389,12 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     expandCell: (column, row) => `Expandir ${column} de ${row}`,
     collapseCell: (column, row) => `Recolher ${column} de ${row}`,
     displayPropertyIndicator: 'Propriedade de exibição',
+    contactLabel: (property) => `Rótulo opcional de ${property}`,
+    contactLabelPlaceholder: 'Rótulo opcional',
+    clearValue: 'Limpar',
+    checkboxClear: 'Limpar para vazio',
+    choiceSearchPlaceholder: 'Filtrar opções',
+    choiceNoOptions: 'Nenhuma opção disponível.',
   },
   en: {
     region: 'Polaris Data',
@@ -581,6 +593,12 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     expandCell: (column, row) => `Expand ${column} for ${row}`,
     collapseCell: (column, row) => `Collapse ${column} for ${row}`,
     displayPropertyIndicator: 'Display property',
+    contactLabel: (property) => `Optional label for ${property}`,
+    contactLabelPlaceholder: 'Optional label',
+    clearValue: 'Clear',
+    checkboxClear: 'Clear to empty',
+    choiceSearchPlaceholder: 'Filter options',
+    choiceNoOptions: 'No options available.',
   },
   es: {
     region: 'Polaris Datos',
@@ -785,6 +803,12 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     expandCell: (column, row) => `Expandir ${column} para ${row}`,
     collapseCell: (column, row) => `Contraer ${column} para ${row}`,
     displayPropertyIndicator: 'Propiedad de visualización',
+    contactLabel: (property) => `Etiqueta opcional de ${property}`,
+    contactLabelPlaceholder: 'Etiqueta opcional',
+    clearValue: 'Limpiar',
+    checkboxClear: 'Limpiar a vacío',
+    choiceSearchPlaceholder: 'Filtrar opciones',
+    choiceNoOptions: 'No hay opciones disponibles.',
   },
 };
 

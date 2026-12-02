@@ -1,6 +1,8 @@
 import { DateField } from '../MonthPicker';
+import { contactHref, formatContactStoredValue, parseContactValue } from '../../../core/contacts';
+import type { ContactPropType } from '../../../core/contacts';
 import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
-import { Check, ExternalLink, Plus, X } from 'lucide-react';
+import { Check, ExternalLink, Mail, Pencil, Phone, Plus, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatValue, formulaResult } from '../../../core/database';
 import { displayTitle } from '../../../core/model';
@@ -86,6 +88,30 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
       );
     case 'date':
       return <span className="prop-text">{formatDay(String(value), prop.timezone)}</span>;
+    case 'url':
+    case 'email':
+    case 'phone': {
+      const raw = String(value);
+      const parsed = parseContactValue(prop.type, raw);
+      const href = contactHref(prop.type, raw);
+      const text = parsed.label ?? parsed.target;
+      if (!href) return <span className="prop-text">{text}</span>;
+      return (
+        <a
+          className="prop-link"
+          href={href}
+          title={parsed.target}
+          aria-label={`${prop.name}: ${text}`}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            openExternal(href);
+          }}
+        >
+          {text}
+        </a>
+      );
+    }
     case 'relation':
       return <RelationChips targets={Array.isArray(value) ? value : [String(value)]} />;
     default:
@@ -199,13 +225,12 @@ export function PropertyInput({
     }
     case 'checkbox':
       return (
-        <input
-          type="checkbox"
-          className="prop-checkbox"
-          aria-label={label}
-          checked={value === true}
-          disabled={!editable}
-          onChange={(event) => setValue(row.id, prop.id, event.target.checked)}
+        <CheckboxCell
+          rowId={row.id}
+          prop={prop}
+          value={typeof value === 'boolean' ? value : null}
+          label={label}
+          editable={editable}
         />
       );
     case 'number': {
@@ -239,26 +264,16 @@ export function PropertyInput({
         />
       );
     case 'url':
+    case 'email':
+    case 'phone':
       return (
-        <span className="prop-url">
-          <DraftInput
-            type="url"
-            label={label}
-            value={typeof value === 'string' ? value : ''}
-            editable={editable}
-            onCommit={(text) => setValue(row.id, prop.id, text.trim() || null)}
-          />
-          {typeof value === 'string' && /^https?:\/\//i.test(value) && (
-            <button
-              type="button"
-              className="icon-button tiny"
-              aria-label={t('editor.openLink')}
-              onClick={() => openExternal(value)}
-            >
-              <ExternalLink size={13} />
-            </button>
-          )}
-        </span>
+        <ContactCell
+          row={row}
+          prop={prop as PropDef & { type: ContactPropType }}
+          value={typeof value === 'string' ? value : ''}
+          label={label}
+          editable={editable}
+        />
       );
     case 'select':
     case 'multiSelect': {
@@ -313,6 +328,246 @@ export function PropertyInput({
       );
     }
   }
+}
+
+function CheckboxCell({
+  rowId,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  rowId: PageId;
+  prop: PropDef;
+  value: boolean | null;
+  label: string;
+  editable: boolean;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const state: 'true' | 'false' | 'empty' =
+    value === true ? 'true' : value === false ? 'false' : 'empty';
+  useLayoutEffect(() => {
+    if (inputRef.current) inputRef.current.indeterminate = value === null;
+  }, [value]);
+  return (
+    <span className="prop-checkbox-wrap" data-checkbox-state={state}>
+      <input
+        ref={inputRef}
+        type="checkbox"
+        className="prop-checkbox"
+        aria-label={label}
+        data-checkbox-state={state}
+        checked={value === true}
+        disabled={!editable}
+        onChange={(event) => setValue(rowId, prop.id, event.target.checked)}
+        onKeyDown={(event) => {
+          if (editable && (event.key === 'Backspace' || event.key === 'Delete') && value !== null) {
+            event.preventDefault();
+            setValue(rowId, prop.id, null);
+          }
+        }}
+      />
+      {editable && value !== null && (
+        <button
+          type="button"
+          className="icon-button tiny prop-checkbox-clear"
+          data-action="checkbox-clear"
+          aria-label={t('database.clearCheckbox', { name: prop.name })}
+          title={t('database.clear')}
+          onClick={(event) => {
+            event.stopPropagation();
+            setValue(rowId, prop.id, null);
+          }}
+        >
+          <X size={11} />
+        </button>
+      )}
+    </span>
+  );
+}
+
+function ContactCell({
+  row,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  row: PageMeta;
+  prop: PropDef & { type: ContactPropType };
+  value: string;
+  label: string;
+  editable: boolean;
+}) {
+  const [editorAnchor, setEditorAnchor] = useState<HTMLElement | null>(null);
+  const parsed = useMemo(
+    () => (value ? parseContactValue(prop.type, value) : { raw: '', label: null, target: '' }),
+    [prop.type, value],
+  );
+  const href = useMemo(() => (value ? contactHref(prop.type, value) : null), [prop.type, value]);
+  const [targetDraft, setTargetDraft] = useState(parsed.target);
+  const [labelDraft, setLabelDraft] = useState(parsed.label ?? '');
+
+  const openEditor = (anchor: HTMLElement) => {
+    setTargetDraft(parsed.target);
+    setLabelDraft(parsed.label ?? '');
+    setEditorAnchor(anchor);
+  };
+
+  const commitEditor = () => {
+    const next = formatContactStoredValue(prop.type, targetDraft, labelDraft);
+    setValue(row.id, prop.id, next);
+    setEditorAnchor(null);
+  };
+
+  const targetFieldLabel =
+    prop.type === 'email'
+      ? t('database.contactTargetEmail')
+      : prop.type === 'phone'
+        ? t('database.contactTargetPhone')
+        : t('database.contactTargetUrl');
+
+  const LinkIcon = prop.type === 'email' ? Mail : prop.type === 'phone' ? Phone : ExternalLink;
+
+  return (
+    <span className="prop-url prop-contact">
+      {parsed.label ? (
+        href ? (
+          <a
+            className="prop-link"
+            href={href}
+            title={parsed.target}
+            aria-label={`${prop.name}: ${parsed.label}`}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openExternal(href);
+            }}
+          >
+            {parsed.label}
+          </a>
+        ) : (
+          <span className="prop-text">{parsed.label}</span>
+        )
+      ) : (
+        <>
+          <DraftInput
+            type="text"
+            label={label}
+            value={value}
+            editable={editable}
+            onCommit={(text) =>
+              setValue(row.id, prop.id, text.trim() ? (prop.type === 'phone' ? text : text.trim()) : null)
+            }
+          />
+          {href && (
+            <a
+              className="icon-button tiny prop-contact-link"
+              href={href}
+              aria-label={t('editor.openLink')}
+              title={parsed.target}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openExternal(href);
+              }}
+            >
+              <LinkIcon size={13} />
+            </a>
+          )}
+        </>
+      )}
+      {editable && (
+        <button
+          type="button"
+          className="icon-button tiny"
+          data-action="contact-edit"
+          aria-label={t('database.contactEdit')}
+          title={t('database.contactEdit')}
+          onClick={(event) => {
+            event.stopPropagation();
+            openEditor(event.currentTarget);
+          }}
+        >
+          <Pencil size={12} />
+        </button>
+      )}
+      {editorAnchor && (
+        <Popover
+          anchor={editorAnchor}
+          onClose={() => setEditorAnchor(null)}
+          label={label}
+          className="db-panel db-contact-popover"
+        >
+          <div className="field">
+            <span>{targetFieldLabel}</span>
+            <input
+              type="text"
+              className="text-input small"
+              data-autofocus
+              data-contact-target="true"
+              aria-label={targetFieldLabel}
+              value={targetDraft}
+              onChange={(event) => setTargetDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  commitEditor();
+                }
+              }}
+            />
+          </div>
+          <div className="field">
+            <span>{t('database.contactLabel')}</span>
+            <input
+              type="text"
+              className="text-input small"
+              data-contact-label="true"
+              aria-label={t('database.contactLabel')}
+              placeholder={t('database.contactLabelPlaceholder')}
+              value={labelDraft}
+              onChange={(event) => setLabelDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  commitEditor();
+                }
+              }}
+            />
+          </div>
+          <div className="db-contact-actions">
+            <button
+              type="button"
+              className="button small primary"
+              data-action="contact-save"
+              onClick={commitEditor}
+            >
+              {t('database.apply')}
+            </button>
+            <button
+              type="button"
+              className="button small"
+              data-action="contact-clear"
+              onClick={() => {
+                setValue(row.id, prop.id, null);
+                setEditorAnchor(null);
+              }}
+            >
+              {t('database.clear')}
+            </button>
+            <button
+              type="button"
+              className="button small"
+              data-action="contact-cancel"
+              onClick={() => setEditorAnchor(null)}
+            >
+              {t('common.cancel')}
+            </button>
+          </div>
+        </Popover>
+      )}
+    </span>
+  );
 }
 
 // text shown in full, over as many lines as it needs. the box grows with what is typed, enter saves it and

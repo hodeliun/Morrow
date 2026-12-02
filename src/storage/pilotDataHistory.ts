@@ -4,7 +4,7 @@ export type PilotDataHistoryDirection = 'undo' | 'redo';
 
 export type PilotDataHistoryCellValue =
   | { readonly present: false; readonly value: null }
-  | { readonly present: true; readonly value: number | string | boolean | null };
+  | { readonly present: true; readonly value: number | string | boolean | readonly string[] | null };
 
 export interface PilotDataHistoryEntry {
   readonly rowId: PageId;
@@ -83,11 +83,18 @@ export class PilotDataHistory {
   }
 }
 
+function freezeCellValue(value: PilotDataHistoryCellValue): PilotDataHistoryCellValue {
+  if (value.present && Array.isArray(value.value)) {
+    return Object.freeze({ present: true, value: Object.freeze([...value.value]) });
+  }
+  return Object.freeze({ ...value });
+}
+
 function freezeEntry(entry: PilotDataHistoryEntry): PilotDataHistoryEntry {
   return Object.freeze({
     rowId: entry.rowId,
     propertyId: entry.propertyId,
-    before: Object.freeze({ ...entry.before }),
-    after: Object.freeze({ ...entry.after }),
+    before: freezeCellValue(entry.before),
+    after: freezeCellValue(entry.after),
   });
 }

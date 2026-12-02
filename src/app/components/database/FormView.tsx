@@ -174,7 +174,17 @@ function FormInput({
         <input
           className="text-input"
           aria-label={prop.name}
-          type={prop.type === 'number' ? 'number' : prop.type === 'url' ? 'url' : 'text'}
+          type={
+            prop.type === 'number'
+              ? 'number'
+              : prop.type === 'url'
+                ? 'url'
+                : prop.type === 'email'
+                  ? 'email'
+                  : prop.type === 'phone'
+                    ? 'tel'
+                    : 'text'
+          }
           placeholder={prop.type === 'relation' ? t('database.formRelationHint') : undefined}
           value={typeof value === 'string' || typeof value === 'number' ? String(value) : ''}
           disabled={!editable}

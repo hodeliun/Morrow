@@ -64,9 +64,11 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
     }
     case 'date':
     case 'url':
+    case 'email':
       return action.text.trim() || null;
+    case 'phone':
     case 'text':
-      return action.text || null;
+      return action.text.trim() ? action.text : null;
     default:
       return null;
   }
@@ -396,6 +398,8 @@ function BulkEditPopover({
       case 'number':
       case 'date':
       case 'url':
+      case 'email':
+      case 'phone':
       case 'text':
       default:
         return (
@@ -409,7 +413,11 @@ function BulkEditPopover({
                   ? 'date'
                   : prop.type === 'url'
                     ? 'url'
-                    : 'text'
+                    : prop.type === 'email'
+                      ? 'email'
+                      : prop.type === 'phone'
+                        ? 'tel'
+                        : 'text'
             }
             aria-label={t('database.value')}
             placeholder={t('database.value')}

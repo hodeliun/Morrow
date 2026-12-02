@@ -1550,6 +1550,62 @@ td:hover .prop-empty,
 .prop-url {
   display: flex;
   align-items: center;
+  gap: 4px;
+}
+.prop-checkbox-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.prop-checkbox-clear {
+  opacity: 0.7;
+}
+.prop-checkbox-clear:hover,
+.prop-checkbox-clear:focus-visible {
+  opacity: 1;
+}
+.db-contact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.polaris-dados-contact-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.polaris-dados-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  margin: 4px 0;
+}
+.polaris-dados-choice-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.polaris-dados-choice-option[aria-selected='true'] {
+  border-color: var(--accent);
+}
+.polaris-dados-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 .prop-text {
   color: var(--text-muted);

@@ -1,4 +1,5 @@
 import type { Command } from './commands';
+import { contactHref, isContactPropType } from './contacts';
 import { formatValue, optionsFromValues, rowsOf } from './database';
 import { inspectPropertyDeletionImpact } from './databaseDependencies';
 import type { PropertyDependencyImpact } from './databaseDependencies';
@@ -21,6 +22,8 @@ export type PropertyConversionRowReason =
   | 'invalid-date'
   | 'invalid-checkbox'
   | 'invalid-url'
+  | 'invalid-email'
+  | 'invalid-phone'
   | 'option-missing'
   | 'multiple-options-truncated'
   | 'formula-discards-values'
@@ -144,12 +147,18 @@ function parseStrictCheckbox(rawValue: PropValue, text: string): boolean | null 
 function parseStrictUrl(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : null;
-  } catch {
-    return null;
-  }
+  return contactHref('url', trimmed) ? trimmed : null;
+}
+
+function parseStrictEmail(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return contactHref('email', trimmed) ? trimmed : null;
+}
+
+function parseStrictPhone(text: string): string | null {
+  if (!text.trim()) return null;
+  return contactHref('phone', text) ? text : null;
 }
 
 export function buildConvertedPropDef(
@@ -348,7 +357,8 @@ function classifyRowConversion(
     }
 
     case 'url': {
-      const parsed = parseStrictUrl(beforeLabel);
+      const sourceText = typeof rawValue === 'string' ? rawValue : beforeLabel;
+      const parsed = parseStrictUrl(sourceText);
       if (!parsed) {
         return {
           rowId: row.id,
@@ -368,7 +378,59 @@ function classifyRowConversion(
         beforeValue: rawValue,
         beforeLabel,
         afterValue: parsed,
-        afterLabel: parsed,
+        afterLabel: formatValue(targetProp, parsed),
+      };
+    }
+
+    case 'email': {
+      const sourceText = typeof rawValue === 'string' ? rawValue : beforeLabel;
+      const parsed = parseStrictEmail(sourceText);
+      if (!parsed) {
+        return {
+          rowId: row.id,
+          rowTitle,
+          status: 'incompatible',
+          beforeValue: rawValue,
+          beforeLabel,
+          afterValue: null,
+          afterLabel: '',
+          reason: 'invalid-email',
+        };
+      }
+      return {
+        rowId: row.id,
+        rowTitle,
+        status: 'converted',
+        beforeValue: rawValue,
+        beforeLabel,
+        afterValue: parsed,
+        afterLabel: formatValue(targetProp, parsed),
+      };
+    }
+
+    case 'phone': {
+      const sourceText = typeof rawValue === 'string' ? rawValue : beforeLabel;
+      const parsed = parseStrictPhone(sourceText);
+      if (!parsed) {
+        return {
+          rowId: row.id,
+          rowTitle,
+          status: 'incompatible',
+          beforeValue: rawValue,
+          beforeLabel,
+          afterValue: null,
+          afterLabel: '',
+          reason: 'invalid-phone',
+        };
+      }
+      return {
+        rowId: row.id,
+        rowTitle,
+        status: 'converted',
+        beforeValue: rawValue,
+        beforeLabel,
+        afterValue: parsed,
+        afterLabel: formatValue(targetProp, parsed),
       };
     }
 
@@ -503,7 +565,9 @@ function classifyRowConversion(
     }
 
     default: {
-      const text = beforeLabel.trim();
+      const preserved =
+        isContactPropType(sourceProp.type) && typeof rawValue === 'string' ? rawValue : beforeLabel;
+      const text = preserved.trim();
       if (!text) {
         return {
           rowId: row.id,
@@ -522,8 +586,8 @@ function classifyRowConversion(
         status: 'converted',
         beforeValue: rawValue,
         beforeLabel,
-        afterValue: beforeLabel,
-        afterLabel: beforeLabel,
+        afterValue: preserved,
+        afterLabel: preserved,
       };
     }
   }

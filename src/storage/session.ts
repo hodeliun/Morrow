@@ -3,7 +3,7 @@ import type { Command } from '../core/commands';
 import { isDocEmpty } from '../core/doc';
 import { snapshotDue } from '../core/history';
 import { emptyWorkspace } from '../core/model';
-import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, Snapshot, WorkspaceState } from '../core/model';
+import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, Snapshot, WorkspaceState } from '../core/model';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { isEffectivelyTrashed } from '../core/tree';
@@ -408,39 +408,33 @@ export class WorkspaceSession {
       return { ok: false, code: 'unsupported', message: 'That database property identifier is ambiguous.' };
     }
     const property = matchingProperties[0]!;
-    if (property.type !== 'number' && property.type !== 'text' && property.type !== 'checkbox') {
+    if (!isPilotDataEditableType(property.type)) {
       return {
         ok: false,
         code: 'read-only',
-        message: 'Only manual number, text, and checkbox properties can be edited through this contract.',
+        message: 'Only manual editable properties can be edited through this contract.',
       };
     }
-    if (
-      (property.type === 'number' && (typeof candidateValue !== 'number' || !Number.isFinite(candidateValue))) ||
-      (property.type === 'text' &&
-        !(candidateValue === null || (typeof candidateValue === 'string' && candidateValue.length <= 10_000))) ||
-      (property.type === 'checkbox' && typeof candidateValue !== 'boolean')
-    ) {
-      return {
-        ok: false,
-        code: 'invalid-value',
-        message:
-          property.type === 'number'
-            ? 'Number cells require a finite number.'
-            : property.type === 'text'
-              ? 'Text cells require an exact string of at most 10,000 units or null.'
-              : 'Checkbox cells require a boolean.',
-      };
+    const validationError = validatePilotDataCellCandidate(property, candidateValue);
+    if (validationError) {
+      return { ok: false, code: 'invalid-value', message: validationError };
     }
-    const value = candidateValue as number | string | boolean | null;
+    const value: PropValue =
+      property.type === 'multiSelect' && Array.isArray(candidateValue)
+        ? candidateValue.length > 0
+          ? [...candidateValue]
+          : null
+        : (candidateValue as PropValue);
     const before = pilotDataCellValue(row.properties, property.id);
     if (!before) {
-      return { ok: false, code: 'unsupported', message: 'That cell is not a representable scalar value.' };
+      return { ok: false, code: 'unsupported', message: 'That cell is not a representable value.' };
     }
     if (!isPilotDataHistoryCellValueForType(before, property.type)) {
       return { ok: false, code: 'unsupported', message: 'That cell value does not match its property type.' };
     }
-    if (before.present && before.value === value) return { ok: true, revision };
+    if ((!before.present && value === null) || (before.present && samePilotDataRawValue(before.value, value))) {
+      return { ok: true, revision };
+    }
     let stagedRevision = revision;
     const result = this.executePilotDataCommand(
       {
@@ -553,14 +547,11 @@ export class WorkspaceSession {
       return { ok: false, code: 'property-not-found', message: 'That history property no longer exists.' };
     }
     const property = properties[0]!;
-    if (
-      properties.length !== 1 ||
-      (property.type !== 'number' && property.type !== 'text' && property.type !== 'checkbox')
-    ) {
+    if (properties.length !== 1 || !isPilotDataEditableType(property.type)) {
       return {
         ok: false,
         code: 'unsupported',
-        message: 'That history property is no longer a unique number, text, or checkbox property.',
+        message: 'That history property is no longer an editable Polaris Dados property.',
       };
     }
     const expectedBefore = direction === 'undo' ? entry.after : entry.before;
@@ -579,8 +570,12 @@ export class WorkspaceSession {
     }
 
     const nextProperties = { ...row.properties };
-    if (target.present) setOwnPropertyValue(nextProperties, property.id, target.value);
-    else delete nextProperties[property.id];
+    if (target.present) {
+      const nextVal: PropValue = Array.isArray(target.value)
+        ? [...target.value]
+        : (target.value as string | number | boolean | null);
+      setOwnPropertyValue(nextProperties, property.id, nextVal);
+    } else delete nextProperties[property.id];
 
     const updatedRow: PageMeta = { ...row, properties: nextProperties, updatedAt: Date.now() };
     const nextState: WorkspaceState = {
@@ -936,6 +931,76 @@ function hasLiveCanvasRow(pages: Record<PageId, PageMeta>, databaseId: PageId): 
   );
 }
 
+function isPilotDataEditableType(type: PropType): boolean {
+  return (
+    type === 'number' ||
+    type === 'text' ||
+    type === 'email' ||
+    type === 'phone' ||
+    type === 'url' ||
+    type === 'checkbox' ||
+    type === 'select' ||
+    type === 'multiSelect'
+  );
+}
+
+function validatePilotDataCellCandidate(
+  property: NonNullable<PageMeta['database']>['properties'][number],
+  candidateValue: unknown,
+): string | null {
+  switch (property.type) {
+    case 'number':
+      return typeof candidateValue === 'number' && Number.isFinite(candidateValue)
+        ? null
+        : 'Number cells require a finite number.';
+    case 'text':
+    case 'email':
+    case 'phone':
+    case 'url':
+      return candidateValue === null || (typeof candidateValue === 'string' && candidateValue.length <= 10_000)
+        ? null
+        : 'Text or contact cells require an exact string of at most 10,000 units or null.';
+    case 'checkbox':
+      return typeof candidateValue === 'boolean' || candidateValue === null
+        ? null
+        : 'Checkbox cells require a boolean or null.';
+    case 'select':
+      if (candidateValue === null) return null;
+      return typeof candidateValue === 'string' &&
+        property.options.some((option) => option.id === candidateValue)
+        ? null
+        : 'Select cells require a valid option ID or null.';
+    case 'multiSelect': {
+      if (candidateValue === null) return null;
+      if (!Array.isArray(candidateValue) || candidateValue.length > 200) {
+        return 'Multi-select cells require an option ID array or null.';
+      }
+      const seen = new Set<string>();
+      for (const item of candidateValue) {
+        if (
+          typeof item !== 'string' ||
+          seen.has(item) ||
+          !property.options.some((option) => option.id === item)
+        ) {
+          return 'Multi-select cells require unique valid option IDs.';
+        }
+        seen.add(item);
+      }
+      return null;
+    }
+    default:
+      return 'That property type is not editable.';
+  }
+}
+
+function samePilotDataRawValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => item === b[index]);
+  }
+  return false;
+}
+
 function pilotDataCellValue(
   properties: Record<string, unknown>,
   propertyId: string,
@@ -946,6 +1011,13 @@ function pilotDataCellValue(
   if (typeof value === 'number' && Number.isFinite(value)) return { present: true, value };
   if (typeof value === 'string' && value.length <= 10_000) return { present: true, value };
   if (typeof value === 'boolean') return { present: true, value };
+  if (
+    Array.isArray(value) &&
+    value.length <= 200 &&
+    value.every((item) => typeof item === 'string' && item.length <= 200)
+  ) {
+    return { present: true, value: [...value] };
+  }
   return null;
 }
 
@@ -955,20 +1027,32 @@ function isValidPilotDataCellValue(value: PilotDataHistoryCellValue): boolean {
     : value.value === null ||
         (typeof value.value === 'number' && Number.isFinite(value.value)) ||
         (typeof value.value === 'string' && value.value.length <= 10_000) ||
-        typeof value.value === 'boolean';
+        typeof value.value === 'boolean' ||
+        (Array.isArray(value.value) &&
+          value.value.length <= 200 &&
+          value.value.every((item) => typeof item === 'string' && item.length <= 200));
 }
 
 function isPilotDataHistoryCellValueForType(value: PilotDataHistoryCellValue, type: PropType): boolean {
   if (value.present === false) return value.value === null;
-  if (value.value === null) return type === 'number' || type === 'text' || type === 'checkbox';
+  if (value.value === null) return isPilotDataEditableType(type);
   if (type === 'number') return typeof value.value === 'number' && Number.isFinite(value.value);
-  if (type === 'text') return typeof value.value === 'string' && value.value.length <= 10_000;
+  if (type === 'text' || type === 'email' || type === 'phone' || type === 'url')
+    return typeof value.value === 'string' && value.value.length <= 10_000;
   if (type === 'checkbox') return typeof value.value === 'boolean';
+  if (type === 'select') return typeof value.value === 'string' && value.value.length <= 200;
+  if (type === 'multiSelect') {
+    return (
+      Array.isArray(value.value) &&
+      value.value.length <= 200 &&
+      value.value.every((item) => typeof item === 'string' && item.length <= 200)
+    );
+  }
   return false;
 }
 
 function samePilotDataCellValue(a: PilotDataHistoryCellValue, b: PilotDataHistoryCellValue): boolean {
-  return a.present === b.present && a.value === b.value;
+  return a.present === b.present && samePilotDataRawValue(a.value, b.value);
 }
 
 function pilotDataDatabasesForPages(state: WorkspaceState, pageIds: PageId[]): Set<PageId> {
