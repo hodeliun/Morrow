@@ -751,4 +751,95 @@ describe('per-view saved AND/OR filter groups, quick filter separation, and colu
       });
     }
   });
+
+  it('keeps quick search transient on blur without persisting to Markdown, stealing focus, or blocking Options', async () => {
+    const { vault, hostId } = createSampleVault();
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const noteHost = document.createElement('div');
+    document.body.append(noteHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => noteRoot.unmount());
+      noteHost.remove();
+    });
+
+    await act(async () => {
+      noteRoot.render(
+        createElement(PageEditor, {
+          pageId: hostId,
+          doc: session.getState().docs[hostId]!,
+          editable: true,
+          find: null,
+          onExitTop: () => {},
+          onDirty: () => {},
+        }),
+      );
+    });
+    await waitForSelector(noteHost, '.polaris-dados-linked-provider-root');
+
+    const lv1 = noteHost.querySelectorAll<HTMLElement>('.polaris-dados-linked-provider-root')[0]!;
+    const quickSearch = lv1.querySelector<HTMLInputElement>('input[data-action="view-quick-search"]')!;
+    const optionsButton = lv1.querySelector<HTMLButtonElement>('button[data-action="view-settings-toggle"]')!;
+
+    // Type term in quick search, blur out, and click Options immediately
+    await act(async () => {
+      quickSearch.focus();
+      setInputValue(quickSearch, 'Routine');
+      quickSearch.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+      optionsButton.focus();
+      optionsButton.click();
+    });
+    await flushTicks(4);
+
+    // 1) Options opens immediately
+    const currentOptionsButton = lv1.querySelector<HTMLButtonElement>(
+      'button[data-action="view-settings-toggle"]',
+    )!;
+    expect(currentOptionsButton.getAttribute('aria-expanded')).toBe('true');
+    expect(lv1.querySelector('[data-view-settings="true"]')).not.toBeNull();
+
+    // 2) Focus is NOT stolen back to view-quick-search
+    const currentQuickSearch = lv1.querySelector<HTMLInputElement>('input[data-action="view-quick-search"]')!;
+    expect(document.activeElement).toBe(currentOptionsButton);
+    expect(document.activeElement).not.toBe(currentQuickSearch);
+
+    // 3) Quick search remains transient/local and is NOT persisted to Hub.md on flush
+    expect(await session.flush()).toBe(true);
+    const savedHub = vault.text('Hub.md')!;
+    const markers = [...savedHub.matchAll(/<!-- morrow:polaris-dados-view:v1:[A-Za-z0-9_-]+ -->/g)];
+    expect(markers).toHaveLength(2);
+    expect(decodePolarisDadosViewMarker(markers[0]![0])?.search).toBeUndefined();
+
+    // 4) Quick filter stays active in input, badge, and table while Options is open and after closing Options, and clears cleanly
+    expect(currentQuickSearch.value).toBe('Routine');
+    expect(lv1.querySelector('[data-view-quick-filter="true"]')?.textContent).toContain('Routine');
+    expect([...lv1.querySelectorAll('tbody tr')].map((r) => r.getAttribute('data-row-id'))).toEqual([
+      'row-beta',
+    ]);
+
+    await act(async () => {
+      currentOptionsButton.click();
+    });
+    await flushTicks(2);
+    expect(lv1.querySelector('[data-view-settings="true"]')).toBeNull();
+    expect(lv1.querySelector<HTMLInputElement>('input[data-action="view-quick-search"]')!.value).toBe(
+      'Routine',
+    );
+    expect([...lv1.querySelectorAll('tbody tr')].map((r) => r.getAttribute('data-row-id'))).toEqual([
+      'row-beta',
+    ]);
+
+    await act(async () => {
+      lv1.querySelector<HTMLButtonElement>('button[data-action="view-clear-quick-filter"]')!.click();
+    });
+    await flushTicks(3);
+    expect(lv1.querySelector<HTMLInputElement>('input[data-action="view-quick-search"]')!.value).toBe('');
+    expect(lv1.querySelector('[data-view-quick-filter="true"]')).toBeNull();
+    expect(lv1.querySelectorAll('tbody tr')).toHaveLength(4);
+  });
 });

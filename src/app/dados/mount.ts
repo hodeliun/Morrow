@@ -1294,9 +1294,6 @@ export function mountPolarisDados(
           if (currentSnapshot?.status === 'ready') refreshLinkedTable();
         }
       });
-      searchInput.addEventListener('blur', () => {
-        commitQuickSearch();
-      });
       searchLabel.append(searchInput);
       tools.append(searchLabel);
     }

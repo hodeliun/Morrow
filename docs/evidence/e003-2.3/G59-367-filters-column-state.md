@@ -49,19 +49,20 @@
   - Avaliação pura de todos os operadores (incluindo `0`, `false`, vazio/não vazio, `row-title`, opções por ID/nome e fórmula).
   - Combinações aninhadas `AND`/`OR`, grupos vazios, retrocompatibilidade com `filter` simples e propriedade ausente.
   - Projeção independente de filtro rápido vs. filtro salvo e helpers `moveColumnByStep` / `reorderColumnOrder`.
-- `src/app/dados/linkedViewFiltersAndLayout.e003.test.ts` (**3 testes**, `+3` novos, `happy-dom` + `MemoryVault` + `VaultRepository` + `WorkspaceSession`):
+- `src/app/dados/linkedViewFiltersAndLayout.e003.test.ts` (**4 testes**, `+4` novos, `happy-dom` + `MemoryVault` + `VaultRepository` + `WorkspaceSession`):
   1. Configuração pela UI de grupos `AND`/`OR` salvos em `lv-1`, limpeza do filtro rápido (`view-clear-quick-filter`) preservando o filtro salvo intacto, isolamento de `lv-2` e da origem (`DatabaseView`), persistência após `flush` + fechar + reabrir cofre, e limpeza explícita via `view-clear-saved-filters`.
   2. Alteração em `lv-1` de ordem (`Alt+ArrowRight` no teclado e `dragstart`/`drop` no mouse), largura (arraste `pointerdown`→`pointermove`→`pointerup` no mouse e `ArrowRight` no teclado), alinhamento (`right`), quebra de texto (`wrap`) e ocultação/reexibição de coluna, confirmando isolamento total de `lv-2` e da origem e reidratação exata após salvar e reabrir.
   3. Traduções `pt`/`en`/`es` e bloqueio de mutações em modo somente leitura com filtro rápido local sem gravação em disco.
+  4. **Regressão Rodada B:** digitação em `view-quick-search` seguida de `blur` + clique em `view-settings-toggle` (**Opções**) mantém `quickSearchDraft` transitório sem persistir `search` no Markdown após `session.flush()`, sem roubar foco e sem bloquear a abertura imediata de **Opções**, preservando o filtro rápido localmente até ser limpo por `view-clear-quick-filter` (com compatibilidade mantida para `Enter` em `linkedViewCompactToolbar.e003.test.ts`).
 
 ---
 
 ## 3. Comandos Executados e Resultados Reais
 
-Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public Fork-worktrees\e003-2.3`:
+Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public Fork-worktrees\e003-2.3` (após correção da Rodada B):
 - `npm run typecheck` (`tsc -p tsconfig.json`): **PASS** (exit `0`).
 - `npm run lint` (`eslint .`): **PASS** (exit `0`, zero erros e warnings).
-- `npm test` (`vitest run`): **PASS** (exit `0`) — **55 arquivos de teste passados (55)**, **436 testes passados (436)**, 0 falhos, 0 pulados (`+8` novos testes em relação ao baseline `#366` de `53` arquivos / `428` testes).
+- `npm test` (`vitest run`): **PASS** (exit `0`) — **55 arquivos de teste passados (55)**, **441 testes passados (441)**, 0 falhos, 0 pulados.
 - `npm run build:web` (`tsc -p tsconfig.json && vite build && npm run build:mcp`): **PASS** (exit `0`; `4620` módulos transformados no renderer, `dist/index.html` `2.26 kB` | gzip `0.75 kB`; `466` módulos transformados no MCP, `dist-mcp/index.js` `1,972.82 kB` | gzip `543.78 kB`).
 
 ---
