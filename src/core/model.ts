@@ -123,6 +123,8 @@ export const WIDGET_KINDS: readonly WidgetKind[] = [
   'line',
 ];
 
+export type RowHeight = 'compact' | 'normal' | 'tall';
+
 export interface ViewDef {
   id: string;
   name: string;
@@ -148,6 +150,8 @@ export interface ViewDef {
   limit?: number;
   // how many of a table's first columns stay in place while it scrolls sideways
   frozen?: number;
+  // row height density for table views, missing means 'normal'
+  rowHeight?: RowHeight;
   // quick search query active for this view, missing when empty
   search?: string;
   // the tiles of a dashboard view, in order

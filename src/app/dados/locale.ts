@@ -168,6 +168,16 @@ export interface ProviderMessages {
   readonly columnActionsLabel: (column: string) => string;
   readonly columnWidthLabel: string;
   readonly resetColumnWidth: string;
+  readonly frozenColumnsLabel: string;
+  readonly frozenNone: string;
+  readonly frozenFirst: string;
+  readonly frozenCount: (count: number) => string;
+  readonly rowHeightLabel: string;
+  readonly rowHeightCompact: string;
+  readonly rowHeightNormal: string;
+  readonly rowHeightTall: string;
+  readonly expandCell: (column: string, row: string) => string;
+  readonly collapseCell: (column: string, row: string) => string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -361,6 +371,16 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     columnActionsLabel: (column) => `Opções da coluna ${column}`,
     columnWidthLabel: 'Largura (px)',
     resetColumnWidth: 'Redefinir largura',
+    frozenColumnsLabel: 'Colunas congeladas',
+    frozenNone: 'Nenhuma',
+    frozenFirst: 'A primeira coluna',
+    frozenCount: (count) => `As primeiras ${count} colunas`,
+    rowHeightLabel: 'Altura da linha',
+    rowHeightCompact: 'Compacta',
+    rowHeightNormal: 'Normal',
+    rowHeightTall: 'Alta',
+    expandCell: (column, row) => `Expandir ${column} de ${row}`,
+    collapseCell: (column, row) => `Recolher ${column} de ${row}`,
   },
   en: {
     region: 'Polaris Data',
@@ -548,6 +568,16 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     columnActionsLabel: (column) => `Column options for ${column}`,
     columnWidthLabel: 'Width (px)',
     resetColumnWidth: 'Reset width',
+    frozenColumnsLabel: 'Frozen columns',
+    frozenNone: 'None',
+    frozenFirst: 'The first column',
+    frozenCount: (count) => `The first ${count} columns`,
+    rowHeightLabel: 'Row height',
+    rowHeightCompact: 'Compact',
+    rowHeightNormal: 'Normal',
+    rowHeightTall: 'Tall',
+    expandCell: (column, row) => `Expand ${column} for ${row}`,
+    collapseCell: (column, row) => `Collapse ${column} for ${row}`,
   },
   es: {
     region: 'Polaris Datos',
@@ -741,6 +771,16 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     columnActionsLabel: (column) => `Opciones de la columna ${column}`,
     columnWidthLabel: 'Ancho (px)',
     resetColumnWidth: 'Restablecer ancho',
+    frozenColumnsLabel: 'Columnas congeladas',
+    frozenNone: 'Ninguna',
+    frozenFirst: 'La primera columna',
+    frozenCount: (count) => `Las primeras ${count} columnas`,
+    rowHeightLabel: 'Altura de fila',
+    rowHeightCompact: 'Compacta',
+    rowHeightNormal: 'Normal',
+    rowHeightTall: 'Alta',
+    expandCell: (column, row) => `Expandir ${column} para ${row}`,
+    collapseCell: (column, row) => `Contraer ${column} para ${row}`,
   },
 };
 

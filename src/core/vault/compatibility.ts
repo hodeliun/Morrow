@@ -66,6 +66,7 @@ const VIEW_KEYS = new Set([
   'hideEmptyGroups',
   'limit',
   'frozen',
+  'rowHeight',
   'search',
   'widgets',
 ]);
@@ -545,6 +546,14 @@ function viewIssue(raw: unknown): string | null {
     (typeof raw.frozen !== 'number' || !Number.isInteger(raw.frozen) || raw.frozen <= 0 || raw.frozen > 20)
   ) {
     return 'A database view frozen-column count is not supported.';
+  }
+  if (
+    Object.hasOwn(raw, 'rowHeight') &&
+    raw.rowHeight !== 'compact' &&
+    raw.rowHeight !== 'normal' &&
+    raw.rowHeight !== 'tall'
+  ) {
+    return 'A database view row height setting is not supported.';
   }
   if (Object.hasOwn(raw, 'search') && (typeof raw.search !== 'string' || raw.search.length > 500)) {
     return 'A database view quick-search value is not supported.';

@@ -41,6 +41,8 @@ export interface PolarisDadosFilterGroupSet {
 
 export type PolarisDadosColumnAlign = 'left' | 'center' | 'right';
 export type PolarisDadosColumnWrap = 'wrap' | 'nowrap';
+export type PolarisDadosFrozenCount = 0 | 1 | 2 | 3 | 4;
+export type PolarisDadosRowHeight = 'compact' | 'normal' | 'tall';
 
 export interface PolarisDadosViewFilter {
   propertyId: string;
@@ -64,6 +66,8 @@ export interface PolarisDadosViewData extends Record<string, unknown> {
   hiddenColumns?: string[];
   columnAlign?: Record<string, PolarisDadosColumnAlign>;
   columnWrap?: Record<string, PolarisDadosColumnWrap>;
+  frozenColumns?: PolarisDadosFrozenCount;
+  rowHeight?: PolarisDadosRowHeight;
 }
 
 export const POLARIS_DADOS_VIEW_NODE = 'polarisDadosView';
@@ -73,6 +77,7 @@ export const POLARIS_DADOS_MIN_COLUMN_WIDTH = 80;
 export const POLARIS_DADOS_MAX_COLUMN_WIDTH = 1200;
 export const POLARIS_DADOS_DEFAULT_TITLE_WIDTH = 260;
 export const POLARIS_DADOS_DEFAULT_COLUMN_WIDTH = 180;
+export const POLARIS_DADOS_MAX_FROZEN_COLUMNS = 4;
 
 const MAX_ID_LENGTH = 128;
 const MAX_TITLE_LENGTH = 300;
@@ -93,6 +98,8 @@ const ALLOWED_DATA_KEYS = new Set<string>([
   'hiddenColumns',
   'columnAlign',
   'columnWrap',
+  'frozenColumns',
+  'rowHeight',
 ]);
 const FILTER_KEYS = ['propertyId', 'op', 'value'];
 const FILTER_GROUP_SET_KEYS = ['combinator', 'groups'];
@@ -123,6 +130,7 @@ const UNARY_FILTER_OPERATORS = new Set<PolarisDadosFilterOperator>([
 ]);
 const COLUMN_ALIGNMENTS = new Set<PolarisDadosColumnAlign>(['left', 'center', 'right']);
 const COLUMN_WRAPS = new Set<PolarisDadosColumnWrap>(['wrap', 'nowrap']);
+const ROW_HEIGHTS = new Set<PolarisDadosRowHeight>(['compact', 'normal', 'tall']);
 const VIEW_LAYOUTS = new Set<PolarisDadosViewLayout>(['table', 'list', 'gallery']);
 const VIEW_BLOCK_PARENTS = new Set([
   'doc',
@@ -315,6 +323,23 @@ function hasValidShape(value: unknown): value is PolarisDadosViewData {
   ) {
     return false;
   }
+  if (
+    value.frozenColumns !== undefined &&
+    value.frozenColumns !== null &&
+    (typeof value.frozenColumns !== 'number' ||
+      !Number.isInteger(value.frozenColumns) ||
+      value.frozenColumns < 0 ||
+      value.frozenColumns > POLARIS_DADOS_MAX_FROZEN_COLUMNS)
+  ) {
+    return false;
+  }
+  if (
+    value.rowHeight !== undefined &&
+    value.rowHeight !== null &&
+    (typeof value.rowHeight !== 'string' || !ROW_HEIGHTS.has(value.rowHeight as PolarisDadosRowHeight))
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -387,6 +412,17 @@ function orderedData(value: PolarisDadosViewData): PolarisDadosViewData {
     if (entries.length > 0) {
       result.columnWrap = Object.fromEntries(entries);
     }
+  }
+  if (
+    typeof value.frozenColumns === 'number' &&
+    Number.isInteger(value.frozenColumns) &&
+    value.frozenColumns >= 1 &&
+    value.frozenColumns <= POLARIS_DADOS_MAX_FROZEN_COLUMNS
+  ) {
+    result.frozenColumns = value.frozenColumns as PolarisDadosFrozenCount;
+  }
+  if (value.rowHeight === 'compact' || value.rowHeight === 'tall') {
+    result.rowHeight = value.rowHeight;
   }
   return result;
 }

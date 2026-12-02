@@ -283,6 +283,14 @@ export function changeLinkedViewSource(params: {
     ...(filteredHiddenColumns && filteredHiddenColumns.length > 0 ? { hiddenColumns: filteredHiddenColumns } : {}),
     ...(filteredColumnAlign ? { columnAlign: filteredColumnAlign } : {}),
     ...(filteredColumnWrap ? { columnWrap: filteredColumnWrap } : {}),
+    ...(typeof latestData.frozenColumns === 'number' &&
+    latestData.frozenColumns >= 1 &&
+    latestData.frozenColumns <= 4
+      ? { frozenColumns: latestData.frozenColumns }
+      : {}),
+    ...(latestData.rowHeight === 'compact' || latestData.rowHeight === 'tall'
+      ? { rowHeight: latestData.rowHeight }
+      : {}),
   };
   const canonical = decodePolarisDadosViewMarker(encodePolarisDadosViewMarker(nextData));
   if (!canonical) {

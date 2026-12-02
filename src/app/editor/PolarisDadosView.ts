@@ -684,6 +684,8 @@ export const PolarisDadosView = Node.create<PolarisDadosViewOptions>({
       hiddenColumns: { default: null },
       columnAlign: { default: null },
       columnWrap: { default: null },
+      frozenColumns: { default: null },
+      rowHeight: { default: null },
     };
   },
 

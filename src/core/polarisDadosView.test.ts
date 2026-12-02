@@ -198,4 +198,52 @@ describe('polarisDadosView codec (#134 / #361)', () => {
     expect(isPolarisDadosViewData({ ...sampleView(), columnAlign: { notes: 'justify' } })).toBe(false);
     expect(isPolarisDadosViewData({ ...sampleView(), columnWrap: { notes: 'ellipsis' } })).toBe(false);
   });
+
+  it('round-trips #370 frozenColumns and rowHeight while omitting defaults and rejecting invalid values', () => {
+    const frozenTallView = sampleView({
+      viewId: 'lv-frozen',
+      title: 'Frozen Tall View',
+      frozenColumns: 3,
+      rowHeight: 'tall',
+    });
+    const marker = encodePolarisDadosViewMarker(frozenTallView);
+    expect(decodePolarisDadosViewMarker(marker)).toEqual(frozenTallView);
+
+    const md = `# Frozen Host\n\n${marker}\n`;
+    expect(findUnrepresentablePageContent(md)).toBeNull();
+    const doc = markdownToDoc(md);
+    expect(validateDoc(doc).ok).toBe(true);
+    expect(polarisDadosViewDocIssue(doc)).toBeNull();
+    expect(docToMarkdown(doc)).toBe(md);
+
+    // Defaults (0 / 'normal') are omitted in canonical encoding
+    const withDefaults = sampleView({
+      viewId: 'lv-frozen-defaults',
+      frozenColumns: 0,
+      rowHeight: 'normal',
+    });
+    const canonicalDefaults = encodePolarisDadosViewMarker(withDefaults);
+    expect(decodePolarisDadosViewMarker(canonicalDefaults)).toEqual({
+      version: 1,
+      viewId: 'lv-frozen-defaults',
+      sourceDatabaseId: 'db-1',
+      title: 'Sprint View',
+      columnOrder: ['done', 'notes'],
+      filter: { propertyId: 'score', op: 'gte', value: 10 },
+    });
+
+    // Rejects non-canonical defaults and invalid values
+    const nonCanonicalFrozen = JSON.stringify({ ...sampleView(), frozenColumns: 0 });
+    const nonCanonicalFrozenB64 = btoa(nonCanonicalFrozen).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    expect(decodePolarisDadosViewMarker(`<!-- morrow:polaris-dados-view:v1:${nonCanonicalFrozenB64} -->`)).toBeNull();
+
+    const nonCanonicalHeight = JSON.stringify({ ...sampleView(), rowHeight: 'normal' });
+    const nonCanonicalHeightB64 = btoa(nonCanonicalHeight).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    expect(decodePolarisDadosViewMarker(`<!-- morrow:polaris-dados-view:v1:${nonCanonicalHeightB64} -->`)).toBeNull();
+
+    expect(isPolarisDadosViewData({ ...sampleView(), frozenColumns: -1 })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), frozenColumns: 5 })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), frozenColumns: 1.5 })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), rowHeight: 'huge' })).toBe(false);
+  });
 });

@@ -1,6 +1,7 @@
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
 import {
   POLARIS_DADOS_MAX_COLUMN_WIDTH,
+  POLARIS_DADOS_MAX_FROZEN_COLUMNS,
   POLARIS_DADOS_MIN_COLUMN_WIDTH,
   POLARIS_DADOS_ROW_TITLE_COLUMN,
 } from '../../core/polarisDadosView';
@@ -12,6 +13,8 @@ import type {
   PolarisDadosFilterGroupSet,
   PolarisDadosFilterOperator,
   PolarisDadosFilterRule,
+  PolarisDadosFrozenCount,
+  PolarisDadosRowHeight,
   PolarisDadosViewLayout,
 } from '../../core/polarisDadosView';
 import type { LinkedViewHostActions } from './linkedViewHost';
@@ -421,6 +424,9 @@ export function mountPolarisDados(
   let openColumnMenuKey: string | null = null;
   let draggingColumnKey: string | null = null;
   let resizingColumn: { key: string; width: number } | null = null;
+  const expandedCells = new Set<string>();
+  const cellExpandKey = (rowId: string, columnId: string) => `${rowId}:${columnId}`;
+  const expandFocusKey = (rowId: string, columnId: string) => `expand:${rowId}:${columnId}`;
   let pendingFlush: PendingFlush | null = null;
   let notice: Notice | null = null;
   let busy = false;
@@ -761,7 +767,11 @@ export function mountPolarisDados(
       return null;
     const cell = active.closest<HTMLTableCellElement>('td[data-focus-key]');
     if (!cell || cell.closest('table') !== table) return null;
-    if (active !== cell && !active.matches('button[data-action="edit"]')) return null;
+    if (
+      active !== cell &&
+      !active.matches('button[data-action="edit"], button[data-action="toggle-expand"]')
+    )
+      return null;
     return { key: active.getAttribute('data-focus-key'), cellKey: cell.getAttribute('data-focus-key')! };
   };
 
@@ -1410,6 +1420,74 @@ export function mountPolarisDados(
     layoutText.textContent = messages.layoutLabel;
     layoutRow.append(layoutText, renderLayoutSelect('view-options-layout', effectiveLayout(), lockOptions));
     optionsMenu.append(layoutRow);
+
+    if (effectiveLayout() === 'table') {
+      const frozenRow = document.createElement('label');
+      frozenRow.className = 'db-options-toggle';
+      const frozenText = document.createElement('span');
+      frozenText.textContent = messages.frozenColumnsLabel;
+      const frozenSelect = document.createElement('select');
+      frozenSelect.className = 'text-input small polaris-dados-layout-select';
+      frozenSelect.dataset.action = 'view-frozen-columns';
+      frozenSelect.dataset.focusKey = 'view-frozen-columns';
+      frozenSelect.setAttribute('aria-label', messages.frozenColumnsLabel);
+      frozenSelect.disabled = readOnly || lockOptions;
+      const currentFrozen = config.frozenColumns ?? 0;
+      for (const count of [0, 1, 2, 3, 4] as const) {
+        const opt = document.createElement('option');
+        opt.value = String(count);
+        opt.textContent =
+          count === 0
+            ? messages.frozenNone
+            : count === 1
+              ? messages.frozenFirst
+              : messages.frozenCount(count);
+        opt.selected = currentFrozen === count;
+        frozenSelect.append(opt);
+      }
+      frozenSelect.value = String(currentFrozen);
+      frozenSelect.addEventListener('change', () => {
+        const nextFrozen = Math.min(
+          POLARIS_DADOS_MAX_FROZEN_COLUMNS,
+          Math.max(0, Number(frozenSelect.value) || 0),
+        ) as PolarisDadosFrozenCount;
+        void commitLinkedConfigPatch({ frozenColumns: nextFrozen }, 'view-frozen-columns');
+      });
+      frozenRow.append(frozenText, frozenSelect);
+      optionsMenu.append(frozenRow);
+
+      const rowHeightRow = document.createElement('label');
+      rowHeightRow.className = 'db-options-toggle';
+      const rowHeightText = document.createElement('span');
+      rowHeightText.textContent = messages.rowHeightLabel;
+      const rowHeightSelect = document.createElement('select');
+      rowHeightSelect.className = 'text-input small polaris-dados-layout-select';
+      rowHeightSelect.dataset.action = 'view-row-height';
+      rowHeightSelect.dataset.focusKey = 'view-row-height';
+      rowHeightSelect.setAttribute('aria-label', messages.rowHeightLabel);
+      rowHeightSelect.disabled = readOnly || lockOptions;
+      const currentRowHeight = config.rowHeight ?? 'normal';
+      for (const [val, label] of [
+        ['compact', messages.rowHeightCompact],
+        ['normal', messages.rowHeightNormal],
+        ['tall', messages.rowHeightTall],
+      ] as const) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = label;
+        opt.selected = currentRowHeight === val;
+        rowHeightSelect.append(opt);
+      }
+      rowHeightSelect.value = currentRowHeight;
+      rowHeightSelect.addEventListener('change', () => {
+        const value = rowHeightSelect.value;
+        const nextRowHeight: PolarisDadosRowHeight =
+          value === 'compact' || value === 'tall' ? value : 'normal';
+        void commitLinkedConfigPatch({ rowHeight: nextRowHeight }, 'view-row-height');
+      });
+      rowHeightRow.append(rowHeightText, rowHeightSelect);
+      optionsMenu.append(rowHeightRow);
+    }
 
     if (activeLinkedFilterCount(config) > 0) {
       const clearBtn = document.createElement('button');
@@ -3664,6 +3742,75 @@ export function mountPolarisDados(
     return menu;
   };
 
+  const stickyLeftOffsets = (
+    columns: readonly PresentedProperty[],
+    frozen: number,
+    widthOf: (column: PresentedProperty) => number,
+  ): Array<number | null> => {
+    let left = 0;
+    return columns.map((column, index) => {
+      if (index >= frozen) return null;
+      const offset = left;
+      left += widthOf(column);
+      return offset;
+    });
+  };
+
+  const applyStickyColumnStyle = (
+    target: HTMLElement,
+    stickyLeft: number | null,
+    isFrozenLast: boolean,
+    isHeader: boolean,
+  ) => {
+    if (stickyLeft === null) return;
+    target.classList.add('is-frozen');
+    if (isFrozenLast) target.classList.add('is-frozen-last');
+    target.dataset.frozenColumn = 'true';
+    target.style.position = 'sticky';
+    target.style.left = `${stickyLeft}px`;
+    target.style.zIndex = isHeader ? '3' : '2';
+    target.style.background = 'var(--bg)';
+  };
+
+  const createCellExpandButton = (
+    row: DataApiRow,
+    columnId: string,
+    columnName: string,
+    expanded: boolean,
+  ): HTMLButtonElement => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'polaris-dados-cell-expand';
+    btn.dataset.action = 'toggle-expand';
+    btn.dataset.rowId = row.id;
+    btn.dataset.colId = columnId;
+    btn.dataset.focusKey = expandFocusKey(row.id, columnId);
+    btn.setAttribute('aria-expanded', String(expanded));
+    const label = expanded
+      ? messages.collapseCell(columnName, row.title)
+      : messages.expandCell(columnName, row.title);
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', expanded ? 'm18 15-6-6-6 6' : 'm6 9 6 6 6-6');
+    svg.append(path);
+    btn.append(svg);
+    btn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleCellExpand(row.id, columnId, expandFocusKey(row.id, columnId));
+    });
+    return btn;
+  };
+
   const renderLinkedGrid = (snapshot: ReadySnapshot, config: LinkedViewConfig): HTMLTableElement => {
     const formulaScope = formulaScopeForRender(snapshot);
     const projection = linkedProjection(snapshot, config);
@@ -3671,9 +3818,13 @@ export function mountPolarisDados(
     const widthOf = (column: PresentedProperty): number =>
       resizingColumn?.key === column.columnId ? resizingColumn.width : column.width;
     const totalWidth = projection.properties.reduce((sum, column) => sum + widthOf(column), 0);
+    const frozen = Math.min(projection.frozenColumns, projection.properties.length);
+    const offsets = stickyLeftOffsets(projection.properties, frozen, widthOf);
 
     const table = document.createElement('table');
-    table.className = 'polaris-dados-grid';
+    table.className = `polaris-dados-grid is-row-${projection.rowHeight}`;
+    table.dataset.frozenColumns = String(frozen);
+    table.dataset.rowHeight = projection.rowHeight;
     table.setAttribute('aria-label', projection.hideTitle ? messages.linkedViewRegion : projection.title);
     table.style.borderCollapse = 'collapse';
     table.style.tableLayout = 'fixed';
@@ -3699,8 +3850,9 @@ export function mountPolarisDados(
 
     const head = document.createElement('thead');
     const headingRow = document.createElement('tr');
-    for (const column of projection.properties) {
+    projection.properties.forEach((column, colIndex) => {
       const colWidth = widthOf(column);
+      const stickyLeft = offsets[colIndex] ?? null;
       const heading = document.createElement('th');
       heading.scope = 'col';
       heading.dataset.columnKey = column.key;
@@ -3708,13 +3860,23 @@ export function mountPolarisDados(
       if (column.kind === 'property') heading.dataset.columnId = column.id;
       heading.dataset.columnAlign = column.align;
       heading.dataset.columnWrap = column.wrap;
-      heading.style.position = 'relative';
       heading.style.textAlign = column.align;
       heading.style.width = `${colWidth}px`;
-      heading.style.padding = '0.45rem 0.65rem';
+      heading.style.padding =
+        projection.rowHeight === 'compact'
+          ? '0.2rem 0.5rem'
+          : projection.rowHeight === 'tall'
+            ? '0.5rem 0.65rem'
+            : '0.45rem 0.65rem';
       heading.style.borderBottom = '1px solid currentColor';
-      heading.style.opacity = '0.85';
       heading.style.whiteSpace = column.wrap === 'wrap' ? 'normal' : 'nowrap';
+      if (stickyLeft !== null) {
+        applyStickyColumnStyle(heading, stickyLeft, colIndex === frozen - 1, true);
+        heading.style.opacity = '1';
+      } else {
+        heading.style.position = 'relative';
+        heading.style.opacity = '0.85';
+      }
 
       if (!readOnly) {
         heading.draggable = true;
@@ -3836,6 +3998,21 @@ export function mountPolarisDados(
               0,
             );
             table.style.width = `${nextTotal}px`;
+            if (frozen > 0 && colIndex < frozen) {
+              const liveOffsets = stickyLeftOffsets(projection.properties, frozen, (candidate) =>
+                candidate.columnId === column.columnId ? latestWidth : candidate.width,
+              );
+              for (let idx = colIndex + 1; idx < frozen; idx += 1) {
+                const offset = liveOffsets[idx];
+                if (offset === null || offset === undefined) continue;
+                const th = headingRow.children[idx] as HTMLElement | undefined;
+                if (th) th.style.left = `${offset}px`;
+                for (const bodyRow of table.querySelectorAll<HTMLTableRowElement>('tbody tr')) {
+                  const td = bodyRow.cells[idx] as HTMLElement | undefined;
+                  if (td) td.style.left = `${offset}px`;
+                }
+              }
+            }
           };
           const finish = () => {
             document.removeEventListener('pointermove', onMove);
@@ -3871,13 +4048,23 @@ export function mountPolarisDados(
       }
 
       headingRow.append(heading);
-    }
+    });
     head.append(headingRow);
     table.append(head);
 
     const body = document.createElement('tbody');
     for (const row of projection.rows) {
-      body.append(renderLinkedRow(snapshot, row, projection.properties, formulaScope));
+      body.append(
+        renderLinkedRow(
+          snapshot,
+          row,
+          projection.properties,
+          formulaScope,
+          offsets,
+          frozen,
+          projection.rowHeight,
+        ),
+      );
     }
     table.append(body);
     return table;
@@ -4002,10 +4189,33 @@ export function mountPolarisDados(
     row: DataApiRow,
     columns: readonly PresentedProperty[],
     formulaScope: FormulaEvaluationScope,
+    offsets: readonly (number | null)[],
+    frozen: number,
+    rowHeight: PolarisDadosRowHeight,
   ): HTMLTableRowElement => {
     const tableRow = document.createElement('tr');
     tableRow.dataset.rowId = row.id;
-    for (const column of columns) tableRow.append(renderLinkedCell(snapshot, row, column, formulaScope));
+    const rowExpanded = columns.some((column) =>
+      expandedCells.has(cellExpandKey(row.id, column.columnId)),
+    );
+    if (rowExpanded) {
+      tableRow.classList.add('is-row-expanded');
+      tableRow.dataset.expanded = 'true';
+    }
+    columns.forEach((column, colIndex) => {
+      tableRow.append(
+        renderLinkedCell(
+          snapshot,
+          row,
+          column,
+          formulaScope,
+          offsets[colIndex] ?? null,
+          colIndex === frozen - 1,
+          rowHeight,
+          rowExpanded,
+        ),
+      );
+    });
     return tableRow;
   };
 
@@ -4013,14 +4223,31 @@ export function mountPolarisDados(
     cell: HTMLTableCellElement,
     align: PolarisDadosColumnAlign,
     wrap: PolarisDadosColumnWrap,
+    rowHeight: PolarisDadosRowHeight,
+    cellExpanded: boolean,
+    rowExpanded: boolean,
   ) => {
     cell.dataset.columnAlign = align;
     cell.dataset.columnWrap = wrap;
+    cell.dataset.rowHeight = rowHeight;
     cell.style.textAlign = align;
-    if (wrap === 'wrap') {
+    cell.style.padding =
+      rowHeight === 'compact'
+        ? '0.2rem 0.5rem'
+        : rowHeight === 'tall'
+          ? '0.55rem 0.65rem'
+          : '0.45rem 0.65rem';
+    if (cellExpanded) {
+      cell.classList.add('is-cell-expanded');
+      cell.dataset.cellExpanded = 'true';
+    }
+    if (rowExpanded || rowHeight === 'tall') {
+      cell.style.verticalAlign = 'top';
+    }
+    if (wrap === 'wrap' || cellExpanded || rowHeight === 'tall') {
       cell.style.whiteSpace = 'normal';
       cell.style.overflowWrap = 'anywhere';
-      cell.style.overflow = 'visible';
+      cell.style.overflow = cellExpanded || wrap === 'wrap' ? 'visible' : 'hidden';
       cell.style.textOverflow = 'clip';
     } else {
       cell.style.whiteSpace = 'nowrap';
@@ -4034,25 +4261,57 @@ export function mountPolarisDados(
     row: DataApiRow,
     column: PresentedProperty,
     formulaScope: FormulaEvaluationScope,
+    stickyLeft: number | null,
+    isFrozenLast: boolean,
+    rowHeight: PolarisDadosRowHeight,
+    rowExpanded: boolean,
   ): HTMLTableCellElement => {
+    const cellExpanded = expandedCells.has(cellExpandKey(row.id, column.columnId));
     if (column.kind === 'property') {
       const cell = renderCell(snapshot, row, column.property, formulaScope);
       cell.dataset.columnKey = column.key;
-      applyCellPresentation(cell, column.align, column.wrap);
+      cell.dataset.colId = column.columnId;
+      applyCellPresentation(cell, column.align, column.wrap, rowHeight, cellExpanded, rowExpanded);
+      applyStickyColumnStyle(cell, stickyLeft, isFrozenLast, false);
+      const isEditingThisCell =
+        draft?.rowId === row.id && draft.propertyId === column.id && pendingFlush?.kind !== 'cell';
+      if (!isEditingThisCell) {
+        const display = displayCell(row, snapshot.schema.properties, column.property, formulaScope);
+        if (
+          cellExpanded ||
+          display.accessibleText.length >= 24 ||
+          display.accessibleText.includes('\n')
+        ) {
+          const inner = document.createElement('div');
+          inner.className = 'polaris-dados-cell-inner';
+          const existing = [...cell.childNodes];
+          for (const child of existing) inner.append(child);
+          inner.append(createCellExpandButton(row, column.columnId, column.name, cellExpanded));
+          cell.append(inner);
+        }
+      }
       return cell;
     }
     const cell = document.createElement('td');
     cell.dataset.columnKey = column.key;
+    cell.dataset.colId = column.columnId;
     cell.dataset.rowTitle = 'true';
     cell.dataset.focusKey = gridCellFocusKey(row.id, '@row-title');
     cell.tabIndex = -1;
-    cell.style.padding = '0.45rem 0.65rem';
     cell.style.borderBottom = '1px solid currentColor';
-    applyCellPresentation(cell, column.align, column.wrap);
+    applyCellPresentation(cell, column.align, column.wrap, rowHeight, cellExpanded, rowExpanded);
+    applyStickyColumnStyle(cell, stickyLeft, isFrozenLast, false);
     const title = document.createElement('span');
     title.textContent = row.title;
     title.setAttribute('aria-label', `${column.name}: ${row.title}`);
-    cell.append(title);
+    if (cellExpanded || row.title.length >= 24 || row.title.includes('\n')) {
+      const inner = document.createElement('div');
+      inner.className = 'polaris-dados-cell-inner';
+      inner.append(title, createCellExpandButton(row, column.columnId, column.name, cellExpanded));
+      cell.append(inner);
+    } else {
+      cell.append(title);
+    }
     return cell;
   };
 
@@ -4182,6 +4441,13 @@ export function mountPolarisDados(
       return false;
     const headings = [...headingRow.querySelectorAll<HTMLTableCellElement>('th')];
     const cols = [...table.querySelectorAll<HTMLTableColElement>('colgroup col')];
+    const frozen = Math.min(projection.frozenColumns, projection.properties.length);
+    if (
+      table.dataset.frozenColumns !== String(frozen) ||
+      table.dataset.rowHeight !== projection.rowHeight
+    ) {
+      return false;
+    }
     if (headings.some((heading, index) => heading.dataset.columnKey !== projection.properties[index]?.key))
       return false;
     if (
@@ -4227,9 +4493,16 @@ export function mountPolarisDados(
       if (headerBtn) headerBtn.textContent = projection.properties[column]!.name;
       else headings[column]!.textContent = projection.properties[column]!.name;
     }
+    const offsets = stickyLeftOffsets(projection.properties, frozen, (column) => column.width);
     for (let rowIndex = 0; rowIndex < projection.rows.length; rowIndex += 1) {
       const row = projection.rows[rowIndex]!;
       const renderedRow = renderedRows[rowIndex]!;
+      const rowExpanded = projection.properties.some((column) =>
+        expandedCells.has(cellExpandKey(row.id, column.columnId)),
+      );
+      renderedRow.classList.toggle('is-row-expanded', rowExpanded);
+      if (rowExpanded) renderedRow.dataset.expanded = 'true';
+      else delete renderedRow.dataset.expanded;
       const cells = [...renderedRow.querySelectorAll<HTMLTableCellElement>('td')];
       for (let columnIndex = 0; columnIndex < projection.properties.length; columnIndex += 1) {
         const column = projection.properties[columnIndex]!;
@@ -4256,7 +4529,18 @@ export function mountPolarisDados(
           if (cancel) cancel.disabled = busy || pendingFlush?.kind === 'cell';
           continue;
         }
-        cell.replaceWith(renderLinkedCell(snapshot, row, column, formulaScope));
+        cell.replaceWith(
+          renderLinkedCell(
+            snapshot,
+            row,
+            column,
+            formulaScope,
+            offsets[columnIndex] ?? null,
+            columnIndex === frozen - 1,
+            projection.rowHeight,
+            rowExpanded,
+          ),
+        );
       }
     }
     refreshNotices(snapshot);
@@ -5662,7 +5946,7 @@ export function mountPolarisDados(
     if (!enteringFromRegion) {
       if (!element.contains(target)) return false;
       const excluded = target.closest<HTMLElement>(
-        'input, textarea, select, [contenteditable="true"], [data-view-settings], [data-view-toolbar], [data-col-menu], [role="dialog"], [role="menu"], [role="separator"], thead, button:not([data-action="edit"]), summary',
+        'input, textarea, select, [contenteditable="true"], [data-view-settings], [data-view-toolbar], [data-col-menu], [role="dialog"], [role="menu"], [role="separator"], thead, button:not([data-action="edit"]):not([data-action="toggle-expand"]), summary',
       );
       if (excluded && element.contains(excluded)) {
         return false;
@@ -5788,8 +6072,56 @@ export function mountPolarisDados(
     return true;
   };
 
+  const toggleCellExpand = (rowId: string, columnId: string, returnFocusKey: string | null) => {
+    const key = cellExpandKey(rowId, columnId);
+    if (expandedCells.has(key)) expandedCells.delete(key);
+    else expandedCells.add(key);
+    render(false, returnFocusKey);
+  };
+
+  const toggleLinkedCellFromKeyboard = (event: KeyboardEvent): boolean => {
+    if (
+      event.defaultPrevented ||
+      event.repeat ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.key !== 'Enter' ||
+      !event.shiftKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      viewPanelOpen ||
+      viewDraft ||
+      draft
+    ) {
+      return false;
+    }
+    const target = event.target;
+    if (!(target instanceof document.defaultView!.HTMLElement) || document.activeElement !== target) {
+      return false;
+    }
+    if (!element.contains(target) || isTextEditingTarget(target, document)) return false;
+    const excluded = target.closest<HTMLElement>(
+      'input, textarea, select, [contenteditable="true"], [data-view-settings], [data-view-toolbar], [data-col-menu], [role="dialog"], [role="menu"], [role="separator"], thead, button:not([data-action="edit"]):not([data-action="toggle-expand"]), summary',
+    );
+    if (excluded && element.contains(excluded)) return false;
+    const table = target.closest<HTMLTableElement>('table.polaris-dados-grid');
+    const cell = target.closest<HTMLTableCellElement>('td[data-col-id]');
+    const row = cell?.closest<HTMLTableRowElement>('tr[data-row-id]');
+    if (!table || !container.contains(table) || !cell || !row || !row.closest('tbody')) return false;
+    const rowId = row.dataset.rowId;
+    const colId = cell.dataset.colId;
+    if (!rowId || !colId) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    const returnKey = target.getAttribute('data-focus-key') ?? cell.getAttribute('data-focus-key');
+    toggleCellExpand(rowId, colId, returnKey);
+    return true;
+  };
+
   const onRootKeyDown = (event: KeyboardEvent) => {
     if (openLinkedRowFromTitle(event)) return;
+    if (toggleLinkedCellFromKeyboard(event)) return;
     if (navigateGridArrow(event)) return;
     if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
     const activeElement = document.activeElement;

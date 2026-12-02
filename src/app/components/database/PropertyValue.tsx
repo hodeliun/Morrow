@@ -127,11 +127,13 @@ export function PropertyInput({
   prop,
   row,
   editable,
+  expanded = false,
 }: {
   dbId: PageId;
   prop: PropDef;
   row: PageMeta;
   editable: boolean;
+  expanded?: boolean;
 }) {
   const value = row.properties[prop.id] ?? null;
   const [picker, setPicker] = useState<HTMLElement | null>(null);
@@ -262,7 +264,7 @@ export function PropertyInput({
     }
     default: {
       const text = typeof value === 'string' ? value : value === null ? '' : String(value);
-      if (prop.type === 'text' && prop.wrap)
+      if (prop.type === 'text' && (prop.wrap || expanded))
         return (
           <WrappedText
             label={label}
@@ -425,7 +427,7 @@ export function DraftInput({
         settled.current = false;
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter') {
+        if (event.key === 'Enter' && !event.shiftKey) {
           event.preventDefault();
           commit();
           settled.current = true;

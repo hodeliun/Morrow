@@ -404,7 +404,83 @@
 }
 .polaris-dados-grid-wrap {
   max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
+}
+.polaris-dados-grid .is-frozen {
+  background: var(--bg);
+}
+.polaris-dados-grid thead th.is-frozen {
+  z-index: 3;
+  opacity: 1;
+  color: var(--text-muted);
+}
+.polaris-dados-grid tbody td.is-frozen {
+  z-index: 2;
+}
+.polaris-dados-grid .is-frozen-last {
+  box-shadow: inset -1px 0 0 var(--border-strong);
+}
+.polaris-dados-grid.is-row-compact th,
+.polaris-dados-grid.is-row-compact td {
+  height: 28px;
+}
+.polaris-dados-grid.is-row-normal th,
+.polaris-dados-grid.is-row-normal td {
+  height: 34px;
+}
+.polaris-dados-grid.is-row-tall tbody td {
+  height: 64px;
+  vertical-align: top;
+}
+.polaris-dados-grid tbody tr.is-row-expanded td {
+  height: auto;
+  vertical-align: top;
+}
+.polaris-dados-cell-inner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+.polaris-dados-cell-inner > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.polaris-dados-grid td.is-cell-expanded .polaris-dados-cell-inner > :first-child {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.polaris-dados-cell-expand {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0.65;
+}
+.polaris-dados-cell-expand:hover,
+.polaris-dados-cell-expand:focus-visible {
+  opacity: 1;
+  background: var(--hover);
+  color: var(--text);
+}
+.polaris-dados-cell-expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .polaris-dados-col-header-btn {
   display: block;
@@ -1041,6 +1117,8 @@ textarea.text-input.small {
   margin-top: 8px;
 }
 .db-table-wrap {
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
 }
 .db-table {
@@ -1103,11 +1181,42 @@ textarea.text-input.small {
   min-width: 36px;
 }
 /* columns kept in place while the table scrolls sideways, with a line where they end */
-.db-table .is-frozen {
+.db-table .is-frozen,
+.prose .inline-database .db-table .is-frozen {
   background: var(--bg);
+}
+.db-table thead th.is-frozen {
+  z-index: 3;
+}
+.db-table tbody td.is-frozen {
+  z-index: 2;
 }
 .db-table .is-frozen-last {
   box-shadow: inset -1px 0 0 var(--border-strong);
+}
+.db-table.is-row-compact th,
+.db-table.is-row-compact td {
+  height: 28px;
+}
+.db-table.is-row-tall tbody td,
+.prose .inline-database .db-table.is-row-tall tbody td {
+  height: 64px;
+  vertical-align: top;
+}
+.db-table tbody tr.is-row-expanded td,
+.prose .inline-database .db-table tbody tr.is-row-expanded td {
+  height: auto;
+  vertical-align: top;
+  overflow: visible;
+}
+.db-row-expand {
+  opacity: 0.55;
+  flex: 0 0 auto;
+}
+.db-table tr:hover .db-row-expand,
+.db-row-expand:focus-visible,
+.db-table tr.is-row-expanded .db-row-expand {
+  opacity: 1;
 }
 /* a tick box sits in the middle of its column, the box is a block of its own so it is centred by its margins */
 .db-table td.db-col-checkbox .prop-checkbox {
@@ -1136,6 +1245,10 @@ textarea.text-input.small {
 }
 .db-table tr.is-selected {
   background: var(--accent-soft);
+}
+.db-table tr.is-selected .is-frozen,
+.prose .inline-database .db-table tr.is-selected .is-frozen {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg);
 }
 .db-bulk-bar {
   display: flex;

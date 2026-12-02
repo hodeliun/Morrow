@@ -387,6 +387,7 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
       ...(view.hideEmptyGroups ? { hideEmptyGroups: true } : {}),
       ...(view.limit !== undefined ? { limit: view.limit } : {}),
       ...(view.frozen ? { frozen: view.frozen } : {}),
+      ...(view.rowHeight === 'compact' || view.rowHeight === 'tall' ? { rowHeight: view.rowHeight } : {}),
       ...(view.search?.trim() ? { search: view.search } : {}),
       ...(view.widgets ? { widgets: view.widgets.map((widget) => ({ ...widget })) } : {}),
     })),

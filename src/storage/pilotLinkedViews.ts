@@ -6,6 +6,7 @@ import {
   isPolarisDadosViewData,
   normalizePolarisDadosViewData,
   POLARIS_DADOS_MAX_COLUMN_WIDTH,
+  POLARIS_DADOS_MAX_FROZEN_COLUMNS,
   POLARIS_DADOS_MIN_COLUMN_WIDTH,
   POLARIS_DADOS_ROW_TITLE_COLUMN,
   polarisDadosViewDocIssue,
@@ -14,6 +15,8 @@ import type {
   PolarisDadosColumnAlign,
   PolarisDadosColumnWrap,
   PolarisDadosFilterGroupSet,
+  PolarisDadosFrozenCount,
+  PolarisDadosRowHeight,
   PolarisDadosViewData,
   PolarisDadosViewLayout,
 } from '../core/polarisDadosView';
@@ -261,6 +264,8 @@ function configFrom(data: PolarisDadosViewData): LinkedViewConfig {
     hiddenColumns: data.hiddenColumns ? [...data.hiddenColumns] : [],
     columnAlign: data.columnAlign ? { ...data.columnAlign } : {},
     columnWrap: data.columnWrap ? { ...data.columnWrap } : {},
+    frozenColumns: data.frozenColumns ?? 0,
+    rowHeight: data.rowHeight ?? 'normal',
   };
 }
 
@@ -608,6 +613,8 @@ function copyConfig(config: LinkedViewConfig): LinkedViewConfig {
     hiddenColumns: config.hiddenColumns ? [...config.hiddenColumns] : [],
     columnAlign: config.columnAlign ? { ...config.columnAlign } : {},
     columnWrap: config.columnWrap ? { ...config.columnWrap } : {},
+    frozenColumns: config.frozenColumns ?? 0,
+    rowHeight: config.rowHeight ?? 'normal',
   };
 }
 
@@ -625,6 +632,8 @@ function configFingerprint(config: LinkedViewConfig): string {
     config.hiddenColumns ?? [],
     config.columnAlign ?? {},
     config.columnWrap ?? {},
+    config.frozenColumns ?? 0,
+    config.rowHeight ?? 'normal',
   ]);
 }
 
@@ -648,6 +657,8 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
       'hiddenColumns',
       'columnAlign',
       'columnWrap',
+      'frozenColumns',
+      'rowHeight',
     ]);
     const patchRecord = patch as Record<string, unknown>;
     if (Object.keys(patchRecord).some((key) => !allowedKeys.has(key))) {
@@ -668,6 +679,8 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
     const hasHiddenColumns = Object.hasOwn(patchRecord, 'hiddenColumns');
     const hasColumnAlign = Object.hasOwn(patchRecord, 'columnAlign');
     const hasColumnWrap = Object.hasOwn(patchRecord, 'columnWrap');
+    const hasFrozenColumns = Object.hasOwn(patchRecord, 'frozenColumns');
+    const hasRowHeight = Object.hasOwn(patchRecord, 'rowHeight');
     if (hasTitle && typeof patchRecord.title !== 'string') {
       return { ok: false, message: 'A linked-view title must be a string.' };
     }
@@ -779,6 +792,27 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
       }
       columnWrap = nextWrap;
     }
+    let frozenColumns: PolarisDadosFrozenCount = current.frozenColumns ?? 0;
+    if (hasFrozenColumns) {
+      const candidate = patchRecord.frozenColumns;
+      if (
+        typeof candidate !== 'number' ||
+        !Number.isInteger(candidate) ||
+        candidate < 0 ||
+        candidate > POLARIS_DADOS_MAX_FROZEN_COLUMNS
+      ) {
+        return { ok: false, message: 'frozenColumns must be an integer between 0 and 4.' };
+      }
+      frozenColumns = candidate as PolarisDadosFrozenCount;
+    }
+    let rowHeight: PolarisDadosRowHeight = current.rowHeight ?? 'normal';
+    if (hasRowHeight) {
+      const candidate = patchRecord.rowHeight;
+      if (candidate !== 'compact' && candidate !== 'normal' && candidate !== 'tall') {
+        return { ok: false, message: 'rowHeight must be compact, normal, or tall.' };
+      }
+      rowHeight = candidate;
+    }
     const next: LinkedViewConfig = {
       title: hasTitle ? patchRecord.title as string : current.title,
       columnOrder: hasColumnOrder ? [...patchRecord.columnOrder as string[]] : [...current.columnOrder],
@@ -792,6 +826,8 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
       hiddenColumns,
       columnAlign,
       columnWrap,
+      frozenColumns,
+      rowHeight,
     };
     const candidate = dataWithConfig(viewId, sourceDatabaseId, next);
     const canonical = decodePolarisDadosViewMarker(encodePolarisDadosViewMarker(candidate));
@@ -864,6 +900,17 @@ function dataWithConfig(
   }
   if (config.columnWrap && Object.keys(config.columnWrap).length > 0) {
     result.columnWrap = { ...config.columnWrap };
+  }
+  if (
+    typeof config.frozenColumns === 'number' &&
+    Number.isInteger(config.frozenColumns) &&
+    config.frozenColumns >= 1 &&
+    config.frozenColumns <= POLARIS_DADOS_MAX_FROZEN_COLUMNS
+  ) {
+    result.frozenColumns = config.frozenColumns;
+  }
+  if (config.rowHeight === 'compact' || config.rowHeight === 'tall') {
+    result.rowHeight = config.rowHeight;
   }
   return normalizePolarisDadosViewData(result);
 }

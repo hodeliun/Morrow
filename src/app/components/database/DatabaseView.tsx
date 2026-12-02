@@ -3,8 +3,10 @@ import {
   ArrowDownUp,
   ArrowUp,
   Calendar,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ClipboardList,
   Columns3,
   Download,
@@ -1187,27 +1189,53 @@ function Toolbar({
             <GroupSettings dbId={dbId} database={database} view={view} rows={rows} />
           )}
           {view.type === 'table' && (
-            <label className="field">
-              <span>{t('database.frozenColumns')}</span>
-              <select
-                className="text-input small"
-                value={String(view.frozen ?? 0)}
-                onChange={(event) =>
-                  updateView(dbId, view.id, (current) => {
-                    const { frozen: _old, ...rest } = current;
-                    const frozen = Number(event.target.value);
-                    return frozen > 0 ? { ...rest, frozen } : rest;
-                  })
-                }
-              >
-                <option value="0">{t('database.frozenNone')}</option>
-                {[1, 2, 3, 4].map((count) => (
-                  <option key={count} value={count}>
-                    {count === 1 ? t('database.frozenFirst') : t('database.frozenCount', { count })}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <>
+              <label className="field">
+                <span>{t('database.frozenColumns')}</span>
+                <select
+                  className="text-input small"
+                  data-action="db-frozen-columns"
+                  disabled={!editable}
+                  value={String(view.frozen ?? 0)}
+                  onChange={(event) =>
+                    updateView(dbId, view.id, (current) => {
+                      const { frozen: _old, ...rest } = current;
+                      const frozen = Number(event.target.value);
+                      return frozen > 0 ? { ...rest, frozen } : rest;
+                    })
+                  }
+                >
+                  <option value="0">{t('database.frozenNone')}</option>
+                  {[1, 2, 3, 4].map((count) => (
+                    <option key={count} value={count}>
+                      {count === 1 ? t('database.frozenFirst') : t('database.frozenCount', { count })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>{t('database.rowHeight')}</span>
+                <select
+                  className="text-input small"
+                  data-action="db-row-height"
+                  disabled={!editable}
+                  value={view.rowHeight ?? 'normal'}
+                  onChange={(event) =>
+                    updateView(dbId, view.id, (current) => {
+                      const { rowHeight: _old, ...rest } = current;
+                      const rowHeight = event.target.value;
+                      return rowHeight === 'compact' || rowHeight === 'tall'
+                        ? { ...rest, rowHeight }
+                        : rest;
+                    })
+                  }
+                >
+                  <option value="compact">{t('database.rowHeightCompact')}</option>
+                  <option value="normal">{t('database.rowHeightNormal')}</option>
+                  <option value="tall">{t('database.rowHeightTall')}</option>
+                </select>
+              </label>
+            </>
           )}
           {view.type !== 'calendar' && view.type !== 'board' && view.type !== 'timeline' && (
             <label className="field">
@@ -1416,7 +1444,19 @@ interface ViewProps {
   editable: boolean;
 }
 
-function RowTitle({ row, editable, autoFocus }: { row: PageMeta; editable: boolean; autoFocus?: boolean }) {
+function RowTitle({
+  row,
+  editable,
+  autoFocus,
+  expanded,
+  onToggleExpand,
+}: {
+  row: PageMeta;
+  editable: boolean;
+  autoFocus?: boolean;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
+}) {
   return (
     <div className="db-title">
       <span className="tree-icon">
@@ -1432,6 +1472,27 @@ function RowTitle({ row, editable, autoFocus }: { row: PageMeta; editable: boole
         onCommit={(title) => run({ type: 'page.rename', id: row.id, title, now: Date.now() })}
       />
       {autoFocus && <FocusLast />}
+      {onToggleExpand && (
+        <button
+          type="button"
+          className="icon-button tiny db-row-expand"
+          data-action="db-row-expand"
+          aria-expanded={Boolean(expanded)}
+          aria-label={
+            expanded
+              ? t('database.collapseRow', { title: displayTitle(row) })
+              : t('database.expandRow', { title: displayTitle(row) })
+          }
+          title={
+            expanded
+              ? t('database.collapseRow', { title: displayTitle(row) })
+              : t('database.expandRow', { title: displayTitle(row) })
+          }
+          onClick={onToggleExpand}
+        >
+          {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+        </button>
+      )}
       <button
         type="button"
         className="icon-button tiny db-open"
@@ -1547,11 +1608,17 @@ function TableView({
   const [header, setHeader] = useState<{ prop: PropDef; anchor: HTMLElement } | null>(null);
   const [adding, setAdding] = useState<HTMLElement | null>(null);
   const [focusNew, setFocusNew] = useState<string | null>(null);
+  const [expandedByView, setExpandedByView] = useState<Record<string, boolean>>({});
   const shiftKeyRef = useRef(false);
   // the width being dragged, saved to the view once the drag ends
   const [dragging, setDragging] = useState<{ key: string; width: number } | null>(null);
   // the column being dragged to another place
   const [moving, setMoving] = useState<string | null>(null);
+  const toggleExpandedRow = (rowId: PageId) => {
+    const key = `${view.id}:${rowId}`;
+    setExpandedByView((current) => ({ ...current, [key]: !current[key] }));
+  };
+  const rowHeight = view.rowHeight ?? 'normal';
   const columns = viewColumns(view, props);
   const keyOf = (column: (typeof columns)[number]) => (column === TITLE_PROP ? TITLE_PROP : column.id);
   const moveColumn = (key: string, before: string) =>
@@ -1593,19 +1660,24 @@ function TableView({
   // before it end. the row checkboxes stay in place with them
   const frozen = Math.min(view.frozen ?? 0, columns.length);
   const lead = editable ? SELECT_WIDTH : 0;
-  const stuck = (index: number): React.CSSProperties | undefined => {
+  const stuck = (index: number, headerCell = false): React.CSSProperties | undefined => {
     if (index >= frozen) return undefined;
     let left = lead;
     for (let at = 0; at < index; at++) left += widthOf(keyOf(columns[at]!));
-    return { position: 'sticky', left, zIndex: 2 };
+    return { position: 'sticky', left, zIndex: headerCell ? 3 : 2 };
   };
   const stuckClass = (index: number) =>
     index < frozen ? ` is-frozen${index === frozen - 1 ? ' is-frozen-last' : ''}` : '';
-  const selectStuck: React.CSSProperties | undefined =
-    frozen > 0 ? { position: 'sticky', left: 0, zIndex: 2 } : undefined;
+  const selectStuck = (headerCell = false): React.CSSProperties | undefined =>
+    frozen > 0 ? { position: 'sticky', left: 0, zIndex: headerCell ? 3 : 2 } : undefined;
   return (
     <div className="db-table-wrap">
-      <table className={`db-table${editable ? ' is-filled' : ''}`} style={{ width: total }}>
+      <table
+        className={`db-table${editable ? ' is-filled' : ''} is-row-${rowHeight}`}
+        data-frozen-columns={frozen}
+        data-row-height={rowHeight}
+        style={{ width: total }}
+      >
         <colgroup>
           {editable && <col className="db-col-select" style={{ width: SELECT_WIDTH }} />}
           {columns.map((column) => (
@@ -1620,7 +1692,7 @@ function TableView({
               <th
                 scope="col"
                 className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`}
-                style={selectStuck}
+                style={selectStuck(true)}
               >
                 <SelectAllCheckbox
                   checked={allChecked}
@@ -1664,7 +1736,7 @@ function TableView({
                     key={key}
                     scope="col"
                     className={`db-col-title${moving === key ? ' is-moving' : ''}${stuckClass(index)}`}
-                    style={stuck(index)}
+                    style={stuck(index, true)}
                     {...drag}
                   >
                     {t('database.name')}
@@ -1676,7 +1748,7 @@ function TableView({
                   key={key}
                   scope="col"
                   className={`${moving === key ? 'is-moving' : ''}${stuckClass(index)}` || undefined}
-                  style={stuck(index)}
+                  style={stuck(index, true)}
                   {...drag}
                 >
                   <button
@@ -1708,10 +1780,30 @@ function TableView({
         <tbody>
           {rows.map((row) => {
             const isSelected = editable && selectedIds.has(row.id);
+            const isExpanded = Boolean(expandedByView[`${view.id}:${row.id}`]);
+            const rowClass = `${isSelected ? 'is-selected' : ''}${isExpanded ? ' is-row-expanded' : ''}`.trim();
             return (
-              <tr key={row.id} className={isSelected ? 'is-selected' : undefined}>
+              <tr
+                key={row.id}
+                className={rowClass || undefined}
+                data-row-id={row.id}
+                data-expanded={isExpanded ? 'true' : undefined}
+                onKeyDown={(event) => {
+                  if (
+                    event.shiftKey &&
+                    event.key === 'Enter' &&
+                    !event.ctrlKey &&
+                    !event.metaKey &&
+                    !event.altKey &&
+                    !(event.target instanceof HTMLTextAreaElement)
+                  ) {
+                    event.preventDefault();
+                    toggleExpandedRow(row.id);
+                  }
+                }}
+              >
                 {editable && (
-                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck}>
+                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)}>
                     <input
                       type="checkbox"
                       className="prop-checkbox db-row-checkbox"
@@ -1730,8 +1822,14 @@ function TableView({
                 )}
                 {columns.map((column, index) =>
                   column === TITLE_PROP ? (
-                    <td key={TITLE_PROP} className={`db-col-title${stuckClass(index)}`} style={stuck(index)}>
-                      <RowTitle row={row} editable={editable} autoFocus={focusNew === row.id} />
+                    <td key={TITLE_PROP} className={`db-col-title${stuckClass(index)}`} style={stuck(index, false)}>
+                      <RowTitle
+                        row={row}
+                        editable={editable}
+                        autoFocus={focusNew === row.id}
+                        expanded={isExpanded}
+                        onToggleExpand={() => toggleExpandedRow(row.id)}
+                      />
                     </td>
                   ) : (
                     <td
@@ -1741,9 +1839,15 @@ function TableView({
                         `${column.type === 'checkbox' ? 'db-col-checkbox' : ''}${stuckClass(index)}`.trim() ||
                         undefined
                       }
-                      style={stuck(index)}
+                      style={stuck(index, false)}
                     >
-                      <PropertyInput dbId={dbId} prop={column} row={row} editable={editable} />
+                      <PropertyInput
+                        dbId={dbId}
+                        prop={column}
+                        row={row}
+                        editable={editable}
+                        expanded={isExpanded}
+                      />
                     </td>
                   ),
                 )}

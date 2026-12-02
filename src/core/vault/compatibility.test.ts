@@ -56,6 +56,7 @@ describe('vault representability guard for Morrow 2.3.0', () => {
           name: 'Table',
           type: 'table',
           frozen: 2,
+          rowHeight: 'tall',
           widths: { name: 240 },
           columns: ['name', 'status', 'start'],
           filters: [{ id: 'f1', prop: 'status', op: 'isNot', value: 'done' }],
@@ -174,6 +175,14 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         }),
       ),
     ).toMatch(/unsupported fields/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote({
+          properties: [{ id: 'name', name: 'Name', type: 'text' }],
+          views: [{ id: 'v1', name: 'Table', type: 'table', rowHeight: 'giant' }],
+        }),
+      ),
+    ).toMatch(/row height/i);
     expect(
       findUnrepresentablePageContent('---\ntags: [a]\ntag: b\n---\nBody\n'),
     ).toMatch(/two different tag fields/i);

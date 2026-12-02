@@ -1,11 +1,14 @@
 import {
   POLARIS_DADOS_DEFAULT_COLUMN_WIDTH,
   POLARIS_DADOS_DEFAULT_TITLE_WIDTH,
+  POLARIS_DADOS_MAX_FROZEN_COLUMNS,
   POLARIS_DADOS_ROW_TITLE_COLUMN,
 } from '../../core/polarisDadosView';
 import type {
   PolarisDadosColumnAlign,
   PolarisDadosColumnWrap,
+  PolarisDadosFrozenCount,
+  PolarisDadosRowHeight,
   PolarisDadosViewLayout,
 } from '../../core/polarisDadosView';
 import type { DataApiRow } from '../plugins/dataApi';
@@ -44,6 +47,8 @@ export interface LinkedViewProjection {
   readonly hideTitle: boolean;
   readonly collapsed: boolean;
   readonly layout: PolarisDadosViewLayout;
+  readonly frozenColumns: PolarisDadosFrozenCount;
+  readonly rowHeight: PolarisDadosRowHeight;
   readonly search: string;
   readonly savedFilterCount: number;
   readonly quickFilterActive: boolean;
@@ -140,6 +145,17 @@ export function projectLinkedView(
   const hideTitle = config.hideTitle === true;
   const collapsed = options.collapsedOverride ?? config.collapsed === true;
   const layout = options.layoutOverride ?? config.layout ?? 'table';
+  const rawFrozen = config.frozenColumns ?? 0;
+  const frozenColumns = (
+    typeof rawFrozen === 'number' &&
+    Number.isInteger(rawFrozen) &&
+    rawFrozen >= 1 &&
+    rawFrozen <= POLARIS_DADOS_MAX_FROZEN_COLUMNS
+      ? rawFrozen
+      : 0
+  ) as PolarisDadosFrozenCount;
+  const rowHeight: PolarisDadosRowHeight =
+    config.rowHeight === 'compact' || config.rowHeight === 'tall' ? config.rowHeight : 'normal';
   const search = options.searchOverride ?? config.search ?? '';
   const quickFilterActive = search.trim().length > 0;
 
@@ -161,6 +177,8 @@ export function projectLinkedView(
     hideTitle,
     collapsed,
     layout,
+    frozenColumns,
+    rowHeight,
     search,
     savedFilterCount,
     quickFilterActive,

@@ -3,6 +3,8 @@ import type {
   PolarisDadosColumnAlign,
   PolarisDadosColumnWrap,
   PolarisDadosFilterGroupSet,
+  PolarisDadosFrozenCount,
+  PolarisDadosRowHeight,
   PolarisDadosViewLayout,
 } from '../../core/polarisDadosView';
 import {
@@ -38,6 +40,8 @@ export interface LinkedViewConfig {
   readonly hiddenColumns?: readonly string[];
   readonly columnAlign?: Readonly<Record<string, PolarisDadosColumnAlign>>;
   readonly columnWrap?: Readonly<Record<string, PolarisDadosColumnWrap>>;
+  readonly frozenColumns?: PolarisDadosFrozenCount;
+  readonly rowHeight?: PolarisDadosRowHeight;
 }
 
 export interface LinkedViewDiagnostic {
