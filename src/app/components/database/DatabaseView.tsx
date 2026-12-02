@@ -403,7 +403,14 @@ export function DatabaseView({
         <DashboardView dbId={page.id} database={database} view={view} rows={rows} editable={editable} />
       )}
       {view.type === 'calendar' && (
-        <CalendarView dbId={page.id} database={database} view={view} rows={rows} editable={editable} />
+        <CalendarView
+          dbId={page.id}
+          database={database}
+          view={view}
+          rows={rows}
+          props={visible}
+          editable={editable}
+        />
       )}
       {view.type === 'timeline' && (
         <TimelineView database={database} view={view} rows={rows} editable={editable} />
@@ -500,6 +507,19 @@ function newRowAndOpen(dbId: PageId, values: Record<string, PropValue>): void {
   if (id) openPage(id);
 }
 
+function withViewType(current: ViewDef, type: ViewType, database: DatabaseDef): ViewDef {
+  const fresh = newView(type, database, () => current.id);
+  return {
+    ...current,
+    type,
+    groupBy: current.groupBy ?? fresh.groupBy,
+    dateProp: current.dateProp ?? fresh.dateProp,
+    ...(type === 'timeline'
+      ? { endProp: current.endProp !== undefined ? current.endProp : fresh.endProp }
+      : {}),
+  };
+}
+
 function ViewSettings({
   dbId,
   database,
@@ -537,16 +557,7 @@ function ViewSettings({
           className="text-input small"
           value={view.type}
           onChange={(event) =>
-            updateView(dbId, view.id, (current) => {
-              const type = event.target.value as ViewType;
-              const fresh = newView(type, database, () => current.id);
-              return {
-                ...current,
-                type,
-                groupBy: current.groupBy ?? fresh.groupBy,
-                dateProp: current.dateProp ?? fresh.dateProp,
-              };
-            })
+            updateView(dbId, view.id, (current) => withViewType(current, event.target.value as ViewType, database))
           }
         >
           {VIEW_TYPES.map((type) => (
@@ -676,15 +687,7 @@ function Toolbar({
   const names = [{ id: TITLE_PROP, name: 'Name', type: 'text' as const }, ...database.properties];
   const activeCount = view.filters.length + (searchDraft.trim() ? 1 : 0);
   const changeViewType = (type: ViewType) =>
-    updateView(dbId, view.id, (current) => {
-      const fresh = newView(type, database, () => current.id);
-      return {
-        ...current,
-        type,
-        groupBy: current.groupBy ?? fresh.groupBy,
-        dateProp: current.dateProp ?? fresh.dateProp,
-      };
-    });
+    updateView(dbId, view.id, (current) => withViewType(current, type, database));
 
   return (
     <div className="db-tools">
@@ -1893,6 +1896,16 @@ function TableView({
   );
 }
 
+function firstDocImage(node: DocNode | undefined): string | null {
+  if (!node) return null;
+  if (node.type === 'image' && typeof node.attrs?.fileId === 'string') return node.attrs.fileId;
+  for (const child of node.content ?? []) {
+    const found = firstDocImage(child);
+    if (found) return found;
+  }
+  return null;
+}
+
 function Card({
   row,
   props,
@@ -1905,30 +1918,37 @@ function Card({
   cover?: boolean;
 }) {
   const state = useWorkspace();
-  const [image, setImage] = useState<string | null>(null);
-  const firstImage = useMemo(() => {
-    if (!cover) return null;
-    const doc = state.docs[row.id];
-    const node = doc?.content?.find(
-      (child) => child.type === 'image' && typeof child.attrs?.fileId === 'string',
-    );
-    return node ? String(node.attrs!.fileId) : null;
-  }, [cover, state.docs, row.id]);
-  const progress = useMemo(() => taskProgress(state.docs[row.id]), [state.docs, row.id]);
+  const doc = state.docs[row.id];
+  const coverGradient = row.cover?.startsWith('gradient-') ? row.cover : null;
+  const coverFileId = useMemo(() => {
+    if (coverGradient) return null;
+    if (row.cover) return row.cover;
+    return firstDocImage(doc);
+  }, [coverGradient, row.cover, doc]);
+  const showCover = Boolean(cover || coverGradient || coverFileId);
+  const [loadedImage, setLoadedImage] = useState<{ fileId: string; url: string | null } | null>(null);
+  const progress = useMemo(() => taskProgress(doc), [doc]);
   useEffect(() => {
+    if (!showCover || !coverFileId) return;
     let live = true;
-    if (firstImage) void fileUrl(firstImage).then((url) => live && setImage(url));
+    void fileUrl(coverFileId).then((url) => {
+      if (live) setLoadedImage({ fileId: coverFileId, url });
+    });
     return () => {
       live = false;
     };
-  }, [firstImage]);
+  }, [showCover, coverFileId]);
+  const image = coverFileId && loadedImage?.fileId === coverFileId ? loadedImage.url : null;
   return (
     <button type="button" className="db-card" onClick={() => openPage(row.id)}>
-      {cover && (
-        <span className="db-cover">
-          {image ? <img src={image} alt="" /> : <span className="db-cover-empty" />}
-        </span>
-      )}
+      {showCover &&
+        (coverGradient ? (
+          <span className={`db-cover cover-${coverGradient}`} data-cover={coverGradient} />
+        ) : (
+          <span className="db-cover" data-cover={coverFileId ?? undefined}>
+            {image ? <img src={image} alt="" /> : <span className="db-cover-empty" />}
+          </span>
+        ))}
       <span className="db-card-title">
         {row.icon && <Emoji emoji={row.icon} className="db-card-icon" />}
         {displayTitle(row)}
@@ -2040,7 +2060,7 @@ function BoardView({ dbId, database, view, rows, props, editable }: ViewProps) {
   );
 }
 
-function CalendarView({ dbId, database, view, rows, editable }: Omit<ViewProps, 'props'>) {
+function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps) {
   const [month, setMonth] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -2049,6 +2069,7 @@ function CalendarView({ dbId, database, view, rows, editable }: Omit<ViewProps, 
   const { weekStart } = usePreferences();
   const prop = database.properties.find((candidate) => candidate.id === view.dateProp);
   if (!prop) return <p className="muted db-hint">{t('database.calendarHint')}</p>;
+  const shown = props.filter((item) => item.id !== prop.id);
   const start = new Date(month);
   start.setDate(1 - ((month.getDay() - weekStart + 7) % 7));
   const days = Array.from(
@@ -2058,7 +2079,10 @@ function CalendarView({ dbId, database, view, rows, editable }: Omit<ViewProps, 
   const byDay = new Map<string, PageMeta[]>();
   for (const row of rows) {
     const value = row.properties[prop.id];
-    if (typeof value === 'string') byDay.set(value, [...(byDay.get(value) ?? []), row]);
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) {
+      const dayKey = value.slice(0, 10);
+      byDay.set(dayKey, [...(byDay.get(dayKey) ?? []), row]);
+    }
   }
   const today = dateKey(new Date());
   const shift = (delta: number) => setMonth(new Date(month.getFullYear(), month.getMonth() + delta, 1));
@@ -2146,7 +2170,17 @@ function CalendarView({ dbId, database, view, rows, editable }: Omit<ViewProps, 
                   onDragStart={(event) => event.dataTransfer.setData(DRAG, row.id)}
                   onClick={() => openPage(row.id)}
                 >
-                  {displayTitle(row)}
+                  <span className="db-event-title">
+                    {row.icon && <Emoji emoji={row.icon} className="db-card-icon" />}
+                    {displayTitle(row)}
+                  </span>
+                  {shown.length > 0 && (
+                    <span className="db-event-props">
+                      {shown.map((item) => (
+                        <PropertyDisplay key={item.id} prop={item} value={valueOf(row, item.id, database)} />
+                      ))}
+                    </span>
+                  )}
                 </button>
               ))}
               {editable && (
