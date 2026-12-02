@@ -4,6 +4,7 @@ import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
 import { emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
 import type { DatabaseDef, DocNode, PageId, PageKind, PageMeta, PropValue, WorkspaceState } from './model';
+import { validateNumericConstraint } from './numberFormatting';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
 import { setTaskChecked } from './tasks';
@@ -215,13 +216,22 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
     case 'page.setProperties': {
       const page = requirePage(state, command.id);
       if (!page.ok) return page;
+      const parentDb = page.value.parentId ? state.pages[page.value.parentId]?.database : null;
       const properties = { ...page.value.properties };
       for (const [key, value] of Object.entries(command.values ?? {})) {
         if (!ID_PATTERN.test(key)) return fail('Invalid property.');
         if (value === null || value === '' || (Array.isArray(value) && value.length === 0))
           delete properties[key];
-        else if (validValue(value)) properties[key] = value;
-        else return fail('Invalid property value.');
+        else if (validValue(value)) {
+          if (typeof value === 'number' && parentDb) {
+            const prop = parentDb.properties.find((candidate) => candidate.id === key);
+            if (prop?.type === 'number') {
+              const err = validateNumericConstraint(prop, value);
+              if (err) return fail(err.message);
+            }
+          }
+          properties[key] = value;
+        } else return fail('Invalid property value.');
       }
       return updatePage(state, { ...page.value, properties, updatedAt: command.now });
     }
@@ -271,6 +281,17 @@ function createPage(
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
+  const parentDb = command.parentId ? state.pages[command.parentId]?.database : null;
+  if (parentDb && command.properties) {
+    for (const [key, value] of Object.entries(command.properties)) {
+      if (typeof value !== 'number') continue;
+      const prop = parentDb.properties.find((candidate) => candidate.id === key);
+      if (prop?.type === 'number') {
+        const err = validateNumericConstraint(prop, value);
+        if (err) return fail(err.message);
+      }
+    }
+  }
   const page = newPageMeta({
     id: command.id,
     parentId: command.parentId,

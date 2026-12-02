@@ -4,6 +4,7 @@ import { normalizeExtra } from './vault/frontmatter';
 import {
   COLORS,
   isValidCurrencyCode,
+  isValidLocaleTag,
   isValidTimeZone,
   MAX_ICON_LENGTH,
   MAX_PROP_DESCRIPTION_LENGTH,
@@ -165,20 +166,50 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     typeof raw.description === 'string' && raw.description.trim()
       ? raw.description.trim().slice(0, MAX_PROP_DESCRIPTION_LENGTH)
       : undefined;
-  const currencyEligible = raw.type === 'number' || raw.type === 'formula';
+  const numericEligible = raw.type === 'number' || raw.type === 'formula';
   const currency =
-    currencyEligible &&
+    numericEligible &&
     raw.display !== 'bar' &&
+    raw.display !== 'percent' &&
+    raw.display !== 'scale' &&
     typeof raw.currency === 'string' &&
     isValidCurrencyCode(raw.currency)
       ? raw.currency.trim().toUpperCase()
       : undefined;
   const display =
-    raw.display === 'bar'
-      ? ('bar' as const)
-      : currencyEligible && (raw.display === 'currency' || currency !== undefined)
+    numericEligible && (raw.display === 'bar' || raw.display === 'percent' || raw.display === 'scale')
+      ? (raw.display as 'bar' | 'percent' | 'scale')
+      : numericEligible && (raw.display === 'currency' || currency !== undefined)
         ? ('currency' as const)
         : undefined;
+  const precision =
+    numericEligible &&
+    typeof raw.precision === 'number' &&
+    Number.isInteger(raw.precision) &&
+    raw.precision >= 0 &&
+    raw.precision <= 20
+      ? raw.precision
+      : undefined;
+  const locale =
+    numericEligible && typeof raw.locale === 'string' && isValidLocaleTag(raw.locale)
+      ? (Intl.getCanonicalLocales(raw.locale.trim())[0] ?? raw.locale.trim())
+      : undefined;
+  const negativeStyle =
+    numericEligible && raw.negativeStyle === 'parentheses' ? ('parentheses' as const) : undefined;
+  const min =
+    numericEligible && typeof raw.min === 'number' && Number.isFinite(raw.min) ? raw.min : undefined;
+  const rawMax =
+    numericEligible && typeof raw.max === 'number' && Number.isFinite(raw.max) ? raw.max : undefined;
+  const max =
+    rawMax !== undefined &&
+    (min === undefined || rawMax >= min) &&
+    !(display === 'bar' && min === undefined && rawMax <= 0)
+      ? rawMax
+      : undefined;
+  const step =
+    numericEligible && typeof raw.step === 'number' && Number.isFinite(raw.step) && raw.step > 0
+      ? raw.step
+      : undefined;
   const timezone =
     raw.type === 'date' && typeof raw.timezone === 'string' && isValidTimeZone(raw.timezone)
       ? raw.timezone.trim()
@@ -201,15 +232,18 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       : {}),
     ...(display ? { display } : {}),
     ...(currency ? { currency } : {}),
+    ...(precision !== undefined ? { precision } : {}),
+    ...(locale ? { locale } : {}),
+    ...(negativeStyle ? { negativeStyle } : {}),
+    ...(min !== undefined ? { min } : {}),
+    ...(max !== undefined ? { max } : {}),
+    ...(step !== undefined ? { step } : {}),
     ...(timezone ? { timezone } : {}),
     ...(raw.wrap === true && raw.type === 'text' ? { wrap: true } : {}),
     ...(raw.type === 'relation' && validId(raw.relation) ? { relation: raw.relation as string } : {}),
     ...(raw.type === 'formula' && raw.notify === true ? { notify: true } : {}),
     ...(raw.type === 'formula' && typeof raw.notifyWhen === 'string' && raw.notifyWhen.trim()
       ? { notifyWhen: raw.notifyWhen.slice(0, 100) }
-      : {}),
-    ...(display === 'bar' && typeof raw.max === 'number' && Number.isFinite(raw.max) && raw.max > 0
-      ? { max: raw.max }
       : {}),
   };
 }

@@ -22,6 +22,21 @@ export function isValidCurrencyCode(code: string): boolean {
   }
 }
 
+/** Return true when `locale` is a canonical-looking BCP 47 tag supported by Intl. */
+export function isValidLocaleTag(locale: string): boolean {
+  const clean = locale.trim();
+  if (!clean || clean.length > 35 || /[\r\n\t]/.test(clean)) return false;
+  if (!/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(clean)) return false;
+  try {
+    const [canonical] = Intl.getCanonicalLocales(clean);
+    if (!canonical) return false;
+    new Intl.NumberFormat(canonical);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Return true when `zone` is a valid IANA time zone supported by Intl. */
 export function isValidTimeZone(zone: string): boolean {
   const clean = zone.trim();
@@ -88,6 +103,9 @@ export interface SelectOption {
   color: ColorName;
 }
 
+export type NumberDisplayMode = 'bar' | 'currency' | 'percent' | 'scale';
+export type NumberNegativeStyle = 'minus' | 'parentheses';
+
 export interface PropDef {
   id: string;
   name: string;
@@ -99,12 +117,17 @@ export interface PropDef {
   description?: string;
   // the expression a formula property computes, see core/formula
   formula?: string;
-  // a number or formula shown as a progress bar filled to value out of max, 100 when not set,
-  // or a number formatted as currency using currency code
-  display?: 'bar' | 'currency';
+  // a number or formula shown as a progress bar, currency, percent, or scale; omitted for plain numbers
+  display?: NumberDisplayMode;
+  min?: number;
   max?: number;
-  // ISO 4217 currency code (e.g. 'USD', 'BRL') for number currency display; omitted when default
+  step?: number;
+  // ISO 4217 currency code (e.g. 'USD', 'BRL') for number/formula currency display; omitted when default
   currency?: string;
+  // decimal precision (0..20), BCP 47 locale tag, and negative display style; omitted when default
+  precision?: number;
+  locale?: string;
+  negativeStyle?: NumberNegativeStyle;
   // IANA time zone identifier (e.g. 'UTC', 'America/Sao_Paulo') for date properties; omitted when default
   timezone?: string;
   // a text property shown in full over as many lines as it takes, rather than cut off at the cell's edge

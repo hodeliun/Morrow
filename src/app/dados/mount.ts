@@ -68,6 +68,11 @@ import { providerMessages } from './locale';
 import {
   formatFormulaNumber,
   formatNumberCell as formatSharedNumberCell,
+  formatPropNumber,
+  progressBarMetrics,
+  resolveDisplayLocale,
+  scaleMetrics,
+  validateNumericConstraint,
   type NumberDisplayFormat,
 } from './numberFormatting';
 
@@ -411,6 +416,7 @@ export function mountPolarisDados(
 
   const document = element.ownerDocument;
   const messages = providerMessages(locale);
+  const displayLocale = resolveDisplayLocale(locale);
   const previousAttributes = new Map<string, string | null>(
     ['data-provider', 'role', 'aria-label', 'tabindex'].map((name) => [name, element.getAttribute(name)]),
   );
@@ -3956,6 +3962,7 @@ export function mountPolarisDados(
         heading.dataset.propTimezone = column.property.timezone ?? '';
         heading.dataset.propIcon = column.property.icon ?? '';
         heading.dataset.propDescription = column.property.description ?? '';
+        heading.dataset.propFormat = propFormatSignature(column.property);
       } else {
         heading.dataset.columnType = 'title';
       }
@@ -4584,7 +4591,8 @@ export function mountPolarisDados(
           (heading.dataset.propCurrency ?? '') !== (prop.property.currency ?? '') ||
           (heading.dataset.propTimezone ?? '') !== (prop.property.timezone ?? '') ||
           (heading.dataset.propIcon ?? '') !== (prop.property.icon ?? '') ||
-          (heading.dataset.propDescription ?? '') !== (prop.property.description ?? '')
+          (heading.dataset.propDescription ?? '') !== (prop.property.description ?? '') ||
+          (heading.dataset.propFormat ?? '') !== propFormatSignature(prop.property)
         );
       })
     ) {
@@ -5513,36 +5521,77 @@ export function mountPolarisDados(
     const output = document.createElement('span');
     output.dataset.valueKind = value.kind;
     output.dataset.propertyId = property.id;
-    const progressBar = property.type === 'formula' && property.display === 'bar' && value.kind === 'number';
+    const numericDisplayEligible = property.type === 'number' || property.type === 'formula';
+    const progressBar = numericDisplayEligible && property.display === 'bar' && value.kind === 'number';
+    const scaleDisplay = numericDisplayEligible && property.display === 'scale' && value.kind === 'number';
     if (progressBar) {
-      const requestedMaximum = property.max ?? 100;
-      const maximum = Number.isFinite(requestedMaximum) && requestedMaximum > 0 ? requestedMaximum : 100;
-      const ratio = value.value / maximum;
-      const percent = (Number.isNaN(ratio) ? 0 : Math.min(1, Math.max(0, ratio))) * 100;
-      const formatProgressNumber = (number: number): string => {
-        const notation = /e/i.test(number.toString()) ? 'scientific' : 'standard';
-        return new Intl.NumberFormat(locale, { maximumSignificantDigits: 21, notation }).format(number);
-      };
-      const range = `${formatProgressNumber(value.value)} / ${formatProgressNumber(maximum)}`;
+      const metrics = progressBarMetrics(value.value, property.min, property.max);
+      const labelFormat = { ...property, display: undefined };
+      const formattedValue = formatPropNumber(value.value, labelFormat, displayLocale);
+      const formattedMin = formatPropNumber(metrics.min, labelFormat, displayLocale);
+      const formattedMax = formatPropNumber(metrics.max, labelFormat, displayLocale);
+      const range =
+        metrics.min === 0
+          ? `${formattedValue} / ${formattedMax}`
+          : `${formattedValue} (${formattedMin}–${formattedMax})`;
       output.className = 'prop-progress';
       output.title = range;
       output.setAttribute('role', 'progressbar');
       output.setAttribute('aria-valuemin', '0');
       output.setAttribute('aria-valuemax', '100');
-      output.setAttribute('aria-valuenow', String(percent));
-      output.setAttribute('aria-valuetext', `${Math.round(percent)}% (${range})`);
+      output.setAttribute('aria-valuenow', String(metrics.percent));
+      output.setAttribute('aria-valuetext', `${metrics.percent}% (${range})`);
       output.setAttribute('aria-label', property.name);
 
       const track = document.createElement('span');
       track.className = 'prop-progress-track';
       const fill = document.createElement('span');
       fill.className = 'prop-progress-fill';
-      fill.style.width = `${percent}%`;
+      fill.style.width = `${metrics.fraction * 100}%`;
       track.append(fill);
       const label = document.createElement('span');
       label.className = 'prop-progress-label';
-      label.textContent = `${Math.round(percent)}%`;
+      label.textContent = `${metrics.percent}%`;
       output.append(track, label);
+    } else if (scaleDisplay) {
+      const metrics = scaleMetrics(value.value, property.min, property.max);
+      const labelFormat = { ...property, display: undefined };
+      const formattedValue = formatPropNumber(value.value, labelFormat, displayLocale);
+      const formattedMax = formatPropNumber(metrics.max, labelFormat, displayLocale);
+      const summary = `${formattedValue} / ${formattedMax}`;
+      output.className = 'prop-scale';
+      output.dataset.display = 'scale';
+      output.title = summary;
+      output.setAttribute('role', 'meter');
+      output.setAttribute('aria-valuemin', String(metrics.min));
+      output.setAttribute('aria-valuemax', String(metrics.max));
+      output.setAttribute('aria-valuenow', String(value.value));
+      output.setAttribute('aria-label', `${property.name}: ${summary}`);
+
+      if (metrics.useStars) {
+        const stars = document.createElement('span');
+        stars.className = 'prop-scale-stars';
+        stars.setAttribute('aria-hidden', 'true');
+        stars.textContent = '★'.repeat(metrics.filledStars);
+        const empty = document.createElement('span');
+        empty.className = 'prop-scale-stars-empty';
+        empty.textContent = '☆'.repeat(metrics.starCount - metrics.filledStars);
+        stars.append(empty);
+        output.append(stars);
+      } else {
+        const track = document.createElement('span');
+        track.className = 'prop-scale-track';
+        track.setAttribute('aria-hidden', 'true');
+        const fill = document.createElement('span');
+        fill.className = 'prop-scale-fill';
+        fill.style.width = `${metrics.fraction * 100}%`;
+        track.append(fill);
+        output.append(track);
+      }
+      const valSpan = document.createElement('span');
+      valSpan.className = 'prop-scale-value';
+      valSpan.textContent = summary;
+      output.append(valSpan);
     } else if (isContactPropType(property.type) && value.kind === 'text') {
       const parsed = parseContactValue(property.type, value.value);
       const href = contactHref(property.type, value.value);
@@ -5612,43 +5661,41 @@ export function mountPolarisDados(
       readonly format?: NumberDisplayFormat;
     };
     if (typedProp.type === 'formula' && typedProp.formulaResultType === 'number') {
-      const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
-      return formatFormulaNumber(value, typedProp.format ?? {}, 'decimal', defaultLocale, 2);
+      return formatFormulaNumber(value, typedProp.format ?? {}, 'decimal', displayLocale, 2);
     }
     if (typedProp.type === 'formula' && typedProp.formulaResultType === 'percent') {
-      const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
-      return formatFormulaNumber(value, typedProp.format ?? {}, 'percent', defaultLocale, 2);
+      return formatFormulaNumber(value, typedProp.format ?? {}, 'percent', displayLocale, 2);
     }
     if (typedProp.type === 'formula' && typedProp.formulaResultType === 'currency') {
-      const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
-      return formatFormulaNumber(value, typedProp.format ?? {}, 'currency', defaultLocale, 2);
+      return formatFormulaNumber(value, typedProp.format ?? {}, 'currency', displayLocale, 2);
     }
     if (
       typedProp.type === 'formula' &&
       typedProp.format &&
       (typedProp.format.currency !== undefined || Object.hasOwn(typedProp.format, 'precision'))
     ) {
-      const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
       const style = typedProp.format.currency !== undefined ? 'currency' : 'decimal';
-      return formatFormulaNumber(value, typedProp.format, style, defaultLocale, 2);
+      return formatFormulaNumber(value, typedProp.format, style, displayLocale, 2);
     }
-    if (typedProp.type === 'number' && (property.display === 'currency' || property.currency)) {
-      const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
-      return formatFormulaNumber(
-        value,
-        { ...(typedProp.format ?? {}), ...(property.currency ? { currency: property.currency } : {}) },
-        'currency',
-        defaultLocale,
-        2,
-      );
+    if (
+      typedProp.type === 'number' ||
+      property.display ||
+      property.currency ||
+      property.precision !== undefined ||
+      property.locale ||
+      property.negativeStyle
+    ) {
+      const mergedFormat: NumberDisplayFormat = {
+        ...(typedProp.format ?? {}),
+        ...(property.display ? { display: property.display } : {}),
+        ...(property.currency ? { currency: property.currency } : {}),
+        ...(property.precision !== undefined ? { precision: property.precision } : {}),
+        ...(property.locale ? { locale: property.locale } : {}),
+        ...(property.negativeStyle ? { negativeStyle: property.negativeStyle } : {}),
+      };
+      return formatPropNumber(value, mergedFormat, displayLocale);
     }
-    const format = typedProp.type === 'number' ? typedProp.format : undefined;
-    const fallbackLocale = format
-      ? typeof navigator !== 'undefined'
-        ? navigator.language
-        : 'en-US'
-      : locale;
-    return formatSharedNumberCell(value, format, fallbackLocale);
+    return formatSharedNumberCell(value, undefined, displayLocale);
   };
 
   const displayCell = (
@@ -6222,6 +6269,27 @@ export function mountPolarisDados(
         refreshDraftUi();
         return;
       }
+      const draftProperty = latest.schema.properties.find(
+        (candidate) => candidate.id === activeDraft.propertyId,
+      );
+      if (draftProperty) {
+        const constraint = validateNumericConstraint(draftProperty, parsed.value);
+        if (constraint) {
+          const detail =
+            constraint.kind === 'min'
+              ? messages.numberBelowMin(draftProperty.name, constraint.limit)
+              : constraint.kind === 'max'
+                ? messages.numberAboveMax(draftProperty.name, constraint.limit)
+                : constraint.kind === 'step'
+                  ? messages.numberInvalidStep(draftProperty.name, constraint.step)
+                  : messages.invalidNumber;
+          activeDraft.errorCode = 'invalid-value';
+          activeDraft.errorDetail = detail;
+          notice = { kind: 'error', message: detail, detail };
+          refreshDraftUi();
+          return;
+        }
+      }
       numberValue = parsed.value;
     } else if (activeDraft.kind === 'text' && activeDraft.rawValue.length > 10_000) {
       activeDraft.errorCode = 'invalid-value';
@@ -6773,6 +6841,19 @@ export function parseFiniteNumber(
   if (rawValue.trim() === '') return { ok: false };
   const value = Number(rawValue);
   return Number.isFinite(value) ? { ok: true, value } : { ok: false };
+}
+
+function propFormatSignature(property: ProviderProperty): string {
+  return JSON.stringify([
+    property.display ?? '',
+    property.currency ?? '',
+    property.precision ?? null,
+    property.locale ?? '',
+    property.negativeStyle ?? '',
+    property.min ?? null,
+    property.max ?? null,
+    property.step ?? null,
+  ]);
 }
 
 function focusKey(action: string, rowId: string, propertyId: string): string {

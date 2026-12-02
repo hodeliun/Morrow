@@ -6,6 +6,7 @@ import { toggleLevel } from '../markdown/serialize';
 import {
   COLORS,
   isValidCurrencyCode,
+  isValidLocaleTag,
   isValidTimeZone,
   MAX_DOC_DEPTH,
   MAX_ICON_LENGTH,
@@ -46,8 +47,13 @@ const PROPERTY_KEYS = new Set([
   'options',
   'formula',
   'display',
+  'min',
   'max',
+  'step',
   'currency',
+  'precision',
+  'locale',
+  'negativeStyle',
   'timezone',
   'wrap',
   'relation',
@@ -438,22 +444,52 @@ function propertyIssue(raw: unknown): string | null {
       return 'A database property formula uses a format this version cannot preserve.';
     }
   }
+  const numericEligible = raw.type === 'number' || raw.type === 'formula';
   if (Object.hasOwn(raw, 'display')) {
     const validDisplay =
-      raw.display === 'bar' ||
-      (raw.display === 'currency' && (raw.type === 'number' || raw.type === 'formula'));
+      numericEligible &&
+      (raw.display === 'bar' ||
+        raw.display === 'currency' ||
+        raw.display === 'percent' ||
+        raw.display === 'scale');
     if (!validDisplay) {
       return 'A database property display mode is not supported by this version.';
     }
   }
   if (Object.hasOwn(raw, 'currency')) {
     if (
-      (raw.type !== 'number' && raw.type !== 'formula') ||
+      !numericEligible ||
       raw.display === 'bar' ||
+      raw.display === 'percent' ||
+      raw.display === 'scale' ||
       typeof raw.currency !== 'string' ||
       !isValidCurrencyCode(raw.currency)
     ) {
       return 'A database property currency uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'precision')) {
+    if (
+      !numericEligible ||
+      typeof raw.precision !== 'number' ||
+      !Number.isInteger(raw.precision) ||
+      raw.precision < 0 ||
+      raw.precision > 20
+    ) {
+      return 'A database property precision uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'locale')) {
+    if (!numericEligible || typeof raw.locale !== 'string' || !isValidLocaleTag(raw.locale)) {
+      return 'A database property locale uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'negativeStyle')) {
+    if (
+      !numericEligible ||
+      (raw.negativeStyle !== 'minus' && raw.negativeStyle !== 'parentheses')
+    ) {
+      return 'A database property negative style uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'timezone')) {
@@ -461,15 +497,32 @@ function propertyIssue(raw: unknown): string | null {
       return 'A database property timezone uses a format this version cannot preserve.';
     }
   }
+  if (Object.hasOwn(raw, 'min')) {
+    if (
+      !numericEligible ||
+      typeof raw.min !== 'number' ||
+      !Number.isFinite(raw.min) ||
+      (Object.hasOwn(raw, 'max') &&
+        typeof raw.max === 'number' &&
+        Number.isFinite(raw.max) &&
+        raw.min > raw.max)
+    ) {
+      return 'A database property minimum uses a format this version cannot preserve.';
+    }
+  }
   if (Object.hasOwn(raw, 'max')) {
     if (
+      !numericEligible ||
       typeof raw.max !== 'number' ||
       !Number.isFinite(raw.max) ||
-      raw.max <= 0 ||
-      raw.display !== 'bar' ||
-      raw.max === 100
+      (raw.display === 'bar' && !Object.hasOwn(raw, 'min') && raw.max <= 0)
     ) {
       return 'A database property maximum uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'step')) {
+    if (!numericEligible || typeof raw.step !== 'number' || !Number.isFinite(raw.step) || raw.step <= 0) {
+      return 'A database property step uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'wrap') && (raw.type !== 'text' || typeof raw.wrap !== 'boolean')) {

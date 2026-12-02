@@ -2,11 +2,13 @@ import { Check } from 'lucide-react';
 import { useState } from 'react';
 import { titleColumnLabel } from '../../../core/database';
 import type { DatabaseDef, PageId, PropDef, PropValue } from '../../../core/model';
+import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { DateField } from '../MonthPicker';
 import { Switch } from '../primitives';
 import { createRow } from './data';
+import { localizedNumericError } from './PropertyValue';
 
 // the properties a form asks for: all but those worked out by themselves
 export function formFields(database: DatabaseDef, hidden: string[]): PropDef[] {
@@ -59,6 +61,17 @@ export function FormView({
     if (!title.trim()) {
       toast(t('database.formNeedsName'), { tone: 'error' });
       return;
+    }
+    for (const prop of fields) {
+      if (prop.type !== 'number') continue;
+      const raw = answers[prop.id];
+      if (raw === undefined || raw === null || raw === '') continue;
+      const parsed = Number(raw);
+      const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
+      if (err) {
+        toast(localizedNumericError(prop.name, err), { tone: 'error' });
+        return;
+      }
     }
     if (createRow(dbId, formValues(fields, answers), title.trim())) {
       setTitle('');

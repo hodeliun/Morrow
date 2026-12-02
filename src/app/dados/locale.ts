@@ -185,6 +185,9 @@ export interface ProviderMessages {
   readonly checkboxClear: string;
   readonly choiceSearchPlaceholder: string;
   readonly choiceNoOptions: string;
+  readonly numberBelowMin: (property: string, min: number) => string;
+  readonly numberAboveMax: (property: string, max: number) => string;
+  readonly numberInvalidStep: (property: string, step: number) => string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -395,6 +398,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     checkboxClear: 'Limpar para vazio',
     choiceSearchPlaceholder: 'Filtrar opções',
     choiceNoOptions: 'Nenhuma opção disponível.',
+    numberBelowMin: (property, min) => `${property} deve ser no mínimo ${min}.`,
+    numberAboveMax: (property, max) => `${property} deve ser no máximo ${max}.`,
+    numberInvalidStep: (property, step) => `${property} deve usar passos de ${step}.`,
   },
   en: {
     region: 'Polaris Data',
@@ -599,6 +605,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     checkboxClear: 'Clear to empty',
     choiceSearchPlaceholder: 'Filter options',
     choiceNoOptions: 'No options available.',
+    numberBelowMin: (property, min) => `${property} must be at least ${min}.`,
+    numberAboveMax: (property, max) => `${property} must be at most ${max}.`,
+    numberInvalidStep: (property, step) => `${property} must use steps of ${step}.`,
   },
   es: {
     region: 'Polaris Datos',
@@ -809,6 +818,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     checkboxClear: 'Limpiar a vacío',
     choiceSearchPlaceholder: 'Filtrar opciones',
     choiceNoOptions: 'No hay opciones disponibles.',
+    numberBelowMin: (property, min) => `${property} debe ser al menos ${min}.`,
+    numberAboveMax: (property, max) => `${property} debe ser como máximo ${max}.`,
+    numberInvalidStep: (property, step) => `${property} debe usar pasos de ${step}.`,
   },
 };
 

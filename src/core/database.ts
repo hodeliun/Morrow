@@ -26,6 +26,7 @@ import type {
 } from './model';
 import { computeFormula } from './formula';
 import type { FormulaValue } from './formula';
+import { formatPropNumber, resolveDisplayLocale } from './numberFormatting';
 import { childrenOf } from './tree';
 
 // pseudo properties every row has
@@ -427,6 +428,10 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
     const raw = valueOf(page, prop.id, database);
     const formatted = formatValue(prop, raw).toLowerCase();
     if (formatted.includes(needle)) return true;
+    if (typeof raw === 'number' && (prop.type === 'number' || prop.type === 'formula')) {
+      const displayText = formatPropNumber(raw, prop, resolveDisplayLocale('en')).toLowerCase();
+      if (displayText.includes(needle)) return true;
+    }
     if (isContactPropType(prop.type) && typeof raw === 'string') {
       return contactSearchableText(prop.type, raw).toLowerCase().includes(needle);
     }

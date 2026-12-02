@@ -1,4 +1,4 @@
-import { isValidCurrencyCode, isValidTimeZone, PROP_TYPES } from '../../../core/model';
+import { isValidCurrencyCode, isValidLocaleTag, isValidTimeZone, PROP_TYPES } from '../../../core/model';
 import type { PropType } from '../../../core/model';
 import { propLabel } from '../../i18n/labels';
 import { zoneOffsetLabel } from '../../zones';
@@ -14,7 +14,7 @@ export interface PropertyIconOption {
 
 const TYPE_KEYWORDS: Record<PropType, string> = {
   text: 'text texto plain string',
-  number: 'number numero número decimal numeric currency',
+  number: 'number numero número decimal numeric currency percent percentual scale escala bar barra',
   select: 'select selecao seleção seleccion selección single choice',
   multiSelect: 'multiSelect multi-select multipla seleção selección múltiple tags',
   date: 'date data fecha calendar day time',
@@ -133,6 +133,59 @@ export function timeZoneCatalog(
         label: zone,
         detail,
         keywords: `${zone} ${city} ${offset}`,
+      };
+    });
+}
+
+const FALLBACK_LOCALES = [
+  'de-DE',
+  'en-GB',
+  'en-US',
+  'es-ES',
+  'es-MX',
+  'fr-FR',
+  'it-IT',
+  'ja-JP',
+  'ko-KR',
+  'nl-NL',
+  'pt-BR',
+  'pt-PT',
+  'zh-CN',
+];
+
+export function localeCatalogCodes(): string[] {
+  return [...FALLBACK_LOCALES];
+}
+
+export function localeCatalog(
+  uiLocale: string,
+  codes: readonly string[] = localeCatalogCodes(),
+): Array<SelectOption<string>> {
+  let langNames: Intl.DisplayNames | null = null;
+  let regionNames: Intl.DisplayNames | null = null;
+  try {
+    langNames = new Intl.DisplayNames([uiLocale], { type: 'language' });
+    regionNames = new Intl.DisplayNames([uiLocale], { type: 'region' });
+  } catch {
+    // Keep tag-only display when locale DisplayNames is unavailable.
+  }
+
+  return [...new Set(codes)]
+    .filter((tag) => isValidLocaleTag(tag))
+    .sort((a, b) => a.localeCompare(b))
+    .map((tag) => {
+      const [lang, region] = tag.split('-');
+      const langLabel = lang ? langNames?.of(lang) : undefined;
+      const regionLabel = region ? regionNames?.of(region) : undefined;
+      const detail =
+        langLabel && regionLabel
+          ? `${langLabel} (${regionLabel})`
+          : langLabel ?? tag;
+      return {
+        value: tag,
+        label: tag,
+        detail,
+        keywords: `${tag} ${detail}`,
       };
     });
 }

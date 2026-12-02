@@ -2,13 +2,15 @@ import { Check, Pencil, Plus, X } from 'lucide-react';
 import { useState } from 'react';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue } from '../../../core/model';
 import { displayTitle } from '../../../core/model';
+import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { findPagesByTitle } from '../../../core/search';
 import { t } from '../../i18n';
+import { toast } from '../../ui';
 import { useWorkspace } from '../../workspace';
 import { Popover } from '../Popover';
 import { PageIcon } from '../Sidebar';
 import { ensureOption, setValues } from './data';
-import { Chip } from './PropertyValue';
+import { Chip, localizedNumericError } from './PropertyValue';
 
 export type BulkListMode = 'replace' | 'add' | 'remove';
 
@@ -221,6 +223,14 @@ function BulkEditPopover({
 
   const applyCurrent = () => {
     if (!canApply) return;
+    if (prop.type === 'number') {
+      const parsed = Number(text.trim());
+      const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
+      if (err) {
+        toast(localizedNumericError(prop.name, err), { tone: 'error' });
+        return;
+      }
+    }
     if (prop.type === 'multiSelect' || prop.type === 'relation') {
       commit({ kind: 'list', items, mode });
     } else {

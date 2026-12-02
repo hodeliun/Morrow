@@ -161,6 +161,22 @@ function parseStrictPhone(text: string): string | null {
   return contactHref('phone', text) ? text : null;
 }
 
+function numericMetadata(sourceProp: PropDef): Partial<PropDef> {
+  return {
+    ...(sourceProp.display ? { display: sourceProp.display } : {}),
+    ...(sourceProp.display === 'currency' && sourceProp.currency ? { currency: sourceProp.currency } : {}),
+    ...(sourceProp.precision !== undefined ? { precision: sourceProp.precision } : {}),
+    ...(sourceProp.locale ? { locale: sourceProp.locale } : {}),
+    ...(sourceProp.negativeStyle === 'parentheses' ? { negativeStyle: 'parentheses' as const } : {}),
+    ...(sourceProp.min !== undefined ? { min: sourceProp.min } : {}),
+    ...(sourceProp.max !== undefined &&
+    !(sourceProp.display === 'bar' && sourceProp.min === undefined && sourceProp.step === undefined && sourceProp.max === 100)
+      ? { max: sourceProp.max }
+      : {}),
+    ...(sourceProp.step !== undefined ? { step: sourceProp.step } : {}),
+  };
+}
+
 export function buildConvertedPropDef(
   sourceProp: PropDef,
   targetType: PropType,
@@ -186,35 +202,13 @@ export function buildConvertedPropDef(
     ...(sourceProp.icon ? { icon: sourceProp.icon } : {}),
     ...(sourceProp.description ? { description: sourceProp.description } : {}),
     ...(targetType === 'text' && sourceProp.wrap ? { wrap: true } : {}),
-    ...(targetType === 'number' && sourceProp.display === 'bar'
-      ? {
-          display: 'bar' as const,
-          ...(sourceProp.max && sourceProp.max !== 100 ? { max: sourceProp.max } : {}),
-        }
-      : {}),
-    ...(targetType === 'number' && sourceProp.display === 'currency'
-      ? {
-          display: 'currency' as const,
-          ...(sourceProp.currency ? { currency: sourceProp.currency } : {}),
-        }
-      : {}),
+    ...(targetType === 'number' ? numericMetadata(sourceProp) : {}),
     ...(targetType === 'date' && sourceProp.timezone ? { timezone: sourceProp.timezone } : {}),
     ...(targetType === 'relation' && sourceProp.relation ? { relation: sourceProp.relation } : {}),
     ...(targetType === 'formula' && sourceProp.type === 'formula'
       ? {
           ...(sourceProp.formula ? { formula: sourceProp.formula } : {}),
-          ...(sourceProp.display === 'bar'
-            ? {
-                display: 'bar' as const,
-                ...(sourceProp.max && sourceProp.max !== 100 ? { max: sourceProp.max } : {}),
-              }
-            : {}),
-          ...(sourceProp.display === 'currency'
-            ? {
-                display: 'currency' as const,
-                ...(sourceProp.currency ? { currency: sourceProp.currency } : {}),
-              }
-            : {}),
+          ...numericMetadata(sourceProp),
           ...(sourceProp.notify ? { notify: true } : {}),
           ...(sourceProp.notify && sourceProp.notifyWhen ? { notifyWhen: sourceProp.notifyWhen } : {}),
         }

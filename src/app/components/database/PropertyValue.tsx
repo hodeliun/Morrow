@@ -6,6 +6,13 @@ import { Check, ExternalLink, Mail, Pencil, Phone, Plus, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatValue, formulaResult } from '../../../core/database';
 import { displayTitle } from '../../../core/model';
+import {
+  formatPropNumber,
+  progressBarMetrics,
+  scaleMetrics,
+  validateNumericConstraint,
+  type NumericConstraintError,
+} from '../../../core/numberFormatting';
 import { findPagesByTitle, resolveLinkTarget } from '../../../core/search';
 import { openPage } from '../../router';
 import { propertyChangeCount, stepProperties, useWorkspace } from '../../workspace';
@@ -34,37 +41,111 @@ export function Chip({ option }: { option: Pick<SelectOption, 'name' | 'color'> 
   return <span className={`chip color-${option.color}`}>{option.name}</span>;
 }
 
+export function localizedNumericError(propName: string, error: NumericConstraintError): string {
+  switch (error.kind) {
+    case 'min':
+      return t('database.numberBelowMin', { name: propName, min: error.limit });
+    case 'max':
+      return t('database.numberAboveMax', { name: propName, max: error.limit });
+    case 'step':
+      return t('database.numberInvalidStep', { name: propName, step: error.step });
+    default:
+      return t('database.invalidNumberValue', { name: propName });
+  }
+}
+
 // a value shown on a card or in a list, never editable
-// a number shown as how far along it is, out of the property's maximum
-export function ProgressBar({ value, max = 100 }: { value: number; max?: number | undefined }) {
-  const share = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0;
+// a number shown as how far along it is, out of the property's [min, max] range
+export function ProgressBar({
+  value,
+  min,
+  max,
+  prop,
+}: {
+  value: number;
+  min?: number | undefined;
+  max?: number | undefined;
+  prop?: PropDef;
+}) {
+  const locale = dateLocale();
+  const metrics = progressBarMetrics(value, min ?? prop?.min, max ?? prop?.max);
+  const labelFormat = prop ? { ...prop, display: undefined } : undefined;
+  const formattedValue = formatPropNumber(value, labelFormat, locale);
+  const formattedMin = formatPropNumber(metrics.min, labelFormat, locale);
+  const formattedMax = formatPropNumber(metrics.max, labelFormat, locale);
+  const range =
+    metrics.min === 0 ? `${formattedValue} / ${formattedMax}` : `${formattedValue} (${formattedMin}–${formattedMax})`;
   return (
-    <span className="prop-progress" title={`${value.toLocaleString()} / ${max.toLocaleString()}`}>
+    <span
+      className="prop-progress"
+      title={range}
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={metrics.percent}
+      aria-valuetext={`${metrics.percent}% (${range})`}
+      aria-label={prop?.name ?? range}
+    >
       <span className="prop-progress-track">
-        <span className="prop-progress-fill" style={{ width: `${share * 100}%` }} />
+        <span className="prop-progress-fill" style={{ width: `${metrics.fraction * 100}%` }} />
       </span>
-      <span className="prop-progress-label">{Math.round(share * 100)}%</span>
+      <span className="prop-progress-label">{metrics.percent}%</span>
     </span>
   );
 }
 
-function formatCurrencyValue(value: number, prop: PropDef): string {
-  try {
-    return new Intl.NumberFormat(dateLocale(), {
-      style: 'currency',
-      currency: prop.currency || 'USD',
-    }).format(value);
-  } catch {
-    return formatValue(prop, value);
-  }
+export function ScaleDisplay({ value, prop }: { value: number; prop: PropDef }) {
+  const locale = dateLocale();
+  const metrics = scaleMetrics(value, prop.min, prop.max);
+  const labelFormat = { ...prop, display: undefined };
+  const formattedValue = formatPropNumber(value, labelFormat, locale);
+  const formattedMax = formatPropNumber(metrics.max, labelFormat, locale);
+  const summary = `${formattedValue} / ${formattedMax}`;
+  return (
+    <span
+      className="prop-scale"
+      data-display="scale"
+      role="meter"
+      aria-valuemin={metrics.min}
+      aria-valuemax={metrics.max}
+      aria-valuenow={value}
+      aria-label={`${prop.name}: ${summary}`}
+      title={summary}
+    >
+      {metrics.useStars ? (
+        <span className="prop-scale-stars" aria-hidden="true">
+          {'★'.repeat(metrics.filledStars)}
+          <span className="prop-scale-stars-empty">{'☆'.repeat(metrics.starCount - metrics.filledStars)}</span>
+        </span>
+      ) : (
+        <span className="prop-scale-track" aria-hidden="true">
+          <span className="prop-scale-fill" style={{ width: `${metrics.fraction * 100}%` }} />
+        </span>
+      )}
+      <span className="prop-scale-value">{summary}</span>
+    </span>
+  );
 }
 
 export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropValue }) {
   if (value === null || value === undefined || value === '' || value === false) return null;
-  if (prop.display === 'bar' && typeof value === 'number')
-    return <ProgressBar value={value} max={prop.max} />;
-  if (prop.type === 'number' && (prop.display === 'currency' || prop.currency) && typeof value === 'number') {
-    return <span className="prop-text">{formatCurrencyValue(value, prop)}</span>;
+  if ((prop.type === 'number' || prop.type === 'formula') && typeof value === 'number') {
+    if (prop.display === 'bar') return <ProgressBar value={value} prop={prop} />;
+    if (prop.display === 'scale') return <ScaleDisplay value={value} prop={prop} />;
+    if (
+      prop.type === 'number' ||
+      prop.display ||
+      prop.currency ||
+      prop.precision !== undefined ||
+      prop.locale ||
+      prop.negativeStyle
+    ) {
+      return (
+        <span className="prop-text" data-value-kind="number">
+          {formatPropNumber(value, prop, dateLocale())}
+        </span>
+      );
+    }
   }
   switch (prop.type) {
     case 'select': {
@@ -233,27 +314,16 @@ export function PropertyInput({
           editable={editable}
         />
       );
-    case 'number': {
-      const input = (
-        <DraftInput
-          type="number"
+    case 'number':
+      return (
+        <NumberCell
+          rowId={row.id}
+          prop={prop}
+          value={typeof value === 'number' ? value : null}
           label={label}
-          value={typeof value === 'number' ? String(value) : ''}
           editable={editable}
-          onCommit={(text) => {
-            const number = Number(text);
-            setValue(row.id, prop.id, text.trim() && Number.isFinite(number) ? number : null);
-          }}
         />
       );
-      if (prop.display !== 'bar') return input;
-      return (
-        <span className="prop-progress-edit">
-          {typeof value === 'number' && <ProgressBar value={value} max={prop.max} />}
-          {input}
-        </span>
-      );
-    }
     case 'date':
       return (
         <DateField
@@ -328,6 +398,155 @@ export function PropertyInput({
       );
     }
   }
+}
+
+function NumberCell({
+  rowId,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  rowId: PageId;
+  prop: PropDef;
+  value: number | null;
+  label: string;
+  editable: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const settled = useRef(false);
+  const initialRaw = value === null ? '' : String(value);
+
+  const startEditing = () => {
+    if (!editable) return;
+    settled.current = false;
+    setDraft(initialRaw);
+    setError(null);
+    setEditing(true);
+  };
+
+  const commit = (keepOpenOnError: boolean) => {
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      if (value !== null) setValue(rowId, prop.id, null);
+      setError(null);
+      setEditing(false);
+      return true;
+    }
+    const parsed = Number(trimmed);
+    const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
+    if (err) {
+      const message = localizedNumericError(prop.name, err);
+      setError(message);
+      toast(message, { tone: 'error' });
+      if (!keepOpenOnError) setEditing(false);
+      return false;
+    }
+    if (parsed !== value) {
+      setValue(rowId, prop.id, parsed);
+    }
+    setError(null);
+    setEditing(false);
+    return true;
+  };
+
+  if (!editing) {
+    return (
+      <span className="prop-number-cell">
+        <button
+          type="button"
+          className="prop-select prop-number-display"
+          aria-label={label}
+          data-prop-display={prop.display ?? 'number'}
+          disabled={!editable}
+          onClick={startEditing}
+        >
+          {value !== null ? (
+            <PropertyDisplay prop={prop} value={value} />
+          ) : (
+            editable && <span className="prop-empty">{t('database.empty')}</span>
+          )}
+        </button>
+        {error && (
+          <span className="prop-number-error" role="alert">
+            {error}
+          </span>
+        )}
+      </span>
+    );
+  }
+
+  const input = (
+    <input
+      type="number"
+      step="any"
+      autoFocus
+      className="prop-input"
+      aria-label={label}
+      value={draft}
+      onChange={(event) => {
+        setDraft(event.target.value);
+        if (error) setError(null);
+      }}
+      onBlur={() => {
+        if (settled.current) {
+          settled.current = false;
+          return;
+        }
+        if (draft === initialRaw) {
+          setError(null);
+          setEditing(false);
+          return;
+        }
+        commit(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' && !event.shiftKey) {
+          event.preventDefault();
+          const ok = commit(true);
+          if (ok) {
+            settled.current = true;
+            event.currentTarget.blur();
+          }
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          setError(null);
+          settled.current = true;
+          setEditing(false);
+        } else {
+          const key = event.key.toLowerCase();
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === 'z' || key === 'y')) {
+            if (draft === initialRaw) {
+              event.preventDefault();
+              stepProperties(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+              settled.current = true;
+              setEditing(false);
+            }
+          }
+        }
+      }}
+    />
+  );
+
+  return (
+    <span className="prop-number-cell">
+      {prop.display === 'bar' || prop.display === 'scale' ? (
+        <span className={prop.display === 'bar' ? 'prop-progress-edit' : 'prop-scale-edit'}>
+          {value !== null && <PropertyDisplay prop={prop} value={value} />}
+          {input}
+        </span>
+      ) : (
+        input
+      )}
+      {error && (
+        <span className="prop-number-error" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
+  );
 }
 
 function CheckboxCell({
@@ -629,6 +848,7 @@ export function DraftInput({
   onCommit,
   placeholder,
   className,
+  dataAction,
   autoFocus,
   onDone,
 }: {
@@ -639,6 +859,7 @@ export function DraftInput({
   onCommit: (text: string) => void;
   placeholder?: string;
   className?: string;
+  dataAction?: string;
   autoFocus?: boolean;
   // called when the input loses focus, changed or not
   onDone?: () => void;
@@ -700,6 +921,7 @@ export function DraftInput({
       ref={input}
       type={type}
       autoFocus={autoFocus}
+      data-action={dataAction}
       className={className ?? 'prop-input'}
       aria-label={label}
       placeholder={placeholder ?? (editable ? t('database.empty') : '')}
@@ -1037,8 +1259,17 @@ function FormulaCell({ dbId, prop, row }: { dbId: PageId; prop: PropDef; row: Pa
         {t('database.error')}
       </span>
     );
-  if (prop.display === 'bar' && typeof result.value === 'number')
-    return <ProgressBar value={result.value} max={prop.max} />;
+  if (typeof result.value === 'number') {
+    if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
+    if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;
+    if (prop.display || prop.currency || prop.precision !== undefined || prop.locale || prop.negativeStyle) {
+      return (
+        <span className="prop-text formula-value" data-value-kind="number">
+          {formatPropNumber(result.value, prop, dateLocale())}
+        </span>
+      );
+    }
+  }
   return <span className="prop-text formula-value">{formatValue(prop, result.value)}</span>;
 }
 

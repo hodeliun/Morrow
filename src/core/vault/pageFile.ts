@@ -6,6 +6,7 @@ import {
   COLORS,
   displayTitle,
   isValidCurrencyCode,
+  isValidLocaleTag,
   isValidTimeZone,
   MAX_ICON_LENGTH,
   MAX_PROP_DESCRIPTION_LENGTH,
@@ -389,17 +390,51 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
     properties: database.properties.map((prop) => {
       const icon = prop.icon?.trim();
       const description = prop.description?.trim().slice(0, MAX_PROP_DESCRIPTION_LENGTH);
-      const currencyEligible = prop.type === 'number' || prop.type === 'formula';
+      const numericEligible = prop.type === 'number' || prop.type === 'formula';
       const currency =
-        currencyEligible && prop.display !== 'bar' && prop.currency && isValidCurrencyCode(prop.currency)
+        numericEligible &&
+        prop.display !== 'bar' &&
+        prop.display !== 'percent' &&
+        prop.display !== 'scale' &&
+        prop.currency &&
+        isValidCurrencyCode(prop.currency)
           ? prop.currency.trim().toUpperCase()
           : undefined;
       const display =
-        prop.display === 'bar'
-          ? 'bar'
-          : currencyEligible && (prop.display === 'currency' || currency !== undefined)
+        numericEligible &&
+        (prop.display === 'bar' || prop.display === 'percent' || prop.display === 'scale')
+          ? prop.display
+          : numericEligible && (prop.display === 'currency' || currency !== undefined)
             ? 'currency'
             : undefined;
+      const precision =
+        numericEligible &&
+        prop.precision !== undefined &&
+        Number.isInteger(prop.precision) &&
+        prop.precision >= 0 &&
+        prop.precision <= 20
+          ? prop.precision
+          : undefined;
+      const locale =
+        numericEligible && prop.locale && isValidLocaleTag(prop.locale)
+          ? (Intl.getCanonicalLocales(prop.locale.trim())[0] ?? prop.locale.trim())
+          : undefined;
+      const negativeStyle =
+        numericEligible && prop.negativeStyle === 'parentheses' ? 'parentheses' : undefined;
+      const min = numericEligible && prop.min !== undefined && Number.isFinite(prop.min) ? prop.min : undefined;
+      const step =
+        numericEligible && prop.step !== undefined && Number.isFinite(prop.step) && prop.step > 0
+          ? prop.step
+          : undefined;
+      const max =
+        numericEligible &&
+        prop.max !== undefined &&
+        Number.isFinite(prop.max) &&
+        (min === undefined || prop.max >= min) &&
+        !(display === 'bar' && min === undefined && prop.max <= 0) &&
+        !(display === 'bar' && min === undefined && step === undefined && prop.max === 100)
+          ? prop.max
+          : undefined;
       const timezone =
         prop.type === 'date' && prop.timezone && isValidTimeZone(prop.timezone)
           ? prop.timezone.trim()
@@ -414,7 +449,12 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
         ...(display ? { display } : {}),
         ...(currency ? { currency } : {}),
-        ...(display === 'bar' && prop.max && prop.max !== 100 ? { max: prop.max } : {}),
+        ...(precision !== undefined ? { precision } : {}),
+        ...(locale ? { locale } : {}),
+        ...(negativeStyle ? { negativeStyle } : {}),
+        ...(min !== undefined ? { min } : {}),
+        ...(max !== undefined ? { max } : {}),
+        ...(step !== undefined ? { step } : {}),
         ...(timezone ? { timezone } : {}),
         ...(prop.type === 'text' && prop.wrap ? { wrap: true } : {}),
         ...(prop.type === 'relation' && prop.relation ? { relation: prop.relation } : {}),

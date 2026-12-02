@@ -14,6 +14,8 @@ import type {
   ColorName,
   DatabaseDef,
   FilterOp,
+  NumberDisplayMode,
+  NumberNegativeStyle,
   PageId,
   PropDef,
   PropType,
@@ -39,6 +41,7 @@ import {
 } from './data';
 import {
   currencyCatalog,
+  localeCatalog,
   propertyTypeOptions,
   timeZoneCatalog,
   withCurrentCatalogOption,
@@ -336,6 +339,10 @@ export function PropertySettings({
     () => withCurrentCatalogOption(currencyCatalog(locale), prop.currency ?? ''),
     [locale, prop.currency],
   );
+  const localeOptions = useMemo(
+    () => withCurrentCatalogOption(localeCatalog(locale), prop.locale ?? ''),
+    [locale, prop.locale],
+  );
   const timeZoneOptions = useMemo(
     () => withCurrentCatalogOption(timeZoneCatalog(), prop.timezone ?? ''),
     [prop.timezone],
@@ -554,65 +561,48 @@ export function PropertySettings({
         </section>
       )}
       {(prop.type === 'number' || prop.type === 'formula') && (
-        <div className="field">
-          <span>{t('database.showAs')}</span>
-          <div className="segmented" role="radiogroup" aria-label={t('database.showAs')}>
-            {(
-              [
-                [undefined, t('database.typeNumber')],
-                ['bar', t('database.progressBar')],
-                ...(prop.type === 'number' ? ([['currency', t('database.currency')]] as const) : []),
-              ] as ReadonlyArray<readonly [undefined | 'bar' | 'currency', string]>
-            ).map(([display, label]) => (
-              <button
-                key={label}
-                type="button"
-                role="radio"
-                aria-checked={prop.display === display}
-                className={prop.display === display ? 'is-active' : ''}
-                onClick={() =>
-                  updateProp(dbId, prop.id, (current) => {
-                    const { display: _old, max: _max, currency: _curr, ...rest } = current;
-                    if (display === 'bar') {
-                      return {
-                        ...rest,
-                        display: 'bar',
-                        ...(current.max && current.max !== 100 ? { max: current.max } : {}),
-                      };
-                    }
-                    if (display === 'currency') {
-                      return {
-                        ...rest,
-                        display: 'currency',
-                        currency: current.currency ?? 'USD',
-                      };
-                    }
-                    return rest;
-                  })
-                }
-              >
-                {label}
-              </button>
-            ))}
+        <>
+          <div className="field">
+            <span>{t('database.showAs')}</span>
+            <div className="segmented" role="radiogroup" aria-label={t('database.showAs')}>
+              {(
+                [
+                  [undefined, t('database.typeNumber')],
+                  ['currency', t('database.currency')],
+                  ['percent', t('database.percent')],
+                  ['bar', t('database.progressBar')],
+                  ['scale', t('database.scale')],
+                ] as ReadonlyArray<readonly [undefined | NumberDisplayMode, string]>
+              ).map(([display, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  role="radio"
+                  aria-checked={prop.display === display}
+                  className={prop.display === display ? 'is-active' : ''}
+                  onClick={() =>
+                    updateProp(dbId, prop.id, (current) => {
+                      const { display: _old, currency: _curr, ...rest } = current;
+                      if (display === 'currency') {
+                        return {
+                          ...rest,
+                          display: 'currency',
+                          currency: current.currency ?? 'USD',
+                        };
+                      }
+                      if (display) {
+                        return { ...rest, display };
+                      }
+                      return rest;
+                    })
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
-          {prop.display === 'bar' && (
-            <label className="field-inline">
-              <span>{t('database.outOf')}</span>
-              <DraftInput
-                type="number"
-                label={t('database.outOf')}
-                className="text-input small"
-                value={String(prop.max ?? 100)}
-                editable
-                onCommit={(text) => {
-                  const max = Number(text);
-                  if (Number.isFinite(max) && max > 0)
-                    updateProp(dbId, prop.id, (current) => ({ ...current, max }));
-                }}
-              />
-            </label>
-          )}
-          {prop.type === 'number' && (prop.display === 'currency' || prop.currency) && (
+          {(prop.display === 'currency' || prop.currency) && (
             <div className="field">
               <span>{t('database.currencyCode')}</span>
               <Select<string>
@@ -640,7 +630,197 @@ export function PropertySettings({
               />
             </div>
           )}
-        </div>
+          <div className="db-number-grid">
+            <label className="field">
+              <span>{t('database.precision')}</span>
+              <select
+                className="text-input small"
+                data-action="prop-precision-select"
+                aria-label={t('database.precision')}
+                value={prop.precision === undefined ? '' : String(prop.precision)}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  updateProp(dbId, prop.id, (current) => {
+                    const { precision: _old, ...rest } = current;
+                    if (raw === '') return rest;
+                    const parsed = Number(raw);
+                    return Number.isInteger(parsed) && parsed >= 0 && parsed <= 20
+                      ? { ...rest, precision: parsed }
+                      : rest;
+                  });
+                }}
+              >
+                <option value="">{t('database.precisionAuto')}</option>
+                {[
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  8,
+                  10,
+                  ...(prop.precision !== undefined &&
+                  ![0, 1, 2, 3, 4, 5, 6, 8, 10].includes(prop.precision)
+                    ? [prop.precision]
+                    : []),
+                ].map((digits) => (
+                  <option key={digits} value={String(digits)}>
+                    {digits}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>{t('database.negativeFormat')}</span>
+              <select
+                className="text-input small"
+                data-action="prop-negative-style"
+                aria-label={t('database.negativeFormat')}
+                value={prop.negativeStyle ?? 'minus'}
+                onChange={(event) => {
+                  const next = event.target.value as NumberNegativeStyle;
+                  updateProp(dbId, prop.id, (current) => {
+                    const { negativeStyle: _old, ...rest } = current;
+                    return next === 'parentheses' ? { ...rest, negativeStyle: 'parentheses' } : rest;
+                  });
+                }}
+              >
+                <option value="minus">{t('database.minusSign')}</option>
+                <option value="parentheses">{t('database.parentheses')}</option>
+              </select>
+            </label>
+          </div>
+          <div className="field">
+            <span>{t('database.numberLocale')}</span>
+            <Select<string>
+              label={t('database.numberLocale')}
+              value={prop.locale ?? null}
+              options={localeOptions}
+              placeholder={t('database.selectNumberLocale')}
+              searchable
+              dataAction="prop-locale-select"
+              footer={
+                prop.locale
+                  ? {
+                      label: t('database.useDefaultLocale'),
+                      onSelect: () =>
+                        updateProp(dbId, prop.id, (current) => {
+                          const { locale: _old, ...rest } = current;
+                          return rest;
+                        }),
+                    }
+                  : undefined
+              }
+              onChange={(nextLocale) =>
+                updateProp(dbId, prop.id, (current) => ({
+                  ...current,
+                  locale: nextLocale,
+                }))
+              }
+            />
+          </div>
+          <div className="db-number-grid">
+            <label className="field">
+              <span>{t('database.minimum')}</span>
+              <DraftInput
+                key={`min:${prop.id}:${prop.min ?? ''}`}
+                type="number"
+                label={t('database.minimum')}
+                dataAction="prop-min"
+                className="text-input small"
+                value={prop.min === undefined ? '' : String(prop.min)}
+                placeholder={
+                  prop.display === 'bar' ? '0' : prop.display === 'scale' ? '1' : t('database.none')
+                }
+                editable
+                onCommit={(text) => {
+                  const trimmed = text.trim();
+                  if (!trimmed) {
+                    updateProp(dbId, prop.id, (current) => {
+                      const { min: _old, ...rest } = current;
+                      return rest;
+                    });
+                    return;
+                  }
+                  const min = Number(trimmed);
+                  if (!Number.isFinite(min)) return;
+                  if (prop.max !== undefined && min > prop.max) {
+                    toast(t('database.minExceedsMax'), { tone: 'error' });
+                    return;
+                  }
+                  updateProp(dbId, prop.id, (current) => ({ ...current, min }));
+                }}
+              />
+            </label>
+            <label className="field">
+              <span>{t('database.maximum')}</span>
+              <DraftInput
+                key={`max:${prop.id}:${prop.max ?? ''}`}
+                type="number"
+                label={t('database.maximum')}
+                dataAction="prop-max"
+                className="text-input small"
+                value={prop.max === undefined ? '' : String(prop.max)}
+                placeholder={
+                  prop.display === 'bar' ? '100' : prop.display === 'scale' ? '5' : t('database.none')
+                }
+                editable
+                onCommit={(text) => {
+                  const trimmed = text.trim();
+                  if (!trimmed) {
+                    updateProp(dbId, prop.id, (current) => {
+                      const { max: _old, ...rest } = current;
+                      return rest;
+                    });
+                    return;
+                  }
+                  const max = Number(trimmed);
+                  if (!Number.isFinite(max)) return;
+                  if (prop.min !== undefined && max < prop.min) {
+                    toast(t('database.minExceedsMax'), { tone: 'error' });
+                    return;
+                  }
+                  if (prop.display === 'bar' && prop.min === undefined && max <= 0) {
+                    toast(t('database.barMaxPositive'), { tone: 'error' });
+                    return;
+                  }
+                  updateProp(dbId, prop.id, (current) => ({ ...current, max }));
+                }}
+              />
+            </label>
+            <label className="field">
+              <span>{t('database.step')}</span>
+              <DraftInput
+                key={`step:${prop.id}:${prop.step ?? ''}`}
+                type="number"
+                label={t('database.step')}
+                dataAction="prop-step"
+                className="text-input small"
+                value={prop.step === undefined ? '' : String(prop.step)}
+                placeholder={prop.display === 'scale' ? '1' : t('database.none')}
+                editable
+                onCommit={(text) => {
+                  const trimmed = text.trim();
+                  if (!trimmed) {
+                    updateProp(dbId, prop.id, (current) => {
+                      const { step: _old, ...rest } = current;
+                      return rest;
+                    });
+                    return;
+                  }
+                  const step = Number(trimmed);
+                  if (!Number.isFinite(step) || step <= 0) {
+                    toast(t('database.stepPositive'), { tone: 'error' });
+                    return;
+                  }
+                  updateProp(dbId, prop.id, (current) => ({ ...current, step }));
+                }}
+              />
+            </label>
+          </div>
+        </>
       )}
       {prop.type === 'date' && (
         <div className="field">

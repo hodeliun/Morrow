@@ -1,4 +1,5 @@
 import { applyCommand } from '../core/commands';
+import { validateNumericConstraint } from '../core/numberFormatting';
 import type { Command } from '../core/commands';
 import { isDocEmpty } from '../core/doc';
 import { snapshotDue } from '../core/history';
@@ -949,10 +950,12 @@ function validatePilotDataCellCandidate(
   candidateValue: unknown,
 ): string | null {
   switch (property.type) {
-    case 'number':
-      return typeof candidateValue === 'number' && Number.isFinite(candidateValue)
-        ? null
-        : 'Number cells require a finite number.';
+    case 'number': {
+      if (typeof candidateValue !== 'number' || !Number.isFinite(candidateValue)) {
+        return 'Number cells require a finite number.';
+      }
+      return validateNumericConstraint(property, candidateValue)?.message ?? null;
+    }
     case 'text':
     case 'email':
     case 'phone':
