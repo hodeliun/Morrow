@@ -9,6 +9,8 @@ export interface SelectOption<T extends string> {
   label: string;
   // a second line, such as who makes a model
   detail?: string;
+  // extra searchable keywords (e.g., cross-locale aliases) not displayed in the label
+  keywords?: string;
 }
 
 // a dropdown drawn by morrow, the same on every system, with a search box once the list gets long
@@ -20,6 +22,8 @@ export function Select<T extends string>({
   placeholder = 'Choose',
   footer,
   disabled,
+  searchable,
+  dataAction,
 }: {
   value: T | null;
   options: Array<SelectOption<T>>;
@@ -30,6 +34,8 @@ export function Select<T extends string>({
   // an extra action under the list, such as typing a name that is not listed
   footer?: { label: string; onSelect: () => void };
   disabled?: boolean;
+  searchable?: boolean;
+  dataAction?: string;
 }) {
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const current = options.find((option) => option.value === value);
@@ -38,6 +44,7 @@ export function Select<T extends string>({
       <button
         type="button"
         className="select-button"
+        data-action={dataAction}
         aria-label={label}
         aria-haspopup="listbox"
         aria-expanded={anchor !== null}
@@ -56,6 +63,7 @@ export function Select<T extends string>({
           value={value}
           options={options}
           footer={footer}
+          forceSearchable={searchable}
           onClose={() => setAnchor(null)}
           onPick={(picked) => {
             setAnchor(null);
@@ -74,6 +82,7 @@ function SelectList<T extends string>({
   value,
   options,
   footer,
+  forceSearchable,
   onClose,
   onPick,
 }: {
@@ -82,14 +91,17 @@ function SelectList<T extends string>({
   value: T | null;
   options: Array<SelectOption<T>>;
   footer?: { label: string; onSelect: () => void };
+  forceSearchable?: boolean;
   onClose: () => void;
   onPick: (value: T) => void;
 }) {
-  const searchable = options.length > 8;
+  const searchable = forceSearchable ?? options.length > 8;
   const [query, setQuery] = useState('');
   const folded = foldText(query.trim());
   const shown = folded
-    ? options.filter((option) => foldText(`${option.label} ${option.detail ?? ''}`).includes(folded))
+    ? options.filter((option) =>
+        foldText(`${option.label} ${option.detail ?? ''} ${option.keywords ?? ''}`).includes(folded),
+      )
     : options;
   const [active, setActive] = useState(() =>
     Math.max(

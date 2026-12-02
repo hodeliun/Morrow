@@ -1,0 +1,173 @@
+import { isValidCurrencyCode, isValidTimeZone, PROP_TYPES } from '../../../core/model';
+import type { PropType } from '../../../core/model';
+import { propLabel } from '../../i18n/labels';
+import { zoneOffsetLabel } from '../../zones';
+import { FLAT_ICON_GROUPS, flatIconValue } from '../flatIcons';
+import type { SelectOption } from '../Select';
+
+export interface PropertyIconOption {
+  readonly value: string;
+  readonly name: string;
+  readonly group: string;
+  readonly keywords: string;
+}
+
+const TYPE_KEYWORDS: Record<PropType, string> = {
+  text: 'text texto plain string',
+  number: 'number numero número decimal numeric currency',
+  select: 'select selecao seleção seleccion selección single choice',
+  multiSelect: 'multiSelect multi-select multipla seleção selección múltiple tags',
+  date: 'date data fecha calendar day time',
+  checkbox: 'checkbox caixa selecao casilla boolean check tick',
+  url: 'url link enlace website http',
+  relation: 'relation relacao relação relacion relación reference',
+  formula: 'formula fórmula expression calculation rollup',
+};
+
+const FALLBACK_CURRENCIES = [
+  'AUD',
+  'BRL',
+  'CAD',
+  'CHF',
+  'CNY',
+  'EUR',
+  'GBP',
+  'INR',
+  'JPY',
+  'MXN',
+  'NOK',
+  'NZD',
+  'SEK',
+  'USD',
+  'ZAR',
+];
+
+const FALLBACK_TIME_ZONES = [
+  'America/Los_Angeles',
+  'America/New_York',
+  'America/Sao_Paulo',
+  'America/Toronto',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+  'Europe/Berlin',
+  'Europe/London',
+  'Europe/Paris',
+  'UTC',
+];
+
+type CatalogKey = 'currency' | 'timeZone';
+type IntlWithSupportedValues = typeof Intl & {
+  supportedValuesOf?: (key: CatalogKey) => string[];
+};
+
+function supportedValues(key: CatalogKey, fallback: readonly string[]): string[] {
+  try {
+    const values = (Intl as IntlWithSupportedValues).supportedValuesOf?.(key);
+    return [...new Set([...(values ?? []), ...fallback])].sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [...fallback].sort((a, b) => a.localeCompare(b));
+  }
+}
+
+export function propertyTypeOptions(): Array<SelectOption<PropType>> {
+  return PROP_TYPES.map((type) => ({
+    value: type,
+    label: propLabel(type),
+    keywords: `${type} ${TYPE_KEYWORDS[type]}`,
+  }));
+}
+
+export function currencyCatalogCodes(): string[] {
+  return supportedValues('currency', FALLBACK_CURRENCIES);
+}
+
+export function timeZoneCatalogCodes(): string[] {
+  return supportedValues('timeZone', FALLBACK_TIME_ZONES);
+}
+
+export function currencyCatalog(
+  locale: string,
+  codes: readonly string[] = currencyCatalogCodes(),
+): Array<SelectOption<string>> {
+  let names: Intl.DisplayNames | null = null;
+  try {
+    names = new Intl.DisplayNames([locale], { type: 'currency' });
+  } catch {
+    // Keep code-only display when locale DisplayNames is unavailable.
+  }
+
+  return [...new Set(codes)]
+    .filter((code) => isValidCurrencyCode(code))
+    .sort((a, b) => a.localeCompare(b))
+    .map((code) => {
+      const detail = names?.of(code) ?? code;
+      return {
+        value: code,
+        label: code,
+        detail,
+        keywords: `${code} ${detail}`,
+      };
+    });
+}
+
+export function timeZoneCatalog(
+  codes: readonly string[] = timeZoneCatalogCodes(),
+): Array<SelectOption<string>> {
+  return [...new Set(codes)]
+    .filter((zone) => isValidTimeZone(zone))
+    .sort((a, b) => a.localeCompare(b))
+    .map((zone) => {
+      const city = zone.split('/').at(-1)?.replaceAll('_', ' ') ?? zone;
+      let offset = '';
+      try {
+        offset = zoneOffsetLabel(zone);
+      } catch {
+        // Ignore offset lookup failure for unusual zone names.
+      }
+      const detail = offset ? `${city} · ${offset}` : city;
+      return {
+        value: zone,
+        label: zone,
+        detail,
+        keywords: `${zone} ${city} ${offset}`,
+      };
+    });
+}
+
+export function withCurrentCatalogOption(
+  options: readonly SelectOption<string>[],
+  current: string,
+  detail?: string,
+): Array<SelectOption<string>> {
+  if (!current || options.some((option) => option.value === current)) return [...options];
+  const canonical = options.find((option) => option.value.toLowerCase() === current.toLowerCase());
+  const currentDetail = canonical?.detail ?? detail;
+  return [
+    ...options,
+    {
+      value: current,
+      label: current,
+      ...(currentDetail ? { detail: currentDetail } : {}),
+    },
+  ];
+}
+
+export function propertyIconCatalog(): PropertyIconOption[] {
+  const seen = new Set<string>();
+  const items: PropertyIconOption[] = [];
+  for (const [group, names] of Object.entries(FLAT_ICON_GROUPS)) {
+    for (const name of names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const value = flatIconValue(name, false, null);
+      items.push({
+        value,
+        name,
+        group,
+        keywords: `${name} ${name.replaceAll('-', ' ')} ${group}`,
+      });
+    }
+  }
+  return items;
+}

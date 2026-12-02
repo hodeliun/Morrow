@@ -3907,7 +3907,17 @@ export function mountPolarisDados(
       heading.scope = 'col';
       heading.dataset.columnKey = column.key;
       heading.dataset.colId = column.columnId;
-      if (column.kind === 'property') heading.dataset.columnId = column.id;
+      if (column.kind === 'property') {
+        heading.dataset.columnId = column.id;
+        heading.dataset.columnType = column.property.type;
+        heading.dataset.propDisplay = column.property.display ?? '';
+        heading.dataset.propCurrency = column.property.currency ?? '';
+        heading.dataset.propTimezone = column.property.timezone ?? '';
+        heading.dataset.propIcon = column.property.icon ?? '';
+        heading.dataset.propDescription = column.property.description ?? '';
+      } else {
+        heading.dataset.columnType = 'title';
+      }
       heading.dataset.columnAlign = column.align;
       heading.dataset.columnWrap = column.wrap;
       heading.style.textAlign = column.align;
@@ -3978,6 +3988,9 @@ export function mountPolarisDados(
       headerBtn.setAttribute('aria-haspopup', 'menu');
       headerBtn.setAttribute('aria-expanded', String(openColumnMenuKey === column.columnId));
       headerBtn.setAttribute('aria-label', messages.columnActionsLabel(column.name));
+      if (column.kind === 'property' && column.property.description) {
+        headerBtn.title = column.property.description;
+      }
       headerBtn.textContent = column.name;
       headerBtn.style.textAlign = 'inherit';
       headerBtn.style.whiteSpace = column.wrap === 'wrap' ? 'normal' : 'nowrap';
@@ -4511,11 +4524,22 @@ export function mountPolarisDados(
     if (
       headings.some((heading, index) => {
         const prop = projection.properties[index];
-        return (
-          !prop ||
+        if (!prop) return true;
+        if (
           heading.dataset.columnAlign !== prop.align ||
           heading.dataset.columnWrap !== prop.wrap ||
           cols[index]?.style.width !== `${prop.width}px`
+        ) {
+          return true;
+        }
+        if (prop.kind !== 'property') return heading.dataset.columnType !== 'title';
+        return (
+          heading.dataset.columnType !== prop.property.type ||
+          (heading.dataset.propDisplay ?? '') !== (prop.property.display ?? '') ||
+          (heading.dataset.propCurrency ?? '') !== (prop.property.currency ?? '') ||
+          (heading.dataset.propTimezone ?? '') !== (prop.property.timezone ?? '') ||
+          (heading.dataset.propIcon ?? '') !== (prop.property.icon ?? '') ||
+          (heading.dataset.propDescription ?? '') !== (prop.property.description ?? '')
         );
       })
     ) {
@@ -5192,6 +5216,16 @@ export function mountPolarisDados(
       const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
       const style = typedProp.format.currency !== undefined ? 'currency' : 'decimal';
       return formatFormulaNumber(value, typedProp.format, style, defaultLocale, 2);
+    }
+    if (typedProp.type === 'number' && (property.display === 'currency' || property.currency)) {
+      const defaultLocale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
+      return formatFormulaNumber(
+        value,
+        { ...(typedProp.format ?? {}), ...(property.currency ? { currency: property.currency } : {}) },
+        'currency',
+        defaultLocale,
+        2,
+      );
     }
     const format = typedProp.type === 'number' ? typedProp.format : undefined;
     const fallbackLocale = format

@@ -1,14 +1,13 @@
 import { DateField } from '../MonthPicker';
 import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
 import { Check, ExternalLink, Plus, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatValue, formulaResult } from '../../../core/database';
 import { displayTitle } from '../../../core/model';
 import { findPagesByTitle, resolveLinkTarget } from '../../../core/search';
 import { openPage } from '../../router';
 import { propertyChangeCount, stepProperties, useWorkspace } from '../../workspace';
 import { PageIcon } from '../Sidebar';
-import { PROP_TYPES } from '../../../core/model';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { dateLocale, t } from '../../i18n';
@@ -24,8 +23,10 @@ import type {
 } from '../../../core/model';
 import { openExternal } from '../../platform/desktop';
 import { Popover } from '../Popover';
+import { Select } from '../Select';
 import { ensureOption, setValue, updateDatabase } from './data';
-import { propLabel } from '../../i18n/labels';
+import { currencyCatalog, propertyTypeOptions, timeZoneCatalog } from './formatCatalogs';
+import { PropertyIconPicker } from './PropertyIconPicker';
 
 export function Chip({ option }: { option: Pick<SelectOption, 'name' | 'color'> }) {
   return <span className={`chip color-${option.color}`}>{option.name}</span>;
@@ -45,10 +46,24 @@ export function ProgressBar({ value, max = 100 }: { value: number; max?: number 
   );
 }
 
+function formatCurrencyValue(value: number, prop: PropDef): string {
+  try {
+    return new Intl.NumberFormat(dateLocale(), {
+      style: 'currency',
+      currency: prop.currency || 'USD',
+    }).format(value);
+  } catch {
+    return formatValue(prop, value);
+  }
+}
+
 export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropValue }) {
   if (value === null || value === undefined || value === '' || value === false) return null;
   if (prop.display === 'bar' && typeof value === 'number')
     return <ProgressBar value={value} max={prop.max} />;
+  if (prop.type === 'number' && (prop.display === 'currency' || prop.currency) && typeof value === 'number') {
+    return <span className="prop-text">{formatCurrencyValue(value, prop)}</span>;
+  }
   switch (prop.type) {
     case 'select': {
       const option = prop.options.find((candidate) => candidate.id === value);
@@ -70,7 +85,7 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
         </span>
       );
     case 'date':
-      return <span className="prop-text">{formatDay(String(value))}</span>;
+      return <span className="prop-text">{formatDay(String(value), prop.timezone)}</span>;
     case 'relation':
       return <RelationChips targets={Array.isArray(value) ? value : [String(value)]} />;
     default:
@@ -115,9 +130,22 @@ export function RelationChips({ targets }: { targets: string[] }) {
   );
 }
 
-export function formatDay(key: string): string {
+export function formatDay(key: string, timezone?: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
   if (!match) return key;
+  if (timezone) {
+    try {
+      const utcMidday = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
+      return utcMidday.toLocaleDateString(dateLocale(), {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        timeZone: timezone,
+      });
+    } catch {
+      // Fallback to local date formatting if timezone is invalid.
+    }
+  }
   const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   return date.toLocaleDateString(dateLocale(), { day: 'numeric', month: 'short', year: 'numeric' });
 }
@@ -553,17 +581,34 @@ function OptionPicker({
   );
 }
 
-export function NewProperty({
-  dbId,
+export function PropertyCreationForm({
   database,
-  onDone,
+  onCreate,
+  autoFocus = false,
+  actions,
 }: {
-  dbId: PageId;
   database: DatabaseDef;
-  onDone?: () => void;
+  onCreate: (property: PropDef) => boolean;
+  autoFocus?: boolean;
+  actions?: {
+    form?: string;
+    name?: string;
+    type?: string;
+    legacyType?: string;
+    submit?: string;
+  };
 }) {
   const [name, setName] = useState('');
   const [type, setType] = useState<PropType>('text');
+  const [icon, setIcon] = useState<string | undefined>(undefined);
+  const [currency, setCurrency] = useState<string | undefined>(undefined);
+  const [timezone, setTimezone] = useState<string | undefined>(undefined);
+
+  const locale = dateLocale();
+  const typeOptions = useMemo(() => propertyTypeOptions(), []);
+  const currencyOptions = useMemo(() => currencyCatalog(locale), [locale]);
+  const timeZoneOptions = useMemo(() => timeZoneCatalog(), []);
+
   const add = () => {
     const clean = name.trim();
     if (!clean) return;
@@ -575,44 +620,154 @@ export function NewProperty({
       toast(t('toasts.propNameDuplicate', { name: clean }), { tone: 'error' });
       return;
     }
-    updateDatabase(dbId, (current) => ({
-      ...current,
-      properties: [...current.properties, { id: newId(), name: clean, type, options: [] }],
-    }));
-    setName('');
-    onDone?.();
+    const created: PropDef = {
+      id: newId(),
+      name: clean,
+      type,
+      options: [],
+      ...(icon ? { icon } : {}),
+      ...(type === 'number' && currency ? { display: 'currency' as const, currency } : {}),
+      ...(type === 'date' && timezone ? { timezone } : {}),
+    };
+    if (onCreate(created)) {
+      setName('');
+      setIcon(undefined);
+      setCurrency(undefined);
+      setTimezone(undefined);
+    }
   };
+
   return (
     <form
-      className="db-rule"
+      className="db-new-property"
+      data-action={actions?.form}
       onSubmit={(event) => {
         event.preventDefault();
         add();
       }}
     >
-      <input
-        className="text-input small"
-        placeholder={t('database.newProperty')}
-        aria-label={t('page.newPropertyNameAria')}
-        value={name}
-        onChange={(event) => setName(event.target.value)}
-      />
-      <select
-        className="text-input small"
-        aria-label={t('database.type')}
-        value={type}
-        onChange={(event) => setType(event.target.value as PropType)}
-      >
-        {PROP_TYPES.map((item) => (
-          <option key={item} value={item}>
-            {propLabel(item)}
-          </option>
-        ))}
-      </select>
-      <button type="submit" className="button small" disabled={!name.trim()}>
-        {t('common.add')}
-      </button>
+      <div className="db-rule">
+        <input
+          className="text-input small"
+          data-action={actions?.name ?? 'prop-create-name'}
+          data-autofocus={autoFocus ? true : undefined}
+          placeholder={t('database.newProperty')}
+          aria-label={t('page.newPropertyNameAria')}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+        <button
+          type="submit"
+          className="button small"
+          data-action={actions?.submit ?? 'prop-create-submit'}
+          disabled={!name.trim()}
+        >
+          {t('common.add')}
+        </button>
+      </div>
+      <div className="db-new-property-meta">
+        <Select<PropType>
+          label={t('database.type')}
+          value={type}
+          options={typeOptions}
+          searchable
+          dataAction={actions?.type ?? 'prop-create-type'}
+          onChange={(nextType) => {
+            setType(nextType);
+            if (nextType !== 'number') setCurrency(undefined);
+            if (nextType !== 'date') setTimezone(undefined);
+          }}
+        />
+        {actions?.legacyType && (
+          <select
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+            data-action={actions.legacyType}
+            value={type}
+            onChange={(event) => {
+              const nextType = event.target.value as PropType;
+              setType(nextType);
+              if (nextType !== 'number') setCurrency(undefined);
+              if (nextType !== 'date') setTimezone(undefined);
+            }}
+          >
+            {typeOptions.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        )}
+        <PropertyIconPicker value={icon} onChange={setIcon} />
+      </div>
+      {type === 'number' && (
+        <div className="db-new-property-extra">
+          <Select<string>
+            label={t('database.currencyCode')}
+            value={currency ?? null}
+            options={currencyOptions}
+            placeholder={t('database.selectCurrency')}
+            searchable
+            dataAction="prop-create-currency"
+            footer={
+              currency
+                ? {
+                    label: t('database.useDefaultCurrency'),
+                    onSelect: () => setCurrency(undefined),
+                  }
+                : undefined
+            }
+            onChange={(code) => setCurrency(code)}
+          />
+        </div>
+      )}
+      {type === 'date' && (
+        <div className="db-new-property-extra">
+          <Select<string>
+            label={t('database.timeZone')}
+            value={timezone ?? null}
+            options={timeZoneOptions}
+            placeholder={t('database.selectTimeZone')}
+            searchable
+            dataAction="prop-create-timezone"
+            footer={
+              timezone
+                ? {
+                    label: t('database.useDefaultTimeZone'),
+                    onSelect: () => setTimezone(undefined),
+                  }
+                : undefined
+            }
+            onChange={(zone) => setTimezone(zone)}
+          />
+        </div>
+      )}
     </form>
+  );
+}
+
+export function NewProperty({
+  dbId,
+  database,
+  onDone,
+}: {
+  dbId: PageId;
+  database: DatabaseDef;
+  onDone?: () => void;
+}) {
+  return (
+    <PropertyCreationForm
+      database={database}
+      onCreate={(created) => {
+        const ok = updateDatabase(dbId, (current) => ({
+          ...current,
+          properties: [...current.properties, created],
+        }));
+        if (ok) onDone?.();
+        return ok;
+      }}
+    />
   );
 }
 

@@ -54,9 +54,8 @@ import {
   newView,
   valueOf,
 } from '../../../core/database';
-import { displayTitle, PROP_TYPES, VIEW_TYPES } from '../../../core/model';
+import { displayTitle, VIEW_TYPES } from '../../../core/model';
 import { unclaimedKeys } from '../../../core/properties';
-import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from '../../../core/migrations';
 import type {
   DocNode,
@@ -65,7 +64,6 @@ import type {
   PageId,
   PageMeta,
   PropDef,
-  PropType,
   PropValue,
   ViewDef,
   ViewType,
@@ -99,8 +97,15 @@ import { AutomationsPanel } from './AutomationsPanel';
 import { DashboardView } from './DashboardView';
 import { FormView } from './FormView';
 import { TimelineView } from './TimelineView';
-import { Chip, DraftInput, NewProperty, PropertyDisplay, PropertyInput } from './PropertyValue';
-import { ColumnFilterControl, PropertySettings } from './PropertySettings';
+import {
+  Chip,
+  DraftInput,
+  NewProperty,
+  PropertyCreationForm,
+  PropertyDisplay,
+  PropertyInput,
+} from './PropertyValue';
+import { ColumnDescription, ColumnFilterControl, PropertySettings } from './PropertySettings';
 import { dateLocale, t, tp, useTranslation } from '../../i18n';
 import { filterLabel, propLabel, viewLabel, viewName } from '../../i18n/labels';
 
@@ -1298,7 +1303,14 @@ function Toolbar({
               const hidden = view.hidden.includes(prop.id);
               return (
                 <li key={prop.id}>
-                  <span className="db-prop-name">{prop.name}</span>
+                  <span className="db-prop-name">
+                    {prop.icon && (
+                      <span className="db-header-icon" aria-hidden="true">
+                        <Emoji emoji={prop.icon} />
+                      </span>
+                    )}
+                    {prop.name}
+                  </span>
                   <span className="muted small">{propLabel(prop.type)}</span>
                   <button
                     type="button"
@@ -1811,9 +1823,21 @@ function TableView({
                         setHeader({ prop: column, anchor: event.currentTarget });
                       }}
                     >
-                      {column.name}
+                      {column.icon && (
+                        <span className="db-header-icon" aria-hidden="true">
+                          <Emoji emoji={column.icon} />
+                        </span>
+                      )}
+                      <span className="db-header-name">{column.name}</span>
                     </button>
                     {database.displayPropertyId === column.id && <DefaultDisplayIndicator />}
+                    {column.description?.trim() && (
+                      <ColumnDescription
+                        propId={column.id}
+                        propName={column.name}
+                        description={column.description.trim()}
+                      />
+                    )}
                   </div>
                   {resizer(column.id)}
                 </th>
@@ -2669,24 +2693,6 @@ function InsertColumnPopover({
   position: 'before' | 'after';
   onClose: () => void;
 }) {
-  const [name, setName] = useState('');
-  const [type, setType] = useState<PropType>('text');
-  const add = () => {
-    const clean = name.trim();
-    if (!clean) return;
-    if (
-      reservedPropertyName(clean) ||
-      titleLabelConflicts(database, clean) ||
-      database.properties.some((prop) => prop.name.toLowerCase() === clean.toLowerCase())
-    ) {
-      toast(t('toasts.propNameDuplicate', { name: clean }), { tone: 'error' });
-      return;
-    }
-    const created: PropDef = { id: newId(), name: clean, type, options: [] };
-    if (insertPropertyAt(dbId, anchorKey, position, created, view.id)) {
-      onClose();
-    }
-  };
   return (
     <Popover
       anchor={anchor}
@@ -2694,40 +2700,22 @@ function InsertColumnPopover({
       label={t(position === 'before' ? 'database.insertColumnBefore' : 'database.insertColumnAfter')}
       className="db-panel"
     >
-      <form
-        className="db-rule"
-        data-action="col-insert-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          add();
+      <PropertyCreationForm
+        database={database}
+        autoFocus
+        actions={{
+          form: 'col-insert-form',
+          name: 'col-insert-name',
+          type: 'col-insert-type-picker',
+          legacyType: 'col-insert-type',
+          submit: 'col-insert-submit',
         }}
-      >
-        <input
-          className="text-input small"
-          data-action="col-insert-name"
-          data-autofocus
-          placeholder={t('database.newProperty')}
-          aria-label={t('page.newPropertyNameAria')}
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-        />
-        <select
-          className="text-input small"
-          data-action="col-insert-type"
-          aria-label={t('database.type')}
-          value={type}
-          onChange={(event) => setType(event.target.value as PropType)}
-        >
-          {PROP_TYPES.map((item) => (
-            <option key={item} value={item}>
-              {propLabel(item)}
-            </option>
-          ))}
-        </select>
-        <button type="submit" className="button small" data-action="col-insert-submit" disabled={!name.trim()}>
-          {t('common.add')}
-        </button>
-      </form>
+        onCreate={(created) => {
+          const ok = insertPropertyAt(dbId, anchorKey, position, created, view.id);
+          if (ok) onClose();
+          return ok;
+        }}
+      />
     </Popover>
   );
 }

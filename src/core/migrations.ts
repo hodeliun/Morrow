@@ -3,7 +3,10 @@ import { isRecord, validateDoc } from './doc';
 import { normalizeExtra } from './vault/frontmatter';
 import {
   COLORS,
+  isValidCurrencyCode,
+  isValidTimeZone,
   MAX_ICON_LENGTH,
+  MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
   PAGE_KINDS,
   PROP_TYPES,
@@ -151,6 +154,35 @@ function normalizeProperties(raw: unknown): Record<string, PropValue> {
 
 function normalizeProp(raw: Record<string, unknown>): PropDef | null {
   if (!validId(raw.id) || !PROP_TYPES.includes(raw.type as PropType)) return null;
+  const icon =
+    typeof raw.icon === 'string' &&
+    raw.icon.trim() &&
+    !/[\r\n\t]/.test(raw.icon) &&
+    [...raw.icon.trim()].length <= MAX_ICON_LENGTH
+      ? raw.icon.trim()
+      : undefined;
+  const description =
+    typeof raw.description === 'string' && raw.description.trim()
+      ? raw.description.trim().slice(0, MAX_PROP_DESCRIPTION_LENGTH)
+      : undefined;
+  const currencyEligible = raw.type === 'number' || raw.type === 'formula';
+  const currency =
+    currencyEligible &&
+    raw.display !== 'bar' &&
+    typeof raw.currency === 'string' &&
+    isValidCurrencyCode(raw.currency)
+      ? raw.currency.trim().toUpperCase()
+      : undefined;
+  const display =
+    raw.display === 'bar'
+      ? ('bar' as const)
+      : currencyEligible && (raw.display === 'currency' || currency !== undefined)
+        ? ('currency' as const)
+        : undefined;
+  const timezone =
+    raw.type === 'date' && typeof raw.timezone === 'string' && isValidTimeZone(raw.timezone)
+      ? raw.timezone.trim()
+      : undefined;
   return {
     id: raw.id,
     name: nameOf(raw.name, ''),
@@ -162,17 +194,23 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
         name: nameOf(option.name, ''),
         color: COLORS.includes(option.color as ColorName) ? (option.color as ColorName) : 'gray',
       })),
+    ...(icon ? { icon } : {}),
+    ...(description ? { description } : {}),
     ...(raw.type === 'formula' && typeof raw.formula === 'string'
       ? { formula: raw.formula.slice(0, 2000) }
       : {}),
-    ...(raw.display === 'bar' ? { display: 'bar' as const } : {}),
+    ...(display ? { display } : {}),
+    ...(currency ? { currency } : {}),
+    ...(timezone ? { timezone } : {}),
     ...(raw.wrap === true && raw.type === 'text' ? { wrap: true } : {}),
     ...(raw.type === 'relation' && validId(raw.relation) ? { relation: raw.relation as string } : {}),
     ...(raw.type === 'formula' && raw.notify === true ? { notify: true } : {}),
     ...(raw.type === 'formula' && typeof raw.notifyWhen === 'string' && raw.notifyWhen.trim()
       ? { notifyWhen: raw.notifyWhen.slice(0, 100) }
       : {}),
-    ...(typeof raw.max === 'number' && Number.isFinite(raw.max) && raw.max > 0 ? { max: raw.max } : {}),
+    ...(display === 'bar' && typeof raw.max === 'number' && Number.isFinite(raw.max) && raw.max > 0
+      ? { max: raw.max }
+      : {}),
   };
 }
 

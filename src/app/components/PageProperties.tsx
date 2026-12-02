@@ -19,7 +19,8 @@ import { toast } from '../ui';
 import { run } from '../workspace';
 import { addColumnsFromPages } from './database/data';
 import { DraftInput, NewProperty, PropertyInput, RelationChips } from './database/PropertyValue';
-import { PropertySettings } from './database/PropertySettings';
+import { ColumnDescription, PropertySettings } from './database/PropertySettings';
+import { Emoji } from './Emoji';
 import { Menu } from './Menu';
 import type { MenuEntry } from './Menu';
 import { Popover } from './Popover';
@@ -84,18 +85,39 @@ export function PageProperties({
       {database &&
         props.map((prop) => (
           <div key={prop.id} className="row-prop">
-            {editable ? (
-              <button
-                type="button"
-                className="row-prop-name row-prop-button"
-                title={t('properties.editProperty')}
-                onClick={(event) => setSettings({ prop, anchor: event.currentTarget })}
-              >
-                {prop.name}
-              </button>
-            ) : (
-              <span className="row-prop-name">{prop.name}</span>
-            )}
+            <span className="row-prop-name-wrap">
+              {editable ? (
+                <button
+                  type="button"
+                  className="row-prop-name row-prop-button"
+                  title={t('properties.editProperty')}
+                  onClick={(event) => setSettings({ prop, anchor: event.currentTarget })}
+                >
+                  {prop.icon && (
+                    <span className="db-header-icon" aria-hidden="true">
+                      <Emoji emoji={prop.icon} />
+                    </span>
+                  )}
+                  {prop.name}
+                </button>
+              ) : (
+                <span className="row-prop-name">
+                  {prop.icon && (
+                    <span className="db-header-icon" aria-hidden="true">
+                      <Emoji emoji={prop.icon} />
+                    </span>
+                  )}
+                  {prop.name}
+                </span>
+              )}
+              {prop.description?.trim() && (
+                <ColumnDescription
+                  propId={prop.id}
+                  propName={prop.name}
+                  description={prop.description.trim()}
+                />
+              )}
+            </span>
             <span className="row-prop-value">
               <PropertyInput dbId={database.id} prop={prop} row={page} editable={editable} />
             </span>

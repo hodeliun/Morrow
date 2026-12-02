@@ -2,7 +2,16 @@
 import { dailyTitle, parseDateKey } from '../daily';
 import { isRecord } from '../doc';
 import { normalizeDatabase } from '../migrations';
-import { COLORS, displayTitle, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, validCover } from '../model';
+import {
+  COLORS,
+  displayTitle,
+  isValidCurrencyCode,
+  isValidTimeZone,
+  MAX_ICON_LENGTH,
+  MAX_PROP_DESCRIPTION_LENGTH,
+  MAX_TITLE_LENGTH,
+  validCover,
+} from '../model';
 import type { DatabaseDef, PageKind, PageMeta, PropDef, PropValue, SelectOption } from '../model';
 import {
   findKey,
@@ -364,19 +373,42 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
   return {
     ...(titleLabel ? { titleLabel } : {}),
     ...(displayPropertyId ? { displayPropertyId } : {}),
-    properties: database.properties.map((prop) => ({
-      id: prop.id,
-      name: prop.name,
-      type: prop.type,
-      ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),
-      ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
-      ...(prop.display === 'bar' ? { display: 'bar' } : {}),
-      ...(prop.display === 'bar' && prop.max && prop.max !== 100 ? { max: prop.max } : {}),
-      ...(prop.type === 'text' && prop.wrap ? { wrap: true } : {}),
-      ...(prop.type === 'relation' && prop.relation ? { relation: prop.relation } : {}),
-      ...(prop.type === 'formula' && prop.notify ? { notify: true } : {}),
-      ...(prop.type === 'formula' && prop.notify && prop.notifyWhen ? { notifyWhen: prop.notifyWhen } : {}),
-    })),
+    properties: database.properties.map((prop) => {
+      const icon = prop.icon?.trim();
+      const description = prop.description?.trim().slice(0, MAX_PROP_DESCRIPTION_LENGTH);
+      const currencyEligible = prop.type === 'number' || prop.type === 'formula';
+      const currency =
+        currencyEligible && prop.display !== 'bar' && prop.currency && isValidCurrencyCode(prop.currency)
+          ? prop.currency.trim().toUpperCase()
+          : undefined;
+      const display =
+        prop.display === 'bar'
+          ? 'bar'
+          : currencyEligible && (prop.display === 'currency' || currency !== undefined)
+            ? 'currency'
+            : undefined;
+      const timezone =
+        prop.type === 'date' && prop.timezone && isValidTimeZone(prop.timezone)
+          ? prop.timezone.trim()
+          : undefined;
+      return {
+        id: prop.id,
+        name: prop.name,
+        type: prop.type,
+        ...(icon && !/[\r\n\t]/.test(icon) && [...icon].length <= MAX_ICON_LENGTH ? { icon } : {}),
+        ...(description ? { description } : {}),
+        ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),
+        ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
+        ...(display ? { display } : {}),
+        ...(currency ? { currency } : {}),
+        ...(display === 'bar' && prop.max && prop.max !== 100 ? { max: prop.max } : {}),
+        ...(timezone ? { timezone } : {}),
+        ...(prop.type === 'text' && prop.wrap ? { wrap: true } : {}),
+        ...(prop.type === 'relation' && prop.relation ? { relation: prop.relation } : {}),
+        ...(prop.type === 'formula' && prop.notify ? { notify: true } : {}),
+        ...(prop.type === 'formula' && prop.notify && prop.notifyWhen ? { notifyWhen: prop.notifyWhen } : {}),
+      };
+    }),
     views: database.views.map((view) => ({
       id: view.id,
       name: view.name,

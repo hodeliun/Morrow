@@ -1,16 +1,15 @@
-import { ArrowDownAZ, ArrowUpAZ, Copy, Eye, EyeOff, Filter, Plus, Trash2, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import type { Command } from '../../../core/commands';
+import { computePosition, flip, offset, shift } from '@floating-ui/dom';
+import { ArrowDownAZ, ArrowUpAZ, Copy, Eye, EyeOff, Filter, Info, Plus, Trash2, X } from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  convertValue,
   filterOpsFor,
   formatValue,
   formulaResult,
-  optionsFromValues,
   rowsOf,
 } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
-import { COLORS, displayTitle, PROP_TYPES } from '../../../core/model';
+import { COLORS, displayTitle, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
 import type {
   ColorName,
   DatabaseDef,
@@ -22,10 +21,11 @@ import type {
   SelectOption,
   ViewDef,
 } from '../../../core/model';
+import { planPropertyConversion, previewPropertyConversion } from '../../../core/propertyConversion';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { confirmAction, toast } from '../../ui';
-import { runAll, useWorkspace } from '../../workspace';
+import { getSession, runAll, useWorkspace } from '../../workspace';
 import { Popover } from '../Popover';
 import { Select } from '../Select';
 import { Switch } from '../primitives';
@@ -37,10 +37,117 @@ import {
   updateProp,
   updateView,
 } from './data';
+import {
+  currencyCatalog,
+  propertyTypeOptions,
+  timeZoneCatalog,
+  withCurrentCatalogOption,
+} from './formatCatalogs';
+import { PropertyIconPicker } from './PropertyIconPicker';
 import { DraftInput } from './PropertyValue';
-import { t } from '../../i18n';
+import { dateLocale, t } from '../../i18n';
 import { tr } from '../../i18n/rich';
 import { colorLabel, filterLabel, propLabel } from '../../i18n/labels';
+
+/** Keyboard-accessible info icon button that toggles a property's description tooltip/popover. */
+export function ColumnDescription({
+  propId,
+  propName,
+  description,
+}: {
+  propId: string;
+  propName: string;
+  description: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const tooltipId = useId();
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !tooltipRef.current) return;
+    const trigger = triggerRef.current;
+    const tooltip = tooltipRef.current;
+    const place = () => {
+      void computePosition(trigger, tooltip, {
+        placement: 'bottom-start',
+        strategy: 'fixed',
+        middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })],
+      }).then(({ x, y }) => {
+        tooltip.style.left = `${x}px`;
+        tooltip.style.top = `${y}px`;
+      });
+    };
+    place();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (triggerRef.current?.contains(target) || tooltipRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`icon-button tiny db-header-info${open ? ' is-active' : ''}`}
+        data-action="col-description-trigger"
+        data-prop-id={propId}
+        aria-label={t('database.descriptionFor', { name: propName })}
+        aria-expanded={open}
+        aria-describedby={open ? tooltipId : undefined}
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen((prev) => !prev);
+          } else if (event.key === 'Escape' && open) {
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(false);
+          }
+        }}
+      >
+        <Info size={13} aria-hidden="true" />
+      </button>
+      {open &&
+        createPortal(
+          <div
+            ref={tooltipRef}
+            id={tooltipId}
+            role="tooltip"
+            className="popover floating-layer db-header-description-popover"
+            data-prop-description-popover={propId}
+          >
+            {description}
+          </div>,
+          document.querySelector('main') ?? document.body,
+        )}
+    </>
+  );
+}
 
 export function ColumnFilterControl({
   dbId,
@@ -213,45 +320,70 @@ export function PropertySettings({
   onClose: () => void;
 }) {
   const state = useWorkspace();
+  const session = getSession();
   // the panel stays open while the property changes, so it reads the latest version of it
   const prop = database.properties.find((item) => item.id === opened.id) ?? opened;
   const impact = useMemo(
     () => inspectPropertyDeletionImpact(state, dbId, prop.id),
     [state, dbId, prop.id],
   );
-  const changeType = (type: PropType) => {
-    if (type === prop.type) return;
-    const rows = rowsOf(state, dbId);
-    const options =
-      type === 'select' || type === 'multiSelect'
-        ? prop.type === 'select' || prop.type === 'multiSelect'
-          ? prop.options
-          : optionsFromValues(
-              prop,
-              rows.map((row) => row.properties[prop.id] ?? null),
-              newId,
-            )
-        : [];
-    const next: PropDef = { ...prop, type, options };
-    const commands: Command[] = [
-      {
-        type: 'database.set',
-        id: dbId,
-        now: Date.now(),
-        database: {
-          ...database,
-          properties: database.properties.map((item) => (item.id === prop.id ? next : item)),
-        },
-      },
-      ...rows.map<Command>((row) => ({
-        type: 'page.setProperties',
-        id: row.id,
-        now: Date.now(),
-        values: { [prop.id]: convertValue(prop, next, row.properties[prop.id] ?? null) },
-      })),
-    ];
-    runAll(commands);
+  const [pendingTargetType, setPendingTargetType] = useState<PropType | null>(null);
+  const [ackLoss, setAckLoss] = useState(false);
+
+  const locale = dateLocale();
+  const typeOptions = useMemo(() => propertyTypeOptions(), []);
+  const currencyOptions = useMemo(
+    () => withCurrentCatalogOption(currencyCatalog(locale), prop.currency ?? ''),
+    [locale, prop.currency],
+  );
+  const timeZoneOptions = useMemo(
+    () => withCurrentCatalogOption(timeZoneCatalog(), prop.timezone ?? ''),
+    [prop.timezone],
+  );
+
+  const protectedRowIds = useMemo(() => {
+    const ids = new Set<PageId>(session.unreadable);
+    for (const id of session.protectedReasons.keys()) ids.add(id);
+    return ids;
+  }, [session.unreadable, session.protectedReasons]);
+
+  const conversionPreview = useMemo(() => {
+    if (!pendingTargetType || pendingTargetType === prop.type) return null;
+    return previewPropertyConversion({
+      state,
+      databaseId: dbId,
+      sourceProp: prop,
+      targetType: pendingTargetType,
+      rows: rowsOf(state, dbId),
+      newId,
+      protectedDatabase: protectedRowIds.has(dbId),
+      protectedRowIds,
+    });
+  }, [pendingTargetType, prop, state, dbId, protectedRowIds]);
+
+  const applyConversion = () => {
+    if (!pendingTargetType || pendingTargetType === prop.type) return;
+    const plan = planPropertyConversion({
+      state,
+      databaseId: dbId,
+      propertyId: prop.id,
+      targetType: pendingTargetType,
+      newId,
+      now: Date.now(),
+      confirmLoss: ackLoss,
+      protectedDatabase: protectedRowIds.has(dbId),
+      protectedRowIds,
+    });
+    if (!plan.ok) {
+      toast(plan.reason, { tone: 'error' });
+      return;
+    }
+    if (runAll(plan.commands).ok) {
+      setPendingTargetType(null);
+      setAckLoss(false);
+    }
   };
+
   return (
     <Popover
       anchor={anchor}
@@ -285,14 +417,142 @@ export function PropertySettings({
         />
       </label>
       <div className="field">
+        <span>{t('database.icon')}</span>
+        <PropertyIconPicker
+          value={prop.icon}
+          onChange={(icon) =>
+            updateProp(dbId, prop.id, (current) => {
+              const { icon: _old, ...rest } = current;
+              return icon ? { ...rest, icon } : rest;
+            })
+          }
+        />
+      </div>
+      <DescriptionField
+        key={`desc:${prop.id}:${prop.description ?? ''}`}
+        prop={prop}
+        onCommit={(description) =>
+          updateProp(dbId, prop.id, (current) => {
+            const { description: _old, ...rest } = current;
+            return description ? { ...rest, description } : rest;
+          })
+        }
+      />
+      <div className="field">
         <span>{t('database.type')}</span>
         <Select<PropType>
           label={t('database.type')}
-          value={prop.type}
-          options={PROP_TYPES.map((item) => ({ value: item, label: propLabel(item) }))}
-          onChange={changeType}
+          value={pendingTargetType ?? prop.type}
+          options={typeOptions}
+          searchable
+          dataAction="prop-type-select"
+          onChange={(nextType) => {
+            if (nextType === prop.type) {
+              setPendingTargetType(null);
+              setAckLoss(false);
+              return;
+            }
+            setPendingTargetType(nextType);
+            setAckLoss(false);
+          }}
         />
       </div>
+      {conversionPreview && (
+        <section
+          className="db-conversion-preview"
+          data-conversion-preview="true"
+          aria-label={t('database.conversionPreviewTitle', {
+            from: propLabel(prop.type),
+            to: propLabel(conversionPreview.targetType),
+          })}
+        >
+          <strong className="db-conversion-title">
+            {t('database.conversionPreviewTitle', {
+              from: propLabel(prop.type),
+              to: propLabel(conversionPreview.targetType),
+            })}
+          </strong>
+          <div className="db-conversion-counts">
+            <span data-conversion-count="converted">
+              {t('database.conversionConvertedCount', { count: conversionPreview.convertedCount })}
+            </span>
+            <span data-conversion-count="empty">
+              {t('database.conversionEmptyCount', { count: conversionPreview.emptyCount })}
+            </span>
+            <span data-conversion-count="incompatible">
+              {t('database.conversionIncompatibleCount', { count: conversionPreview.incompatibleCount })}
+            </span>
+          </div>
+          {conversionPreview.samples.length > 0 && (
+            <ul className="db-conversion-samples">
+              {conversionPreview.samples.map((sample) => (
+                <li key={sample.rowId} data-conversion-sample-status={sample.status}>
+                  <span className="db-conversion-sample-row">{sample.rowTitle}:</span>{' '}
+                  <code>{sample.beforeLabel}</code> →{' '}
+                  <code>
+                    {sample.status === 'incompatible' && !sample.afterLabel
+                      ? t('database.conversionSampleLost')
+                      : sample.afterLabel || t('database.conversionSampleLost')}
+                  </code>
+                </li>
+              ))}
+            </ul>
+          )}
+          {conversionPreview.impact?.hasDependencies && (
+            <p className="db-conversion-impact" role="status" data-conversion-impact="true">
+              {t('database.conversionImpactNote', {
+                linked: conversionPreview.impact.linkedViews.length,
+                views: conversionPreview.impact.sourceViews.length,
+                formulas: conversionPreview.impact.formulas.length,
+              })}
+            </p>
+          )}
+          {!conversionPreview.canApply && (
+            <p className="field-error" role="alert" data-conversion-blocker={conversionPreview.blocker ?? ''}>
+              {conversionPreview.blocker === 'protected'
+                ? t('database.conversionBlockedProtected')
+                : t('database.conversionBlockedAllIncompatible')}
+            </p>
+          )}
+          {conversionPreview.canApply && conversionPreview.requiresConfirmation && (
+            <label className="db-conversion-ack">
+              <input
+                type="checkbox"
+                data-action="prop-convert-ack-loss"
+                checked={ackLoss}
+                onChange={(event) => setAckLoss(event.target.checked)}
+              />
+              <span>
+                {t('database.conversionAckLoss', { count: conversionPreview.incompatibleCount })}
+              </span>
+            </label>
+          )}
+          <div className="db-conversion-actions">
+            <button
+              type="button"
+              className="button small"
+              data-action="prop-convert-cancel"
+              onClick={() => {
+                setPendingTargetType(null);
+                setAckLoss(false);
+              }}
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              className="button small primary"
+              data-action="prop-convert-confirm"
+              disabled={
+                !conversionPreview.canApply || (conversionPreview.requiresConfirmation && !ackLoss)
+              }
+              onClick={applyConversion}
+            >
+              {t('database.conversionApply')}
+            </button>
+          </div>
+        </section>
+      )}
       {(prop.type === 'number' || prop.type === 'formula') && (
         <div className="field">
           <span>{t('database.showAs')}</span>
@@ -301,7 +561,8 @@ export function PropertySettings({
               [
                 [undefined, t('database.typeNumber')],
                 ['bar', t('database.progressBar')],
-              ] as const
+                ...(prop.type === 'number' ? ([['currency', t('database.currency')]] as const) : []),
+              ] as ReadonlyArray<readonly [undefined | 'bar' | 'currency', string]>
             ).map(([display, label]) => (
               <button
                 key={label}
@@ -311,8 +572,22 @@ export function PropertySettings({
                 className={prop.display === display ? 'is-active' : ''}
                 onClick={() =>
                   updateProp(dbId, prop.id, (current) => {
-                    const { display: _old, ...rest } = current;
-                    return display ? { ...rest, display } : rest;
+                    const { display: _old, max: _max, currency: _curr, ...rest } = current;
+                    if (display === 'bar') {
+                      return {
+                        ...rest,
+                        display: 'bar',
+                        ...(current.max && current.max !== 100 ? { max: current.max } : {}),
+                      };
+                    }
+                    if (display === 'currency') {
+                      return {
+                        ...rest,
+                        display: 'currency',
+                        currency: current.currency ?? 'USD',
+                      };
+                    }
+                    return rest;
                   })
                 }
               >
@@ -337,6 +612,65 @@ export function PropertySettings({
               />
             </label>
           )}
+          {prop.type === 'number' && (prop.display === 'currency' || prop.currency) && (
+            <div className="field">
+              <span>{t('database.currencyCode')}</span>
+              <Select<string>
+                label={t('database.currencyCode')}
+                value={prop.currency ?? 'USD'}
+                options={currencyOptions}
+                placeholder={t('database.selectCurrency')}
+                searchable
+                dataAction="prop-currency-select"
+                footer={{
+                  label: t('database.useDefaultCurrency'),
+                  onSelect: () =>
+                    updateProp(dbId, prop.id, (current) => {
+                      const { display: _old, currency: _curr, ...rest } = current;
+                      return rest;
+                    }),
+                }}
+                onChange={(currency) =>
+                  updateProp(dbId, prop.id, (current) => ({
+                    ...current,
+                    display: 'currency',
+                    currency,
+                  }))
+                }
+              />
+            </div>
+          )}
+        </div>
+      )}
+      {prop.type === 'date' && (
+        <div className="field">
+          <span>{t('database.timeZone')}</span>
+          <Select<string>
+            label={t('database.timeZone')}
+            value={prop.timezone ?? null}
+            options={timeZoneOptions}
+            placeholder={t('database.selectTimeZone')}
+            searchable
+            dataAction="prop-timezone-select"
+            footer={
+              prop.timezone
+                ? {
+                    label: t('database.useDefaultTimeZone'),
+                    onSelect: () =>
+                      updateProp(dbId, prop.id, (current) => {
+                        const { timezone: _old, ...rest } = current;
+                        return rest;
+                      }),
+                  }
+                : undefined
+            }
+            onChange={(timezone) =>
+              updateProp(dbId, prop.id, (current) => ({
+                ...current,
+                timezone,
+              }))
+            }
+          />
         </div>
       )}
       {prop.type === 'text' && (
@@ -735,5 +1069,49 @@ function FormulaField({ dbId, prop, database }: { dbId: PageId; prop: PropDef; d
         </ul>
       </details>
     </div>
+  );
+}
+
+function DescriptionField({
+  prop,
+  onCommit,
+}: {
+  prop: PropDef;
+  onCommit: (description: string | undefined) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const shown = draft ?? prop.description ?? '';
+  const commit = () => {
+    if (draft === null) return;
+    const clean = draft.trim().slice(0, MAX_PROP_DESCRIPTION_LENGTH);
+    setDraft(null);
+    if (clean !== (prop.description ?? '')) {
+      onCommit(clean || undefined);
+    }
+  };
+  return (
+    <label className="field">
+      <span>{t('database.description')}</span>
+      <input
+        type="text"
+        className="text-input small"
+        data-action="prop-description"
+        aria-label={t('database.description')}
+        placeholder={t('database.descriptionPlaceholder')}
+        value={shown}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            commit();
+            event.currentTarget.blur();
+          } else if (event.key === 'Escape') {
+            setDraft(null);
+            event.currentTarget.blur();
+          }
+        }}
+      />
+    </label>
   );
 }

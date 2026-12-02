@@ -5,9 +5,34 @@ import type { Automation } from './automations';
 export const SCHEMA_VERSION = 3;
 
 export const MAX_TITLE_LENGTH = 500;
+export const MAX_PROP_DESCRIPTION_LENGTH = 500;
 // an emoji, or a longer name of an icon: emoji:name for a picture of your own, icon:name:fill:colour for a
 // flat one
 export const MAX_ICON_LENGTH = 64;
+
+/** Return true when `code` is a canonical 3-letter ISO 4217 currency supported by Intl. */
+export function isValidCurrencyCode(code: string): boolean {
+  const clean = code.trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(clean)) return false;
+  try {
+    new Intl.NumberFormat('en', { style: 'currency', currency: clean });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Return true when `zone` is a valid IANA time zone supported by Intl. */
+export function isValidTimeZone(zone: string): boolean {
+  const clean = zone.trim();
+  if (!clean || clean.length > 100 || /[\r\n\t]/.test(clean)) return false;
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: clean });
+    return true;
+  } catch {
+    return false;
+  }
+}
 // limits that keep hostile or corrupted documents from hanging the app
 export const MAX_DOC_DEPTH = 64;
 export const MAX_DOC_NODES = 200_000;
@@ -56,11 +81,20 @@ export interface PropDef {
   name: string;
   type: PropType;
   options: SelectOption[];
+  // optional icon shown alongside the property name; omitted when default
+  icon?: string;
+  // optional description shown from column header info trigger; omitted when empty
+  description?: string;
   // the expression a formula property computes, see core/formula
   formula?: string;
-  // a number or formula shown as a progress bar filled to value out of max, 100 when not set
-  display?: 'bar';
+  // a number or formula shown as a progress bar filled to value out of max, 100 when not set,
+  // or a number formatted as currency using currency code
+  display?: 'bar' | 'currency';
   max?: number;
+  // ISO 4217 currency code (e.g. 'USD', 'BRL') for number currency display; omitted when default
+  currency?: string;
+  // IANA time zone identifier (e.g. 'UTC', 'America/Sao_Paulo') for date properties; omitted when default
+  timezone?: string;
   // a text property shown in full over as many lines as it takes, rather than cut off at the cell's edge
   wrap?: boolean;
   // a relation to the rows of one database, by its id, rather than to any page
