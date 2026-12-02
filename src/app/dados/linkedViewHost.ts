@@ -1,6 +1,7 @@
 import { inspectSourceChangeCompatibility } from '../../core/databaseDependencies';
 import type { SourceChangeAssessment } from '../../core/databaseDependencies';
-import type { DocNode, PageId } from '../../core/model';
+import type { DocNode, FileMeta, PageId } from '../../core/model';
+import type { VaultFileResolution } from '../platform/attachments';
 import {
   decodePolarisDadosViewMarker,
   encodePolarisDadosViewMarker,
@@ -32,6 +33,13 @@ export interface LinkedViewSourceCandidate {
   readonly assessment: SourceChangeAssessment;
 }
 
+export interface LinkedViewVaultFileActions {
+  readonly listVaultFiles: () => Promise<readonly FileMeta[]>;
+  readonly resolveVaultFile: (path: string) => Promise<VaultFileResolution | null>;
+  readonly openVaultFile: (path: string) => Promise<boolean>;
+  readonly subscribeVaultFiles?: (listener: () => void) => () => void;
+}
+
 export interface LinkedViewHostActions {
   readonly inspectDependencies: () => LinkedViewDependencyInspection | null;
   readonly listSourceCandidates: (viewConfig: LinkedViewConfig) => readonly LinkedViewSourceCandidate[];
@@ -47,6 +55,7 @@ export interface LinkedViewHostActions {
   readonly removeView: () => Promise<{ readonly ok: boolean; readonly message?: string }>;
   readonly isHostWritable: () => boolean;
   readonly openPage?: (pageId: PageId) => void;
+  readonly vaultFiles?: LinkedViewVaultFileActions;
 }
 
 const editorBridges = new WeakMap<HTMLElement, LinkedViewEditorBridge>();

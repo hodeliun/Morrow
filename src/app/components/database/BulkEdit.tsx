@@ -11,6 +11,7 @@ import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue } from '../../..
 import { displayTitle } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { findPagesByTitle } from '../../../core/search';
+import { isVaultFilePropType, validateVaultFilePath } from '../../../core/vaultFiles';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { useWorkspace } from '../../workspace';
@@ -88,6 +89,11 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
     case 'url':
     case 'email':
       return action.text.trim() || null;
+    case 'file':
+    case 'image': {
+      const checked = validateVaultFilePath(action.text);
+      return checked.ok ? checked.value : null;
+    }
     case 'phone':
     case 'text':
       return action.text.trim() ? action.text : null;
@@ -230,6 +236,8 @@ function BulkEditPopover({
       case 'datetime':
       case 'duration':
       case 'url':
+      case 'file':
+      case 'image':
         return text.trim().length > 0;
       default:
         return text.length > 0;
@@ -270,6 +278,12 @@ function BulkEditPopover({
       const parsed = parseDurationInput(text, prop.durationUnit);
       if (!parsed.ok || (parsed.value !== null && !validateDurationValue(parsed.value, prop).ok)) {
         toast(t('database.invalidDuration', { name: prop.name }), { tone: 'error' });
+        return;
+      }
+    }
+    if (isVaultFilePropType(prop.type)) {
+      if (!validateVaultFilePath(text).ok) {
+        toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
         return;
       }
     }

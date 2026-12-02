@@ -622,6 +622,8 @@ export function polarisDadosFilterOperatorsForType(
     case 'url':
     case 'email':
     case 'phone':
+    case 'file':
+    case 'image':
     case POLARIS_DADOS_ROW_TITLE_COLUMN:
     default:
       return TEXT_FILTER_OPERATORS;

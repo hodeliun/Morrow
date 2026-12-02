@@ -5,6 +5,7 @@ import {
   isValidIsoDateTime,
   validateDurationValue,
 } from './dateTimeDuration';
+import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
@@ -493,6 +494,13 @@ function validatePropWriteValue(prop: PropDef, value: PropValue): string | null 
     if (typeof value !== 'number') return `${prop.name} must be a non-negative finite duration.`;
     const check = validateDurationValue(value, prop);
     if (!check.ok) return check.message;
+  }
+  if (isVaultFilePropType(prop.type)) {
+    if (typeof value !== 'string') return `${prop.name} must be a valid vault-relative file path.`;
+    const checked = validateVaultFilePath(value);
+    if (!checked.ok || checked.value !== value) {
+      return `${prop.name} must be a valid vault-relative file path.`;
+    }
   }
   return null;
 }

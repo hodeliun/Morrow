@@ -1,4 +1,5 @@
 import type { DatabaseDef, PageId, PropValue } from '../../core/model';
+import { isVaultFilePropType } from '../../core/vaultFiles';
 import type { WorkspaceSession } from '../../storage/session';
 import { createPilotDataBackend } from '../../storage/pilotData';
 
@@ -165,6 +166,14 @@ export interface DataApi {
     value: number | null;
     expectedRevision: string;
   }): DataApiPatchResult;
+  /** Stages one vault-relative file/image path or null edit for an opted-in file or image property. */
+  patchFileCell?(input: {
+    databaseId: PageId;
+    rowId: PageId;
+    propertyId: string;
+    value: string | null;
+    expectedRevision: string;
+  }): DataApiPatchResult;
   /** Restores one contextual data-cell edit in memory; the caller must flush to persist it. */
   history(input: {
     databaseId: PageId;
@@ -224,7 +233,7 @@ export function createDataApi(options: {
 
   const patch = (
     input: unknown,
-    expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration',
+    expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
   ): DataApiPatchResult => {
     if (!isActive()) return apiError('owner-inactive', 'This plugin data API handle is no longer active.');
     if (options.isHostReadonly()) return apiError('host-readonly', 'Morrow is in read-only mode.');
@@ -283,6 +292,9 @@ export function createDataApi(options: {
     }
     if (expectedValueType === 'duration' && property && property.type !== 'duration') {
       return apiError('read-only', 'Only duration properties can be edited by this API method.');
+    }
+    if (expectedValueType === 'file' && property && !isVaultFilePropType(property.type)) {
+      return apiError('read-only', 'Only file and image properties can be edited by this API method.');
     }
     const result = backend.patchCell(parsed);
     if (!result.ok) return apiError(result.code as DataApiErrorCode, result.message);
@@ -360,6 +372,15 @@ export function createDataApi(options: {
       expectedRevision: string;
     }): DataApiPatchResult {
       return patch(input, 'duration');
+    },
+    patchFileCell(input: {
+      databaseId: PageId;
+      rowId: PageId;
+      propertyId: string;
+      value: string | null;
+      expectedRevision: string;
+    }): DataApiPatchResult {
+      return patch(input, 'file');
     },
     history(input: {
       databaseId: PageId;
@@ -496,7 +517,7 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<number | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'text' | 'contact' | 'date',
+  expectedValueType: 'text' | 'contact' | 'date' | 'file',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<string | null>;
 export function captureCellPatchInput(
@@ -511,12 +532,12 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<string | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration',
+  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration',
+  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
   revisionValidation: RevisionValidation = 'native',
 ): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null> {
   const captured = ownDataFields(input, ['databaseId', 'rowId', 'propertyId', 'value', 'expectedRevision']);
@@ -543,7 +564,10 @@ export function captureCellPatchInput(
     (expectedValueType === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) ||
     (expectedValueType === 'duration' &&
       !(value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0))) ||
-    ((expectedValueType === 'text' || expectedValueType === 'contact' || expectedValueType === 'date') &&
+    ((expectedValueType === 'text' ||
+      expectedValueType === 'contact' ||
+      expectedValueType === 'date' ||
+      expectedValueType === 'file') &&
       !(value === null || (typeof value === 'string' && value.length <= 10_000))) ||
     (expectedValueType === 'checkbox' && !(typeof value === 'boolean' || value === null)) ||
     (expectedValueType === 'choice' && !validChoice)

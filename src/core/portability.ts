@@ -12,6 +12,7 @@ import type { Result } from './result';
 import { pageIdByTitle } from './search';
 import { childrenOf, livePages } from './tree';
 import { readPageText } from './vault/pageFile';
+import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 
 export const BACKUP_FORMAT = 'morrow-backup';
 
@@ -63,7 +64,18 @@ export function referencedFileIds(state: WorkspaceState): Set<FileId> {
     for (const id of fileIdsInDoc(doc)) ids.add(id);
     for (const node of canvasFromDoc(doc).nodes) if (node.type === 'file') ids.add(node.file);
   }
-  for (const page of Object.values(state.pages)) if (page.cover) ids.add(page.cover);
+  for (const page of Object.values(state.pages)) {
+    if (page.cover) ids.add(page.cover);
+    const parentDb = page.parentId ? state.pages[page.parentId]?.database : null;
+    if (!parentDb) continue;
+    for (const prop of parentDb.properties) {
+      if (!isVaultFilePropType(prop.type)) continue;
+      const raw = page.properties[prop.id];
+      if (typeof raw !== 'string') continue;
+      const checked = validateVaultFilePath(raw);
+      if (checked.ok) ids.add(checked.value);
+    }
+  }
   return ids;
 }
 

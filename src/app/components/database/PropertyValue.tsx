@@ -2,7 +2,7 @@ import { DateField } from '../MonthPicker';
 import { contactHref, formatContactStoredValue, parseContactValue } from '../../../core/contacts';
 import type { ContactPropType } from '../../../core/contacts';
 import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
-import { Check, ExternalLink, Mail, Pencil, Phone, Plus, X } from 'lucide-react';
+import { Check, ExternalLink, FileText, Image as ImageIcon, Mail, Paperclip, Pencil, Phone, Plus, Upload, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatValue, formulaResult } from '../../../core/database';
 import {
@@ -24,8 +24,11 @@ import {
   type NumericConstraintError,
 } from '../../../core/numberFormatting';
 import { findPagesByTitle, resolveLinkTarget } from '../../../core/search';
+import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../../core/vaultFiles';
 import { openPage } from '../../router';
-import { propertyChangeCount, stepProperties, useWorkspace } from '../../workspace';
+import { fileUrl, openVaultFile, resolveVaultFileInfo, storeFiles, type VaultFileResolution } from '../../platform/attachments';
+import { pickFiles } from '../../platform/files';
+import { getSession, propertyChangeCount, stepProperties, useWorkspace } from '../../workspace';
 import { PageIcon } from '../Sidebar';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
@@ -34,6 +37,7 @@ import { toast } from '../../ui';
 import type {
   DatabaseDef,
   DurationUnit,
+  FileMeta,
   PageId,
   PageMeta,
   PropDef,
@@ -225,6 +229,11 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
     }
     case 'relation':
       return <RelationChips targets={Array.isArray(value) ? value : [String(value)]} />;
+    case 'file':
+    case 'image':
+      return typeof value === 'string' && value.trim() ? (
+        <VaultFileChip prop={prop} value={value} interactiveInCard />
+      ) : null;
     default:
       return <span className="prop-text">{formatValue(prop, value)}</span>;
   }
@@ -387,6 +396,17 @@ export function PropertyInput({
           row={row}
           prop={prop as PropDef & { type: ContactPropType }}
           value={typeof value === 'string' ? value : ''}
+          label={label}
+          editable={editable}
+        />
+      );
+    case 'file':
+    case 'image':
+      return (
+        <VaultFileCell
+          row={row}
+          prop={prop}
+          value={typeof value === 'string' && value.trim() ? value : null}
           label={label}
           editable={editable}
         />
@@ -1110,6 +1130,336 @@ function ContactCell({
         </Popover>
       )}
     </span>
+  );
+}
+
+function useVaultFileResolution(path: string | null): {
+  status: 'empty' | 'loading' | 'ready' | 'missing';
+  info: VaultFileResolution | null;
+} {
+  const [resolved, setResolved] = useState<{ path: string; info: VaultFileResolution | null } | null>(null);
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    try {
+      return getSession().onFilesChange(() => setRevision((value) => value + 1));
+    } catch {
+      return;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!path) return;
+    const checked = validateVaultFilePath(path);
+    if (!checked.ok) return;
+    let live = true;
+    void resolveVaultFileInfo(checked.value).then((info) => {
+      if (live) setResolved({ path, info });
+    });
+    return () => {
+      live = false;
+    };
+  }, [path, revision]);
+
+  if (!path) return { status: 'empty', info: null };
+  const checked = validateVaultFilePath(path);
+  if (!checked.ok) return { status: 'missing', info: null };
+  if (!resolved || resolved.path !== path) return { status: 'loading', info: null };
+  if (!resolved.info || !resolved.info.exists) return { status: 'missing', info: resolved.info };
+  return { status: 'ready', info: resolved.info };
+}
+
+function VaultFileChip({
+  prop,
+  value,
+  interactiveInCard = false,
+}: {
+  prop: PropDef;
+  value: string;
+  interactiveInCard?: boolean;
+}) {
+  const { status, info } = useVaultFileResolution(value);
+  const label = info?.label || vaultFileLabel(value);
+  const missing = status === 'missing';
+  const isImage = info?.isImage ?? (prop.type === 'image' || isVaultImageFile(value));
+  const title = missing ? t('database.missingFileTitle', { path: value }) : info?.path ?? value;
+  const ariaLabel = missing
+    ? `${prop.name}: ${label} (${t('database.missingFile')})`
+    : t('database.openVaultFile', { name: label });
+
+  const open = (event: { preventDefault: () => void; stopPropagation: () => void }) => {
+    event.stopPropagation();
+    if (missing) return;
+    event.preventDefault();
+    void openVaultFile(value);
+  };
+
+  const content = (
+    <>
+      {!missing && isImage && info?.url ? (
+        <img className="prop-file-thumb" src={info.url} alt={label} loading="lazy" draggable={false} />
+      ) : isImage && !missing ? (
+        <ImageIcon size={13} aria-hidden="true" />
+      ) : (
+        <Paperclip size={13} aria-hidden="true" />
+      )}
+      <span className="prop-file-label">{label}</span>
+      {missing && <span className="prop-file-missing-badge">{t('database.missingFile')}</span>}
+    </>
+  );
+
+  if (interactiveInCard) {
+    return (
+      <span
+        role="button"
+        tabIndex={missing ? -1 : 0}
+        aria-disabled={missing || undefined}
+        className={`prop-file-chip${missing ? ' is-missing' : ' prop-file-open'}`}
+        data-action="file-open"
+        data-file-path={value}
+        data-missing={missing ? 'true' : 'false'}
+        data-file-kind={isImage ? 'image' : 'file'}
+        title={title}
+        aria-label={ariaLabel}
+        onClick={open}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') open(event);
+        }}
+      >
+        {content}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className={`prop-file-chip${missing ? ' is-missing' : ' prop-file-open'}`}
+      data-action="file-open"
+      data-file-path={value}
+      data-missing={missing ? 'true' : 'false'}
+      data-file-kind={isImage ? 'image' : 'file'}
+      disabled={missing}
+      title={title}
+      aria-label={ariaLabel}
+      onClick={open}
+    >
+      {content}
+    </button>
+  );
+}
+
+function VaultFileCell({
+  row,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  row: PageMeta;
+  prop: PropDef;
+  value: string | null;
+  label: string;
+  editable: boolean;
+}) {
+  const [picker, setPicker] = useState<HTMLElement | null>(null);
+
+  return (
+    <span className="prop-file-cell" data-file-path={value ?? ''}>
+      {value ? (
+        <>
+          <VaultFileChip prop={prop} value={value} />
+          {editable && (
+            <button
+              type="button"
+              className="icon-button tiny"
+              data-action="file-edit"
+              aria-label={t('database.changeFile')}
+              title={t('database.changeFile')}
+              onClick={(event) => {
+                event.stopPropagation();
+                setPicker(event.currentTarget);
+              }}
+            >
+              <Pencil size={12} />
+            </button>
+          )}
+        </>
+      ) : (
+        <button
+          type="button"
+          className="prop-select"
+          aria-label={label}
+          data-action="file-edit"
+          disabled={!editable}
+          onClick={(event) => setPicker(event.currentTarget)}
+        >
+          {editable && <span className="prop-empty">{t('database.empty')}</span>}
+        </button>
+      )}
+      {picker && (
+        <VaultFilePicker
+          prop={prop}
+          row={row}
+          value={value}
+          anchor={picker}
+          onClose={() => setPicker(null)}
+        />
+      )}
+    </span>
+  );
+}
+
+function VaultPickerThumb({ file }: { file: FileMeta }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const isImage = isVaultImageFile(file.id, file.type);
+  useEffect(() => {
+    if (!isImage) return;
+    let live = true;
+    void fileUrl(file.id).then((next) => {
+      if (live) setUrl(next);
+    });
+    return () => {
+      live = false;
+    };
+  }, [file.id, isImage]);
+  if (isImage && url) {
+    return <img className="prop-file-thumb" src={url} alt="" loading="lazy" draggable={false} />;
+  }
+  return isImage ? <ImageIcon size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />;
+}
+
+function VaultFilePicker({
+  prop,
+  row,
+  value,
+  anchor,
+  onClose,
+}: {
+  prop: PropDef;
+  row: PageMeta;
+  value: string | null;
+  anchor: HTMLElement;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [files, setFiles] = useState<FileMeta[]>([]);
+
+  useEffect(() => {
+    let live = true;
+    const session = getSession();
+    const refresh = () => {
+      void session
+        .listVaultFiles()
+        .catch(() => [])
+        .then((list) => {
+          if (live) setFiles(list);
+        });
+    };
+    refresh();
+    const unsubscribe = session.onFilesChange(refresh);
+    return () => {
+      live = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const candidates = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return files
+      .filter((file) => validateVaultFilePath(file.id).ok)
+      .filter((file) => (prop.type === 'image' ? isVaultImageFile(file.id, file.type) : true))
+      .filter(
+        (file) =>
+          !needle ||
+          file.name.toLowerCase().includes(needle) ||
+          file.id.toLowerCase().includes(needle),
+      );
+  }, [files, prop.type, query]);
+
+  const choose = (path: string | null) => {
+    if (path !== null) {
+      const checked = validateVaultFilePath(path);
+      if (!checked.ok) {
+        toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
+        return;
+      }
+      setValue(row.id, prop.id, checked.value);
+    } else {
+      setValue(row.id, prop.id, null);
+    }
+    onClose();
+  };
+
+  return (
+    <Popover
+      anchor={anchor}
+      onClose={onClose}
+      label={prop.type === 'image' ? t('database.chooseImage') : t('database.chooseFile')}
+      className="option-picker db-file-picker"
+    >
+      <input
+        className="text-input small"
+        data-autofocus
+        data-file-search="true"
+        placeholder={prop.type === 'image' ? t('database.searchVaultImages') : t('database.searchVaultFiles')}
+        aria-label={prop.type === 'image' ? t('database.searchVaultImages') : t('database.searchVaultFiles')}
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter') return;
+          event.preventDefault();
+          if (candidates[0]) choose(candidates[0].id);
+        }}
+      />
+      <ul className="option-list" role="listbox">
+        {candidates.map((file) => (
+          <li key={file.id}>
+            <button
+              type="button"
+              role="option"
+              aria-selected={value === file.id}
+              data-file-option={file.id}
+              className="option-row"
+              onClick={() => choose(file.id)}
+            >
+              <VaultPickerThumb file={file} />
+              <span className="db-file-option-meta">
+                <span>{file.name}</span>
+                <span className="db-file-option-path">{file.id}</span>
+              </span>
+              {value === file.id && <Check size={14} className="option-check" />}
+            </button>
+          </li>
+        ))}
+        {candidates.length === 0 && <li className="muted small">{t('database.noVaultFilesMatch')}</li>}
+      </ul>
+      <div className="popover-actions">
+        <button
+          type="button"
+          className="button small"
+          data-action="file-upload"
+          onClick={() =>
+            void pickFiles(prop.type === 'image' ? 'image/*' : '*', false).then(async (picked) => {
+              const [stored] = await storeFiles(picked, row.id);
+              if (stored) choose(stored.id);
+            })
+          }
+        >
+          <Upload size={13} /> {t('database.uploadVaultFile')}
+        </button>
+        {value && (
+          <button
+            type="button"
+            className="button small"
+            data-action="file-clear"
+            onClick={() => choose(null)}
+          >
+            <X size={13} /> {t('database.clear')}
+          </button>
+        )}
+      </div>
+    </Popover>
   );
 }
 

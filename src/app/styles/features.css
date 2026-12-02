@@ -1576,6 +1576,74 @@ td:hover .prop-empty,
   gap: 6px;
   min-width: 0;
 }
+.polaris-dados-file-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.prop-file-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.prop-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft, var(--hover));
+  color: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.prop-file-chip.is-missing {
+  border-color: var(--danger, #d44c47);
+  color: var(--danger, #d44c47);
+  cursor: default;
+}
+.prop-file-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.prop-file-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prop-file-missing-badge {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.db-file-picker {
+  min-width: 260px;
+  max-width: 340px;
+}
+.db-file-option-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+}
+.db-file-option-path {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .polaris-dados-choice-list {
   display: flex;
   flex-direction: column;

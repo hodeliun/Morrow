@@ -1,5 +1,5 @@
 import { Check } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { titleColumnLabel } from '../../../core/database';
 import {
   isReadOnlyTimestampPropType,
@@ -8,10 +8,12 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from '../../../core/dateTimeDuration';
-import type { DatabaseDef, PageId, PropDef, PropValue } from '../../../core/model';
+import type { DatabaseDef, FileMeta, PageId, PropDef, PropValue } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
+import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath } from '../../../core/vaultFiles';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
+import { getSession } from '../../workspace';
 import { DateField } from '../MonthPicker';
 import { Switch } from '../primitives';
 import { createRow } from './data';
@@ -60,6 +62,11 @@ export function formValues(fields: PropDef[], answers: Record<string, PropValue>
       if (names.length) values[prop.id] = names;
       continue;
     }
+    if (isVaultFilePropType(prop.type) && typeof value === 'string') {
+      const checked = validateVaultFilePath(value);
+      if (checked.ok) values[prop.id] = checked.value;
+      continue;
+    }
     values[prop.id] = value;
   }
   return values;
@@ -81,6 +88,30 @@ export function FormView({
   const fields = formFields(database, hidden);
   const [title, setTitle] = useState('');
   const [answers, setAnswers] = useState<Record<string, PropValue>>({});
+  const [vaultFiles, setVaultFiles] = useState<FileMeta[]>([]);
+  useEffect(() => {
+    let session: ReturnType<typeof getSession> | null = null;
+    try {
+      session = getSession();
+    } catch {
+      return;
+    }
+    let live = true;
+    const refresh = () => {
+      void session!
+        .listVaultFiles()
+        .catch(() => [])
+        .then((list) => {
+          if (live) setVaultFiles(list);
+        });
+    };
+    refresh();
+    const unsubscribe = session.onFilesChange(refresh);
+    return () => {
+      live = false;
+      unsubscribe();
+    };
+  }, []);
   const answer = (id: string, value: PropValue) => setAnswers((current) => ({ ...current, [id]: value }));
   const send = () => {
     if (!title.trim()) {
@@ -117,6 +148,11 @@ export function FormView({
           toast(t('database.invalidDuration', { name: prop.name }), { tone: 'error' });
           return;
         }
+      } else if (isVaultFilePropType(prop.type)) {
+        if (typeof raw !== 'string' || !validateVaultFilePath(raw).ok) {
+          toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
+          return;
+        }
       }
     }
     if (createRow(dbId, formValues(fields, answers), title.trim())) {
@@ -151,6 +187,7 @@ export function FormView({
             prop={prop}
             value={answers[prop.id] ?? null}
             editable={editable}
+            vaultFiles={vaultFiles}
             onChange={(value) => answer(prop.id, value)}
           />
         </div>
@@ -166,11 +203,13 @@ function FormInput({
   prop,
   value,
   editable,
+  vaultFiles,
   onChange,
 }: {
   prop: PropDef;
   value: PropValue;
   editable: boolean;
+  vaultFiles: readonly FileMeta[];
   onChange: (value: PropValue) => void;
 }) {
   switch (prop.type) {
@@ -210,6 +249,28 @@ function FormInput({
           onChange={(event) => onChange(event.target.value)}
         />
       );
+    case 'file':
+    case 'image': {
+      const candidates = vaultFiles.filter((file) =>
+        prop.type === 'image' ? isVaultImageFile(file.id, file.type) : true,
+      );
+      return (
+        <select
+          className="text-input"
+          aria-label={prop.name}
+          value={typeof value === 'string' ? value : ''}
+          disabled={!editable}
+          onChange={(event) => onChange(event.target.value || null)}
+        >
+          <option value="">{t('database.choose')}</option>
+          {candidates.map((file) => (
+            <option key={file.id} value={file.id}>
+              {file.name} ({file.id})
+            </option>
+          ))}
+        </select>
+      );
+    }
     case 'select':
       return (
         <div className="db-form-options" role="radiogroup" aria-label={prop.name}>

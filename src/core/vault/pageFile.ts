@@ -7,6 +7,7 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from '../dateTimeDuration';
+import { validateVaultFilePath } from '../vaultFiles';
 import { isRecord } from '../doc';
 import { normalizeDatabase } from '../migrations';
 import {
@@ -243,6 +244,9 @@ export function writeProperty(prop: PropDef, value: PropValue | undefined, prese
     case 'email':
     case 'phone':
       return typeof value === 'string' ? value : preserveNull ? undefined : String(value);
+    case 'file':
+    case 'image':
+      return typeof value === 'string' && validateVaultFilePath(value).ok ? value : undefined;
     case 'number':
       return typeof value === 'number' ? value : undefined;
     case 'checkbox':
@@ -319,6 +323,14 @@ export function readProperty(
         return { value: String(raw), added };
       }
       return { value: null, added };
+    }
+    case 'file':
+    case 'image': {
+      if (typeof raw !== 'string') return { value: null, added };
+      const checked = validateVaultFilePath(raw);
+      if (!checked.ok) return { value: null, added };
+      if (preserveOptedInValue && checked.value !== raw) return { value: null, added };
+      return { value: checked.value, added };
     }
     case 'number': {
       const value = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;

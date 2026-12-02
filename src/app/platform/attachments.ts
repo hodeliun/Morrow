@@ -1,5 +1,7 @@
 import type { FileId, FileMeta, PageId } from '../../core/model';
+import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../core/vaultFiles';
 import type { StoredFile } from '../../storage/repository';
+import type { WorkspaceSession } from '../../storage/session';
 import { t } from '../i18n';
 import { toast } from '../ui';
 import { activeRoute } from '../router';
@@ -10,21 +12,106 @@ import { getPreferences } from './preferences';
 
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
 
+export interface VaultFileResolution {
+  readonly exists: boolean;
+  readonly path: string;
+  readonly label: string;
+  readonly isImage: boolean;
+  readonly url: string | null;
+}
+
+export type VaultFileOpener = (path: string, url: string | null) => boolean | void | Promise<boolean | void>;
+
+let vaultFileOpener: VaultFileOpener | null = null;
+
+/** Registers a host/test callback invoked when opening a validated vault-scoped file or image cell. */
+export function registerVaultFileOpener(opener: VaultFileOpener | null): () => void {
+  vaultFileOpener = opener;
+  return () => {
+    if (vaultFileOpener === opener) vaultFileOpener = null;
+  };
+}
+
+function tryGetSession(): WorkspaceSession | null {
+  try {
+    return getSession();
+  } catch {
+    return null;
+  }
+}
+
 const urls = new Map<FileId, Promise<string | null>>();
 
 // files in a vault load straight from disk, browser storage hands out object urls created once per file
-export function fileUrl(id: FileId): Promise<string | null> {
-  const direct = getSession().fileUrl(id);
+export function fileUrl(id: FileId, targetSession?: WorkspaceSession): Promise<string | null> {
+  const session = targetSession ?? getSession();
+  const direct = session.fileUrl(id);
   if (direct) return Promise.resolve(direct);
   let url = urls.get(id);
   if (!url) {
-    url = getSession()
+    url = session
       .getFile(id)
       .then((file) => (file ? URL.createObjectURL(new Blob([file.data], { type: file.meta.type })) : null))
       .catch(() => null);
     urls.set(id, url);
   }
   return url;
+}
+
+/**
+ * Resolves a cell's vault-relative file path strictly within the active vault.
+ * Returns `null` for traversal, absolute paths, or URL schemes; returns `exists: false` when missing on disk.
+ */
+export async function resolveVaultFileInfo(
+  path: string,
+  targetSession?: WorkspaceSession,
+): Promise<VaultFileResolution | null> {
+  const checked = validateVaultFilePath(path);
+  if (!checked.ok) return null;
+  const session = targetSession ?? tryGetSession();
+  if (!session) return null;
+  const exists = await session.hasVaultFile(checked.value).catch(() => false);
+  const resolvedRaw = session.currentFileId(checked.value);
+  const resolved = validateVaultFilePath(resolvedRaw);
+  if (!resolved.ok) return null;
+  const isImage = isVaultImageFile(resolved.value);
+  const url = exists && isImage ? await fileUrl(resolved.value, session) : null;
+  return {
+    exists,
+    path: resolved.value,
+    label: vaultFileLabel(resolved.value),
+    isImage,
+    url,
+  };
+}
+
+/** Opens a validated file inside the current vault without leaving the vault boundary. */
+export async function openVaultFile(
+  path: string,
+  targetSession?: WorkspaceSession,
+): Promise<boolean> {
+  const checked = validateVaultFilePath(path);
+  if (!checked.ok) return false;
+  const session = targetSession ?? tryGetSession();
+  if (!session) return false;
+  const exists = await session.hasVaultFile(checked.value).catch(() => false);
+  if (!exists) {
+    toast(t('toasts.fileMissing'), { tone: 'error' });
+    return false;
+  }
+  const resolvedRaw = session.currentFileId(checked.value);
+  const resolved = validateVaultFilePath(resolvedRaw);
+  if (!resolved.ok) return false;
+  const url = await fileUrl(resolved.value, session);
+  if (vaultFileOpener) {
+    const outcome = await vaultFileOpener(resolved.value, url);
+    return outcome !== false;
+  }
+  if (desktop?.vault?.openFile) {
+    return desktop.vault.openFile(resolved.value);
+  }
+  await downloadFile(resolved.value, session);
+  return true;
 }
 
 // the page files are being added to, the one open where the person is working
@@ -59,8 +146,8 @@ export async function storeFiles(files: File[], pageId: PageId | null = activePa
   return result.value;
 }
 
-export async function downloadFile(id: FileId): Promise<void> {
-  const file = await getSession().getFile(id);
+export async function downloadFile(id: FileId, targetSession?: WorkspaceSession): Promise<void> {
+  const file = await (targetSession ?? getSession()).getFile(id);
   if (!file) {
     toast(t('toasts.fileMissing'), { tone: 'error' });
     return;

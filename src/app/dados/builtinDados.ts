@@ -7,6 +7,7 @@ import { isEffectivelyTrashed } from '../../core/tree';
 import type { WorkspaceSession } from '../../storage/session';
 import { captureEditorInsertionTarget } from '../editor/editorInsertion';
 import type { EditorInsertionCaptureOptions } from '../editor/editorInsertion';
+import { openVaultFile, resolveVaultFileInfo } from '../platform/attachments';
 import { getPreferences } from '../platform/preferences';
 import { createDataApi } from '../plugins/dataApi';
 import type { PluginEditorInsertionTargetV1 } from '../plugins/editorApi';
@@ -252,6 +253,12 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
         },
         isHostWritable,
         openPage: (pageId) => openPage(pageId),
+        vaultFiles: {
+          listVaultFiles: () => session.listVaultFiles(),
+          resolveVaultFile: (path) => resolveVaultFileInfo(path, session),
+          openVaultFile: (path) => openVaultFile(path, session),
+          subscribeVaultFiles: (listener) => session.onFilesChange(listener),
+        },
       };
     };
 

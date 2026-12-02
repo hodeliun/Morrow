@@ -3,6 +3,7 @@ import {
   formatDuration,
   formatTimestampDisplay,
 } from '../../core/dateTimeDuration';
+import { isVaultFilePropType, vaultFileLabel } from '../../core/vaultFiles';
 import {
   POLARIS_DADOS_DEFAULT_COLUMN_WIDTH,
   POLARIS_DADOS_DEFAULT_TITLE_WIDTH,
@@ -104,6 +105,9 @@ function rowMatchesQuickSearch(
         String(raw).toLowerCase().includes(needle) ||
         formatDuration(raw, property.durationUnit).toLowerCase().includes(needle)
       );
+    }
+    if (isVaultFilePropType(property.type) && typeof raw === 'string') {
+      return raw.toLowerCase().includes(needle) || vaultFileLabel(raw).toLowerCase().includes(needle);
     }
     if (typeof raw === 'string') return raw.toLowerCase().includes(needle);
     if (typeof raw === 'number') return String(raw).toLowerCase().includes(needle);

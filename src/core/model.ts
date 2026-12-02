@@ -73,6 +73,8 @@ export type PropType =
   | 'url'
   | 'email'
   | 'phone'
+  | 'file'
+  | 'image'
   | 'relation'
   | 'formula';
 export const PROP_TYPES: readonly PropType[] = [
@@ -89,6 +91,8 @@ export const PROP_TYPES: readonly PropType[] = [
   'url',
   'email',
   'phone',
+  'file',
+  'image',
   'relation',
   'formula',
 ];

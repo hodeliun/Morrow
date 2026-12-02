@@ -18,6 +18,12 @@ import {
 import { displayTitle } from './model';
 import type { PageId, PageMeta, PropDef, PropType, PropValue, WorkspaceState } from './model';
 import { childrenOf } from './tree';
+import {
+  isVaultFilePropType,
+  isVaultImageFile,
+  validateVaultFilePath,
+  vaultFileLabel,
+} from './vaultFiles';
 
 export type PropertyConversionRowStatus = 'converted' | 'empty' | 'incompatible';
 
@@ -38,6 +44,7 @@ export type PropertyConversionRowReason =
   | 'invalid-url'
   | 'invalid-email'
   | 'invalid-phone'
+  | 'invalid-file'
   | 'option-missing'
   | 'multiple-options-truncated'
   | 'formula-discards-values'
@@ -528,6 +535,34 @@ function classifyRowConversion(
       };
     }
 
+    case 'file':
+    case 'image': {
+      const sourceText = typeof rawValue === 'string' ? rawValue : beforeLabel;
+      const checked = validateVaultFilePath(sourceText);
+      const valid = checked.ok && (targetProp.type !== 'image' || isVaultImageFile(checked.value));
+      if (!valid) {
+        return {
+          rowId: row.id,
+          rowTitle,
+          status: 'incompatible',
+          beforeValue: rawValue,
+          beforeLabel,
+          afterValue: null,
+          afterLabel: '',
+          reason: 'invalid-file',
+        };
+      }
+      return {
+        rowId: row.id,
+        rowTitle,
+        status: 'converted',
+        beforeValue: rawValue,
+        beforeLabel,
+        afterValue: checked.value,
+        afterLabel: vaultFileLabel(checked.value),
+      };
+    }
+
     case 'select': {
       if (sourceProp.type === 'multiSelect' && Array.isArray(rawValue)) {
         const matched = rawValue
@@ -660,7 +695,10 @@ function classifyRowConversion(
 
     default: {
       const preserved =
-        isContactPropType(sourceProp.type) && typeof rawValue === 'string' ? rawValue : beforeLabel;
+        (isContactPropType(sourceProp.type) || isVaultFilePropType(sourceProp.type)) &&
+        typeof rawValue === 'string'
+          ? rawValue
+          : beforeLabel;
       const text = preserved.trim();
       if (!text) {
         return {

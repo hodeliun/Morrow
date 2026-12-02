@@ -39,6 +39,8 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         { id: 'elapsed', name: 'Elapsed', type: 'duration', durationUnit: 'minutes' },
         { id: 'created', name: 'Created', type: 'createdTime', timezone: 'America/Sao_Paulo' },
         { id: 'updated', name: 'Updated', type: 'updatedTime' },
+        { id: 'attachment', name: 'Attachment', type: 'file' },
+        { id: 'cover_img', name: 'Cover Image', type: 'image' },
         {
           id: 'status',
           name: 'Status',

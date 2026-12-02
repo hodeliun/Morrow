@@ -40,6 +40,12 @@ import { computeFormula } from './formula';
 import type { FormulaValue } from './formula';
 import { formatPropNumber, resolveDisplayLocale } from './numberFormatting';
 import { childrenOf } from './tree';
+import {
+  isVaultFilePropType,
+  isVaultImageFile,
+  validateVaultFilePath,
+  vaultFileLabel,
+} from './vaultFiles';
 
 // pseudo properties every row has
 export const TITLE_PROP = 'title';
@@ -361,6 +367,9 @@ export function formatValue(prop: PropDef | undefined, value: PropValue): string
     case 'email':
     case 'phone':
       return typeof value === 'string' ? contactDisplayText(prop.type, value) : String(value);
+    case 'file':
+    case 'image':
+      return typeof value === 'string' ? vaultFileLabel(value) : String(value);
     case 'relation':
       return (Array.isArray(value) ? value : [value]).join(', ');
     case 'formula':
@@ -438,7 +447,9 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
   const searchable =
     prop && isContactPropType(prop.type) && typeof value === 'string'
       ? contactSearchableText(prop.type, value).toLowerCase()
-      : text;
+      : prop && isVaultFilePropType(prop.type) && typeof value === 'string'
+        ? `${vaultFileLabel(value)} ${value}`.toLowerCase()
+        : text;
   const wanted = rule.value;
   switch (rule.op) {
     case 'empty':
@@ -507,6 +518,9 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
           text === needle ||
           parsed.target.trim().toLowerCase() === needle ||
           value.trim().toLowerCase() === needle;
+      } else if (prop && isVaultFilePropType(prop.type) && typeof value === 'string') {
+        const needle = String(wanted).trim().toLowerCase();
+        same = text === needle || value.trim().toLowerCase() === needle;
       } else same = text === String(wanted).toLowerCase();
       return rule.op === 'is' ? same : !same;
     }
@@ -547,6 +561,9 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
     }
     if (isContactPropType(prop.type) && typeof raw === 'string') {
       return contactSearchableText(prop.type, raw).toLowerCase().includes(needle);
+    }
+    if (isVaultFilePropType(prop.type) && typeof raw === 'string') {
+      return raw.toLowerCase().includes(needle);
     }
     return false;
   });
@@ -701,12 +718,24 @@ export function convertValue(from: PropDef, to: PropDef, value: PropValue): Prop
             .map((name) => name.trim())
             .filter(Boolean)
         : null;
+    case 'file':
+    case 'image': {
+      const candidate = typeof value === 'string' ? value : text;
+      const checked = validateVaultFilePath(candidate);
+      if (!checked.ok) return null;
+      if (to.type === 'image' && !isVaultImageFile(checked.value)) return null;
+      return checked.value;
+    }
     case 'createdTime':
     case 'updatedTime':
     case 'formula':
       return null;
     default:
-      if (to.type === 'text' && isContactPropType(from.type) && typeof value === 'string') {
+      if (
+        to.type === 'text' &&
+        (isContactPropType(from.type) || isVaultFilePropType(from.type)) &&
+        typeof value === 'string'
+      ) {
         return value || null;
       }
       return text || null;
@@ -790,6 +819,11 @@ export function parseCellValue(prop: PropDef, raw: string): PropValue {
         .filter((option) => names.includes(option.name.toLowerCase()))
         .map((option) => option.id);
       return ids.length ? ids : null;
+    }
+    case 'file':
+    case 'image': {
+      const checked = validateVaultFilePath(value);
+      return checked.ok ? checked.value : null;
     }
     default:
       return value;

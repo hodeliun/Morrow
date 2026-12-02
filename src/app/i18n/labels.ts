@@ -18,6 +18,8 @@ const PROP: Record<PropType, TranslationKey> = {
   url: 'database.typeUrl',
   email: 'database.typeEmail',
   phone: 'database.typePhone',
+  file: 'database.typeFile',
+  image: 'database.typeImage',
   relation: 'database.typeRelation',
   formula: 'database.typeFormula',
 };

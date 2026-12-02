@@ -7,6 +7,7 @@ import {
   parseDurationInput,
 } from '../../core/dateTimeDuration';
 import type { DurationUnit, PropType } from '../../core/model';
+import { validateVaultFilePath, vaultFileLabel } from '../../core/vaultFiles';
 import {
   POLARIS_DADOS_ROW_TITLE_COLUMN,
   polarisDadosFilterOperatorsForType,
@@ -390,6 +391,22 @@ export function matchesFilterRule(
         return { matched: rule.op === 'eq' ? exact : !exact, unavailable: false };
       }
       const searchable = rawText ? contactSearchableText(property.type, rawText) : '';
+      return { matched: matchText(searchable, rule.op, rule.value), unavailable: false };
+    }
+    case 'file':
+    case 'image': {
+      const rawText = raw === undefined || raw === null ? '' : String(raw);
+      if (rule.op === 'is_empty') return { matched: rawText === '', unavailable: false };
+      if (rule.op === 'is_not_empty') return { matched: rawText !== '', unavailable: false };
+      const label = rawText ? vaultFileLabel(rawText) : '';
+      if (rule.op === 'eq' || rule.op === 'neq') {
+        const needle = rule.value === undefined || rule.value === null ? '' : String(rule.value).trim().toLowerCase();
+        const checked = rawText ? validateVaultFilePath(rawText) : null;
+        const resolved = checked?.ok ? checked.value.toLowerCase() : rawText.trim().toLowerCase();
+        const exact = rawText !== '' && (label.toLowerCase() === needle || resolved === needle);
+        return { matched: rule.op === 'eq' ? exact : !exact, unavailable: false };
+      }
+      const searchable = rawText ? `${label} ${rawText}` : '';
       return { matched: matchText(searchable, rule.op, rule.value), unavailable: false };
     }
     case 'text':

@@ -17,7 +17,19 @@ import {
   validateDurationValue,
 } from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
+import {
+  isVaultFilePropType,
+  isVaultImageFile,
+  validateVaultFilePath,
+  vaultFileLabel,
+} from '../../core/vaultFiles';
+import {
+  fileUrl as resolveSessionFileUrl,
+  openVaultFile as openSessionVaultFile,
+  resolveVaultFileInfo,
+} from '../platform/attachments';
 import { openExternal } from '../platform/desktop';
+import { getSession } from '../workspace';
 import {
   POLARIS_DADOS_MAX_COLUMN_WIDTH,
   POLARIS_DADOS_MAX_FROZEN_COLUMNS,
@@ -161,6 +173,13 @@ interface DurationDraft extends DraftBase {
   rawValue: string;
 }
 
+interface FileDraft extends DraftBase {
+  readonly kind: 'file';
+  readonly propType: 'file' | 'image';
+  selectedPath: string;
+  searchQuery: string;
+}
+
 type Draft =
   | NumberDraft
   | TextDraft
@@ -169,7 +188,8 @@ type Draft =
   | ChoiceDraft
   | DateDraft
   | DateTimeDraft
-  | DurationDraft;
+  | DurationDraft
+  | FileDraft;
 
 interface PendingFlush {
   readonly kind: 'cell' | 'history';
@@ -498,6 +518,25 @@ export function mountPolarisDados(
   let disposed = false;
   let unsubscribeData = () => {};
   let unsubscribeView = () => {};
+  let unsubscribeFiles = () => {};
+  const vaultFiles = hostActions?.vaultFiles ?? {
+    listVaultFiles: () => {
+      try {
+        return getSession().listVaultFiles();
+      } catch {
+        return Promise.resolve([]);
+      }
+    },
+    resolveVaultFile: (path: string) => resolveVaultFileInfo(path),
+    openVaultFile: (path: string) => openSessionVaultFile(path),
+    subscribeVaultFiles: (listener: () => void) => {
+      try {
+        return getSession().onFilesChange(listener);
+      } catch {
+        return () => {};
+      }
+    },
+  };
   let restoreDraftFocusPending = false;
   let patchIntentPending = false;
   let restoreFocusScheduled = false;
@@ -3941,6 +3980,9 @@ export function mountPolarisDados(
     if (isContactPropType(property.type) && display.kind === 'text') {
       return contactDisplayText(property.type, display.value).trim() || row.title;
     }
+    if (isVaultFilePropType(property.type) && display.kind === 'text') {
+      return vaultFileLabel(display.value).trim() || row.title;
+    }
     return display.text.trim() || row.title;
   };
 
@@ -4768,7 +4810,8 @@ export function mountPolarisDados(
       typeof data.patchChoiceCell === 'function') ||
     ((property.type === 'date' || property.type === 'datetime') &&
       typeof data.patchDateCell === 'function') ||
-    (property.type === 'duration' && typeof data.patchDurationCell === 'function');
+    (property.type === 'duration' && typeof data.patchDurationCell === 'function') ||
+    (isVaultFilePropType(property.type) && typeof data.patchFileCell === 'function');
 
   const openCellEditor = (
     row: DataApiRow,
@@ -4885,6 +4928,15 @@ export function mountPolarisDados(
         rawValue:
           typeof latestValue === 'number' ? formatDuration(latestValue, property.durationUnit) : '',
       };
+    } else if (isVaultFilePropType(property.type)) {
+      if (seedText !== null || typeof data.patchFileCell !== 'function') return false;
+      draft = {
+        ...base,
+        kind: 'file',
+        propType: property.type,
+        selectedPath: typeof latestValue === 'string' ? latestValue : '',
+        searchQuery: '',
+      };
     } else if (property.type === 'number') {
       if (seedText !== null) return false;
       draft = {
@@ -4942,6 +4994,26 @@ export function mountPolarisDados(
         wrap.append(link, editBtn);
         return wrap;
       }
+    }
+    if (isVaultFilePropType(property.type) && value.kind === 'text' && value.value) {
+      const wrap = document.createElement('div');
+      wrap.className = 'polaris-dados-file-cell';
+      const display = renderCellValue(property, value);
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'icon-button tiny';
+      editBtn.dataset.action = 'edit';
+      editBtn.dataset.rowId = row.id;
+      editBtn.dataset.field = property.id;
+      editBtn.dataset.focusKey = focusKey('edit', row.id, property.id);
+      editBtn.setAttribute('aria-label', messages.editCell(property.name, row.title));
+      editBtn.textContent = '✎';
+      editBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openCellEditor(row, property, value, revision, null);
+      });
+      wrap.append(display, editBtn);
+      return wrap;
     }
     return renderEditButton(row, property, value, revision);
   };
@@ -5003,6 +5075,7 @@ export function mountPolarisDados(
     if (draft?.kind === 'checkbox') return renderCheckboxEditor(row, property, draft);
     if (draft?.kind === 'contact') return renderContactEditor(row, property, draft);
     if (draft?.kind === 'choice') return renderChoiceEditor(row, property, draft);
+    if (draft?.kind === 'file') return renderFileEditor(row, property, draft);
     const editor = document.createElement('div');
     editor.dataset.editor = property.id;
     const isTemporalOrDuration =
@@ -5444,6 +5517,181 @@ export function mountPolarisDados(
     return editor;
   };
 
+  const renderFileEditor = (
+    row: DataApiRow,
+    property: ProviderProperty,
+    activeDraft: FileDraft,
+  ): HTMLElement => {
+    const editor = document.createElement('div');
+    editor.dataset.editor = property.id;
+    const search = document.createElement('input');
+    search.type = 'text';
+    search.autocomplete = 'off';
+    search.value = activeDraft.searchQuery;
+    search.placeholder =
+      activeDraft.propType === 'image' ? messages.imageSearchPlaceholder : messages.fileSearchPlaceholder;
+    search.dataset.fileSearch = 'true';
+    search.dataset.field = property.id;
+    search.dataset.rowId = row.id;
+    search.dataset.focusKey = focusKey('input', row.id, property.id);
+    search.setAttribute('aria-label', messages.editorCell(property.name, row.title));
+
+    const listbox = document.createElement('div');
+    listbox.className = 'polaris-dados-choice-list polaris-dados-file-list';
+    listbox.setAttribute('role', 'listbox');
+    listbox.setAttribute('aria-label', messages.editorCell(property.name, row.title));
+
+    let loadedFiles: readonly {
+      readonly id: string;
+      readonly name: string;
+      readonly type: string;
+    }[] = [];
+
+    const matchingFiles = () => {
+      const needle = activeDraft.searchQuery.trim().toLowerCase();
+      return loadedFiles
+        .filter((file) => validateVaultFilePath(file.id).ok)
+        .filter((file) =>
+          activeDraft.propType === 'image' ? isVaultImageFile(file.id, file.type) : true,
+        )
+        .filter(
+          (file) =>
+            !needle ||
+            file.name.toLowerCase().includes(needle) ||
+            file.id.toLowerCase().includes(needle),
+        );
+    };
+
+    const rebuildOptions = () => {
+      const filtered = matchingFiles();
+      if (filtered.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'muted small';
+        empty.textContent = messages.fileNoMatches;
+        listbox.replaceChildren(empty);
+        return;
+      }
+      const buttons = filtered.map((file) => {
+        const selected = activeDraft.selectedPath === file.id;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'polaris-dados-choice-option polaris-dados-file-option';
+        btn.setAttribute('role', 'option');
+        btn.dataset.fileOption = file.id;
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+
+        const isImage = isVaultImageFile(file.id, file.type);
+        const iconSlot = document.createElement('span');
+        iconSlot.className = 'prop-file-picker-icon';
+        iconSlot.textContent = isImage ? '🖼' : '📎';
+        if (isImage) {
+          void resolveSessionFileUrl(file.id)
+            .catch(() => null)
+            .then((url) => {
+              if (!url || disposed || signal.aborted) return;
+              const img = document.createElement('img');
+              img.className = 'prop-file-thumb';
+              img.src = url;
+              img.alt = '';
+              img.loading = 'lazy';
+              img.draggable = false;
+              iconSlot.replaceWith(img);
+            });
+        }
+
+        const meta = document.createElement('span');
+        meta.className = 'db-file-option-meta';
+        const nameEl = document.createElement('span');
+        nameEl.textContent = file.name;
+        const pathEl = document.createElement('span');
+        pathEl.className = 'db-file-option-path';
+        pathEl.textContent = file.id;
+        meta.append(nameEl, pathEl);
+
+        const mark = document.createElement('span');
+        mark.textContent = selected ? '✓' : '';
+        btn.append(iconSlot, meta, mark);
+        btn.addEventListener('click', () => {
+          if (draft?.kind !== 'file' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+          draft.selectedPath = draft.selectedPath === file.id ? '' : file.id;
+          rebuildOptions();
+        });
+        return btn;
+      });
+      listbox.replaceChildren(...buttons);
+    };
+
+    search.addEventListener('input', () => {
+      if (draft?.kind !== 'file' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.searchQuery = search.value;
+      rebuildOptions();
+    });
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelDraft();
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        const filtered = matchingFiles();
+        if (
+          draft?.kind === 'file' &&
+          draft.rowId === row.id &&
+          draft.propertyId === property.id &&
+          !draft.selectedPath &&
+          filtered[0]
+        ) {
+          draft.selectedPath = filtered[0].id;
+        }
+        void saveDraft();
+      }
+    });
+
+    void vaultFiles
+      .listVaultFiles()
+      .catch(() => [])
+      .then((list) => {
+        if (disposed || signal.aborted) return;
+        loadedFiles = list;
+        rebuildOptions();
+      });
+    rebuildOptions();
+    editor.append(search, listbox);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '0.35rem';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.dataset.action = 'save';
+    save.dataset.focusKey = focusKey('save', row.id, property.id);
+    save.textContent = messages.save;
+    save.disabled = draftWriteBlocked();
+    save.addEventListener('click', () => void saveDraft());
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.dataset.action = 'file-clear';
+    clearBtn.dataset.focusKey = focusKey('clear', row.id, property.id);
+    clearBtn.textContent = messages.clearValue;
+    clearBtn.disabled = draftWriteBlocked();
+    clearBtn.addEventListener('click', () => {
+      if (draft?.kind !== 'file' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      draft.selectedPath = '';
+      void saveDraft();
+    });
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.dataset.action = 'cancel';
+    cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
+    cancel.textContent = messages.cancel;
+    cancel.disabled = busy;
+    cancel.addEventListener('click', cancelDraft);
+    actions.append(save, clearBtn, cancel);
+    editor.append(actions);
+    return editor;
+  };
+
   const renderTextEditor = (row: DataApiRow, property: ProviderProperty, activeDraft: TextDraft) => {
     const editor = document.createElement('div');
     editor.dataset.editor = property.id;
@@ -5725,6 +5973,83 @@ export function mountPolarisDados(
       }
       output.textContent = text;
       output.setAttribute('aria-label', `${property.name}: ${text || messages.blank}`);
+    } else if (isVaultFilePropType(property.type) && value.kind === 'text' && value.value) {
+      const checked = validateVaultFilePath(value.value);
+      const safePath = checked.ok ? checked.value : null;
+      const label = vaultFileLabel(value.value) || value.value;
+      const isImage = property.type === 'image' || isVaultImageFile(value.value);
+      output.className = 'prop-file-cell';
+      output.dataset.filePath = value.value;
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'prop-file-chip';
+      openBtn.dataset.action = 'file-open';
+      openBtn.dataset.filePath = value.value;
+      openBtn.dataset.fileKind = isImage ? 'image' : 'file';
+
+      const iconEl = document.createElement('span');
+      iconEl.setAttribute('aria-hidden', 'true');
+      iconEl.textContent = isImage ? '🖼' : '📎';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'prop-file-label';
+      labelEl.textContent = label;
+      openBtn.append(iconEl, labelEl);
+
+      const markMissing = () => {
+        output.dataset.missing = 'true';
+        openBtn.dataset.missing = 'true';
+        openBtn.classList.add('is-missing');
+        openBtn.classList.remove('prop-file-open');
+        openBtn.disabled = true;
+        openBtn.title = messages.missingFileTitle(value.value);
+        openBtn.setAttribute('aria-label', `${property.name}: ${label} (${messages.missingFile})`);
+        if (!openBtn.querySelector('.prop-file-missing-badge')) {
+          const badge = document.createElement('span');
+          badge.className = 'prop-file-missing-badge';
+          badge.textContent = messages.missingFile;
+          openBtn.append(badge);
+        }
+      };
+
+      if (!safePath) {
+        markMissing();
+      } else {
+        output.dataset.missing = 'false';
+        openBtn.dataset.missing = 'false';
+        openBtn.classList.add('prop-file-open');
+        openBtn.title = safePath;
+        openBtn.setAttribute('aria-label', messages.openVaultFile(label));
+        openBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (openBtn.dataset.missing === 'true') return;
+          void vaultFiles.openVaultFile(safePath);
+        });
+        void vaultFiles
+          .resolveVaultFile(safePath)
+          .catch(() => null)
+          .then((resolved) => {
+            if (disposed || signal.aborted) return;
+            if (!resolved || !resolved.exists) {
+              markMissing();
+              return;
+            }
+            output.dataset.missing = 'false';
+            openBtn.dataset.missing = 'false';
+            openBtn.dataset.fileKind = resolved.isImage ? 'image' : 'file';
+            if (resolved.isImage && resolved.url) {
+              const img = document.createElement('img');
+              img.className = 'prop-file-thumb';
+              img.src = resolved.url;
+              img.alt = resolved.label;
+              img.loading = 'lazy';
+              img.draggable = false;
+              iconEl.replaceWith(img);
+            }
+          });
+      }
+      output.append(openBtn);
+      output.setAttribute('aria-label', `${property.name}: ${label}`);
     } else if (property.type === 'select' && value.kind === 'text' && value.value) {
       const opt = property.options.find((candidate) => candidate.name === value.value);
       const chip = document.createElement('span');
@@ -6398,10 +6723,18 @@ export function mountPolarisDados(
       refreshDraftUi();
       return;
     }
+    if (activeDraft.kind === 'file' && typeof data.patchFileCell !== 'function') {
+      activeDraft.blocked = 'readonly';
+      activeDraft.errorDetail = 'File editing is not available in this host.';
+      notice = { kind: 'status', message: messages.readonly, detail: activeDraft.errorDetail };
+      refreshDraftUi();
+      return;
+    }
 
     let numberValue: number | null = null;
     let dateValue: string | null = null;
     let durationValue: number | null = null;
+    let fileValue: string | null = null;
     const draftProperty = latest.schema.properties.find(
       (candidate) => candidate.id === activeDraft.propertyId,
     );
@@ -6483,6 +6816,22 @@ export function mountPolarisDados(
         }
       }
       durationValue = parsed.value;
+    } else if (activeDraft.kind === 'file') {
+      const trimmed = activeDraft.selectedPath.trim();
+      if (trimmed !== '') {
+        const checked = validateVaultFilePath(trimmed);
+        if (!checked.ok) {
+          const detail = messages.invalidVaultFilePath(draftProperty?.name ?? activeDraft.propertyId);
+          activeDraft.errorCode = 'invalid-value';
+          activeDraft.errorDetail = detail;
+          notice = { kind: 'error', message: detail, detail };
+          refreshDraftUi();
+          return;
+        }
+        fileValue = checked.value;
+      } else {
+        fileValue = null;
+      }
     } else if (activeDraft.kind === 'text' && activeDraft.rawValue.length > 10_000) {
       activeDraft.errorCode = 'invalid-value';
       activeDraft.errorDetail = null;
@@ -6559,13 +6908,21 @@ export function mountPolarisDados(
                             value: durationValue,
                             expectedRevision: activeDraft.expectedRevision,
                           })
-                        : data.patchCheckboxCell!({
-                            databaseId,
-                            rowId: activeDraft.rowId,
-                            propertyId: activeDraft.propertyId,
-                            value: activeDraft.cleared ? null : activeDraft.checked,
-                            expectedRevision: activeDraft.expectedRevision,
-                          });
+                        : activeDraft.kind === 'file'
+                          ? data.patchFileCell!({
+                              databaseId,
+                              rowId: activeDraft.rowId,
+                              propertyId: activeDraft.propertyId,
+                              value: fileValue,
+                              expectedRevision: activeDraft.expectedRevision,
+                            })
+                          : data.patchCheckboxCell!({
+                              databaseId,
+                              rowId: activeDraft.rowId,
+                              propertyId: activeDraft.propertyId,
+                              value: activeDraft.cleared ? null : activeDraft.checked,
+                              expectedRevision: activeDraft.expectedRevision,
+                            });
     } catch (error) {
       result = {
         status: 'error' as const,
@@ -6984,6 +7341,7 @@ export function mountPolarisDados(
     pointerGesture = null;
     unsubscribeData();
     unsubscribeView();
+    unsubscribeFiles();
     element.removeEventListener('keydown', onRootKeyDown);
     element.removeEventListener('pointerdown', onUserInteraction, true);
     element.removeEventListener('focusin', onUserInteraction, true);
@@ -7036,6 +7394,19 @@ export function mountPolarisDados(
           detail: error instanceof Error ? error.message : String(error),
         };
         render();
+      }
+    }
+    if (vaultFiles.subscribeVaultFiles) {
+      try {
+        const unsubscribe = vaultFiles.subscribeVaultFiles(() => {
+          if (disposed || signal.aborted || currentSnapshot?.status !== 'ready') return;
+          if (view) refreshLinkedTable();
+          else if (!updateGridInPlace(currentSnapshot)) render(false);
+        });
+        if (disposed || signal.aborted) unsubscribe();
+        else unsubscribeFiles = unsubscribe;
+      } catch {
+        // Ignore file-subscription errors in detached test mounts.
       }
     }
   }

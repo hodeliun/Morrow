@@ -4,6 +4,7 @@ import {
   isValidIsoDateTime,
   validateDurationValue,
 } from '../core/dateTimeDuration';
+import { isVaultFilePropType, validateVaultFilePath } from '../core/vaultFiles';
 import { validateNumericConstraint } from '../core/numberFormatting';
 import type { Command } from '../core/commands';
 import { isDocEmpty } from '../core/doc';
@@ -713,6 +714,21 @@ export class WorkspaceSession {
     return this.repository.listFiles();
   }
 
+  listVaultFiles(): Promise<FileMeta[]> {
+    return this.repository.listVaultFiles ? this.repository.listVaultFiles() : this.repository.listFiles();
+  }
+
+  async hasVaultFile(id: FileId): Promise<boolean> {
+    const checked = validateVaultFilePath(id);
+    if (!checked.ok) return false;
+    if (this.repository.hasVaultFile) return this.repository.hasVaultFile(checked.value);
+    return Boolean(await this.repository.getFile(checked.value));
+  }
+
+  onFilesChange(listener: () => void): () => void {
+    return this.repository.onFilesChange ? this.repository.onFilesChange(listener) : () => {};
+  }
+
   deleteFiles(ids: FileId[]): Promise<void> {
     if (ids.length > 0 && this.unreadable.size > 0) {
       const id = this.unreadable.values().next().value as PageId;
@@ -951,7 +967,8 @@ function isPilotDataEditableType(type: PropType): boolean {
     type === 'multiSelect' ||
     type === 'date' ||
     type === 'datetime' ||
-    type === 'duration'
+    type === 'duration' ||
+    isVaultFilePropType(type)
   );
 }
 
@@ -991,6 +1008,18 @@ function validatePilotDataCellCandidate(
       return candidateValue === null || (typeof candidateValue === 'string' && candidateValue.length <= 10_000)
         ? null
         : 'Text or contact cells require an exact string of at most 10,000 units or null.';
+    case 'file':
+    case 'image': {
+      if (candidateValue === null) return null;
+      if (typeof candidateValue !== 'string') {
+        return 'File cells require a valid vault-relative path or null.';
+      }
+      const checked = validateVaultFilePath(candidateValue);
+      if (!checked.ok || checked.value !== candidateValue) {
+        return 'File cells require a valid vault-relative path within the current vault.';
+      }
+      return null;
+    }
     case 'checkbox':
       return typeof candidateValue === 'boolean' || candidateValue === null
         ? null
@@ -1073,6 +1102,8 @@ function isPilotDataHistoryCellValueForType(value: PilotDataHistoryCellValue, ty
     return typeof value.value === 'string' && value.value.length <= 10_000;
   if (type === 'date' || type === 'datetime')
     return typeof value.value === 'string' && value.value.length <= 100;
+  if (type === 'file' || type === 'image')
+    return typeof value.value === 'string' && validateVaultFilePath(value.value).ok;
   if (type === 'checkbox') return typeof value.value === 'boolean';
   if (type === 'select') return typeof value.value === 'string' && value.value.length <= 200;
   if (type === 'multiSelect') {

@@ -26,6 +26,8 @@ const TYPE_KEYWORDS: Record<PropType, string> = {
   url: 'url link enlace website http https contato contact',
   email: 'email e-mail correo mail address contato contact',
   phone: 'phone telefone telefono tel call mobile celular contato contact',
+  file: 'file arquivo archivo attachment anexo document pdf docx media',
+  image: 'image imagem imagen picture photo foto png jpg svg webp',
   relation: 'relation relacao relação relacion relación reference',
   formula: 'formula fórmula expression calculation rollup',
 };

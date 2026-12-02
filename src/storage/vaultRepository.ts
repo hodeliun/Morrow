@@ -25,6 +25,7 @@ import type {
 import { errorMessage, fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { childrenOf } from '../core/tree';
+import { validateVaultFilePath } from '../core/vaultFiles';
 import {
   findUnrepresentablePageContent,
   findUnrepresentableVaultMetadata,
@@ -212,6 +213,7 @@ export class VaultRepository implements WorkspaceRepository {
   private locked = new Set<PageId>();
   private protectedReasons = new Map<PageId, string>();
   private others = new Set<string>();
+  private readonly filesListeners = new Set<() => void>();
   // folders renamed with their pages since the vault was read. pages still name the files inside by where
   // they were, so each is looked up through these until the vault is read again
   private fileMoves: FolderMoves = [];
@@ -1408,6 +1410,7 @@ export class VaultRepository implements WorkspaceRepository {
       this.others.add(path);
       metas.push({ ...file.meta, id: path, name: basename(path) });
     }
+    if (metas.length > 0) this.notifyFilesChanged();
     return metas;
   }
 
@@ -1461,6 +1464,43 @@ export class VaultRepository implements WorkspaceRepository {
     }));
   }
 
+  async listVaultFiles(): Promise<FileMeta[]> {
+    const byId = new Map<string, FileMeta>();
+    for (const file of await this.listFiles()) byId.set(file.id, file);
+    for (const rawPath of this.others) {
+      if (byId.has(rawPath)) continue;
+      if (isHiddenPath(rawPath) || isInTrash(rawPath) || isPageFile(rawPath)) continue;
+      if (!validateVaultFilePath(rawPath).ok) continue;
+      byId.set(rawPath, {
+        id: rawPath,
+        name: basename(rawPath),
+        type: mimeOf(rawPath),
+        size: 0,
+        createdAt: 0,
+      });
+    }
+    return [...byId.values()].sort(
+      (a, b) => b.createdAt - a.createdAt || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+    );
+  }
+
+  async hasVaultFile(id: FileId): Promise<boolean> {
+    const checked = validateVaultFilePath(id);
+    if (!checked.ok) return false;
+    const path = this.currentFileId(checked.value);
+    if (isPageFile(path) || !validateVaultFilePath(path).ok) return false;
+    return this.bridge.exists(path);
+  }
+
+  onFilesChange(listener: () => void): () => void {
+    this.filesListeners.add(listener);
+    return () => this.filesListeners.delete(listener);
+  }
+
+  private notifyFilesChanged(): void {
+    for (const listener of [...this.filesListeners]) listener();
+  }
+
   async deleteFiles(ids: FileId[]): Promise<void> {
     if (ids.length > 0 && this.locked.size > 0) {
       const id = this.locked.values().next().value as PageId;
@@ -1471,6 +1511,7 @@ export class VaultRepository implements WorkspaceRepository {
     const paths = ids.map((id) => this.currentFileId(id));
     const results = await this.bridge.apply(paths.map((path) => ({ op: 'remove', path })));
     for (const path of paths) this.others.delete(path);
+    this.notifyFilesChanged();
     const failed = results.find((result) => !result.ok);
     if (failed && !failed.ok) throw new Error(failed.message);
   }
@@ -1511,14 +1552,20 @@ export class VaultRepository implements WorkspaceRepository {
       latest.set(change.path, change);
     }
     const arrived: string[] = [];
+    let othersChanged = false;
     for (const change of latest.values()) {
       if (!change.other) continue;
-      if (change.text === null) this.others.delete(change.path);
-      else {
-        if (!this.others.has(change.path)) arrived.push(change.path);
+      if (change.text === null) {
+        if (this.others.delete(change.path)) othersChanged = true;
+      } else {
+        if (!this.others.has(change.path)) {
+          arrived.push(change.path);
+          othersChanged = true;
+        }
         this.others.add(change.path);
       }
     }
+    if (othersChanged) this.notifyFilesChanged();
     // a path that disappeared may have been a folder of pages
     const pendingReferrerPaths = new Set<string>();
     for (const id of this.pendingLinkRetargets.keys()) {

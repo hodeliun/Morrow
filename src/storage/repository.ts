@@ -98,6 +98,9 @@ export interface WorkspaceRepository {
   unprotectPage?(id: PageId): void;
   getFile(id: FileId): Promise<StoredFile | null>;
   listFiles(): Promise<FileMeta[]>;
+  listVaultFiles?(): Promise<FileMeta[]>;
+  hasVaultFile?(id: FileId): Promise<boolean>;
+  onFilesChange?(listener: () => void): () => void;
   deleteFiles(ids: FileId[]): Promise<void>;
   listSnapshots(pageId: PageId): Promise<Snapshot[]>;
   allSnapshots(): Promise<Snapshot[]>;

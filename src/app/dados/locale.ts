@@ -193,6 +193,13 @@ export interface ProviderMessages {
   readonly invalidDuration: (property: string) => string;
   readonly durationTooLarge: (property: string) => string;
   readonly durationPlaceholder: string;
+  readonly missingFile: string;
+  readonly missingFileTitle: (path: string) => string;
+  readonly fileSearchPlaceholder: string;
+  readonly imageSearchPlaceholder: string;
+  readonly fileNoMatches: string;
+  readonly openVaultFile: (name: string) => string;
+  readonly invalidVaultFilePath: (property: string) => string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -412,6 +419,13 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       `${property} deve ser uma duração válida e não negativa (ex.: 1h 30m, 90m, 01:30:00).`,
     durationTooLarge: (property) => `${property} excede a duração máxima suportada.`,
     durationPlaceholder: 'ex.: 1h 30m, 90m, 01:30:00',
+    missingFile: 'Arquivo ausente',
+    missingFileTitle: (path) => `Arquivo ausente no cofre: ${path}`,
+    fileSearchPlaceholder: 'Buscar arquivos no cofre…',
+    imageSearchPlaceholder: 'Buscar imagens no cofre…',
+    fileNoMatches: 'Nenhum arquivo correspondente neste cofre.',
+    openVaultFile: (name) => `Abrir ${name}`,
+    invalidVaultFilePath: (property) => `${property} deve ser um caminho relativo válido dentro do cofre atual.`,
   },
   en: {
     region: 'Polaris Data',
@@ -625,6 +639,13 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       `${property} must be a valid non-negative duration (e.g. 1h 30m, 90m, 01:30:00).`,
     durationTooLarge: (property) => `${property} exceeds the maximum supported duration.`,
     durationPlaceholder: 'e.g. 1h 30m, 90m, 01:30:00',
+    missingFile: 'Missing file',
+    missingFileTitle: (path) => `Missing file in vault: ${path}`,
+    fileSearchPlaceholder: 'Search vault files…',
+    imageSearchPlaceholder: 'Search vault images…',
+    fileNoMatches: 'No matching files in this vault.',
+    openVaultFile: (name) => `Open ${name}`,
+    invalidVaultFilePath: (property) => `${property} must be a valid relative path inside the current vault.`,
   },
   es: {
     region: 'Polaris Datos',
@@ -844,6 +865,13 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       `${property} debe ser una duración válida y no negativa (p. ej., 1h 30m, 90m, 01:30:00).`,
     durationTooLarge: (property) => `${property} excede la duración máxima admitida.`,
     durationPlaceholder: 'p. ej., 1h 30m, 90m, 01:30:00',
+    missingFile: 'Archivo ausente',
+    missingFileTitle: (path) => `Archivo ausente en el cofre: ${path}`,
+    fileSearchPlaceholder: 'Buscar archivos del cofre…',
+    imageSearchPlaceholder: 'Buscar imágenes del cofre…',
+    fileNoMatches: 'No hay archivos coincidentes en este cofre.',
+    openVaultFile: (name) => `Abrir ${name}`,
+    invalidVaultFilePath: (property) => `${property} debe ser una ruta relativa válida dentro del cofre actual.`,
   },
 };
 
