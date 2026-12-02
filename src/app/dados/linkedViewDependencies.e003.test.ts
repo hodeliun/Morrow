@@ -685,4 +685,279 @@ describe('view dependency inspection, safe source change refusal, and exclusive 
       });
     }
   });
+
+  it('removes embed immediately via fallback-remove-view before the 250ms editor debounce when source is trashed', async () => {
+    const { vault, dbProjectsId, hostId, lv1, lv2 } = createDependencyVault();
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    // Move source database to trash so fallback card with fallback-remove-view renders
+    const trashRes = session.execute({ type: 'page.trash', id: dbProjectsId, now: Date.now() });
+    expect(trashRes.ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+
+    const noteHost = document.createElement('div');
+    document.body.append(noteHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => noteRoot.unmount());
+      noteHost.remove();
+    });
+
+    await act(async () => {
+      noteRoot.render(
+        createElement(PageEditor, {
+          pageId: hostId,
+          doc: session.getState().docs[hostId]!,
+          editable: true,
+          find: null,
+          onExitTop: () => {},
+          onDirty: () => {},
+        }),
+      );
+    });
+
+    const fallbackRemoveBtn = await waitForSelector<HTMLButtonElement>(
+      noteHost,
+      'button[data-action="fallback-remove-view"]',
+    );
+
+    // Click fallback-remove-view and flush immediately (no 250ms debounce wait)
+    await act(async () => {
+      fallbackRemoveBtn.click();
+    });
+    expect(await session.flush()).toBe(true);
+
+    const savedHub = vault.text('Hub.md')!;
+    const remainingMarkers = [
+      ...savedHub.matchAll(/<!-- morrow:polaris-dados-view:v1:[A-Za-z0-9_-]+ -->/g),
+    ];
+    expect(remainingMarkers).toHaveLength(1);
+    expect(decodePolarisDadosViewMarker(remainingMarkers[0]![0]!)).toMatchObject({
+      viewId: lv2.viewId,
+      sourceDatabaseId: dbProjectsId,
+    });
+    expect(remainingMarkers.some((m) => decodePolarisDadosViewMarker(m[0]!)?.viewId === lv1.viewId)).toBe(false);
+    expect(savedHub).toContain('![[Projects#Table]]');
+  });
+
+  it('blocks source change on incompatible filterGroups and layout-only column metadata when columnOrder is empty, leaving no orphan metadata', async () => {
+    const dbSrcId = 'db-src-meta';
+    const dbCompatId = 'db-compat-meta';
+    const dbWrongTypeId = 'db-wrong-type-meta';
+    const hostId = 'note-meta-host';
+
+    const viewFilterGroup: PolarisDadosViewData = {
+      version: 1,
+      viewId: 'lv-fg-check',
+      sourceDatabaseId: dbSrcId,
+      title: 'FilterGroup View',
+      columnOrder: [],
+      filter: null,
+      filterGroups: {
+        combinator: 'and',
+        groups: [{ id: 'g1', combinator: 'and', rules: [{ propertyId: 'score', op: 'gte', value: 10 }] }],
+      },
+    };
+    const viewLayoutOnly: PolarisDadosViewData = {
+      version: 1,
+      viewId: 'lv-layout-check',
+      sourceDatabaseId: dbSrcId,
+      title: 'LayoutOnly View',
+      columnOrder: [],
+      filter: null,
+      hiddenColumns: ['extra'],
+      columnWidths: { 'row-title': 280, extra: 220 },
+      columnAlign: { extra: 'right' },
+      columnWrap: { extra: 'wrap' },
+    };
+
+    const vault = new MemoryVault({
+      'Source.md': `---
+kind: database
+database:
+  properties:
+    - id: score
+      name: Score
+      type: number
+    - id: extra
+      name: Extra
+      type: text
+  views:
+    - id: tbl
+      name: Table
+      type: table
+---
+# Source
+`,
+      'Source/Item.md': '---\nScore: 15\nExtra: kept\n---\n',
+      'Compat.md': `---
+kind: database
+database:
+  properties:
+    - id: score
+      name: Score
+      type: number
+  views:
+    - id: tbl
+      name: Table
+      type: table
+---
+# Compat
+`,
+      'Compat/Item.md': '---\nScore: 30\n---\n',
+      'WrongType.md': `---
+kind: database
+database:
+  properties:
+    - id: score
+      name: Score
+      type: text
+  views:
+    - id: tbl
+      name: Table
+      type: table
+---
+# WrongType
+`,
+      'WrongType/Item.md': '---\nScore: high\n---\n',
+      'Host.md': `# Host
+
+${encodePolarisDadosViewMarker(viewFilterGroup)}
+
+${encodePolarisDadosViewMarker(viewLayoutOnly)}
+`,
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: {
+          'Source.md': { id: dbSrcId, created: 1, order: 0 },
+          'Source/Item.md': { id: 'row-s1', parent: dbSrcId, created: 2, order: 0 },
+          'Compat.md': { id: dbCompatId, created: 3, order: 1 },
+          'Compat/Item.md': { id: 'row-c1', parent: dbCompatId, created: 4, order: 0 },
+          'WrongType.md': { id: dbWrongTypeId, created: 5, order: 2 },
+          'WrongType/Item.md': { id: 'row-w1', parent: dbWrongTypeId, created: 6, order: 0 },
+          'Host.md': { id: hostId, created: 7, order: 3 },
+        },
+      }),
+      '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+    });
+
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const beforeHost = vault.text('Host.md')!;
+
+    // 1. Programmatic refusal for filterGroups type mismatch and layout-only missing column
+    expect(
+      changeLinkedViewSource({
+        session,
+        pageId: hostId,
+        viewId: viewFilterGroup.viewId,
+        targetDatabaseId: dbWrongTypeId,
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: 'incompatible-schema',
+      assessment: { filterIssue: { kind: 'not-numeric', propertyId: 'score', actualType: 'text' } },
+    });
+
+    expect(
+      changeLinkedViewSource({
+        session,
+        pageId: hostId,
+        viewId: viewLayoutOnly.viewId,
+        targetDatabaseId: dbCompatId,
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: 'incompatible-schema',
+      assessment: { missingColumns: [{ propertyId: 'extra', propertyName: 'Extra' }] },
+    });
+    expect(vault.text('Host.md')).toBe(beforeHost);
+
+    // 2. UI blocks both incompatible switches
+    const noteHost = document.createElement('div');
+    document.body.append(noteHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => noteRoot.unmount());
+      noteHost.remove();
+    });
+
+    await act(async () => {
+      noteRoot.render(
+        createElement(PageEditor, {
+          pageId: hostId,
+          doc: session.getState().docs[hostId]!,
+          editable: true,
+          find: null,
+          onExitTop: () => {},
+          onDirty: () => {},
+        }),
+      );
+    });
+    await waitForSelector(noteHost, '.polaris-dados-linked-provider-root');
+
+    const roots = noteHost.querySelectorAll<HTMLElement>('.polaris-dados-linked-provider-root');
+    const fgRoot = roots[0]!;
+    await act(async () => {
+      fgRoot.querySelector<HTMLButtonElement>('button[data-action="view-settings-toggle"]')!.click();
+    });
+    await act(async () => {
+      fgRoot.querySelector<HTMLButtonElement>('button[data-action="view-change-source-toggle"]')!.click();
+    });
+    const fgSelect = fgRoot.querySelector<HTMLSelectElement>('select[data-action="view-source-target"]')!;
+    const fgConfirm = fgRoot.querySelector<HTMLButtonElement>('button[data-action="view-source-confirm"]')!;
+    await act(async () => {
+      fgSelect.value = dbWrongTypeId;
+      fgSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(fgRoot.querySelector('[data-view-source-blocked="true"]')).not.toBeNull();
+    expect(fgConfirm.disabled).toBe(true);
+
+    // Switch FG view to Compat -> allowed and leaves no orphan metadata
+    await act(async () => {
+      fgSelect.value = dbCompatId;
+      fgSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(fgConfirm.disabled).toBe(false);
+    await act(async () => {
+      fgConfirm.click();
+    });
+    await flushTicks(6);
+
+    // Layout-only view switched to WrongType via UI is blocked because `extra` is missing in WrongType
+    const layoutRoot = noteHost.querySelectorAll<HTMLElement>('.polaris-dados-linked-provider-root')[1]!;
+    await act(async () => {
+      layoutRoot.querySelector<HTMLButtonElement>('button[data-action="view-settings-toggle"]')!.click();
+    });
+    await act(async () => {
+      layoutRoot.querySelector<HTMLButtonElement>('button[data-action="view-change-source-toggle"]')!.click();
+    });
+    const layoutSelect = layoutRoot.querySelector<HTMLSelectElement>('select[data-action="view-source-target"]')!;
+    const layoutConfirm = layoutRoot.querySelector<HTMLButtonElement>('button[data-action="view-source-confirm"]')!;
+    await act(async () => {
+      layoutSelect.value = dbCompatId;
+      layoutSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(layoutRoot.querySelector('[data-view-source-blocked="true"]')?.textContent).toContain('Extra');
+    expect(layoutConfirm.disabled).toBe(true);
+
+    expect(await session.flush()).toBe(true);
+    const savedMarkers = [
+      ...vault.text('Host.md')!.matchAll(/<!-- morrow:polaris-dados-view:v1:[A-Za-z0-9_-]+ -->/g),
+    ];
+    const migratedFg = decodePolarisDadosViewMarker(savedMarkers[0]![0]!);
+    expect(migratedFg).toMatchObject({ viewId: viewFilterGroup.viewId, sourceDatabaseId: dbCompatId });
+    expect(migratedFg?.hiddenColumns).toBeUndefined();
+    expect(migratedFg?.columnWidths).toBeUndefined();
+    expect(migratedFg?.columnAlign).toBeUndefined();
+    expect(migratedFg?.columnWrap).toBeUndefined();
+  });
 });

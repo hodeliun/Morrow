@@ -56,3 +56,12 @@ Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public
 
 1. **Ausência local de toolchain Rust (`rustc` / `cargo`):** `rustc` e `cargo` não estão disponíveis nesta máquina Windows; esta entrega não modifica código Rust em `src-tauri/`.
 2. **Ambiente sintético sem janela desktop real:** toda validação de UI, TipTap, `DatabaseView`, `PropertySettings`, `PageEditor` e persistência foi executada via Vitest (`happy-dom` + `MemoryVault` + `VaultRepository` + `WorkspaceSession`), sem abrir o app pessoal nem cofres reais.
+
+---
+
+## 5. Adendo — Rodada de Correção A (`#366` após `#367`)
+
+- **Bug 2 (validação de tipo/operador em `filterGroups`):** `src/core/polarisDadosView.ts` exporta `polarisDadosFilterOperatorsForType` (reutilizada por `src/app/dados/linkedViewFilters.ts` e `src/core/databaseDependencies.ts`). `inspectSourceChangeCompatibility` valida cada regra de `filterGroups` (incluindo `row-title` vs propriedades de destino), reportando `filterIssue.kind` como `'missing-property'`, `'not-numeric'` ou `'incompatible-operator'` e bloqueando com `blocker: 'incompatible-schema'`.
+- **Bug 3 (metadados de coluna sem `columnOrder`):** `collectReferencedColumnIds` em `src/core/databaseDependencies.ts` inclui IDs de `hiddenColumns`, `columnWidths`, `columnAlign` e `columnWrap` (exceto `row-title`) tanto no mapa de dependências (`toLinkedViewInstance`) quanto na checagem de compatibilidade de troca de fonte. `changeLinkedViewSource` (`src/app/dados/linkedViewHost.ts`) também filtra esses campos contra o esquema de destino ao gravar `nextData` para impedir metadados órfãos.
+- **Bug 4 (remoção imediata via fallback):** `src/app/editor/PolarisDadosView.ts` chama `commitPageEditorDraft(context.session, context.pageId)` sincronamente após `removeViewNodeFromEditor()` antes de `context.session.flush()`, eliminando dependência do debounce de 250ms.
+- **Revalidação (`npm run check` completo após todas as correções):** `typecheck` PASS, `lint` PASS, `vitest run` **55 arquivos passados (55)** / **440 testes passados (440)** (`6` em `src/core/databaseDependencies.test.ts`, `6` em `src/app/dados/linkedViewDependencies.e003.test.ts`), `build:web` (`4620` módulos, `dist/index.html` `2.26 kB` | gzip `0.75 kB`) e `build:mcp` (`466` módulos, `dist-mcp/index.js` `1,972.82 kB` | gzip `543.78 kB`) — exit `0`.

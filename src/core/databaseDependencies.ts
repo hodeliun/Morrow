@@ -5,9 +5,13 @@ import {
   isPolarisDadosViewData,
   POLARIS_DADOS_ROW_TITLE_COLUMN,
   POLARIS_DADOS_VIEW_NODE,
+  polarisDadosFilterOperatorsForType,
 } from './polarisDadosView';
 import type {
+  PolarisDadosColumnAlign,
+  PolarisDadosColumnWrap,
   PolarisDadosFilterGroupSet,
+  PolarisDadosFilterOperator,
   PolarisDadosViewData,
   PolarisDadosViewLayout,
 } from './polarisDadosView';
@@ -117,10 +121,11 @@ export interface SourceChangeAssessment {
   readonly targetPropertyCount: number;
   readonly missingColumns: readonly { readonly propertyId: string; readonly propertyName: string | null }[];
   readonly filterIssue: {
-    readonly kind: 'missing-property' | 'not-numeric';
+    readonly kind: 'missing-property' | 'not-numeric' | 'incompatible-operator';
     readonly propertyId: string;
     readonly propertyName: string | null;
     readonly actualType?: string;
+    readonly operator?: PolarisDadosFilterOperator;
   } | null;
   readonly reasons: readonly string[];
 }
@@ -160,6 +165,10 @@ export interface InspectSourceChangeInput {
     readonly columnOrder: readonly string[];
     readonly filter: { readonly propertyId: string; readonly op: 'gte'; readonly value: number } | null;
     readonly filterGroups?: PolarisDadosFilterGroupSet | null;
+    readonly hiddenColumns?: readonly string[];
+    readonly columnWidths?: Readonly<Record<string, number>>;
+    readonly columnAlign?: Readonly<Record<string, PolarisDadosColumnAlign>>;
+    readonly columnWrap?: Readonly<Record<string, PolarisDadosColumnWrap>>;
   };
   readonly currentSourceDatabaseId: PageId;
   readonly targetSourceDatabaseId: PageId;
@@ -289,11 +298,29 @@ function filterGroupPropertyIds(filterGroups: PolarisDadosFilterGroupSet | null 
   );
 }
 
+function collectReferencedColumnIds(config: {
+  readonly columnOrder: readonly string[];
+  readonly hiddenColumns?: readonly string[];
+  readonly columnWidths?: Readonly<Record<string, number>>;
+  readonly columnAlign?: Readonly<Record<string, PolarisDadosColumnAlign>>;
+  readonly columnWrap?: Readonly<Record<string, PolarisDadosColumnWrap>>;
+}): string[] {
+  return [
+    ...new Set([
+      ...config.columnOrder,
+      ...(config.hiddenColumns ?? []),
+      ...Object.keys(config.columnWidths ?? {}),
+      ...Object.keys(config.columnAlign ?? {}),
+      ...Object.keys(config.columnWrap ?? {}),
+    ]),
+  ].filter((id) => id !== POLARIS_DADOS_ROW_TITLE_COLUMN);
+}
+
 function toLinkedViewInstance(page: PageMeta, data: PolarisDadosViewData): LinkedViewInstanceDependency {
   const filterPropertyId = data.filter?.propertyId ?? null;
   const referenced = [
     ...new Set([
-      ...data.columnOrder.filter((id) => id !== POLARIS_DADOS_ROW_TITLE_COLUMN),
+      ...collectReferencedColumnIds(data),
       ...(filterPropertyId && filterPropertyId !== POLARIS_DADOS_ROW_TITLE_COLUMN ? [filterPropertyId] : []),
       ...filterGroupPropertyIds(data.filterGroups),
     ]),
@@ -690,8 +717,8 @@ export function inspectSourceChangeCompatibility(
 
   const targetProps = target.database.properties;
   const targetPropsById = new Map(targetProps.map((prop) => [prop.id, prop]));
-  const missingColumns = viewConfig.columnOrder
-    .filter((id) => id !== POLARIS_DADOS_ROW_TITLE_COLUMN && !targetPropsById.has(id))
+  const missingColumns = collectReferencedColumnIds(viewConfig)
+    .filter((id) => !targetPropsById.has(id))
     .map((propertyId) => ({
       propertyId,
       propertyName: currentPropNames.get(propertyId) ?? null,
@@ -712,19 +739,59 @@ export function inspectSourceChangeCompatibility(
         propertyId: viewConfig.filter.propertyId,
         propertyName: targetFilterProp.name,
         actualType: targetFilterProp.type,
+        operator: 'gte',
       };
     }
   }
   if (!filterIssue && viewConfig.filterGroups) {
-    for (const propertyId of filterGroupPropertyIds(viewConfig.filterGroups)) {
-      if (!targetPropsById.has(propertyId)) {
-        filterIssue = {
-          kind: 'missing-property',
-          propertyId,
-          propertyName: currentPropNames.get(propertyId) ?? null,
-        };
-        break;
+    const numericOperators = new Set<PolarisDadosFilterOperator>(['gt', 'gte', 'lt', 'lte']);
+    for (const group of viewConfig.filterGroups.groups) {
+      for (const rule of group.rules) {
+        if (rule.propertyId === POLARIS_DADOS_ROW_TITLE_COLUMN) {
+          const supported = polarisDadosFilterOperatorsForType(POLARIS_DADOS_ROW_TITLE_COLUMN);
+          if (!supported.includes(rule.op)) {
+            filterIssue = {
+              kind: 'incompatible-operator',
+              propertyId: rule.propertyId,
+              propertyName: null,
+              actualType: POLARIS_DADOS_ROW_TITLE_COLUMN,
+              operator: rule.op,
+            };
+            break;
+          }
+          continue;
+        }
+        const targetProp = targetPropsById.get(rule.propertyId);
+        if (!targetProp) {
+          filterIssue = {
+            kind: 'missing-property',
+            propertyId: rule.propertyId,
+            propertyName: currentPropNames.get(rule.propertyId) ?? null,
+          };
+          break;
+        }
+        const supported = polarisDadosFilterOperatorsForType(targetProp.type);
+        if (!supported.includes(rule.op)) {
+          filterIssue =
+            numericOperators.has(rule.op) && targetProp.type !== 'number' && targetProp.type !== 'formula'
+              ? {
+                  kind: 'not-numeric',
+                  propertyId: rule.propertyId,
+                  propertyName: targetProp.name,
+                  actualType: targetProp.type,
+                  operator: rule.op,
+                }
+              : {
+                  kind: 'incompatible-operator',
+                  propertyId: rule.propertyId,
+                  propertyName: targetProp.name,
+                  actualType: targetProp.type,
+                  operator: rule.op,
+                };
+          break;
+        }
       }
+      if (filterIssue) break;
     }
   }
 
@@ -739,7 +806,11 @@ export function inspectSourceChangeCompatibility(
     );
   } else if (filterIssue?.kind === 'not-numeric') {
     reasons.push(
-      `Filter property “${filterIssue.propertyName ?? filterIssue.propertyId}” is ${filterIssue.actualType}, expected number.`,
+      `Filter property “${filterIssue.propertyName ?? filterIssue.propertyId}” is ${filterIssue.actualType}, expected number${filterIssue.operator ? ` for operator “${filterIssue.operator}”` : ''}.`,
+    );
+  } else if (filterIssue?.kind === 'incompatible-operator') {
+    reasons.push(
+      `Filter operator “${filterIssue.operator ?? ''}” is incompatible with property “${filterIssue.propertyName ?? filterIssue.propertyId}” (${filterIssue.actualType ?? 'unknown'}).`,
     );
   }
 

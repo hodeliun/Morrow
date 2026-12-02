@@ -29,6 +29,7 @@ import {
 import type { RegisteredDatabaseProvider } from '../plugins/providerRegistry';
 import { selectedProviderMarker } from '../plugins/providerMarker';
 import { getSession, getWorkspaceSessionGeneration, subscribeWorkspaceSession } from '../workspace';
+import { commitPageEditorDraft } from './pageEditorCoordination';
 
 export interface PolarisDadosViewMountContext {
   readonly session: WorkspaceSession;
@@ -204,7 +205,9 @@ function mountLinkedViewProvider(
         removeBtn.textContent = msg.removeThisView;
         removeBtn.addEventListener('click', () => {
           if (!isHostWritable()) return;
-          if (!removeViewNodeFromEditor()) {
+          if (removeViewNodeFromEditor()) {
+            commitPageEditorDraft(context.session, context.pageId);
+          } else {
             void removeLinkedViewEmbed({
               session: context.session,
               pageId: context.pageId,

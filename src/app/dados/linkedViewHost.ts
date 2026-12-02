@@ -5,6 +5,7 @@ import {
   decodePolarisDadosViewMarker,
   encodePolarisDadosViewMarker,
   isPolarisDadosViewData,
+  POLARIS_DADOS_ROW_TITLE_COLUMN,
   POLARIS_DADOS_VIEW_NODE,
   polarisDadosViewDocIssue,
 } from '../../core/polarisDadosView';
@@ -251,6 +252,21 @@ export function changeLinkedViewSource(params: {
     };
   }
 
+  const targetPropIds = new Set(
+    (latestState.pages[targetDatabaseId]?.database?.properties ?? []).map((prop) => prop.id),
+  );
+  const isValidTargetColumnKey = (id: string) =>
+    id === POLARIS_DADOS_ROW_TITLE_COLUMN || targetPropIds.has(id);
+  const filterRecord = <T>(record: Readonly<Record<string, T>> | undefined): Record<string, T> | undefined => {
+    if (!record) return undefined;
+    const entries = Object.entries(record).filter(([key]) => isValidTargetColumnKey(key));
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  };
+  const filteredHiddenColumns = latestData.hiddenColumns?.filter(isValidTargetColumnKey);
+  const filteredColumnWidths = filterRecord(latestData.columnWidths);
+  const filteredColumnAlign = filterRecord(latestData.columnAlign);
+  const filteredColumnWrap = filterRecord(latestData.columnWrap);
+
   const nextData: PolarisDadosViewData = {
     version: 1,
     viewId: latestData.viewId,
@@ -263,10 +279,10 @@ export function changeLinkedViewSource(params: {
     ...(latestData.layout === 'list' || latestData.layout === 'gallery' ? { layout: latestData.layout } : {}),
     ...(typeof latestData.search === 'string' && latestData.search.length > 0 ? { search: latestData.search } : {}),
     ...(latestData.filterGroups ? { filterGroups: latestData.filterGroups } : {}),
-    ...(latestData.columnWidths ? { columnWidths: { ...latestData.columnWidths } } : {}),
-    ...(latestData.hiddenColumns ? { hiddenColumns: [...latestData.hiddenColumns] } : {}),
-    ...(latestData.columnAlign ? { columnAlign: { ...latestData.columnAlign } } : {}),
-    ...(latestData.columnWrap ? { columnWrap: { ...latestData.columnWrap } } : {}),
+    ...(filteredColumnWidths ? { columnWidths: filteredColumnWidths } : {}),
+    ...(filteredHiddenColumns && filteredHiddenColumns.length > 0 ? { hiddenColumns: filteredHiddenColumns } : {}),
+    ...(filteredColumnAlign ? { columnAlign: filteredColumnAlign } : {}),
+    ...(filteredColumnWrap ? { columnWrap: filteredColumnWrap } : {}),
   };
   const canonical = decodePolarisDadosViewMarker(encodePolarisDadosViewMarker(nextData));
   if (!canonical) {

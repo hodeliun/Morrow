@@ -1,3 +1,5 @@
+import type { PropType } from './model';
+
 export type PolarisDadosViewLayout = 'table' | 'list' | 'gallery';
 
 export type PolarisDadosFilterCombinator = 'and' | 'or';
@@ -499,4 +501,87 @@ export function polarisDadosViewDocIssue(value: unknown): string | null {
     }
   }
   return null;
+}
+
+const TEXT_FILTER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
+  'contains',
+  'not_contains',
+  'eq',
+  'neq',
+  'is_empty',
+  'is_not_empty',
+];
+
+const NUMBER_FILTER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
+  'eq',
+  'neq',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'is_empty',
+  'is_not_empty',
+];
+
+const CHECKBOX_FILTER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
+  'is_true',
+  'is_false',
+  'is_empty',
+  'is_not_empty',
+];
+
+const SELECT_FILTER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
+  'eq',
+  'neq',
+  'contains',
+  'is_empty',
+  'is_not_empty',
+];
+
+const DATE_FILTER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
+  'eq',
+  'before',
+  'after',
+  'is_empty',
+  'is_not_empty',
+];
+
+const FORMULA_FILTER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
+  'eq',
+  'neq',
+  'contains',
+  'not_contains',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'is_true',
+  'is_false',
+  'is_empty',
+  'is_not_empty',
+];
+
+/** Supported filterGroup operators per property type (and row-title column). */
+export function polarisDadosFilterOperatorsForType(
+  type: PropType | typeof POLARIS_DADOS_ROW_TITLE_COLUMN,
+): readonly PolarisDadosFilterOperator[] {
+  switch (type) {
+    case 'number':
+      return NUMBER_FILTER_OPERATORS;
+    case 'checkbox':
+      return CHECKBOX_FILTER_OPERATORS;
+    case 'select':
+    case 'multiSelect':
+    case 'relation':
+      return SELECT_FILTER_OPERATORS;
+    case 'date':
+      return DATE_FILTER_OPERATORS;
+    case 'formula':
+      return FORMULA_FILTER_OPERATORS;
+    case 'text':
+    case 'url':
+    case POLARIS_DADOS_ROW_TITLE_COLUMN:
+    default:
+      return TEXT_FILTER_OPERATORS;
+  }
 }

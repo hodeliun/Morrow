@@ -356,4 +356,280 @@ describe('databaseDependencies (#366)', () => {
     expect(impact.sourceViews).toEqual([{ viewId: 'v-main', viewName: 'Table', roles: ['filter', 'columns'] }]);
     expect(impact.formulas.map((f) => f.propertyName)).toEqual(['Average Score', 'Weighted']);
   });
+
+  it('rejects incompatible filterGroups operators and accepts compatible ones on source change', () => {
+    const dbDateText = makePage({
+      id: 'db-text-props',
+      title: 'Text Props',
+      kind: 'database',
+      database: {
+        properties: [
+          { id: 'score', name: 'Score', type: 'text', options: [] },
+          { id: 'due', name: 'Due', type: 'text', options: [] },
+          { id: 'done', name: 'Done', type: 'number', options: [] },
+        ],
+        views: [],
+      },
+    });
+    const dbFullCompat = makePage({
+      id: 'db-full-compat',
+      title: 'Full Compat',
+      kind: 'database',
+      database: {
+        properties: [
+          { id: 'score', name: 'Score', type: 'number', options: [] },
+          { id: 'due', name: 'Due', type: 'date', options: [] },
+          { id: 'done', name: 'Done', type: 'checkbox', options: [] },
+        ],
+        views: [],
+      },
+    });
+    const base = sampleState();
+    const state: WorkspaceState = {
+      ...base,
+      pages: {
+        ...base.pages,
+        [dbDateText.id]: dbDateText,
+        [dbFullCompat.id]: dbFullCompat,
+      },
+    };
+
+    expect(
+      inspectSourceChangeCompatibility({
+        state,
+        viewConfig: {
+          title: 'Numeric group',
+          columnOrder: [],
+          filter: null,
+          filterGroups: {
+            combinator: 'and',
+            groups: [{ id: 'g1', combinator: 'and', rules: [{ propertyId: 'score', op: 'gte', value: 10 }] }],
+          },
+        },
+        currentSourceDatabaseId: 'db-projects',
+        targetSourceDatabaseId: dbDateText.id,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      compatible: false,
+      blocker: 'incompatible-schema',
+      filterIssue: { kind: 'not-numeric', propertyId: 'score', actualType: 'text', operator: 'gte' },
+    });
+
+    expect(
+      inspectSourceChangeCompatibility({
+        state,
+        viewConfig: {
+          title: 'Date group',
+          columnOrder: [],
+          filter: null,
+          filterGroups: {
+            combinator: 'and',
+            groups: [
+              {
+                id: 'g1',
+                combinator: 'and',
+                rules: [{ propertyId: 'due', op: 'before', value: '2026-01-01' }],
+              },
+            ],
+          },
+        },
+        currentSourceDatabaseId: 'db-projects',
+        targetSourceDatabaseId: dbDateText.id,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      compatible: false,
+      blocker: 'incompatible-schema',
+      filterIssue: {
+        kind: 'incompatible-operator',
+        propertyId: 'due',
+        actualType: 'text',
+        operator: 'before',
+      },
+    });
+
+    expect(
+      inspectSourceChangeCompatibility({
+        state,
+        viewConfig: {
+          title: 'Checkbox group',
+          columnOrder: [],
+          filter: null,
+          filterGroups: {
+            combinator: 'and',
+            groups: [{ id: 'g1', combinator: 'and', rules: [{ propertyId: 'done', op: 'is_true', value: null }] }],
+          },
+        },
+        currentSourceDatabaseId: 'db-projects',
+        targetSourceDatabaseId: dbDateText.id,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      compatible: false,
+      blocker: 'incompatible-schema',
+      filterIssue: {
+        kind: 'incompatible-operator',
+        propertyId: 'done',
+        actualType: 'number',
+        operator: 'is_true',
+      },
+    });
+
+    expect(
+      inspectSourceChangeCompatibility({
+        state,
+        viewConfig: {
+          title: 'Row title bad op',
+          columnOrder: [],
+          filter: null,
+          filterGroups: {
+            combinator: 'and',
+            groups: [
+              {
+                id: 'g1',
+                combinator: 'and',
+                rules: [{ propertyId: 'row-title', op: 'before', value: '2026-01-01' }],
+              },
+            ],
+          },
+        },
+        currentSourceDatabaseId: 'db-projects',
+        targetSourceDatabaseId: dbFullCompat.id,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      compatible: false,
+      blocker: 'incompatible-schema',
+      filterIssue: {
+        kind: 'incompatible-operator',
+        propertyId: 'row-title',
+        actualType: 'row-title',
+        operator: 'before',
+      },
+    });
+
+    expect(
+      inspectSourceChangeCompatibility({
+        state,
+        viewConfig: {
+          title: 'All compat',
+          columnOrder: [],
+          filter: null,
+          filterGroups: {
+            combinator: 'and',
+            groups: [
+              {
+                id: 'g1',
+                combinator: 'and',
+                rules: [
+                  { propertyId: 'score', op: 'gte', value: 10 },
+                  { propertyId: 'due', op: 'before', value: '2026-01-01' },
+                  { propertyId: 'done', op: 'is_true', value: null },
+                ],
+              },
+            ],
+          },
+        },
+        currentSourceDatabaseId: 'db-projects',
+        targetSourceDatabaseId: dbFullCompat.id,
+      }),
+    ).toMatchObject({ allowed: true, compatible: true, blocker: null, filterIssue: null });
+  });
+
+  it('detects dependencies and blocks incompatible source switch for layout-only column metadata when columnOrder is empty', () => {
+    const base = sampleState();
+    const layoutNote = makePage({ id: 'note-layout-only', title: 'Layout Only' });
+    const state: WorkspaceState = {
+      ...base,
+      pages: { ...base.pages, [layoutNote.id]: layoutNote },
+      docs: {
+        ...base.docs,
+        [layoutNote.id]: makeDoc([
+          {
+            type: 'polarisDadosView',
+            attrs: {
+              version: 1,
+              viewId: 'lv-hidden-only',
+              sourceDatabaseId: 'db-projects',
+              title: 'Hidden Only',
+              columnOrder: [],
+              filter: null,
+              hiddenColumns: ['budget'],
+            },
+          },
+          {
+            type: 'polarisDadosView',
+            attrs: {
+              version: 1,
+              viewId: 'lv-width-only',
+              sourceDatabaseId: 'db-projects',
+              title: 'Width Only',
+              columnOrder: [],
+              filter: null,
+              columnWidths: { 'row-title': 280, budget: 210 },
+            },
+          },
+          {
+            type: 'polarisDadosView',
+            attrs: {
+              version: 1,
+              viewId: 'lv-align-only',
+              sourceDatabaseId: 'db-projects',
+              title: 'Align Only',
+              columnOrder: [],
+              filter: null,
+              columnAlign: { budget: 'right' },
+            },
+          },
+          {
+            type: 'polarisDadosView',
+            attrs: {
+              version: 1,
+              viewId: 'lv-wrap-only',
+              sourceDatabaseId: 'db-projects',
+              title: 'Wrap Only',
+              columnOrder: [],
+              filter: null,
+              columnWrap: { budget: 'wrap' },
+            },
+          },
+        ]),
+      },
+    };
+
+    const impact = inspectPropertyDeletionImpact(state, 'db-projects', 'budget');
+    expect(impact.linkedViews.map((v) => v.viewId)).toEqual([
+      'lv-align-only',
+      'lv-hidden-only',
+      'lv-width-only',
+      'lv-wrap-only',
+    ]);
+
+    for (const layoutPatch of [
+      { hiddenColumns: ['budget'] },
+      { columnWidths: { 'row-title': 280, budget: 210 } },
+      { columnAlign: { budget: 'right' as const } },
+      { columnWrap: { budget: 'wrap' as const } },
+    ]) {
+      expect(
+        inspectSourceChangeCompatibility({
+          state,
+          viewConfig: {
+            title: 'Layout Only',
+            columnOrder: [],
+            filter: null,
+            ...layoutPatch,
+          },
+          currentSourceDatabaseId: 'db-projects',
+          targetSourceDatabaseId: 'db-compat',
+        }),
+      ).toMatchObject({
+        allowed: false,
+        compatible: false,
+        blocker: 'incompatible-schema',
+        missingColumns: [{ propertyId: 'budget', propertyName: 'Budget' }],
+      });
+    }
+  });
 });

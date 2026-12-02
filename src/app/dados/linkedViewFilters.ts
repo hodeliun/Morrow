@@ -1,5 +1,8 @@
 import type { PropType } from '../../core/model';
-import { POLARIS_DADOS_ROW_TITLE_COLUMN } from '../../core/polarisDadosView';
+import {
+  POLARIS_DADOS_ROW_TITLE_COLUMN,
+  polarisDadosFilterOperatorsForType,
+} from '../../core/polarisDadosView';
 import type {
   PolarisDadosFilterGroup,
   PolarisDadosFilterGroupSet,
@@ -12,86 +15,10 @@ import type { LinkedViewDeepReadonly } from '../plugins/linkedViewApi';
 import { evaluateCell } from './formulas';
 import type { FormulaEvaluationScope, ProviderProperty } from './formulas';
 
-const TEXT_OPERATORS: readonly PolarisDadosFilterOperator[] = [
-  'contains',
-  'not_contains',
-  'eq',
-  'neq',
-  'is_empty',
-  'is_not_empty',
-];
-
-const NUMBER_OPERATORS: readonly PolarisDadosFilterOperator[] = [
-  'eq',
-  'neq',
-  'gt',
-  'gte',
-  'lt',
-  'lte',
-  'is_empty',
-  'is_not_empty',
-];
-
-const CHECKBOX_OPERATORS: readonly PolarisDadosFilterOperator[] = [
-  'is_true',
-  'is_false',
-  'is_empty',
-  'is_not_empty',
-];
-
-const SELECT_OPERATORS: readonly PolarisDadosFilterOperator[] = [
-  'eq',
-  'neq',
-  'contains',
-  'is_empty',
-  'is_not_empty',
-];
-
-const DATE_OPERATORS: readonly PolarisDadosFilterOperator[] = [
-  'eq',
-  'before',
-  'after',
-  'is_empty',
-  'is_not_empty',
-];
-
-const FORMULA_OPERATORS: readonly PolarisDadosFilterOperator[] = [
-  'eq',
-  'neq',
-  'contains',
-  'not_contains',
-  'gt',
-  'gte',
-  'lt',
-  'lte',
-  'is_true',
-  'is_false',
-  'is_empty',
-  'is_not_empty',
-];
-
 export function filterOperatorsForType(
   type: PropType | typeof POLARIS_DADOS_ROW_TITLE_COLUMN,
 ): readonly PolarisDadosFilterOperator[] {
-  switch (type) {
-    case 'number':
-      return NUMBER_OPERATORS;
-    case 'checkbox':
-      return CHECKBOX_OPERATORS;
-    case 'select':
-    case 'multiSelect':
-    case 'relation':
-      return SELECT_OPERATORS;
-    case 'date':
-      return DATE_OPERATORS;
-    case 'formula':
-      return FORMULA_OPERATORS;
-    case 'text':
-    case 'url':
-    case POLARIS_DADOS_ROW_TITLE_COLUMN:
-    default:
-      return TEXT_OPERATORS;
-  }
+  return polarisDadosFilterOperatorsForType(type);
 }
 
 export function defaultOperatorForType(
