@@ -262,6 +262,11 @@ export function changeLinkedViewSource(params: {
     ...(latestData.collapsed === true ? { collapsed: true } : {}),
     ...(latestData.layout === 'list' || latestData.layout === 'gallery' ? { layout: latestData.layout } : {}),
     ...(typeof latestData.search === 'string' && latestData.search.length > 0 ? { search: latestData.search } : {}),
+    ...(latestData.filterGroups ? { filterGroups: latestData.filterGroups } : {}),
+    ...(latestData.columnWidths ? { columnWidths: { ...latestData.columnWidths } } : {}),
+    ...(latestData.hiddenColumns ? { hiddenColumns: [...latestData.hiddenColumns] } : {}),
+    ...(latestData.columnAlign ? { columnAlign: { ...latestData.columnAlign } } : {}),
+    ...(latestData.columnWrap ? { columnWrap: { ...latestData.columnWrap } } : {}),
   };
   const canonical = decodePolarisDadosViewMarker(encodePolarisDadosViewMarker(nextData));
   if (!canonical) {

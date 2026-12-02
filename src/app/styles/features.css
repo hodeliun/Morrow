@@ -406,6 +406,86 @@
   max-width: 100%;
   overflow-x: auto;
 }
+.polaris-dados-col-header-btn {
+  display: block;
+  width: calc(100% - 8px);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.polaris-dados-col-header-btn:hover {
+  text-decoration: underline;
+}
+.polaris-dados-col-resize:focus-visible::after,
+.polaris-dados-col-header-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.polaris-dados-col-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.polaris-dados-col-menu-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.polaris-dados-filter-groups,
+.polaris-dados-columns-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.polaris-dados-filter-groups-header,
+.polaris-dados-filter-group-head,
+.polaris-dados-filter-rule,
+.polaris-dados-column-option-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.polaris-dados-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.polaris-dados-column-option-name {
+  min-width: 96px;
+  font-weight: 500;
+}
+.polaris-dados-column-option-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.polaris-dados-col-width-input {
+  width: 74px;
+}
+.db-saved-filter-badge,
+.db-quick-filter-badge {
+  font-size: var(--text-xs);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
 .polaris-dados-list {
   display: flex;
   flex-direction: column;

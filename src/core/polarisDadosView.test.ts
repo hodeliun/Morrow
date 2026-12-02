@@ -123,4 +123,79 @@ describe('polarisDadosView codec (#134 / #361)', () => {
     const nonCanonicalB64 = btoa(nonCanonicalJson).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     expect(decodePolarisDadosViewMarker(`<!-- morrow:polaris-dados-view:v1:${nonCanonicalB64} -->`)).toBeNull();
   });
+
+  it('round-trips #367 filterGroups and per-column layout fields while omitting defaults and preserving v1 compatibility', () => {
+    const richView = sampleView({
+      viewId: 'lv-rich',
+      title: 'Rich Layout View',
+      filter: null,
+      filterGroups: {
+        combinator: 'or',
+        groups: [
+          {
+            id: 'g-1',
+            combinator: 'and',
+            rules: [
+              { propertyId: 'notes', op: 'contains', value: 'urgent' },
+              { propertyId: 'score', op: 'gte', value: 10 },
+            ],
+          },
+          {
+            id: 'g-2',
+            combinator: 'and',
+            rules: [{ propertyId: 'done', op: 'is_true' }],
+          },
+        ],
+      },
+      columnWidths: { notes: 240, 'row-title': 300 },
+      hiddenColumns: ['archived'],
+      columnAlign: { done: 'center', score: 'right' },
+      columnWrap: { notes: 'wrap' },
+    });
+
+    const marker = encodePolarisDadosViewMarker(richView);
+    const decoded = decodePolarisDadosViewMarker(marker);
+    expect(decoded).toEqual({
+      ...richView,
+      // Canonical key order for columnWidths / columnAlign
+      columnWidths: { notes: 240, 'row-title': 300 },
+      columnAlign: { done: 'center', score: 'right' },
+    });
+
+    const md = `# Rich Host\n\n${marker}\n`;
+    expect(findUnrepresentablePageContent(md)).toBeNull();
+    const doc = markdownToDoc(md);
+    expect(validateDoc(doc).ok).toBe(true);
+    expect(polarisDadosViewDocIssue(doc)).toBeNull();
+    expect(docToMarkdown(doc)).toBe(md);
+
+    // Defaults are omitted in canonical encoding
+    const withDefaults = sampleView({
+      viewId: 'lv-defaults',
+      filterGroups: { combinator: 'and', groups: [] },
+      columnWidths: {},
+      hiddenColumns: [],
+      columnAlign: { notes: 'left' },
+      columnWrap: { notes: 'nowrap' },
+    });
+    const canonicalDefaults = encodePolarisDadosViewMarker(withDefaults);
+    expect(decodePolarisDadosViewMarker(canonicalDefaults)).toEqual({
+      version: 1,
+      viewId: 'lv-defaults',
+      sourceDatabaseId: 'db-1',
+      title: 'Sprint View',
+      columnOrder: ['done', 'notes'],
+      filter: { propertyId: 'score', op: 'gte', value: 10 },
+    });
+
+    // Rejects non-canonical default payloads and out-of-range widths
+    const nonCanonicalAlign = JSON.stringify({ ...sampleView(), columnAlign: { notes: 'left' } });
+    const nonCanonicalAlignB64 = btoa(nonCanonicalAlign).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    expect(decodePolarisDadosViewMarker(`<!-- morrow:polaris-dados-view:v1:${nonCanonicalAlignB64} -->`)).toBeNull();
+    expect(isPolarisDadosViewData({ ...sampleView(), columnWidths: { notes: 20 } })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), columnWidths: { notes: 5000 } })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), hiddenColumns: ['dup', 'dup'] })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), columnAlign: { notes: 'justify' } })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), columnWrap: { notes: 'ellipsis' } })).toBe(false);
+  });
 });

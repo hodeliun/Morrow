@@ -1,8 +1,16 @@
 import { parseFormula } from './formula';
 import { displayTitle } from './model';
 import type { DocNode, PageId, PageMeta, PropDef, WorkspaceState } from './model';
-import { isPolarisDadosViewData, POLARIS_DADOS_VIEW_NODE } from './polarisDadosView';
-import type { PolarisDadosViewData, PolarisDadosViewLayout } from './polarisDadosView';
+import {
+  isPolarisDadosViewData,
+  POLARIS_DADOS_ROW_TITLE_COLUMN,
+  POLARIS_DADOS_VIEW_NODE,
+} from './polarisDadosView';
+import type {
+  PolarisDadosFilterGroupSet,
+  PolarisDadosViewData,
+  PolarisDadosViewLayout,
+} from './polarisDadosView';
 import { childrenOf, isEffectivelyTrashed } from './tree';
 
 export interface LinkedViewInstanceDependency {
@@ -151,6 +159,7 @@ export interface InspectSourceChangeInput {
     readonly title: string;
     readonly columnOrder: readonly string[];
     readonly filter: { readonly propertyId: string; readonly op: 'gte'; readonly value: number } | null;
+    readonly filterGroups?: PolarisDadosFilterGroupSet | null;
   };
   readonly currentSourceDatabaseId: PageId;
   readonly targetSourceDatabaseId: PageId;
@@ -271,9 +280,24 @@ function extractLinkedViewAttrs(node: DocNode): PolarisDadosViewData | null {
   };
 }
 
+function filterGroupPropertyIds(filterGroups: PolarisDadosFilterGroupSet | null | undefined): string[] {
+  if (!filterGroups) return [];
+  return filterGroups.groups.flatMap((group) =>
+    group.rules
+      .map((rule) => rule.propertyId)
+      .filter((id) => id !== POLARIS_DADOS_ROW_TITLE_COLUMN),
+  );
+}
+
 function toLinkedViewInstance(page: PageMeta, data: PolarisDadosViewData): LinkedViewInstanceDependency {
   const filterPropertyId = data.filter?.propertyId ?? null;
-  const referenced = [...new Set([...data.columnOrder, ...(filterPropertyId ? [filterPropertyId] : [])])];
+  const referenced = [
+    ...new Set([
+      ...data.columnOrder.filter((id) => id !== POLARIS_DADOS_ROW_TITLE_COLUMN),
+      ...(filterPropertyId && filterPropertyId !== POLARIS_DADOS_ROW_TITLE_COLUMN ? [filterPropertyId] : []),
+      ...filterGroupPropertyIds(data.filterGroups),
+    ]),
+  ];
   return {
     pageId: page.id,
     pageTitle: displayTitle(page),
@@ -501,6 +525,7 @@ export function inspectLinkedViewDependencies(
     sourcePage?.kind === 'database' && sourcePage.database ? sourcePage.database.properties : [];
   const propsById = new Map(sourceProps.map((prop) => [prop.id, prop]));
 
+  const groupFilterIds = filterGroupPropertyIds(found.filterGroups);
   const referencedProperties: ReferencedPropertyDetail[] = currentView.referencedPropertyIds.map(
     (propertyId) => {
       const prop = propsById.get(propertyId);
@@ -517,7 +542,7 @@ export function inspectLinkedViewDependencies(
         type: prop?.type ?? null,
         missing: !prop,
         usedInColumnOrder: found.columnOrder.includes(propertyId),
-        usedInFilter: found.filter?.propertyId === propertyId,
+        usedInFilter: found.filter?.propertyId === propertyId || groupFilterIds.includes(propertyId),
         dependentFormulaNames,
       };
     },
@@ -666,7 +691,7 @@ export function inspectSourceChangeCompatibility(
   const targetProps = target.database.properties;
   const targetPropsById = new Map(targetProps.map((prop) => [prop.id, prop]));
   const missingColumns = viewConfig.columnOrder
-    .filter((id) => !targetPropsById.has(id))
+    .filter((id) => id !== POLARIS_DADOS_ROW_TITLE_COLUMN && !targetPropsById.has(id))
     .map((propertyId) => ({
       propertyId,
       propertyName: currentPropNames.get(propertyId) ?? null,
@@ -688,6 +713,18 @@ export function inspectSourceChangeCompatibility(
         propertyName: targetFilterProp.name,
         actualType: targetFilterProp.type,
       };
+    }
+  }
+  if (!filterIssue && viewConfig.filterGroups) {
+    for (const propertyId of filterGroupPropertyIds(viewConfig.filterGroups)) {
+      if (!targetPropsById.has(propertyId)) {
+        filterIssue = {
+          kind: 'missing-property',
+          propertyId,
+          propertyName: currentPropNames.get(propertyId) ?? null,
+        };
+        break;
+      }
     }
   }
 

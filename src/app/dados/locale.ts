@@ -1,3 +1,4 @@
+import type { PolarisDadosFilterOperator } from '../../core/polarisDadosView';
 import type { DatabaseProviderContext } from '../plugins/providerApi';
 
 export type SupportedLocale = DatabaseProviderContext['locale'];
@@ -135,6 +136,38 @@ export interface ProviderMessages {
   readonly removeViewSiblingsPreserved: (count: number) => string;
   readonly removeViewConfirm: string;
   readonly removeViewBlockedHost: string;
+  readonly clearQuickFilter: string;
+  readonly clearSavedFilters: string;
+  readonly savedFiltersCount: (count: number) => string;
+  readonly quickFilterActive: string;
+  readonly filterGroupsTitle: string;
+  readonly filterCombinatorLabel: string;
+  readonly filterCombinatorAnd: string;
+  readonly filterCombinatorOr: string;
+  readonly filterGroupLabel: (index: number) => string;
+  readonly filterAddGroup: string;
+  readonly filterRemoveGroup: string;
+  readonly filterAddRule: string;
+  readonly filterRemoveRule: string;
+  readonly filterOperatorLabel: string;
+  readonly filterOpLabels: Readonly<Record<PolarisDadosFilterOperator, string>>;
+  readonly columnsSection: string;
+  readonly columnVisibleLabel: string;
+  readonly showAllColumns: string;
+  readonly hideColumn: string;
+  readonly moveColumnLeft: string;
+  readonly moveColumnRight: string;
+  readonly columnResizeLabel: (column: string) => string;
+  readonly columnAlignLabel: string;
+  readonly alignLeft: string;
+  readonly alignCenter: string;
+  readonly alignRight: string;
+  readonly columnWrapLabel: string;
+  readonly wrapText: string;
+  readonly nowrapText: string;
+  readonly columnActionsLabel: (column: string) => string;
+  readonly columnWidthLabel: string;
+  readonly resetColumnWidth: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -281,6 +314,53 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     removeViewConfirm: 'Confirmar remoção',
     removeViewBlockedHost:
       'Não é possível remover esta visualização porque a nota hospedeira está protegida ou em modo somente leitura.',
+    clearQuickFilter: 'Limpar filtro rápido',
+    clearSavedFilters: 'Limpar filtros salvos',
+    savedFiltersCount: (count) => `Filtros salvos: ${count}`,
+    quickFilterActive: 'Filtro rápido ativo',
+    filterGroupsTitle: 'Grupos de filtro salvos (E / OU)',
+    filterCombinatorLabel: 'Combinar grupos com',
+    filterCombinatorAnd: 'E (AND)',
+    filterCombinatorOr: 'OU (OR)',
+    filterGroupLabel: (index) => `Grupo ${index}`,
+    filterAddGroup: 'Adicionar grupo',
+    filterRemoveGroup: 'Remover grupo',
+    filterAddRule: 'Adicionar regra',
+    filterRemoveRule: 'Remover regra',
+    filterOperatorLabel: 'Operador',
+    filterOpLabels: {
+      contains: 'Contém',
+      not_contains: 'Não contém',
+      eq: 'Igual a',
+      neq: 'Diferente de',
+      gt: 'Maior que',
+      gte: 'Maior ou igual a',
+      lt: 'Menor que',
+      lte: 'Menor ou igual a',
+      before: 'Antes de',
+      after: 'Depois de',
+      is_true: 'Marcado',
+      is_false: 'Desmarcado',
+      is_empty: 'Está vazio',
+      is_not_empty: 'Não está vazio',
+    },
+    columnsSection: 'Colunas da visualização',
+    columnVisibleLabel: 'Visível',
+    showAllColumns: 'Mostrar todas as colunas',
+    hideColumn: 'Ocultar coluna',
+    moveColumnLeft: 'Mover coluna para a esquerda',
+    moveColumnRight: 'Mover coluna para a direita',
+    columnResizeLabel: (column) => `Redimensionar coluna ${column}`,
+    columnAlignLabel: 'Alinhamento',
+    alignLeft: 'Esquerda',
+    alignCenter: 'Centro',
+    alignRight: 'Direita',
+    columnWrapLabel: 'Quebra de texto',
+    wrapText: 'Quebrar texto',
+    nowrapText: 'Linha única',
+    columnActionsLabel: (column) => `Opções da coluna ${column}`,
+    columnWidthLabel: 'Largura (px)',
+    resetColumnWidth: 'Redefinir largura',
   },
   en: {
     region: 'Polaris Data',
@@ -421,6 +501,53 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       `${count} other view(s) or embed(s) of this database also remain intact.`,
     removeViewConfirm: 'Confirm removal',
     removeViewBlockedHost: 'Cannot remove this view because the host note is protected or read-only.',
+    clearQuickFilter: 'Clear quick filter',
+    clearSavedFilters: 'Clear saved filters',
+    savedFiltersCount: (count) => `Saved filters: ${count}`,
+    quickFilterActive: 'Quick filter active',
+    filterGroupsTitle: 'Saved filter groups (AND / OR)',
+    filterCombinatorLabel: 'Combine groups with',
+    filterCombinatorAnd: 'AND',
+    filterCombinatorOr: 'OR',
+    filterGroupLabel: (index) => `Group ${index}`,
+    filterAddGroup: 'Add group',
+    filterRemoveGroup: 'Remove group',
+    filterAddRule: 'Add rule',
+    filterRemoveRule: 'Remove rule',
+    filterOperatorLabel: 'Operator',
+    filterOpLabels: {
+      contains: 'Contains',
+      not_contains: 'Does not contain',
+      eq: 'Equals',
+      neq: 'Not equals',
+      gt: 'Greater than',
+      gte: 'Greater than or equal',
+      lt: 'Less than',
+      lte: 'Less than or equal',
+      before: 'Before',
+      after: 'After',
+      is_true: 'Checked',
+      is_false: 'Unchecked',
+      is_empty: 'Is empty',
+      is_not_empty: 'Is not empty',
+    },
+    columnsSection: 'View columns',
+    columnVisibleLabel: 'Visible',
+    showAllColumns: 'Show all columns',
+    hideColumn: 'Hide column',
+    moveColumnLeft: 'Move column left',
+    moveColumnRight: 'Move column right',
+    columnResizeLabel: (column) => `Resize column ${column}`,
+    columnAlignLabel: 'Alignment',
+    alignLeft: 'Left',
+    alignCenter: 'Center',
+    alignRight: 'Right',
+    columnWrapLabel: 'Text wrap',
+    wrapText: 'Wrap text',
+    nowrapText: 'Single line',
+    columnActionsLabel: (column) => `Column options for ${column}`,
+    columnWidthLabel: 'Width (px)',
+    resetColumnWidth: 'Reset width',
   },
   es: {
     region: 'Polaris Datos',
@@ -567,6 +694,53 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     removeViewConfirm: 'Confirmar eliminación',
     removeViewBlockedHost:
       'No se puede quitar esta vista porque la nota anfitriona está protegida o en modo de solo lectura.',
+    clearQuickFilter: 'Limpiar filtro rápido',
+    clearSavedFilters: 'Limpiar filtros guardados',
+    savedFiltersCount: (count) => `Filtros guardados: ${count}`,
+    quickFilterActive: 'Filtro rápido activo',
+    filterGroupsTitle: 'Grupos de filtros guardados (Y / O)',
+    filterCombinatorLabel: 'Combinar grupos con',
+    filterCombinatorAnd: 'Y (AND)',
+    filterCombinatorOr: 'O (OR)',
+    filterGroupLabel: (index) => `Grupo ${index}`,
+    filterAddGroup: 'Añadir grupo',
+    filterRemoveGroup: 'Quitar grupo',
+    filterAddRule: 'Añadir regla',
+    filterRemoveRule: 'Quitar regla',
+    filterOperatorLabel: 'Operador',
+    filterOpLabels: {
+      contains: 'Contiene',
+      not_contains: 'No contiene',
+      eq: 'Igual a',
+      neq: 'Distinto de',
+      gt: 'Mayor que',
+      gte: 'Mayor o igual que',
+      lt: 'Menor que',
+      lte: 'Menor o igual que',
+      before: 'Antes de',
+      after: 'Después de',
+      is_true: 'Marcado',
+      is_false: 'Desmarcado',
+      is_empty: 'Está vacío',
+      is_not_empty: 'No está vacío',
+    },
+    columnsSection: 'Columnas de la vista',
+    columnVisibleLabel: 'Visible',
+    showAllColumns: 'Mostrar todas las columnas',
+    hideColumn: 'Ocultar columna',
+    moveColumnLeft: 'Mover columna a la izquierda',
+    moveColumnRight: 'Mover columna a la derecha',
+    columnResizeLabel: (column) => `Redimensionar columna ${column}`,
+    columnAlignLabel: 'Alineación',
+    alignLeft: 'Izquierda',
+    alignCenter: 'Centro',
+    alignRight: 'Derecha',
+    columnWrapLabel: 'Ajuste de texto',
+    wrapText: 'Ajustar texto',
+    nowrapText: 'Una línea',
+    columnActionsLabel: (column) => `Opciones de la columna ${column}`,
+    columnWidthLabel: 'Ancho (px)',
+    resetColumnWidth: 'Restablecer ancho',
   },
 };
 

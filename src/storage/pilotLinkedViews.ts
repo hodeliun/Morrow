@@ -4,9 +4,19 @@ import {
   decodePolarisDadosViewMarker,
   encodePolarisDadosViewMarker,
   isPolarisDadosViewData,
+  normalizePolarisDadosViewData,
+  POLARIS_DADOS_MAX_COLUMN_WIDTH,
+  POLARIS_DADOS_MIN_COLUMN_WIDTH,
+  POLARIS_DADOS_ROW_TITLE_COLUMN,
   polarisDadosViewDocIssue,
 } from '../core/polarisDadosView';
-import type { PolarisDadosViewData, PolarisDadosViewLayout } from '../core/polarisDadosView';
+import type {
+  PolarisDadosColumnAlign,
+  PolarisDadosColumnWrap,
+  PolarisDadosFilterGroupSet,
+  PolarisDadosViewData,
+  PolarisDadosViewLayout,
+} from '../core/polarisDadosView';
 import type {
   LinkedViewConfig,
   LinkedViewDiagnostic,
@@ -225,6 +235,18 @@ function missing(binding: PilotLinkedViewBinding, revision: string, reason: stri
   };
 }
 
+function cloneFilterGroups(groups: PolarisDadosFilterGroupSet | null | undefined): PolarisDadosFilterGroupSet | null {
+  if (!groups || groups.groups.length === 0) return null;
+  return {
+    combinator: groups.combinator,
+    groups: groups.groups.map((group) => ({
+      id: group.id,
+      combinator: group.combinator,
+      rules: group.rules.map((rule) => ({ ...rule })),
+    })),
+  };
+}
+
 function configFrom(data: PolarisDadosViewData): LinkedViewConfig {
   return {
     title: data.title,
@@ -234,6 +256,11 @@ function configFrom(data: PolarisDadosViewData): LinkedViewConfig {
     collapsed: data.collapsed === true,
     layout: data.layout ?? 'table',
     search: data.search ?? '',
+    filterGroups: cloneFilterGroups(data.filterGroups),
+    columnWidths: data.columnWidths ? { ...data.columnWidths } : {},
+    hiddenColumns: data.hiddenColumns ? [...data.hiddenColumns] : [],
+    columnAlign: data.columnAlign ? { ...data.columnAlign } : {},
+    columnWrap: data.columnWrap ? { ...data.columnWrap } : {},
   };
 }
 
@@ -325,7 +352,9 @@ function analyze(
     const propertyIds = source.schema.map((property) => property.id);
     const available = new Set(propertyIds);
     if (config.columnOrder.length > 0) {
-      const missingColumn = config.columnOrder.find((propertyId) => !available.has(propertyId));
+      const missingColumn = config.columnOrder.find(
+        (propertyId) => propertyId !== POLARIS_DADOS_ROW_TITLE_COLUMN && !available.has(propertyId),
+      );
       if (missingColumn) {
         configIssue = diagnostic('column-order-property-missing', `Column “${missingColumn}” is no longer in the source schema.`);
       }
@@ -336,6 +365,20 @@ function analyze(
         configIssue = diagnostic('filter-property-missing', `Filter property “${config.filter.propertyId}” is no longer in the source schema.`);
       } else if (property.type !== 'number') {
         configIssue = diagnostic('filter-property-not-numeric', 'The saved gte filter refers to a property that is not numeric.');
+      }
+    }
+    if (!configIssue && config.filterGroups) {
+      for (const group of config.filterGroups.groups) {
+        const missingRule = group.rules.find(
+          (rule) => rule.propertyId !== POLARIS_DADOS_ROW_TITLE_COLUMN && !available.has(rule.propertyId),
+        );
+        if (missingRule) {
+          configIssue = diagnostic(
+            'filter-property-missing',
+            `Filter property “${missingRule.propertyId}” is no longer in the source schema.`,
+          );
+          break;
+        }
       }
     }
   }
@@ -560,6 +603,11 @@ function copyConfig(config: LinkedViewConfig): LinkedViewConfig {
     collapsed: config.collapsed === true,
     layout: config.layout ?? 'table',
     search: config.search ?? '',
+    filterGroups: cloneFilterGroups(config.filterGroups),
+    columnWidths: config.columnWidths ? { ...config.columnWidths } : {},
+    hiddenColumns: config.hiddenColumns ? [...config.hiddenColumns] : [],
+    columnAlign: config.columnAlign ? { ...config.columnAlign } : {},
+    columnWrap: config.columnWrap ? { ...config.columnWrap } : {},
   };
 }
 
@@ -572,6 +620,11 @@ function configFingerprint(config: LinkedViewConfig): string {
     config.collapsed === true,
     config.layout ?? 'table',
     config.search ?? '',
+    config.filterGroups ?? null,
+    config.columnWidths ?? {},
+    config.hiddenColumns ?? [],
+    config.columnAlign ?? {},
+    config.columnWrap ?? {},
   ]);
 }
 
@@ -590,6 +643,11 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
       'collapsed',
       'layout',
       'search',
+      'filterGroups',
+      'columnWidths',
+      'hiddenColumns',
+      'columnAlign',
+      'columnWrap',
     ]);
     const patchRecord = patch as Record<string, unknown>;
     if (Object.keys(patchRecord).some((key) => !allowedKeys.has(key))) {
@@ -605,6 +663,11 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
     const hasCollapsed = Object.hasOwn(patchRecord, 'collapsed');
     const hasLayout = Object.hasOwn(patchRecord, 'layout');
     const hasSearch = Object.hasOwn(patchRecord, 'search');
+    const hasFilterGroups = Object.hasOwn(patchRecord, 'filterGroups');
+    const hasColumnWidths = Object.hasOwn(patchRecord, 'columnWidths');
+    const hasHiddenColumns = Object.hasOwn(patchRecord, 'hiddenColumns');
+    const hasColumnAlign = Object.hasOwn(patchRecord, 'columnAlign');
+    const hasColumnWrap = Object.hasOwn(patchRecord, 'columnWrap');
     if (hasTitle && typeof patchRecord.title !== 'string') {
       return { ok: false, message: 'A linked-view title must be a string.' };
     }
@@ -650,6 +713,72 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
         filter = { propertyId: filterRecord.propertyId, op: 'gte', value: filterRecord.value };
       }
     }
+    let filterGroups = cloneFilterGroups(current.filterGroups);
+    if (hasFilterGroups) {
+      const candidate = patchRecord.filterGroups;
+      if (candidate === null || candidate === undefined) {
+        filterGroups = null;
+      } else {
+        filterGroups = candidate as PolarisDadosFilterGroupSet;
+      }
+    }
+    let columnWidths: Record<string, number> = current.columnWidths ? { ...current.columnWidths } : {};
+    if (hasColumnWidths) {
+      const candidate = patchRecord.columnWidths;
+      if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+        return { ok: false, message: 'A linked-view columnWidths patch must be a map of column widths.' };
+      }
+      const nextWidths: Record<string, number> = {};
+      for (const [key, rawWidth] of Object.entries(candidate as Record<string, unknown>)) {
+        if (typeof rawWidth !== 'number' || !Number.isFinite(rawWidth)) {
+          return { ok: false, message: 'Column widths must be finite numbers.' };
+        }
+        nextWidths[key] = Math.round(
+          Math.min(POLARIS_DADOS_MAX_COLUMN_WIDTH, Math.max(POLARIS_DADOS_MIN_COLUMN_WIDTH, rawWidth)),
+        );
+      }
+      columnWidths = nextWidths;
+    }
+    let hiddenColumns: string[] = current.hiddenColumns ? [...current.hiddenColumns] : [];
+    if (hasHiddenColumns) {
+      if (
+        !Array.isArray(patchRecord.hiddenColumns) ||
+        !patchRecord.hiddenColumns.every((value) => typeof value === 'string')
+      ) {
+        return { ok: false, message: 'hiddenColumns must be an array of property IDs.' };
+      }
+      hiddenColumns = [...new Set(patchRecord.hiddenColumns as string[])];
+    }
+    let columnAlign: Record<string, PolarisDadosColumnAlign> = current.columnAlign ? { ...current.columnAlign } : {};
+    if (hasColumnAlign) {
+      const candidate = patchRecord.columnAlign;
+      if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+        return { ok: false, message: 'columnAlign must be a map of column alignments.' };
+      }
+      const nextAlign: Record<string, PolarisDadosColumnAlign> = {};
+      for (const [key, value] of Object.entries(candidate as Record<string, unknown>)) {
+        if (value !== 'left' && value !== 'center' && value !== 'right') {
+          return { ok: false, message: 'Column alignment must be left, center, or right.' };
+        }
+        if (value === 'center' || value === 'right') nextAlign[key] = value;
+      }
+      columnAlign = nextAlign;
+    }
+    let columnWrap: Record<string, PolarisDadosColumnWrap> = current.columnWrap ? { ...current.columnWrap } : {};
+    if (hasColumnWrap) {
+      const candidate = patchRecord.columnWrap;
+      if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+        return { ok: false, message: 'columnWrap must be a map of column wrap modes.' };
+      }
+      const nextWrap: Record<string, PolarisDadosColumnWrap> = {};
+      for (const [key, value] of Object.entries(candidate as Record<string, unknown>)) {
+        if (value !== 'wrap' && value !== 'nowrap') {
+          return { ok: false, message: 'Column wrap mode must be wrap or nowrap.' };
+        }
+        if (value === 'wrap') nextWrap[key] = value;
+      }
+      columnWrap = nextWrap;
+    }
     const next: LinkedViewConfig = {
       title: hasTitle ? patchRecord.title as string : current.title,
       columnOrder: hasColumnOrder ? [...patchRecord.columnOrder as string[]] : [...current.columnOrder],
@@ -658,6 +787,11 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
       collapsed: hasCollapsed ? (patchRecord.collapsed as boolean) : current.collapsed === true,
       layout: hasLayout ? (patchRecord.layout as PolarisDadosViewLayout) : (current.layout ?? 'table'),
       search: hasSearch ? (patchRecord.search as string) : (current.search ?? ''),
+      filterGroups,
+      columnWidths,
+      hiddenColumns,
+      columnAlign,
+      columnWrap,
     };
     const candidate = dataWithConfig(viewId, sourceDatabaseId, next);
     const canonical = decodePolarisDadosViewMarker(encodePolarisDadosViewMarker(candidate));
@@ -716,7 +850,22 @@ function dataWithConfig(
   if (config.collapsed === true) result.collapsed = true;
   if (config.layout === 'list' || config.layout === 'gallery') result.layout = config.layout;
   if (typeof config.search === 'string' && config.search.length > 0) result.search = config.search;
-  return result;
+  if (config.filterGroups && config.filterGroups.groups.length > 0) {
+    result.filterGroups = cloneFilterGroups(config.filterGroups)!;
+  }
+  if (config.columnWidths && Object.keys(config.columnWidths).length > 0) {
+    result.columnWidths = { ...config.columnWidths };
+  }
+  if (config.hiddenColumns && config.hiddenColumns.length > 0) {
+    result.hiddenColumns = [...config.hiddenColumns];
+  }
+  if (config.columnAlign && Object.keys(config.columnAlign).length > 0) {
+    result.columnAlign = { ...config.columnAlign };
+  }
+  if (config.columnWrap && Object.keys(config.columnWrap).length > 0) {
+    result.columnWrap = { ...config.columnWrap };
+  }
+  return normalizePolarisDadosViewData(result);
 }
 
 function deepFreeze<T>(value: T): T {

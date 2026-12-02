@@ -1,5 +1,10 @@
 import type { PageId } from '../../core/model';
-import type { PolarisDadosViewLayout } from '../../core/polarisDadosView';
+import type {
+  PolarisDadosColumnAlign,
+  PolarisDadosColumnWrap,
+  PolarisDadosFilterGroupSet,
+  PolarisDadosViewLayout,
+} from '../../core/polarisDadosView';
 import {
   canSynchronizePageEditorDoc,
   commitPageEditorDraft,
@@ -28,6 +33,11 @@ export interface LinkedViewConfig {
   readonly collapsed?: boolean;
   readonly layout?: PolarisDadosViewLayout;
   readonly search?: string;
+  readonly filterGroups?: LinkedViewDeepReadonly<PolarisDadosFilterGroupSet> | null;
+  readonly columnWidths?: Readonly<Record<string, number>>;
+  readonly hiddenColumns?: readonly string[];
+  readonly columnAlign?: Readonly<Record<string, PolarisDadosColumnAlign>>;
+  readonly columnWrap?: Readonly<Record<string, PolarisDadosColumnWrap>>;
 }
 
 export interface LinkedViewDiagnostic {

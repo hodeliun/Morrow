@@ -1,5 +1,45 @@
 export type PolarisDadosViewLayout = 'table' | 'list' | 'gallery';
 
+export type PolarisDadosFilterCombinator = 'and' | 'or';
+
+export type PolarisDadosFilterOperator =
+  | 'contains'
+  | 'not_contains'
+  | 'eq'
+  | 'neq'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'before'
+  | 'after'
+  | 'is_true'
+  | 'is_false'
+  | 'is_empty'
+  | 'is_not_empty';
+
+export type PolarisDadosFilterValue = string | number | boolean | null;
+
+export interface PolarisDadosFilterRule {
+  readonly propertyId: string;
+  readonly op: PolarisDadosFilterOperator;
+  readonly value?: PolarisDadosFilterValue;
+}
+
+export interface PolarisDadosFilterGroup {
+  readonly id: string;
+  readonly combinator: PolarisDadosFilterCombinator;
+  readonly rules: readonly PolarisDadosFilterRule[];
+}
+
+export interface PolarisDadosFilterGroupSet {
+  readonly combinator: PolarisDadosFilterCombinator;
+  readonly groups: readonly PolarisDadosFilterGroup[];
+}
+
+export type PolarisDadosColumnAlign = 'left' | 'center' | 'right';
+export type PolarisDadosColumnWrap = 'wrap' | 'nowrap';
+
 export interface PolarisDadosViewFilter {
   propertyId: string;
   op: 'gte';
@@ -17,14 +57,27 @@ export interface PolarisDadosViewData extends Record<string, unknown> {
   collapsed?: boolean;
   layout?: PolarisDadosViewLayout;
   search?: string;
+  filterGroups?: PolarisDadosFilterGroupSet;
+  columnWidths?: Record<string, number>;
+  hiddenColumns?: string[];
+  columnAlign?: Record<string, PolarisDadosColumnAlign>;
+  columnWrap?: Record<string, PolarisDadosColumnWrap>;
 }
 
 export const POLARIS_DADOS_VIEW_NODE = 'polarisDadosView';
 export const POLARIS_DADOS_VIEW_MAX_PAYLOAD_BYTES = 64 * 1024;
+export const POLARIS_DADOS_ROW_TITLE_COLUMN = 'row-title';
+export const POLARIS_DADOS_MIN_COLUMN_WIDTH = 80;
+export const POLARIS_DADOS_MAX_COLUMN_WIDTH = 1200;
+export const POLARIS_DADOS_DEFAULT_TITLE_WIDTH = 260;
+export const POLARIS_DADOS_DEFAULT_COLUMN_WIDTH = 180;
 
 const MAX_ID_LENGTH = 128;
 const MAX_TITLE_LENGTH = 300;
 const MAX_SEARCH_LENGTH = 500;
+const MAX_FILTER_VALUE_LENGTH = 500;
+const MAX_FILTER_GROUPS = 20;
+const MAX_FILTER_RULES_PER_GROUP = 50;
 const MAX_COLUMN_COUNT = 1000;
 const REQUIRED_DATA_KEYS = ['version', 'viewId', 'sourceDatabaseId', 'title', 'columnOrder', 'filter'] as const;
 const ALLOWED_DATA_KEYS = new Set<string>([
@@ -33,8 +86,41 @@ const ALLOWED_DATA_KEYS = new Set<string>([
   'collapsed',
   'layout',
   'search',
+  'filterGroups',
+  'columnWidths',
+  'hiddenColumns',
+  'columnAlign',
+  'columnWrap',
 ]);
 const FILTER_KEYS = ['propertyId', 'op', 'value'];
+const FILTER_GROUP_SET_KEYS = ['combinator', 'groups'];
+const FILTER_GROUP_KEYS = ['id', 'combinator', 'rules'];
+const FILTER_RULE_KEYS = ['propertyId', 'op', 'value'];
+const FILTER_COMBINATORS = new Set<PolarisDadosFilterCombinator>(['and', 'or']);
+const FILTER_OPERATORS = new Set<PolarisDadosFilterOperator>([
+  'contains',
+  'not_contains',
+  'eq',
+  'neq',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'before',
+  'after',
+  'is_true',
+  'is_false',
+  'is_empty',
+  'is_not_empty',
+]);
+const UNARY_FILTER_OPERATORS = new Set<PolarisDadosFilterOperator>([
+  'is_true',
+  'is_false',
+  'is_empty',
+  'is_not_empty',
+]);
+const COLUMN_ALIGNMENTS = new Set<PolarisDadosColumnAlign>(['left', 'center', 'right']);
+const COLUMN_WRAPS = new Set<PolarisDadosColumnWrap>(['wrap', 'nowrap']);
 const VIEW_LAYOUTS = new Set<PolarisDadosViewLayout>(['table', 'list', 'gallery']);
 const VIEW_BLOCK_PARENTS = new Set([
   'doc',
@@ -57,6 +143,102 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
 
 function isId(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_ID_LENGTH;
+}
+
+function isValidFilterValue(value: unknown): value is PolarisDadosFilterValue | undefined {
+  if (value === undefined || value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') return value.length <= MAX_FILTER_VALUE_LENGTH;
+  return false;
+}
+
+function isValidFilterRule(value: unknown): value is PolarisDadosFilterRule {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (
+    keys.some((key) => !FILTER_RULE_KEYS.includes(key)) ||
+    !Object.hasOwn(value, 'propertyId') ||
+    !Object.hasOwn(value, 'op')
+  ) {
+    return false;
+  }
+  if (!isId(value.propertyId)) return false;
+  if (typeof value.op !== 'string' || !FILTER_OPERATORS.has(value.op as PolarisDadosFilterOperator)) {
+    return false;
+  }
+  if (!isValidFilterValue(value.value)) return false;
+  return true;
+}
+
+function isValidFilterGroups(value: unknown): value is PolarisDadosFilterGroupSet {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== FILTER_GROUP_SET_KEYS.length ||
+    !FILTER_GROUP_SET_KEYS.every((key) => Object.hasOwn(value, key))
+  ) {
+    return false;
+  }
+  if (
+    typeof value.combinator !== 'string' ||
+    !FILTER_COMBINATORS.has(value.combinator as PolarisDadosFilterCombinator)
+  ) {
+    return false;
+  }
+  if (!Array.isArray(value.groups) || value.groups.length > MAX_FILTER_GROUPS) return false;
+  const groupIds = new Set<string>();
+  for (const group of value.groups) {
+    if (!isRecord(group)) return false;
+    const groupKeys = Object.keys(group);
+    if (
+      groupKeys.length !== FILTER_GROUP_KEYS.length ||
+      !FILTER_GROUP_KEYS.every((key) => Object.hasOwn(group, key))
+    ) {
+      return false;
+    }
+    if (!isId(group.id) || groupIds.has(group.id)) return false;
+    groupIds.add(group.id);
+    if (
+      typeof group.combinator !== 'string' ||
+      !FILTER_COMBINATORS.has(group.combinator as PolarisDadosFilterCombinator)
+    ) {
+      return false;
+    }
+    if (!Array.isArray(group.rules) || group.rules.length > MAX_FILTER_RULES_PER_GROUP) return false;
+    if (!group.rules.every(isValidFilterRule)) return false;
+  }
+  return true;
+}
+
+function isValidColumnWidths(value: unknown): value is Record<string, number> {
+  if (!isRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_COLUMN_COUNT) return false;
+  return entries.every(
+    ([key, width]) =>
+      isId(key) &&
+      typeof width === 'number' &&
+      Number.isFinite(width) &&
+      width >= POLARIS_DADOS_MIN_COLUMN_WIDTH &&
+      width <= POLARIS_DADOS_MAX_COLUMN_WIDTH,
+  );
+}
+
+function isValidColumnRecord<T extends string>(value: unknown, allowed: Set<T>): value is Record<string, T> {
+  if (!isRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_COLUMN_COUNT) return false;
+  return entries.every(([key, val]) => isId(key) && typeof val === 'string' && allowed.has(val as T));
+}
+
+function isValidHiddenColumns(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length > MAX_COLUMN_COUNT) return false;
+  const seen = new Set<string>();
+  for (const id of value) {
+    if (!isId(id) || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
 }
 
 function hasValidShape(value: unknown): value is PolarisDadosViewData {
@@ -108,7 +290,44 @@ function hasValidShape(value: unknown): value is PolarisDadosViewData {
   ) {
     return false;
   }
+  if (value.filterGroups !== undefined && value.filterGroups !== null && !isValidFilterGroups(value.filterGroups)) {
+    return false;
+  }
+  if (value.columnWidths !== undefined && value.columnWidths !== null && !isValidColumnWidths(value.columnWidths)) {
+    return false;
+  }
+  if (value.hiddenColumns !== undefined && value.hiddenColumns !== null && !isValidHiddenColumns(value.hiddenColumns)) {
+    return false;
+  }
+  if (
+    value.columnAlign !== undefined &&
+    value.columnAlign !== null &&
+    !isValidColumnRecord(value.columnAlign, COLUMN_ALIGNMENTS)
+  ) {
+    return false;
+  }
+  if (
+    value.columnWrap !== undefined &&
+    value.columnWrap !== null &&
+    !isValidColumnRecord(value.columnWrap, COLUMN_WRAPS)
+  ) {
+    return false;
+  }
   return true;
+}
+
+function normalizeFilterRule(rule: PolarisDadosFilterRule): PolarisDadosFilterRule {
+  if (!UNARY_FILTER_OPERATORS.has(rule.op) && rule.value !== undefined && rule.value !== null) {
+    return {
+      propertyId: rule.propertyId,
+      op: rule.op,
+      value: rule.value,
+    };
+  }
+  return {
+    propertyId: rule.propertyId,
+    op: rule.op,
+  };
 }
 
 function orderedData(value: PolarisDadosViewData): PolarisDadosViewData {
@@ -127,7 +346,51 @@ function orderedData(value: PolarisDadosViewData): PolarisDadosViewData {
   if (value.collapsed === true) result.collapsed = true;
   if (value.layout === 'list' || value.layout === 'gallery') result.layout = value.layout;
   if (typeof value.search === 'string' && value.search.length > 0) result.search = value.search;
+  if (value.filterGroups && value.filterGroups.groups.length > 0) {
+    result.filterGroups = {
+      combinator: value.filterGroups.combinator,
+      groups: value.filterGroups.groups.map((group) => ({
+        id: group.id,
+        combinator: group.combinator,
+        rules: group.rules.map(normalizeFilterRule),
+      })),
+    };
+  }
+  if (value.columnWidths) {
+    const entries = Object.entries(value.columnWidths)
+      .map(([key, width]) => [
+        key,
+        Math.round(Math.min(POLARIS_DADOS_MAX_COLUMN_WIDTH, Math.max(POLARIS_DADOS_MIN_COLUMN_WIDTH, width))),
+      ] as const)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length > 0) {
+      result.columnWidths = Object.fromEntries(entries);
+    }
+  }
+  if (value.hiddenColumns && value.hiddenColumns.length > 0) {
+    result.hiddenColumns = [...value.hiddenColumns];
+  }
+  if (value.columnAlign) {
+    const entries = Object.entries(value.columnAlign)
+      .filter(([, align]) => align === 'center' || align === 'right')
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length > 0) {
+      result.columnAlign = Object.fromEntries(entries);
+    }
+  }
+  if (value.columnWrap) {
+    const entries = Object.entries(value.columnWrap)
+      .filter(([, wrap]) => wrap === 'wrap')
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length > 0) {
+      result.columnWrap = Object.fromEntries(entries);
+    }
+  }
   return result;
+}
+
+export function normalizePolarisDadosViewData(value: PolarisDadosViewData): PolarisDadosViewData {
+  return orderedData(value);
 }
 
 function payloadBytes(value: PolarisDadosViewData): Uint8Array | null {
