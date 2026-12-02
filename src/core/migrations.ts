@@ -207,6 +207,9 @@ function normalizeView(raw: Record<string, unknown>): ViewDef | null {
     ...(typeof raw.frozen === 'number' && Number.isInteger(raw.frozen) && raw.frozen > 0 && raw.frozen <= 20
       ? { frozen: raw.frozen }
       : {}),
+    ...(typeof raw.search === 'string' && raw.search.trim().length > 0
+      ? { search: raw.search.slice(0, 500) }
+      : {}),
     ...(Array.isArray(raw.columns)
       ? {
           columns: raw.columns

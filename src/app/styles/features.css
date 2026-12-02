@@ -345,6 +345,106 @@
 .polaris-dados-view-fallback p {
   margin: 0;
 }
+.polaris-dados-linked-provider-root {
+  min-width: 0;
+  max-width: 100%;
+}
+.polaris-dados {
+  min-width: 0;
+  max-width: 100%;
+}
+.polaris-dados-view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+  margin-bottom: 8px;
+}
+.polaris-dados-view-heading {
+  display: flex;
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.polaris-dados-view-title-input {
+  flex: 1 1 140px;
+  min-width: 90px;
+  max-width: 260px;
+  font-weight: 600;
+}
+.polaris-dados-view-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.polaris-dados-view-tools {
+  flex: 1 1 280px;
+}
+.polaris-dados-layout-select,
+.db-layout-select {
+  flex: 0 1 auto;
+  min-width: 92px;
+  max-width: 150px;
+}
+.polaris-dados-view-panel {
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  max-width: 100%;
+  overflow-x: auto;
+}
+.polaris-dados-grid-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.polaris-dados-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.polaris-dados-list-item,
+.polaris-dados-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  min-width: 0;
+}
+.polaris-dados-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+}
+.polaris-dados-record-title {
+  font-weight: 600;
+}
+.polaris-dados-record-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.polaris-dados-record-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+.polaris-dados-record-label {
+  color: var(--text-muted);
+}
 
 .prose .tiptap-mathematics-render {
   cursor: default;
@@ -619,6 +719,7 @@ textarea.text-input.small {
 }
 .db-bar {
   display: flex;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -631,6 +732,8 @@ textarea.text-input.small {
   display: flex;
   align-items: center;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
 }
 .db-tab {
@@ -653,16 +756,104 @@ textarea.text-input.small {
 }
 .db-tools {
   display: flex;
+  flex: 1 1 320px;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  justify-content: flex-end;
+  gap: 4px 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 .db-tools .text-tool {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 28px;
+  white-space: nowrap;
 }
 .db-tools .text-tool.is-active {
   color: var(--accent-strong);
+}
+.db-search {
+  display: flex;
+  flex: 1 1 150px;
+  align-items: center;
+  gap: 6px;
+  min-width: 120px;
+  max-width: 240px;
+  color: var(--text-faint);
+}
+.db-search .text-input {
+  width: 100%;
+  min-width: 0;
+}
+.db-filter-state {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.db-options-button {
+  margin-left: auto;
+}
+.db-options-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  background: var(--active);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.db-options-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 210px;
+  max-width: 100%;
+}
+.db-options-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+}
+.db-options-item:hover:not(:disabled) {
+  background: var(--hover);
+}
+.db-options-item-badge {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--hover);
+}
+.db-options-separator {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+.db-options-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
 }
 .db-rule {
   display: flex;
@@ -1747,6 +1938,24 @@ td:hover .prop-empty,
   margin-left: 2px;
 }
 
+@media (max-width: 900px) {
+  .db-bar,
+  .polaris-dados-view-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .db-tools,
+  .polaris-dados-view-tools {
+    width: 100%;
+    flex: none;
+    justify-content: flex-start;
+  }
+  .polaris-dados-view-title-input,
+  .db-search {
+    max-width: none;
+  }
+}
+
 @media (max-width: 800px) {
   .vault-actions {
     grid-template-columns: 1fr;
@@ -1760,10 +1969,6 @@ td:hover .prop-empty,
   .graph-controls {
     width: auto;
     left: 12px;
-  }
-  .db-bar {
-    flex-direction: column;
-    align-items: stretch;
   }
 }
 

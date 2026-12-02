@@ -100,9 +100,14 @@ export function docToPlainText(doc: DocNode): string {
     }
     if (node.type === 'fileAttachment' && node.attrs?.name) lines.push(String(node.attrs.name));
     if (node.type === 'polarisDadosView') {
-      const title = typeof node.attrs?.title === 'string' ? node.attrs.title : 'Linked view';
-      const source = typeof node.attrs?.sourceDatabaseId === 'string' ? node.attrs.sourceDatabaseId : '';
-      lines.push(title, 'Linked view unavailable', `Source database: ${source}`);
+      const hiddenTitle = node.attrs?.hideTitle === true;
+      if (hiddenTitle) {
+        lines.push('Linked view', 'Linked view unavailable');
+      } else {
+        const title = typeof node.attrs?.title === 'string' ? node.attrs.title : 'Linked view';
+        const source = typeof node.attrs?.sourceDatabaseId === 'string' ? node.attrs.sourceDatabaseId : '';
+        lines.push(title, 'Linked view unavailable', `Source database: ${source}`);
+      }
     }
     for (const child of node.content ?? []) visit(child);
   };

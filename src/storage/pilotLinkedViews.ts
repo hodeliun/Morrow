@@ -6,7 +6,7 @@ import {
   isPolarisDadosViewData,
   polarisDadosViewDocIssue,
 } from '../core/polarisDadosView';
-import type { PolarisDadosViewData } from '../core/polarisDadosView';
+import type { PolarisDadosViewData, PolarisDadosViewLayout } from '../core/polarisDadosView';
 import type {
   LinkedViewConfig,
   LinkedViewDiagnostic,
@@ -230,6 +230,10 @@ function configFrom(data: PolarisDadosViewData): LinkedViewConfig {
     title: data.title,
     columnOrder: [...data.columnOrder],
     filter: data.filter ? { propertyId: data.filter.propertyId, op: 'gte', value: data.filter.value } : null,
+    hideTitle: data.hideTitle === true,
+    collapsed: data.collapsed === true,
+    layout: data.layout ?? 'table',
+    search: data.search ?? '',
   };
 }
 
@@ -552,11 +556,23 @@ function copyConfig(config: LinkedViewConfig): LinkedViewConfig {
     title: config.title,
     columnOrder: [...config.columnOrder],
     filter: config.filter ? { ...config.filter } : null,
+    hideTitle: config.hideTitle === true,
+    collapsed: config.collapsed === true,
+    layout: config.layout ?? 'table',
+    search: config.search ?? '',
   };
 }
 
 function configFingerprint(config: LinkedViewConfig): string {
-  return JSON.stringify([config.title, config.columnOrder, config.filter]);
+  return JSON.stringify([
+    config.title,
+    config.columnOrder,
+    config.filter,
+    config.hideTitle === true,
+    config.collapsed === true,
+    config.layout ?? 'table',
+    config.search ?? '',
+  ]);
 }
 
 function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, sourceDatabaseId: PageId):
@@ -566,19 +582,51 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
     if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
       return { ok: false, message: 'A linked-view patch must be an object.' };
     }
-    const allowedKeys = new Set(['title', 'columnOrder', 'filter']);
+    const allowedKeys = new Set([
+      'title',
+      'columnOrder',
+      'filter',
+      'hideTitle',
+      'collapsed',
+      'layout',
+      'search',
+    ]);
     const patchRecord = patch as Record<string, unknown>;
     if (Object.keys(patchRecord).some((key) => !allowedKeys.has(key))) {
-      return { ok: false, message: 'A linked-view patch can change only title, columnOrder, and filter.' };
+      return {
+        ok: false,
+        message: 'A linked-view patch contains unsupported configuration keys.',
+      };
     }
     const hasTitle = Object.hasOwn(patchRecord, 'title');
     const hasColumnOrder = Object.hasOwn(patchRecord, 'columnOrder');
     const hasFilter = Object.hasOwn(patchRecord, 'filter');
+    const hasHideTitle = Object.hasOwn(patchRecord, 'hideTitle');
+    const hasCollapsed = Object.hasOwn(patchRecord, 'collapsed');
+    const hasLayout = Object.hasOwn(patchRecord, 'layout');
+    const hasSearch = Object.hasOwn(patchRecord, 'search');
     if (hasTitle && typeof patchRecord.title !== 'string') {
       return { ok: false, message: 'A linked-view title must be a string.' };
     }
     if (hasColumnOrder && (!Array.isArray(patchRecord.columnOrder) || !patchRecord.columnOrder.every((value) => typeof value === 'string'))) {
       return { ok: false, message: 'A linked-view column order must be an array of property IDs.' };
+    }
+    if (hasHideTitle && typeof patchRecord.hideTitle !== 'boolean') {
+      return { ok: false, message: 'A linked-view hideTitle flag must be a boolean.' };
+    }
+    if (hasCollapsed && typeof patchRecord.collapsed !== 'boolean') {
+      return { ok: false, message: 'A linked-view collapsed flag must be a boolean.' };
+    }
+    if (
+      hasLayout &&
+      patchRecord.layout !== 'table' &&
+      patchRecord.layout !== 'list' &&
+      patchRecord.layout !== 'gallery'
+    ) {
+      return { ok: false, message: 'A linked-view layout must be table, list, or gallery.' };
+    }
+    if (hasSearch && (typeof patchRecord.search !== 'string' || patchRecord.search.length > 500)) {
+      return { ok: false, message: 'A linked-view search query must be a string of at most 500 characters.' };
     }
     let filter: LinkedViewConfig['filter'] = current.filter;
     if (hasFilter) {
@@ -606,15 +654,12 @@ function validPatch(patch: unknown, current: LinkedViewConfig, viewId: string, s
       title: hasTitle ? patchRecord.title as string : current.title,
       columnOrder: hasColumnOrder ? [...patchRecord.columnOrder as string[]] : [...current.columnOrder],
       filter,
+      hideTitle: hasHideTitle ? (patchRecord.hideTitle as boolean) : current.hideTitle === true,
+      collapsed: hasCollapsed ? (patchRecord.collapsed as boolean) : current.collapsed === true,
+      layout: hasLayout ? (patchRecord.layout as PolarisDadosViewLayout) : (current.layout ?? 'table'),
+      search: hasSearch ? (patchRecord.search as string) : (current.search ?? ''),
     };
-    const candidate: PolarisDadosViewData = {
-      version: 1,
-      viewId,
-      sourceDatabaseId,
-      title: next.title,
-      columnOrder: [...next.columnOrder],
-      filter: next.filter,
-    };
+    const candidate = dataWithConfig(viewId, sourceDatabaseId, next);
     const canonical = decodePolarisDadosViewMarker(encodePolarisDadosViewMarker(candidate));
     if (!canonical) return { ok: false, message: 'The linked-view config is not representable by the version 1 codec.' };
     return { ok: true, config: configFrom(canonical) };
@@ -659,7 +704,7 @@ function dataWithConfig(
   sourceDatabaseId: PageId,
   config: LinkedViewConfig,
 ): PolarisDadosViewData {
-  return {
+  const result: PolarisDadosViewData = {
     version: 1,
     viewId,
     sourceDatabaseId,
@@ -667,6 +712,11 @@ function dataWithConfig(
     columnOrder: [...config.columnOrder],
     filter: config.filter ? { ...config.filter } : null,
   };
+  if (config.hideTitle === true) result.hideTitle = true;
+  if (config.collapsed === true) result.collapsed = true;
+  if (config.layout === 'list' || config.layout === 'gallery') result.layout = config.layout;
+  if (typeof config.search === 'string' && config.search.length > 0) result.search = config.search;
+  return result;
 }
 
 function deepFreeze<T>(value: T): T {

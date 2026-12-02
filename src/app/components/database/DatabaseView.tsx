@@ -17,7 +17,9 @@ import {
   LayoutList,
   Maximize2,
   Plus,
+  Search,
   Settings2,
+  SlidersHorizontal,
   Table2,
   Trash2,
   Upload,
@@ -78,7 +80,7 @@ import { FormView } from './FormView';
 import { TimelineView } from './TimelineView';
 import { Chip, DraftInput, NewProperty, PropertyDisplay, PropertyInput } from './PropertyValue';
 import { PropertySettings } from './PropertySettings';
-import { dateLocale, t, tp } from '../../i18n';
+import { dateLocale, t, tp, useTranslation } from '../../i18n';
 import { filterLabel, propLabel, viewLabel, viewName } from '../../i18n/labels';
 
 const VIEW_ICONS: Record<ViewType, LucideIcon> = {
@@ -112,16 +114,65 @@ export function DatabaseView({
   // one view shown alone, without the tabs for the others, as a database embedded with #view does
   onlyView?: string | null;
 }) {
+  useTranslation();
   const state = useWorkspace();
   const database = useMemo(() => page.database ?? { properties: [], views: [] }, [page.database]);
   const [viewId, setViewId] = useState<string | null>(() => readViewChoice(page.id));
   const view =
     database.views.find((candidate) => candidate.id === (onlyView ?? viewId)) ?? database.views[0] ?? null;
+  const [searchDraftByView, setSearchDraftByView] = useState<
+    Record<string, { baseSearch: string; draft: string }>
+  >({});
+  const savedSearch = view?.search ?? '';
+  const storedSearch = view ? searchDraftByView[view.id] : undefined;
+  const searchDraft =
+    view && storedSearch?.baseSearch === savedSearch ? storedSearch.draft : savedSearch;
+  const searchView = useMemo(
+    () => (view && (view.search ?? '') !== searchDraft ? { ...view, search: searchDraft } : view),
+    [searchDraft, view],
+  );
   const allRows = useMemo(() => rowsOf(state, page.id), [state, page.id]);
   const rows = useMemo(
-    () => (view ? visibleRows(allRows, view, database) : allRows),
-    [allRows, view, database],
+    () => (searchView ? visibleRows(allRows, searchView, database) : allRows),
+    [allRows, searchView, database],
   );
+  const commitSearchDraft = (valueOverride?: string) => {
+    if (!view) return;
+    const nextValue = (valueOverride ?? searchDraft).slice(0, 500);
+    if (!editable) return;
+    setSearchDraftByView((current) => {
+      const next = { ...current };
+      delete next[view.id];
+      return next;
+    });
+    if (nextValue === (view.search ?? '')) return;
+    updateView(page.id, view.id, (current) => {
+      const { search: _old, ...rest } = current;
+      return nextValue.trim() ? { ...rest, search: nextValue } : rest;
+    });
+  };
+  const cancelSearchDraft = () => {
+    if (!view) return;
+    setSearchDraftByView((current) => {
+      const next = { ...current };
+      delete next[view.id];
+      return next;
+    });
+  };
+  const clearViewFilters = () => {
+    if (!view) return;
+    setSearchDraftByView((current) => {
+      const next = { ...current };
+      delete next[view.id];
+      return next;
+    });
+    if (!editable) return;
+    if (view.filters.length === 0 && !(view.search ?? '').trim()) return;
+    updateView(page.id, view.id, (current) => {
+      const { search: _old, ...rest } = current;
+      return { ...rest, filters: [] };
+    });
+  };
   const [tabMenu, setTabMenu] = useState<{ view: ViewDef; anchor: HTMLElement } | null>(null);
   const [movingView, setMovingView] = useState<string | null>(null);
   const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
@@ -266,7 +317,24 @@ export function DatabaseView({
             </button>
           )}
         </div>
-        <Toolbar dbId={page.id} database={database} view={view} rows={allRows} editable={editable} />
+        <Toolbar
+          dbId={page.id}
+          database={database}
+          view={searchView ?? view}
+          rows={allRows}
+          editable={editable}
+          onlyView={onlyView}
+          searchDraft={searchDraft}
+          onSearchDraftChange={(value) => {
+            setSearchDraftByView((current) => ({
+              ...current,
+              [view.id]: { baseSearch: savedSearch, draft: value.slice(0, 500) },
+            }));
+          }}
+          onSearchCommit={commitSearchDraft}
+          onSearchCancel={cancelSearchDraft}
+          onClearFilters={clearViewFilters}
+        />
       </div>
       {editable && <ColumnSuggestion dbId={page.id} database={database} rows={allRows} />}
       {selectedRows.length > 0 && (
@@ -516,7 +584,7 @@ function ViewSettings({
   );
 }
 
-type ToolPanel = 'filter' | 'sort' | 'properties' | 'layout' | 'automations';
+type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations';
 
 // the frontmatter keys rows already have but no column shows yet, such as the properties of notes that
 // came from obsidian, offered once until they are added or dismissed
@@ -574,65 +642,226 @@ function Toolbar({
   view,
   rows,
   editable,
+  onlyView,
+  searchDraft,
+  onSearchDraftChange,
+  onSearchCommit,
+  onSearchCancel,
+  onClearFilters,
 }: {
   dbId: PageId;
   database: DatabaseDef;
   view: ViewDef;
   rows: PageMeta[];
   editable: boolean;
+  onlyView: string | null;
+  searchDraft: string;
+  onSearchDraftChange: (value: string) => void;
+  onSearchCommit: (value?: string) => void;
+  onSearchCancel: () => void;
+  onClearFilters: () => void;
 }) {
   const unclaimed = useMemo(() => unclaimedKeys(database, rows), [database, rows]);
   const [panel, setPanel] = useState<{ kind: ToolPanel; anchor: HTMLElement } | null>(null);
+  const optionsAnchorRef = useRef<HTMLButtonElement>(null);
   const open = (kind: ToolPanel) => (event: React.MouseEvent<HTMLElement>) =>
     setPanel({ kind, anchor: event.currentTarget });
   const names = [{ id: TITLE_PROP, name: 'Name', type: 'text' as const }, ...database.properties];
+  const activeCount = view.filters.length + (searchDraft.trim() ? 1 : 0);
+  const changeViewType = (type: ViewType) =>
+    updateView(dbId, view.id, (current) => {
+      const fresh = newView(type, database, () => current.id);
+      return {
+        ...current,
+        type,
+        groupBy: current.groupBy ?? fresh.groupBy,
+        dateProp: current.dateProp ?? fresh.dateProp,
+      };
+    });
+
   return (
     <div className="db-tools">
-      {/* a form shows no rows, so there is nothing to filter or sort */}
+      <select
+        className="text-input small db-layout-select"
+        aria-label={t('slash.sections.layout')}
+        title={t('slash.sections.layout')}
+        value={view.type}
+        disabled={!editable || !!onlyView}
+        onChange={(event) => changeViewType(event.target.value as ViewType)}
+      >
+        {VIEW_TYPES.map((type) => (
+          <option key={type} value={type}>
+            {viewLabel(type)}
+          </option>
+        ))}
+      </select>
       {view.type !== 'form' && (
-        <>
-          <button
-            type="button"
-            className={`text-tool${view.filters.length ? ' is-active' : ''}`}
-            onClick={open('filter')}
-            disabled={!editable}
-          >
-            <Filter size={13} /> {t('database.filter')}
-            {view.filters.length ? ` ${view.filters.length}` : ''}
-          </button>
-          <button
-            type="button"
-            className={`text-tool${view.sorts.length ? ' is-active' : ''}`}
-            onClick={open('sort')}
-            disabled={!editable}
-          >
-            <ArrowDownUp size={13} /> {t('database.sort')}
-            {view.sorts.length ? ` ${view.sorts.length}` : ''}
-          </button>
-        </>
+        <label className="db-search">
+          <Search size={13} aria-hidden="true" />
+          <input
+            type="search"
+            className="text-input small"
+            aria-label={t('database.searchRows')}
+            placeholder={t('database.searchRows')}
+            value={searchDraft}
+            onChange={(event) => onSearchDraftChange(event.target.value)}
+            onBlur={(event) => onSearchCommit(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                onSearchCommit(event.currentTarget.value);
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                onSearchCancel();
+              }
+            }}
+          />
+        </label>
       )}
-      {view.type !== 'dashboard' && view.type !== 'form' && (
-        <button type="button" className="text-tool" onClick={open('layout')} disabled={!editable}>
-          <Settings2 size={13} />{' '}
-          {view.type === 'calendar' || view.type === 'timeline'
-            ? t('database.date')
-            : view.groupBy
-              ? t('database.group')
-              : t('slash.sections.layout')}
-        </button>
-      )}
-      <button type="button" className="text-tool" onClick={open('properties')}>
-        <Eye size={13} /> {t('database.properties')}
+      <button
+        ref={optionsAnchorRef}
+        type="button"
+        className={`text-tool db-options-button${panel !== null ? ' is-active' : ''}`}
+        onClick={open('options')}
+        title={t('database.tableOptions')}
+        aria-label={t('database.tableOptionsState', {
+          filters: view.filters.length,
+          sorts: view.sorts.length,
+          search: searchDraft.trim() ? t('database.searchActive') : t('database.searchInactive'),
+        })}
+        aria-haspopup="dialog"
+        aria-expanded={panel?.kind === 'options'}
+      >
+        <SlidersHorizontal size={13} aria-hidden="true" />
+        <span>{t('database.options')}</span>
+        {view.filters.length > 0 && (
+          <span className="db-options-count" aria-hidden="true">
+            <Filter size={10} /> {view.filters.length}
+          </span>
+        )}
+        {view.sorts.length > 0 && (
+          <span className="db-options-count" aria-hidden="true">
+            <ArrowDownUp size={10} /> {view.sorts.length}
+          </span>
+        )}
       </button>
-      {editable && (
-        <button
-          type="button"
-          className={`text-tool${database.automations?.length ? ' is-active' : ''}`}
-          onClick={open('automations')}
+      {activeCount > 0 && (
+        <div className="db-filter-state" role="status">
+          <span>{t('database.activeFilters', { count: activeCount })}</span>
+          <button
+            type="button"
+            className="link-button"
+            disabled={!editable && !searchDraft.trim()}
+            onClick={onClearFilters}
+          >
+            {t('database.clearFilters')}
+          </button>
+        </div>
+      )}
+      {panel?.kind === 'options' && (
+        <Popover
+          anchor={panel.anchor}
+          onClose={() => setPanel(null)}
+          label={t('database.tableOptions')}
+          className="db-panel"
         >
-          <Zap size={13} /> {t('database.automations')}
-          {database.automations?.length ? ` ${database.automations.length}` : ''}
-        </button>
+          <div className="db-options-menu">
+            {view.type !== 'form' && (
+              <>
+                <button
+                  type="button"
+                  className="db-options-item"
+                  disabled={!editable}
+                  onClick={() =>
+                    setPanel({ kind: 'filter', anchor: optionsAnchorRef.current ?? panel.anchor })
+                  }
+                >
+                  <Filter size={14} />
+                  <span>{t('database.filter')}</span>
+                  {view.filters.length > 0 && (
+                    <span className="db-options-item-badge">{view.filters.length}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="db-options-item"
+                  disabled={!editable}
+                  onClick={() =>
+                    setPanel({ kind: 'sort', anchor: optionsAnchorRef.current ?? panel.anchor })
+                  }
+                >
+                  <ArrowDownUp size={14} />
+                  <span>{t('database.sort')}</span>
+                  {view.sorts.length > 0 && (
+                    <span className="db-options-item-badge">{view.sorts.length}</span>
+                  )}
+                </button>
+              </>
+            )}
+            {view.type !== 'dashboard' && view.type !== 'form' && (
+              <button
+                type="button"
+                className="db-options-item"
+                disabled={!editable}
+                onClick={() =>
+                  setPanel({ kind: 'layout', anchor: optionsAnchorRef.current ?? panel.anchor })
+                }
+              >
+                <Settings2 size={14} />
+                <span>
+                  {view.type === 'calendar' || view.type === 'timeline'
+                    ? t('database.date')
+                    : view.groupBy
+                      ? t('database.group')
+                      : t('slash.sections.layout')}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="db-options-item"
+              onClick={() =>
+                setPanel({ kind: 'properties', anchor: optionsAnchorRef.current ?? panel.anchor })
+              }
+            >
+              <Eye size={14} />
+              <span>{t('database.properties')}</span>
+            </button>
+            {editable && (
+              <button
+                type="button"
+                className="db-options-item"
+                onClick={() =>
+                  setPanel({ kind: 'automations', anchor: optionsAnchorRef.current ?? panel.anchor })
+                }
+              >
+                <Zap size={14} />
+                <span>{t('database.automations')}</span>
+                {!!database.automations?.length && (
+                  <span className="db-options-item-badge">{database.automations.length}</span>
+                )}
+              </button>
+            )}
+            {activeCount > 0 && (
+              <>
+                <div className="db-options-separator" />
+                <button
+                  type="button"
+                  className="db-options-item"
+                  disabled={!editable && !searchDraft.trim()}
+                  onClick={() => {
+                    onClearFilters();
+                    setPanel(null);
+                  }}
+                >
+                  <X size={14} />
+                  <span>{t('database.clearFilters')}</span>
+                </button>
+              </>
+            )}
+          </div>
+        </Popover>
       )}
       {panel?.kind === 'automations' && (
         <Popover
@@ -841,6 +1070,22 @@ function Toolbar({
           label={t('slash.sections.layout')}
           className="db-panel"
         >
+          {!onlyView && (
+            <label className="field">
+              <span>{t('slash.sections.layout')}</span>
+              <select
+                className="text-input small"
+                value={view.type}
+                onChange={(event) => changeViewType(event.target.value as ViewType)}
+              >
+                {VIEW_TYPES.map((type) => (
+                  <option key={type} value={type}>
+                    {viewLabel(type)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="field">
             <span>
               {view.type === 'board'

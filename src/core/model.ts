@@ -148,6 +148,8 @@ export interface ViewDef {
   limit?: number;
   // how many of a table's first columns stay in place while it scrolls sideways
   frozen?: number;
+  // quick search query active for this view, missing when empty
+  search?: string;
   // the tiles of a dashboard view, in order
   widgets?: Widget[];
 }

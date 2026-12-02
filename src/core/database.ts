@@ -397,8 +397,22 @@ export function sortRows(rows: PageMeta[], sorts: SortRule[], database: Database
   });
 }
 
+export function matchesSearch(page: PageMeta, query: string, database: DatabaseDef): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  if (displayTitle(page).toLowerCase().includes(needle)) return true;
+  return database.properties.some((prop) =>
+    formatValue(prop, valueOf(page, prop.id, database)).toLowerCase().includes(needle),
+  );
+}
+
 export function visibleRows(rows: PageMeta[], view: ViewDef, database: DatabaseDef): PageMeta[] {
-  const filtered = rows.filter((row) => view.filters.every((rule) => matchesFilter(row, rule, database)));
+  const query = view.search?.trim() ?? '';
+  const filtered = rows.filter(
+    (row) =>
+      view.filters.every((rule) => matchesFilter(row, rule, database)) &&
+      (!query || matchesSearch(row, query, database)),
+  );
   return sortRows(filtered, view.sorts, database);
 }
 

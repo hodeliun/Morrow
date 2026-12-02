@@ -1,4 +1,5 @@
 import type { PageId } from '../../core/model';
+import type { PolarisDadosViewLayout } from '../../core/polarisDadosView';
 import {
   canSynchronizePageEditorDoc,
   commitPageEditorDraft,
@@ -23,6 +24,10 @@ export interface LinkedViewConfig {
     readonly op: 'gte';
     readonly value: number;
   } | null;
+  readonly hideTitle?: boolean;
+  readonly collapsed?: boolean;
+  readonly layout?: PolarisDadosViewLayout;
+  readonly search?: string;
 }
 
 export interface LinkedViewDiagnostic {

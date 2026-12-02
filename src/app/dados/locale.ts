@@ -33,6 +33,20 @@ export interface ProviderMessages {
   readonly nothingToRedo: string;
   readonly formulaError: string;
   readonly viewSettings: string;
+  readonly options: string;
+  readonly openSource: string;
+  readonly hideTitle: string;
+  readonly collapseView: string;
+  readonly expandView: string;
+  readonly layoutLabel: string;
+  readonly layoutTable: string;
+  readonly layoutList: string;
+  readonly layoutGallery: string;
+  readonly searchRows: string;
+  readonly clearFilters: string;
+  readonly activeFilters: (count: number) => string;
+  readonly linkedViewRegion: string;
+  readonly emptyRows: string;
   readonly undoView: string;
   readonly redoView: string;
   readonly removeUnavailableColumns: string;
@@ -127,6 +141,20 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     nothingToRedo: 'Não há alteração para refazer.',
     formulaError: 'Erro de fórmula',
     viewSettings: 'Configurar visualização',
+    options: 'Opções',
+    openSource: 'Abrir origem',
+    hideTitle: 'Ocultar título',
+    collapseView: 'Recolher visualização',
+    expandView: 'Expandir visualização',
+    layoutLabel: 'Layout',
+    layoutTable: 'Tabela',
+    layoutList: 'Lista',
+    layoutGallery: 'Galeria',
+    searchRows: 'Buscar linhas',
+    clearFilters: 'Limpar filtros',
+    activeFilters: (count) => `Filtros ativos: ${count}`,
+    linkedViewRegion: 'Visualização vinculada',
+    emptyRows: 'Nenhuma linha encontrada.',
     undoView: 'Desfazer configuração',
     redoView: 'Refazer configuração',
     removeUnavailableColumns: 'Remover referências indisponíveis',
@@ -222,6 +250,20 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     nothingToRedo: 'There is no change to redo.',
     formulaError: 'Formula error',
     viewSettings: 'View settings',
+    options: 'Options',
+    openSource: 'Open source',
+    hideTitle: 'Hide title',
+    collapseView: 'Collapse view',
+    expandView: 'Expand view',
+    layoutLabel: 'Layout',
+    layoutTable: 'Table',
+    layoutList: 'List',
+    layoutGallery: 'Gallery',
+    searchRows: 'Search rows',
+    clearFilters: 'Clear filters',
+    activeFilters: (count) => `Active filters: ${count}`,
+    linkedViewRegion: 'Linked view',
+    emptyRows: 'No matching rows.',
     undoView: 'Undo view settings',
     redoView: 'Redo view settings',
     removeUnavailableColumns: 'Remove unavailable references',
@@ -316,6 +358,20 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     nothingToRedo: 'No hay cambios para rehacer.',
     formulaError: 'Error de fórmula',
     viewSettings: 'Configurar vista',
+    options: 'Opciones',
+    openSource: 'Abrir origen',
+    hideTitle: 'Ocultar título',
+    collapseView: 'Contraer vista',
+    expandView: 'Expandir vista',
+    layoutLabel: 'Diseño',
+    layoutTable: 'Tabla',
+    layoutList: 'Lista',
+    layoutGallery: 'Galería',
+    searchRows: 'Buscar filas',
+    clearFilters: 'Limpiar filtros',
+    activeFilters: (count) => `Filtros activos: ${count}`,
+    linkedViewRegion: 'Vista vinculada',
+    emptyRows: 'No hay filas que coincidan.',
     undoView: 'Deshacer configuración',
     redoView: 'Rehacer configuración',
     removeUnavailableColumns: 'Eliminar referencias no disponibles',

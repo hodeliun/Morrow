@@ -1,3 +1,4 @@
+import type { PolarisDadosViewLayout } from '../../core/polarisDadosView';
 import type {
   DataApi,
   DataApiDiagnostic,
@@ -374,6 +375,10 @@ export function mountPolarisDados(
   let viewPendingFlush: PendingViewFlush | null = null;
   let viewBusy = false;
   let viewMutationInFlight = false;
+  let localCollapsed: boolean | null = null;
+  let localLayout: PolarisDadosViewLayout | null = null;
+  let quickSearchDraft: string | null = null;
+  let inlineTitleDraft: string | null = null;
   let pendingFlush: PendingFlush | null = null;
   let notice: Notice | null = null;
   let busy = false;
@@ -814,19 +819,18 @@ export function mountPolarisDados(
       } else if (currentViewSnapshot.status === 'ready') {
         const readySnapshot = currentSnapshot;
         if (readySnapshot?.status === 'ready') {
-          const projection = projectLinkedView(
-            readySnapshot,
-            currentViewSnapshot.config,
-            messages.rowTitleColumn,
-          );
-          fragment.append(renderLinkedGrid(readySnapshot, currentViewSnapshot.config));
-          if (projection.filterUnavailable) fragment.append(statusNode('status', messages.filterUnavailable));
-          if (
-            currentViewSnapshot.config.columnOrder.some(
-              (id) => !readySnapshot.schema.properties.some((property) => property.id === id),
-            )
-          ) {
-            fragment.append(statusNode('status', messages.unavailableColumnReferences));
+          const projection = linkedProjection(readySnapshot, currentViewSnapshot.config);
+          container.dataset.viewCollapsed = projection.collapsed ? 'true' : 'false';
+          if (!projection.collapsed) {
+            fragment.append(renderLinkedBody(readySnapshot, currentViewSnapshot.config));
+            if (projection.filterUnavailable) fragment.append(statusNode('status', messages.filterUnavailable));
+            if (
+              currentViewSnapshot.config.columnOrder.some(
+                (id) => !readySnapshot.schema.properties.some((property) => property.id === id),
+              )
+            ) {
+              fragment.append(statusNode('status', messages.unavailableColumnReferences));
+            }
           }
         }
       }
@@ -883,31 +887,316 @@ export function mountPolarisDados(
     if (document.activeElement !== element) element.focus({ preventScroll: true });
   };
 
+  const effectiveCollapsed = (): boolean =>
+    currentViewSnapshot?.status === 'ready'
+      ? (localCollapsed ?? currentViewSnapshot.config.collapsed === true)
+      : false;
+
+  const effectiveLayout = (): PolarisDadosViewLayout =>
+    currentViewSnapshot?.status === 'ready'
+      ? (localLayout ?? currentViewSnapshot.config.layout ?? 'table')
+      : 'table';
+
+  const linkedProjection = (snapshot: ReadySnapshot, config: LinkedViewConfig) =>
+    projectLinkedView(snapshot, config, messages.rowTitleColumn, {
+      ...(quickSearchDraft !== null ? { searchOverride: quickSearchDraft } : {}),
+      ...(localCollapsed !== null ? { collapsedOverride: localCollapsed } : {}),
+      ...(localLayout !== null ? { layoutOverride: localLayout } : {}),
+    });
+
+  const isLinkedReadOnly = (): boolean =>
+    currentViewSnapshot?.status !== 'ready' ||
+    currentViewSnapshot.readonly ||
+    !editable ||
+    currentSnapshot?.status !== 'ready' ||
+    currentSnapshot.readonly;
+
+  const activeLinkedFilterCount = (config: LinkedViewConfig): number => {
+    const effectiveSearch = quickSearchDraft ?? config.search ?? '';
+    return (config.filter ? 1 : 0) + (effectiveSearch.trim() ? 1 : 0);
+  };
+
+  const renderChevronIcon = (collapsed: boolean): SVGSVGElement => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', collapsed ? 'm9 18 6-6-6-6' : 'm6 9 6 6 6-6');
+    svg.append(path);
+    return svg;
+  };
+
+  const renderLayoutSelect = (
+    action: 'view-layout' | 'view-options-layout',
+    currentLayout: PolarisDadosViewLayout,
+    disabled: boolean,
+  ): HTMLSelectElement => {
+    const select = document.createElement('select');
+    select.className = 'text-input small polaris-dados-layout-select';
+    select.dataset.action = action;
+    select.dataset.focusKey = action;
+    select.setAttribute('aria-label', messages.layoutLabel);
+    select.title = messages.layoutLabel;
+    const layouts: ReadonlyArray<readonly [PolarisDadosViewLayout, string]> = [
+      ['table', messages.layoutTable],
+      ['list', messages.layoutList],
+      ['gallery', messages.layoutGallery],
+    ];
+    for (const [value, label] of layouts) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      select.append(option);
+    }
+    select.value = currentLayout;
+    select.disabled = disabled;
+    select.addEventListener('change', () => {
+      const nextLayout = select.value as PolarisDadosViewLayout;
+      if (isLinkedReadOnly()) {
+        localLayout = nextLayout;
+        render(false, action);
+        return;
+      }
+      localLayout = null;
+      void commitLinkedConfigPatch({ layout: nextLayout }, action);
+    });
+    return select;
+  };
+
+  const createFilterStateBanner = (count: number, disabled: boolean): HTMLElement => {
+    const stateBar = document.createElement('div');
+    stateBar.className = 'db-filter-state';
+    stateBar.dataset.viewFilterState = 'true';
+    stateBar.setAttribute('role', 'status');
+    const summary = document.createElement('span');
+    summary.textContent = messages.activeFilters(count);
+    const clearButton = document.createElement('button');
+    clearButton.type = 'button';
+    clearButton.className = 'link-button';
+    clearButton.dataset.action = 'view-clear-filters';
+    clearButton.dataset.focusKey = 'view-clear-filters';
+    clearButton.textContent = messages.clearFilters;
+    clearButton.disabled = disabled;
+    clearButton.addEventListener('click', () => {
+      void clearLinkedFilters();
+    });
+    stateBar.append(summary, clearButton);
+    return stateBar;
+  };
+
+  const refreshToolbarFilterState = () => {
+    const toolbar = container.querySelector<HTMLElement>('[data-view-toolbar="true"]');
+    if (!toolbar || currentViewSnapshot?.status !== 'ready') return;
+    const config = currentViewSnapshot.config;
+    const count = activeLinkedFilterCount(config);
+    const collapsed = effectiveCollapsed();
+    toolbar.querySelector('[data-view-filter-state="true"]')?.remove();
+    if (!collapsed && count > 0) {
+      toolbar.append(createFilterStateBanner(count, viewBusy || !!viewPendingFlush || !!draft));
+    }
+    const optionsButton = toolbar.querySelector<HTMLButtonElement>('[data-action="view-settings-toggle"]');
+    if (optionsButton) {
+      optionsButton.querySelector('.db-options-count')?.remove();
+      if (count > 0) {
+        const badge = document.createElement('span');
+        badge.className = 'db-options-count';
+        badge.setAttribute('aria-hidden', 'true');
+        badge.textContent = String(count);
+        optionsButton.append(badge);
+      }
+    }
+  };
+
+  const commitInlineTitle = () => {
+    if (inlineTitleDraft === null || currentViewSnapshot?.status !== 'ready') return;
+    const nextTitle = inlineTitleDraft;
+    inlineTitleDraft = null;
+    if (nextTitle === currentViewSnapshot.config.title) return;
+    if (isLinkedReadOnly()) return;
+    void commitLinkedConfigPatch({ title: nextTitle }, 'view-inline-title');
+  };
+
+  const commitQuickSearch = () => {
+    if (quickSearchDraft === null || currentViewSnapshot?.status !== 'ready') return;
+    const nextSearch = quickSearchDraft;
+    if (isLinkedReadOnly()) return;
+    quickSearchDraft = null;
+    if (nextSearch === (currentViewSnapshot.config.search ?? '')) {
+      refreshToolbarFilterState();
+      return;
+    }
+    void commitLinkedConfigPatch({ search: nextSearch }, 'view-quick-search');
+  };
+
+  const clearLinkedFilters = async () => {
+    if (currentViewSnapshot?.status !== 'ready') return;
+    quickSearchDraft = null;
+    const config = currentViewSnapshot.config;
+    const hasPersisted = config.filter !== null || (config.search ?? '').length > 0;
+    if (hasPersisted && !isLinkedReadOnly()) {
+      await commitLinkedConfigPatch({ filter: null, search: '' }, 'view-quick-search');
+      return;
+    }
+    const input = container.querySelector<HTMLInputElement>('[data-action="view-quick-search"]');
+    if (input) input.value = '';
+    refreshToolbarFilterState();
+    if (currentSnapshot?.status === 'ready') refreshLinkedTable();
+  };
+
   const renderViewToolbar = (): HTMLElement => {
     const toolbar = document.createElement('div');
     toolbar.dataset.viewToolbar = 'true';
-    toolbar.style.display = 'flex';
-    toolbar.style.alignItems = 'center';
-    toolbar.style.gap = '0.5rem';
-    const title = document.createElement('strong');
-    title.textContent =
-      currentViewSnapshot?.status === 'ready' ? currentViewSnapshot.config.title : messages.viewSettings;
-    title.dataset.viewTitle = 'true';
-    toolbar.append(title);
-    const settings = document.createElement('button');
-    settings.type = 'button';
-    settings.dataset.action = 'view-settings-toggle';
-    settings.dataset.focusKey = 'view-settings-toggle';
-    settings.textContent = messages.viewSettings;
-    settings.setAttribute('aria-expanded', String(viewPanelOpen));
-    settings.disabled =
+    toolbar.className = 'polaris-dados-view-toolbar';
+    const readyConfig = currentViewSnapshot?.status === 'ready' ? currentViewSnapshot.config : null;
+    const collapsed = effectiveCollapsed();
+    const hideTitle = readyConfig?.hideTitle === true;
+    const layout = effectiveLayout();
+    const readOnly = isLinkedReadOnly();
+    const controlLocked =
       currentViewSnapshot?.status !== 'ready' ||
       viewBusy ||
       !!viewPendingFlush ||
       !!viewDraft?.staged ||
       !!draft;
+
+    const heading = document.createElement('div');
+    heading.className = 'polaris-dados-view-heading';
+
+    const collapseToggle = document.createElement('button');
+    collapseToggle.type = 'button';
+    collapseToggle.className = 'icon-button tiny polaris-dados-collapse-toggle';
+    collapseToggle.dataset.action = 'view-collapse-toggle';
+    collapseToggle.dataset.focusKey = 'view-collapse-toggle';
+    collapseToggle.setAttribute('aria-expanded', String(!collapsed));
+    collapseToggle.setAttribute('aria-label', collapsed ? messages.expandView : messages.collapseView);
+    collapseToggle.title = collapsed ? messages.expandView : messages.collapseView;
+    collapseToggle.disabled = controlLocked;
+    collapseToggle.append(renderChevronIcon(collapsed));
+    collapseToggle.addEventListener('click', () => {
+      const nextCollapsed = !effectiveCollapsed();
+      if (readOnly) {
+        localCollapsed = nextCollapsed;
+        render(false, 'view-collapse-toggle');
+        return;
+      }
+      localCollapsed = null;
+      void commitLinkedConfigPatch({ collapsed: nextCollapsed }, 'view-collapse-toggle');
+    });
+    heading.append(collapseToggle);
+
+    if (!hideTitle) {
+      if (readyConfig && !readOnly) {
+        const titleInput = document.createElement('input');
+        titleInput.type = 'text';
+        titleInput.className = 'text-input small polaris-dados-view-title-input';
+        titleInput.dataset.action = 'view-inline-title';
+        titleInput.dataset.focusKey = 'view-inline-title';
+        titleInput.setAttribute('aria-label', messages.viewTitleLabel);
+        titleInput.value = inlineTitleDraft ?? readyConfig.title;
+        titleInput.readOnly = controlLocked;
+        titleInput.addEventListener('input', () => {
+          inlineTitleDraft = titleInput.value;
+        });
+        titleInput.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            commitInlineTitle();
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            inlineTitleDraft = null;
+            titleInput.value = readyConfig.title;
+            titleInput.blur();
+          }
+        });
+        titleInput.addEventListener('blur', () => {
+          commitInlineTitle();
+        });
+        heading.append(titleInput);
+      } else {
+        const title = document.createElement('strong');
+        title.className = 'polaris-dados-view-title';
+        title.textContent = readyConfig ? readyConfig.title : messages.viewSettings;
+        title.dataset.viewTitle = 'true';
+        heading.append(title);
+      }
+    }
+    toolbar.append(heading);
+
+    const tools = document.createElement('div');
+    tools.className = 'polaris-dados-view-tools db-tools';
+    if (!collapsed && readyConfig) {
+      tools.append(renderLayoutSelect('view-layout', layout, controlLocked));
+
+      const searchLabel = document.createElement('label');
+      searchLabel.className = 'db-search polaris-dados-search';
+      const searchInput = document.createElement('input');
+      searchInput.type = 'search';
+      searchInput.className = 'text-input small';
+      searchInput.dataset.action = 'view-quick-search';
+      searchInput.dataset.focusKey = 'view-quick-search';
+      searchInput.setAttribute('aria-label', messages.searchRows);
+      searchInput.placeholder = messages.searchRows;
+      searchInput.value = quickSearchDraft ?? readyConfig.search ?? '';
+      searchInput.disabled = controlLocked;
+      searchInput.addEventListener('input', () => {
+        quickSearchDraft = searchInput.value;
+        refreshToolbarFilterState();
+        if (currentSnapshot?.status === 'ready') refreshLinkedTable();
+      });
+      searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          commitQuickSearch();
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          quickSearchDraft = null;
+          searchInput.value = readyConfig.search ?? '';
+          refreshToolbarFilterState();
+          if (currentSnapshot?.status === 'ready') refreshLinkedTable();
+        }
+      });
+      searchInput.addEventListener('blur', () => {
+        commitQuickSearch();
+      });
+      searchLabel.append(searchInput);
+      tools.append(searchLabel);
+    }
+
+    const activeCount = readyConfig ? activeLinkedFilterCount(readyConfig) : 0;
+    const settings = document.createElement('button');
+    settings.type = 'button';
+    settings.className = `text-tool db-options-button${viewPanelOpen ? ' is-active' : ''}`;
+    settings.dataset.action = 'view-settings-toggle';
+    settings.dataset.focusKey = 'view-settings-toggle';
+    settings.setAttribute('aria-haspopup', 'dialog');
+    settings.setAttribute('aria-expanded', String(viewPanelOpen));
+    settings.disabled = controlLocked;
+    const settingsLabel = document.createElement('span');
+    settingsLabel.textContent = messages.options;
+    settings.append(settingsLabel);
+    if (activeCount > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'db-options-count';
+      badge.setAttribute('aria-hidden', 'true');
+      badge.textContent = String(activeCount);
+      settings.append(badge);
+    }
     settings.addEventListener('click', toggleViewSettings);
-    toolbar.append(settings);
+    tools.append(settings);
+    toolbar.append(tools);
+
+    if (!collapsed && readyConfig && activeCount > 0) {
+      toolbar.append(createFilterStateBanner(activeCount, controlLocked));
+    }
+
     return toolbar;
   };
 
@@ -915,8 +1204,10 @@ export function mountPolarisDados(
 
   const renderViewSettingsPanel = (): HTMLElement => {
     const panel = document.createElement('section');
+    panel.className = 'polaris-dados-view-panel db-panel';
     panel.dataset.viewSettings = 'true';
-    panel.setAttribute('aria-label', messages.viewSettings);
+    panel.dataset.viewOptionsMenu = 'true';
+    panel.setAttribute('aria-label', messages.options);
     if (currentViewSnapshot?.status !== 'ready') {
       panel.append(statusNode('error', messages.noDatabase));
       return panel;
@@ -929,11 +1220,87 @@ export function mountPolarisDados(
       ? properties.find((property) => property.id === filter.propertyId && property.type === 'number')
       : null;
     const filterUnavailable = !!filter && !filterProperty;
-    const readOnly =
-      currentViewSnapshot.readonly ||
-      !editable ||
-      currentSnapshot?.status !== 'ready' ||
-      currentSnapshot.readonly;
+    const readOnly = isLinkedReadOnly();
+    const lockOptions = viewBusy || !!viewPendingFlush || !!draft;
+
+    const optionsMenu = document.createElement('div');
+    optionsMenu.className = 'db-options-menu';
+
+    const openSourceBtn = document.createElement('button');
+    openSourceBtn.type = 'button';
+    openSourceBtn.className = 'db-options-item';
+    openSourceBtn.dataset.action = 'view-open-source';
+    openSourceBtn.dataset.focusKey = 'view-open-source';
+    openSourceBtn.textContent = messages.openSource;
+    openSourceBtn.disabled = !openPage;
+    openSourceBtn.addEventListener('click', () => {
+      openPage?.(databaseId);
+    });
+    optionsMenu.append(openSourceBtn);
+
+    const hideTitleLabel = document.createElement('label');
+    hideTitleLabel.className = 'db-options-toggle';
+    const hideTitleSpan = document.createElement('span');
+    hideTitleSpan.textContent = messages.hideTitle;
+    const hideTitleCheck = document.createElement('input');
+    hideTitleCheck.type = 'checkbox';
+    hideTitleCheck.dataset.action = 'view-hide-title';
+    hideTitleCheck.dataset.focusKey = 'view-hide-title';
+    hideTitleCheck.checked = config.hideTitle === true;
+    hideTitleCheck.disabled = readOnly || lockOptions;
+    hideTitleCheck.addEventListener('change', () => {
+      void commitLinkedConfigPatch({ hideTitle: hideTitleCheck.checked }, 'view-hide-title');
+    });
+    hideTitleLabel.append(hideTitleSpan, hideTitleCheck);
+    optionsMenu.append(hideTitleLabel);
+
+    const collapseLabel = document.createElement('label');
+    collapseLabel.className = 'db-options-toggle';
+    const collapseSpan = document.createElement('span');
+    collapseSpan.textContent = messages.collapseView;
+    const collapseCheck = document.createElement('input');
+    collapseCheck.type = 'checkbox';
+    collapseCheck.dataset.action = 'view-collapse-option';
+    collapseCheck.dataset.focusKey = 'view-collapse-option';
+    collapseCheck.checked = effectiveCollapsed();
+    collapseCheck.disabled = lockOptions;
+    collapseCheck.addEventListener('change', () => {
+      if (readOnly) {
+        localCollapsed = collapseCheck.checked;
+        render(false, 'view-collapse-option');
+        return;
+      }
+      localCollapsed = null;
+      void commitLinkedConfigPatch({ collapsed: collapseCheck.checked }, 'view-collapse-option');
+    });
+    collapseLabel.append(collapseSpan, collapseCheck);
+    optionsMenu.append(collapseLabel);
+
+    const layoutRow = document.createElement('div');
+    layoutRow.className = 'db-options-toggle';
+    const layoutText = document.createElement('span');
+    layoutText.textContent = messages.layoutLabel;
+    layoutRow.append(layoutText, renderLayoutSelect('view-options-layout', effectiveLayout(), lockOptions));
+    optionsMenu.append(layoutRow);
+
+    if (activeLinkedFilterCount(config) > 0) {
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'db-options-item';
+      clearBtn.dataset.action = 'view-options-clear-filters';
+      clearBtn.dataset.focusKey = 'view-options-clear-filters';
+      clearBtn.textContent = messages.clearFilters;
+      clearBtn.disabled = lockOptions || (readOnly && quickSearchDraft === null);
+      clearBtn.addEventListener('click', () => {
+        void clearLinkedFilters();
+      });
+      optionsMenu.append(clearBtn);
+    }
+
+    const separator = document.createElement('div');
+    separator.className = 'db-options-separator';
+    optionsMenu.append(separator);
+    panel.append(optionsMenu);
 
     const form = document.createElement('form');
     form.dataset.viewSettingsForm = 'true';
@@ -1536,7 +1903,62 @@ export function mountPolarisDados(
     await flushViewPending();
   };
 
-  const flushViewPending = async () => {
+  const commitLinkedConfigPatch = async (
+    patch: Partial<LinkedViewConfig>,
+    focusAfter: string | null = null,
+  ): Promise<boolean> => {
+    if (
+      !view ||
+      viewBusy ||
+      viewPendingFlush ||
+      viewMutationInFlight ||
+      draft ||
+      disposed ||
+      signal.aborted ||
+      currentViewSnapshot?.status !== 'ready' ||
+      isLinkedReadOnly()
+    ) {
+      return false;
+    }
+    let result;
+    viewMutationInFlight = true;
+    try {
+      result = view.patchConfig({ patch, expectedRevision: currentViewSnapshot.revision });
+    } catch (error) {
+      result = {
+        status: 'error' as const,
+        code: 'save-failed' as const,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      viewMutationInFlight = false;
+    }
+    if (signal.aborted || disposed) return false;
+    if (result.status === 'no-op') {
+      currentViewSnapshot = view.snapshot();
+      if (focusAfter) render(false, focusAfter);
+      return true;
+    }
+    if (result.status === 'error' && !('staged' in result && result.staged)) {
+      notice = {
+        kind: 'error',
+        message:
+          result.code === 'stale-revision' ? messages.viewDraftStale : messages.saveError(result.message),
+        detail: result.message,
+      };
+      refreshCurrentNotice();
+      return false;
+    }
+    viewPendingFlush = { kind: 'config', errorDetail: null };
+    viewBusy = true;
+    notice = { kind: 'status', message: messages.saving };
+    refreshCurrentNotice();
+    refreshViewFormState();
+    await flushViewPending(focusAfter);
+    return !viewPendingFlush;
+  };
+
+  const flushViewPending = async (focusAfter: string | null = null) => {
     if (!view || !viewPendingFlush || disposed || signal.aborted) return;
     const pending = viewPendingFlush;
     viewBusy = true;
@@ -1572,14 +1994,21 @@ export function mountPolarisDados(
       // The subscription remains authoritative if an immediate read fails after persistence.
     }
     if (pending.kind === 'config') {
-      beginViewDraft();
-      syncViewDraftControls();
+      if (!viewDraft || viewDraft.staged || !isViewDraftDirty()) {
+        beginViewDraft();
+        syncViewDraftControls();
+      } else if (currentViewSnapshot?.status === 'ready') {
+        viewDraft = { ...viewDraft, expectedRevision: currentViewSnapshot.revision };
+        syncViewDraftControls();
+      }
     } else if (viewDraft) {
       beginViewDraft();
       syncViewDraftControls();
     }
     notice = { kind: 'status', message: messages.saved };
-    if (viewDraft) {
+    if (focusAfter) {
+      render(false, focusAfter);
+    } else if (viewDraft) {
       refreshCurrentNotice();
       refreshViewFormState();
       if (currentSnapshot?.status === 'ready') refreshLinkedTable();
@@ -1604,6 +2033,12 @@ export function mountPolarisDados(
     const draftLocked =
       viewBusy || !!viewPendingFlush || !!draft || !!viewDraft?.stale || !!viewDraft?.staged;
     const disableEdit = hardReadonly || draftLocked;
+    const toolbarLocked =
+      viewBusy ||
+      !!draft ||
+      !!viewPendingFlush ||
+      !!viewDraft?.staged ||
+      currentViewSnapshot?.status !== 'ready';
     for (const control of [
       ...container.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
         '[data-action^="view-"]',
@@ -1614,14 +2049,26 @@ export function mountPolarisDados(
         const input = control as HTMLInputElement;
         input.disabled = hardReadonly;
         input.readOnly = !hardReadonly && draftLocked;
-      } else if (action === 'view-settings-toggle')
-        control.disabled =
-          viewBusy ||
-          !!draft ||
-          !!viewPendingFlush ||
-          !!viewDraft?.staged ||
-          currentViewSnapshot?.status !== 'ready';
-      else if (action === 'view-cancel') control.disabled = !viewDraft || !!viewDraft?.staged || viewBusy;
+      } else if (action === 'view-open-source') {
+        control.disabled = !openPage;
+      } else if (
+        action === 'view-collapse-toggle' ||
+        action === 'view-collapse-option' ||
+        action === 'view-layout' ||
+        action === 'view-options-layout' ||
+        action === 'view-quick-search' ||
+        action === 'view-clear-filters' ||
+        action === 'view-options-clear-filters' ||
+        action === 'view-settings-toggle'
+      ) {
+        control.disabled = toolbarLocked;
+      } else if (action === 'view-hide-title') {
+        control.disabled = isLinkedReadOnly() || viewBusy || !!viewPendingFlush || !!draft;
+      } else if (action === 'view-inline-title') {
+        const input = control as HTMLInputElement;
+        input.disabled = isLinkedReadOnly();
+        input.readOnly = toolbarLocked;
+      } else if (action === 'view-cancel') control.disabled = !viewDraft || !!viewDraft?.staged || viewBusy;
       else if (action === 'view-undo')
         control.disabled =
           disableEdit || currentViewSnapshot?.status !== 'ready' || !currentViewSnapshot.history.canUndo;
@@ -1763,16 +2210,18 @@ export function mountPolarisDados(
 
   const renderLinkedGrid = (snapshot: ReadySnapshot, config: LinkedViewConfig): HTMLTableElement => {
     const formulaScope = formulaScopeForRender(snapshot);
-    const projection = projectLinkedView(snapshot, config, messages.rowTitleColumn);
+    const projection = linkedProjection(snapshot, config);
     const table = document.createElement('table');
     table.className = 'polaris-dados-grid';
-    table.setAttribute('aria-label', projection.title);
+    table.setAttribute('aria-label', projection.hideTitle ? messages.linkedViewRegion : projection.title);
     table.style.borderCollapse = 'collapse';
     table.style.width = '100%';
-    const caption = document.createElement('caption');
-    caption.dataset.viewTitle = 'true';
-    caption.textContent = projection.title;
-    table.append(caption);
+    if (!projection.hideTitle) {
+      const caption = document.createElement('caption');
+      caption.dataset.viewTitle = 'true';
+      caption.textContent = projection.title;
+      table.append(caption);
+    }
 
     const head = document.createElement('thead');
     const headingRow = document.createElement('tr');
@@ -1797,6 +2246,117 @@ export function mountPolarisDados(
     }
     table.append(body);
     return table;
+  };
+
+  const renderLinkedRowFields = (
+    snapshot: ReadySnapshot,
+    row: DataApiRow,
+    properties: readonly PresentedProperty[],
+    formulaScope: FormulaEvaluationScope,
+  ): HTMLElement => {
+    const fields = document.createElement('div');
+    fields.className = 'polaris-dados-record-fields';
+    for (const column of properties) {
+      if (column.kind !== 'property') continue;
+      const item = document.createElement('div');
+      item.className = 'polaris-dados-record-field';
+      const label = document.createElement('span');
+      label.className = 'polaris-dados-record-label';
+      label.textContent = column.name;
+      const valueCell = document.createElement('div');
+      valueCell.className = 'polaris-dados-record-value';
+      valueCell.dataset.field = column.id;
+      if (draft?.rowId === row.id && draft.propertyId === column.id && pendingFlush?.kind !== 'cell') {
+        valueCell.append(renderEditor(row, column.property));
+      } else {
+        const value = displayCell(row, snapshot.schema.properties, column.property, formulaScope);
+        const canEdit =
+          editable &&
+          !snapshot.readonly &&
+          !draft &&
+          (column.property.type === 'number' ||
+            (column.property.type === 'text' && typeof data.patchTextCell === 'function') ||
+            (column.property.type === 'checkbox' && typeof data.patchCheckboxCell === 'function')) &&
+          !busy &&
+          !pendingFlush &&
+          !viewDraft;
+        if (canEdit) valueCell.append(renderEditButton(row, column.property, value, snapshot.revision));
+        else valueCell.append(renderCellValue(column.property, value));
+      }
+      item.append(label, valueCell);
+      fields.append(item);
+    }
+    return fields;
+  };
+
+  const renderLinkedList = (
+    snapshot: ReadySnapshot,
+    projection: ReturnType<typeof linkedProjection>,
+  ): HTMLElement => {
+    const formulaScope = formulaScopeForRender(snapshot);
+    const list = document.createElement('div');
+    list.className = 'polaris-dados-list';
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-label', projection.hideTitle ? messages.linkedViewRegion : projection.title);
+    for (const row of projection.rows) {
+      const item = document.createElement('article');
+      item.className = 'polaris-dados-list-item';
+      item.setAttribute('role', 'listitem');
+      item.dataset.rowId = row.id;
+      const title = document.createElement('div');
+      title.className = 'polaris-dados-record-title';
+      title.textContent = row.title;
+      item.append(title, renderLinkedRowFields(snapshot, row, projection.properties, formulaScope));
+      list.append(item);
+    }
+    return list;
+  };
+
+  const renderLinkedGallery = (
+    snapshot: ReadySnapshot,
+    projection: ReturnType<typeof linkedProjection>,
+  ): HTMLElement => {
+    const formulaScope = formulaScopeForRender(snapshot);
+    const gallery = document.createElement('div');
+    gallery.className = 'polaris-dados-gallery';
+    gallery.setAttribute('aria-label', projection.hideTitle ? messages.linkedViewRegion : projection.title);
+    for (const row of projection.rows) {
+      const card = document.createElement('article');
+      card.className = 'polaris-dados-card';
+      card.dataset.rowId = row.id;
+      const title = document.createElement('div');
+      title.className = 'polaris-dados-record-title';
+      title.textContent = row.title;
+      card.append(title, renderLinkedRowFields(snapshot, row, projection.properties, formulaScope));
+      gallery.append(card);
+    }
+    return gallery;
+  };
+
+  const renderLinkedBody = (snapshot: ReadySnapshot, config: LinkedViewConfig): HTMLElement => {
+    const projection = linkedProjection(snapshot, config);
+    const body = document.createElement('div');
+    body.className = 'polaris-dados-body';
+    body.dataset.linkedBody = 'true';
+    body.dataset.linkedLayout = projection.layout;
+    if (projection.layout === 'list') {
+      body.append(renderLinkedList(snapshot, projection));
+    } else if (projection.layout === 'gallery') {
+      body.append(renderLinkedGallery(snapshot, projection));
+    } else {
+      const wrap = document.createElement('div');
+      wrap.className = 'polaris-dados-grid-wrap';
+      wrap.append(renderLinkedGrid(snapshot, config));
+      body.append(wrap);
+    }
+    if (projection.rows.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small polaris-dados-empty';
+      empty.dataset.linkedEmpty = 'true';
+      empty.textContent = messages.emptyRows;
+      body.append(empty);
+    }
+    return body;
   };
 
   const renderLinkedRow = (
@@ -1945,15 +2505,19 @@ export function mountPolarisDados(
 
   const updateLinkedGridInPlace = (snapshot: ReadySnapshot): boolean => {
     if (currentViewSnapshot?.status !== 'ready') return false;
-    const projection = projectLinkedView(snapshot, currentViewSnapshot.config, messages.rowTitleColumn);
+    const projection = linkedProjection(snapshot, currentViewSnapshot.config);
+    if (projection.collapsed || projection.layout !== 'table') return false;
     const table = container.querySelector<HTMLTableElement>('table');
     const headingRow = table?.querySelector('thead tr');
     const renderedRows = [...(table?.querySelectorAll<HTMLTableRowElement>('tbody tr') ?? [])];
+    const hasCaption = Boolean(table?.querySelector('caption'));
     if (
       !table ||
       !headingRow ||
+      hasCaption !== !projection.hideTitle ||
       headingRow.children.length !== projection.properties.length ||
-      renderedRows.length !== projection.rows.length
+      renderedRows.length !== projection.rows.length ||
+      (projection.rows.length === 0) !== Boolean(container.querySelector('[data-linked-empty]'))
     )
       return false;
     const headings = [...headingRow.querySelectorAll<HTMLTableCellElement>('th')];
@@ -1973,11 +2537,17 @@ export function mountPolarisDados(
 
     const gridFocus = captureGridFocus(table);
     const formulaScope = formulaScopeForRender(snapshot);
-    table.setAttribute('aria-label', projection.title);
+    table.setAttribute('aria-label', projection.hideTitle ? messages.linkedViewRegion : projection.title);
     const caption = table.querySelector('caption');
     if (caption) caption.textContent = projection.title;
     const toolbarTitle = container.querySelector<HTMLElement>('[data-view-toolbar] [data-view-title]');
     if (toolbarTitle) toolbarTitle.textContent = projection.title;
+    const inlineInput = container.querySelector<HTMLInputElement>(
+      '[data-view-toolbar] [data-action="view-inline-title"]',
+    );
+    if (inlineInput && inlineTitleDraft === null && document.activeElement !== inlineInput) {
+      inlineInput.value = projection.title;
+    }
     for (let column = 0; column < projection.properties.length; column += 1) {
       headings[column]!.textContent = projection.properties[column]!.name;
     }
@@ -2020,9 +2590,15 @@ export function mountPolarisDados(
 
   const refreshLinkedTable = () => {
     if (!view || currentViewSnapshot?.status !== 'ready' || currentSnapshot?.status !== 'ready') return;
-    const replacement = renderLinkedGrid(currentSnapshot, currentViewSnapshot.config);
-    const previous = container.querySelector<HTMLTableElement>('table');
-    const gridFocus = captureGridFocus(previous);
+    if (effectiveCollapsed()) {
+      container.querySelector('[data-linked-body]')?.remove();
+      refreshNotices(currentSnapshot);
+      return;
+    }
+    const replacement = renderLinkedBody(currentSnapshot, currentViewSnapshot.config);
+    const previous = container.querySelector<HTMLElement>('[data-linked-body]');
+    const previousTable = previous?.querySelector<HTMLTableElement>('table') ?? null;
+    const gridFocus = captureGridFocus(previousTable);
     if (previous) previous.replaceWith(replacement);
     else {
       const anchor =
@@ -2033,7 +2609,8 @@ export function mountPolarisDados(
     const toolbarTitle = container.querySelector<HTMLElement>('[data-view-toolbar] [data-view-title]');
     if (toolbarTitle) toolbarTitle.textContent = currentViewSnapshot.config.title;
     refreshNotices(currentSnapshot);
-    if (gridFocus) restoreGridFocus(gridFocus, replacement);
+    const nextTable = replacement.querySelector<HTMLTableElement>('table');
+    if (gridFocus && nextTable) restoreGridFocus(gridFocus, nextTable);
   };
 
   const renderEditButton = (
@@ -2717,14 +3294,16 @@ export function mountPolarisDados(
       if (currentViewSnapshot.readonly)
         notices.append(statusNode('status', messages.readonly, currentViewSnapshot.diagnostic?.message));
       if (snapshot.status === 'ready') {
-        const projection = projectLinkedView(snapshot, currentViewSnapshot.config, messages.rowTitleColumn);
-        if (projection.filterUnavailable) notices.append(statusNode('status', messages.filterUnavailable));
-        if (
-          currentViewSnapshot.config.columnOrder.some(
-            (id) => !snapshot.schema.properties.some((property) => property.id === id),
-          )
-        ) {
-          notices.append(statusNode('status', messages.unavailableColumnReferences));
+        const projection = linkedProjection(snapshot, currentViewSnapshot.config);
+        if (!projection.collapsed) {
+          if (projection.filterUnavailable) notices.append(statusNode('status', messages.filterUnavailable));
+          if (
+            currentViewSnapshot.config.columnOrder.some(
+              (id) => !snapshot.schema.properties.some((property) => property.id === id),
+            )
+          ) {
+            notices.append(statusNode('status', messages.unavailableColumnReferences));
+          }
         }
       }
     }
@@ -2737,9 +3316,7 @@ export function mountPolarisDados(
     !!draft &&
     snapshot?.status === 'ready' &&
     (view && currentViewSnapshot?.status === 'ready'
-      ? projectLinkedView(snapshot, currentViewSnapshot.config, messages.rowTitleColumn).rows.some(
-          (row) => row.id === draft?.rowId,
-        )
+      ? linkedProjection(snapshot, currentViewSnapshot.config).rows.some((row) => row.id === draft?.rowId)
       : snapshot.rows.some((row) => row.id === draft?.rowId)) &&
     snapshot.schema.properties.some((property) => property.id === draft?.propertyId);
 
@@ -3003,7 +3580,7 @@ export function mountPolarisDados(
         checkpointDraft();
       }
       if (view) {
-        if (!container.querySelector('table')) {
+        if (!container.querySelector('[data-linked-body]')) {
           render();
           return;
         }
@@ -3041,7 +3618,7 @@ export function mountPolarisDados(
       notice = { kind: 'error', message: messages.viewDraftStale };
     }
     if (draft) {
-      if (!container.querySelector('table')) {
+      if (!container.querySelector('[data-linked-body]')) {
         render();
         return;
       }
@@ -3516,7 +4093,7 @@ export function mountPolarisDados(
     ) {
       return false;
     }
-    const projection = projectLinkedView(latestData, latestView.config, messages.rowTitleColumn);
+    const projection = linkedProjection(latestData, latestView.config);
     if (!projection.rows.some((candidate) => candidate.id === rowId)) return false;
     if (![...table.querySelectorAll<HTMLTableRowElement>('tbody tr')].some((candidate) => candidate === row))
       return false;

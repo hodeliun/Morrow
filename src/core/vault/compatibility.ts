@@ -66,6 +66,7 @@ const VIEW_KEYS = new Set([
   'hideEmptyGroups',
   'limit',
   'frozen',
+  'search',
   'widgets',
 ]);
 const WIDGET_KEYS = new Set(['id', 'kind', 'prop', 'title', 'wide']);
@@ -544,6 +545,9 @@ function viewIssue(raw: unknown): string | null {
     (typeof raw.frozen !== 'number' || !Number.isInteger(raw.frozen) || raw.frozen <= 0 || raw.frozen > 20)
   ) {
     return 'A database view frozen-column count is not supported.';
+  }
+  if (Object.hasOwn(raw, 'search') && (typeof raw.search !== 'string' || raw.search.length > 500)) {
+    return 'A database view quick-search value is not supported.';
   }
   if (Object.hasOwn(raw, 'widgets')) {
     if (!Array.isArray(raw.widgets) || raw.widgets.length > 40) {

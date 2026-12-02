@@ -324,6 +324,9 @@ export function docToHtml(doc: DocNode, context: RenderContext): string {
           .join('')}</nav>`;
       }
       case 'polarisDadosView': {
+        if (node.attrs?.hideTitle === true) {
+          return '<aside class="linked-view-fallback"><strong>Linked view</strong><p>Linked view unavailable.</p></aside>';
+        }
         const title = escape(String(node.attrs?.title ?? 'Linked view'));
         const source = escape(String(node.attrs?.sourceDatabaseId ?? ''));
         return `<aside class="linked-view-fallback"><strong>${title}</strong><p>Linked view unavailable.</p><p>Source database: <code>${source}</code></p></aside>`;

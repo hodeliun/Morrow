@@ -74,22 +74,30 @@ function fallbackElement(
   titleValue: unknown,
   sourceValue: unknown,
   message = 'Linked view unavailable.',
+  hideTitle = false,
 ): HTMLElement {
   const dom = ownerDocument.createElement('aside');
   dom.className = 'polaris-dados-view-fallback';
   dom.contentEditable = 'false';
 
   const title = ownerDocument.createElement('strong');
-  title.textContent = typeof titleValue === 'string' ? titleValue : 'Linked view';
+  title.textContent = hideTitle
+    ? 'Linked view'
+    : typeof titleValue === 'string'
+      ? titleValue
+      : 'Linked view';
   const unavailable = ownerDocument.createElement('p');
   unavailable.textContent = message;
-  const source = ownerDocument.createElement('p');
-  source.append(ownerDocument.createTextNode('Source database: '));
-  const sourceId = ownerDocument.createElement('code');
-  sourceId.textContent = typeof sourceValue === 'string' ? sourceValue : '';
-  source.append(sourceId);
+  dom.append(title, unavailable);
+  if (!hideTitle) {
+    const source = ownerDocument.createElement('p');
+    source.append(ownerDocument.createTextNode('Source database: '));
+    const sourceId = ownerDocument.createElement('code');
+    sourceId.textContent = typeof sourceValue === 'string' ? sourceValue : '';
+    source.append(sourceId);
+    dom.append(source);
+  }
 
-  dom.append(title, unavailable, source);
   return dom;
 }
 
@@ -131,7 +139,9 @@ function mountLinkedViewProvider(
   let hostSessionChanged = sessionGeneration !== 0 && getSession() !== context.session;
 
   const renderFallback = (message?: string) => {
-    dom.replaceChildren(fallbackElement(document, data.title, data.sourceDatabaseId, message));
+    dom.replaceChildren(
+      fallbackElement(document, data.title, data.sourceDatabaseId, message, data.hideTitle === true),
+    );
   };
 
   const stopMount = (mount: ActiveProviderMount, showFallback = true) => {
@@ -575,6 +585,10 @@ export const PolarisDadosView = Node.create<PolarisDadosViewOptions>({
       title: { default: null },
       columnOrder: { default: null },
       filter: { default: null },
+      hideTitle: { default: null },
+      collapsed: { default: null },
+      layout: { default: null },
+      search: { default: null },
     };
   },
 
@@ -594,8 +608,17 @@ export const PolarisDadosView = Node.create<PolarisDadosViewOptions>({
   renderHTML({ node }) {
     const data = isPolarisDadosViewData(node.attrs) ? node.attrs : null;
     const marker = data ? encodePolarisDadosViewMarker(data) : '';
-    const title = typeof data?.title === 'string' ? data.title : 'Linked view';
+    const hideTitle = data?.hideTitle === true;
+    const title = hideTitle ? 'Linked view' : typeof data?.title === 'string' ? data.title : 'Linked view';
     const source = typeof data?.sourceDatabaseId === 'string' ? data.sourceDatabaseId : '';
+    if (hideTitle) {
+      return [
+        'div',
+        { 'data-morrow-polaris-dados-view': marker },
+        ['strong', {}, title],
+        ['p', {}, 'Linked view unavailable.'],
+      ];
+    }
     return [
       'div',
       { 'data-morrow-polaris-dados-view': marker },
@@ -615,7 +638,15 @@ export const PolarisDadosView = Node.create<PolarisDadosViewOptions>({
       if (data && this.options.mountContext) {
         providerMount = mountLinkedViewProvider(dom, data, this.options.mountContext, editor, view);
       } else {
-        dom.append(fallbackElement(ownerDocument, node.attrs.title, node.attrs.sourceDatabaseId));
+        dom.append(
+          fallbackElement(
+            ownerDocument,
+            node.attrs.title,
+            node.attrs.sourceDatabaseId,
+            undefined,
+            node.attrs.hideTitle === true,
+          ),
+        );
       }
 
       return {
@@ -625,7 +656,15 @@ export const PolarisDadosView = Node.create<PolarisDadosViewOptions>({
           data = nextNode.attrs;
           providerMount?.update(data);
           if (!providerMount) {
-            dom.replaceChildren(fallbackElement(ownerDocument, data.title, data.sourceDatabaseId));
+            dom.replaceChildren(
+              fallbackElement(
+                ownerDocument,
+                data.title,
+                data.sourceDatabaseId,
+                undefined,
+                data.hideTitle === true,
+              ),
+            );
           }
           return true;
         },

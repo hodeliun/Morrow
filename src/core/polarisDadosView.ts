@@ -1,3 +1,5 @@
+export type PolarisDadosViewLayout = 'table' | 'list' | 'gallery';
+
 export interface PolarisDadosViewFilter {
   propertyId: string;
   op: 'gte';
@@ -11,6 +13,10 @@ export interface PolarisDadosViewData extends Record<string, unknown> {
   title: string;
   columnOrder: string[];
   filter: PolarisDadosViewFilter | null;
+  hideTitle?: boolean;
+  collapsed?: boolean;
+  layout?: PolarisDadosViewLayout;
+  search?: string;
 }
 
 export const POLARIS_DADOS_VIEW_NODE = 'polarisDadosView';
@@ -18,9 +24,18 @@ export const POLARIS_DADOS_VIEW_MAX_PAYLOAD_BYTES = 64 * 1024;
 
 const MAX_ID_LENGTH = 128;
 const MAX_TITLE_LENGTH = 300;
+const MAX_SEARCH_LENGTH = 500;
 const MAX_COLUMN_COUNT = 1000;
-const DATA_KEYS = ['version', 'viewId', 'sourceDatabaseId', 'title', 'columnOrder', 'filter'];
+const REQUIRED_DATA_KEYS = ['version', 'viewId', 'sourceDatabaseId', 'title', 'columnOrder', 'filter'] as const;
+const ALLOWED_DATA_KEYS = new Set<string>([
+  ...REQUIRED_DATA_KEYS,
+  'hideTitle',
+  'collapsed',
+  'layout',
+  'search',
+]);
 const FILTER_KEYS = ['propertyId', 'op', 'value'];
+const VIEW_LAYOUTS = new Set<PolarisDadosViewLayout>(['table', 'list', 'gallery']);
 const VIEW_BLOCK_PARENTS = new Set([
   'doc',
   'blockquote',
@@ -45,7 +60,15 @@ function isId(value: unknown): value is string {
 }
 
 function hasValidShape(value: unknown): value is PolarisDadosViewData {
-  if (!isRecord(value) || !hasExactKeys(value, DATA_KEYS) || value.version !== 1) return false;
+  if (!isRecord(value)) return false;
+  const actualKeys = Object.keys(value);
+  if (
+    actualKeys.some((key) => !ALLOWED_DATA_KEYS.has(key)) ||
+    !REQUIRED_DATA_KEYS.every((key) => Object.hasOwn(value, key)) ||
+    value.version !== 1
+  ) {
+    return false;
+  }
   if (!isId(value.viewId) || !isId(value.sourceDatabaseId)) return false;
   if (typeof value.title !== 'string' || value.title.length > MAX_TITLE_LENGTH) return false;
   if (!Array.isArray(value.columnOrder) || value.columnOrder.length > MAX_COLUMN_COUNT) return false;
@@ -65,11 +88,31 @@ function hasValidShape(value: unknown): value is PolarisDadosViewData {
       return false;
     }
   }
+  if (value.hideTitle !== undefined && value.hideTitle !== null && typeof value.hideTitle !== 'boolean') {
+    return false;
+  }
+  if (value.collapsed !== undefined && value.collapsed !== null && typeof value.collapsed !== 'boolean') {
+    return false;
+  }
+  if (
+    value.layout !== undefined &&
+    value.layout !== null &&
+    (typeof value.layout !== 'string' || !VIEW_LAYOUTS.has(value.layout as PolarisDadosViewLayout))
+  ) {
+    return false;
+  }
+  if (
+    value.search !== undefined &&
+    value.search !== null &&
+    (typeof value.search !== 'string' || value.search.length > MAX_SEARCH_LENGTH)
+  ) {
+    return false;
+  }
   return true;
 }
 
 function orderedData(value: PolarisDadosViewData): PolarisDadosViewData {
-  return {
+  const result: PolarisDadosViewData = {
     version: 1,
     viewId: value.viewId,
     sourceDatabaseId: value.sourceDatabaseId,
@@ -80,6 +123,11 @@ function orderedData(value: PolarisDadosViewData): PolarisDadosViewData {
         ? null
         : { propertyId: value.filter.propertyId, op: 'gte', value: value.filter.value },
   };
+  if (value.hideTitle === true) result.hideTitle = true;
+  if (value.collapsed === true) result.collapsed = true;
+  if (value.layout === 'list' || value.layout === 'gallery') result.layout = value.layout;
+  if (typeof value.search === 'string' && value.search.length > 0) result.search = value.search;
+  return result;
 }
 
 function payloadBytes(value: PolarisDadosViewData): Uint8Array | null {

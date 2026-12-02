@@ -67,4 +67,60 @@ describe('polarisDadosView codec (#134 / #361)', () => {
     const listDoc = markdownToDoc(listStartMd);
     expect(JSON.stringify(listDoc)).not.toContain('"polarisDadosView"');
   });
+
+  it('preserves v1 backward compatibility while round-tripping optional #365 fields and hiding source identity when hideTitle is true', () => {
+    const legacyV1Marker = encodePolarisDadosViewMarker(
+      sampleView({ viewId: 'lv-legacy', title: 'Legacy V1' }),
+    );
+    const decodedLegacy = decodePolarisDadosViewMarker(legacyV1Marker);
+    expect(decodedLegacy).toEqual({
+      version: 1,
+      viewId: 'lv-legacy',
+      sourceDatabaseId: 'db-1',
+      title: 'Legacy V1',
+      columnOrder: ['done', 'notes'],
+      filter: { propertyId: 'score', op: 'gte', value: 10 },
+    });
+    expect(encodePolarisDadosViewMarker(decodedLegacy)).toBe(legacyV1Marker);
+
+    const hiddenCollapsedView = sampleView({
+      viewId: 'lv-hidden',
+      title: 'Private Local Title',
+      hideTitle: true,
+      collapsed: true,
+      layout: 'list',
+      search: 'Alpha',
+    });
+    const marker = encodePolarisDadosViewMarker(hiddenCollapsedView);
+    expect(decodePolarisDadosViewMarker(marker)).toEqual(hiddenCollapsedView);
+
+    const md = `# Host\n\n${legacyV1Marker}\n\n${marker}\n`;
+    expect(findUnrepresentablePageContent(md)).toBeNull();
+    const doc = markdownToDoc(md);
+    expect(validateDoc(doc).ok).toBe(true);
+    expect(polarisDadosViewDocIssue(doc)).toBeNull();
+    expect(docToMarkdown(doc)).toBe(md);
+
+    // Hidden title must not expose local title or source database ID in plain text or HTML fallback
+    const hiddenOnlyDoc = markdownToDoc(`# Host\n\n${marker}\n`);
+    const plain = docToPlainText(hiddenOnlyDoc);
+    expect(plain).not.toContain('Private Local Title');
+    expect(plain).not.toContain('db-1');
+    const html = docToHtml(hiddenOnlyDoc, {
+      href: () => null,
+      assetPath: () => '',
+      titleOf: () => null,
+      renderMath: () => '',
+    });
+    expect(html).not.toContain('Private Local Title');
+    expect(html).not.toContain('db-1');
+
+    // Rejects invalid optional field types or non-canonical payloads
+    expect(isPolarisDadosViewData({ ...sampleView(), hideTitle: 'yes' })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), layout: 'kanban' })).toBe(false);
+    expect(isPolarisDadosViewData({ ...sampleView(), search: 'x'.repeat(501) })).toBe(false);
+    const nonCanonicalJson = JSON.stringify({ ...sampleView(), hideTitle: false });
+    const nonCanonicalB64 = btoa(nonCanonicalJson).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    expect(decodePolarisDadosViewMarker(`<!-- morrow:polaris-dados-view:v1:${nonCanonicalB64} -->`)).toBeNull();
+  });
 });
