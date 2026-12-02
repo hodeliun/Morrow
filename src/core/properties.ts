@@ -146,7 +146,7 @@ export function databaseFromSubpages(
   database.views = [newView('table', database, newId)];
   if (database.properties.some((prop) => prop.type === 'select'))
     database.views.push(newView('board', database, newId));
-  if (database.properties.some((prop) => prop.type === 'date'))
+  if (database.properties.some((prop) => prop.type === 'date' || prop.type === 'datetime'))
     database.views.push(newView('calendar', database, newId));
   return { database, rows: adopted.rows };
 }

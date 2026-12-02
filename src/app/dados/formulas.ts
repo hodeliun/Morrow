@@ -79,8 +79,8 @@ export function evaluateCell(
       icon: null,
       cover: null,
       tags: [],
-      createdAt: 0,
-      updatedAt: 0,
+      createdAt: row.createdAt ?? 0,
+      updatedAt: row.updatedAt ?? 0,
       order: 0,
       favorite: false,
       archivedAt: null,
@@ -99,6 +99,17 @@ export function evaluateCell(
     const result = formulaResult(pageMeta, property as unknown as PropDef, database);
     if (result.error) return { kind: 'error', message: result.error };
     return toEvaluatedScalar(result.value);
+  }
+
+  if (property.type === 'createdTime') {
+    return typeof row.createdAt === 'number' && Number.isFinite(row.createdAt)
+      ? { kind: 'number', value: row.createdAt }
+      : { kind: 'null' };
+  }
+  if (property.type === 'updatedTime') {
+    return typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt)
+      ? { kind: 'number', value: row.updatedAt }
+      : { kind: 'null' };
   }
 
   if (!Object.hasOwn(row.properties, property.id)) return { kind: 'missing' };

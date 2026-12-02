@@ -1,9 +1,15 @@
 // every workspace change goes through here, pure and never throwing
+import {
+  isReadOnlyTimestampPropType,
+  isValidCivilDate,
+  isValidIsoDateTime,
+  validateDurationValue,
+} from './dateTimeDuration';
 import { validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
 import { emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
-import type { DatabaseDef, DocNode, PageId, PageKind, PageMeta, PropValue, WorkspaceState } from './model';
+import type { DatabaseDef, DocNode, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { validateNumericConstraint } from './numberFormatting';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
@@ -220,16 +226,12 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       const properties = { ...page.value.properties };
       for (const [key, value] of Object.entries(command.values ?? {})) {
         if (!ID_PATTERN.test(key)) return fail('Invalid property.');
-        if (value === null || value === '' || (Array.isArray(value) && value.length === 0))
+        const prop = parentDb?.properties.find((candidate) => candidate.id === key);
+        if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) {
           delete properties[key];
-        else if (validValue(value)) {
-          if (typeof value === 'number' && parentDb) {
-            const prop = parentDb.properties.find((candidate) => candidate.id === key);
-            if (prop?.type === 'number') {
-              const err = validateNumericConstraint(prop, value);
-              if (err) return fail(err.message);
-            }
-          }
+        } else if (validValue(value)) {
+          const err = prop ? validatePropWriteValue(prop, value) : null;
+          if (err) return fail(err);
           properties[key] = value;
         } else return fail('Invalid property value.');
       }
@@ -284,11 +286,11 @@ function createPage(
   const parentDb = command.parentId ? state.pages[command.parentId]?.database : null;
   if (parentDb && command.properties) {
     for (const [key, value] of Object.entries(command.properties)) {
-      if (typeof value !== 'number') continue;
+      if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) continue;
       const prop = parentDb.properties.find((candidate) => candidate.id === key);
-      if (prop?.type === 'number') {
-        const err = validateNumericConstraint(prop, value);
-        if (err) return fail(err.message);
+      if (prop) {
+        const err = validatePropWriteValue(prop, value);
+        if (err) return fail(err);
       }
     }
   }
@@ -467,6 +469,32 @@ function normalizeTags(tags: unknown): string[] {
     .map((tag) => (typeof tag === 'string' ? normalizeTag(tag) : null))
     .filter((tag): tag is string => tag !== null);
   return [...new Set(result)].slice(0, 100);
+}
+
+function validatePropWriteValue(prop: PropDef, value: PropValue): string | null {
+  if (isReadOnlyTimestampPropType(prop.type)) {
+    return `${prop.name} is read-only and cannot be edited.`;
+  }
+  if (prop.type === 'number') {
+    if (typeof value !== 'number') return `${prop.name} must be a finite number.`;
+    return validateNumericConstraint(prop, value)?.message ?? null;
+  }
+  if (prop.type === 'date') {
+    if (typeof value !== 'string' || !isValidCivilDate(value)) {
+      return `${prop.name} must be a valid calendar date (YYYY-MM-DD).`;
+    }
+  }
+  if (prop.type === 'datetime') {
+    if (typeof value !== 'string' || !isValidIsoDateTime(value)) {
+      return `${prop.name} must be a valid ISO timestamp with time zone.`;
+    }
+  }
+  if (prop.type === 'duration') {
+    if (typeof value !== 'number') return `${prop.name} must be a non-negative finite duration.`;
+    const check = validateDurationValue(value, prop);
+    if (!check.ok) return check.message;
+  }
+  return null;
 }
 
 function validValue(value: unknown): value is PropValue {

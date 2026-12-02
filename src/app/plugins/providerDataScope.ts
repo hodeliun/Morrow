@@ -123,6 +123,30 @@ export function createProviderDataScope(
           },
         }
       : {}),
+    ...(source.patchDateCell
+      ? {
+          patchDateCell(input: Parameters<NonNullable<DataApi['patchDateCell']>>[0]) {
+            if (!active()) return inactive();
+            const captured = captureCellPatchInput(input, 'date', 'opaque');
+            if (captured.databaseId !== null && captured.databaseId !== databaseId) return outOfScope();
+            if (!editable()) return readonly();
+            if (!captured.patch) return invalidValue();
+            return source.patchDateCell!(captured.patch);
+          },
+        }
+      : {}),
+    ...(source.patchDurationCell
+      ? {
+          patchDurationCell(input: Parameters<NonNullable<DataApi['patchDurationCell']>>[0]) {
+            if (!active()) return inactive();
+            const captured = captureCellPatchInput(input, 'duration', 'opaque');
+            if (captured.databaseId !== null && captured.databaseId !== databaseId) return outOfScope();
+            if (!editable()) return readonly();
+            if (!captured.patch) return invalidValue();
+            return source.patchDurationCell!(captured.patch);
+          },
+        }
+      : {}),
     history(input) {
       if (!active()) return inactive();
       const captured = captureDataApiHistoryInput(input, 'opaque');

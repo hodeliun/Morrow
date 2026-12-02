@@ -1,4 +1,9 @@
 import { applyCommand } from '../core/commands';
+import {
+  isValidCivilDate,
+  isValidIsoDateTime,
+  validateDurationValue,
+} from '../core/dateTimeDuration';
 import { validateNumericConstraint } from '../core/numberFormatting';
 import type { Command } from '../core/commands';
 import { isDocEmpty } from '../core/doc';
@@ -425,7 +430,9 @@ export class WorkspaceSession {
         ? candidateValue.length > 0
           ? [...candidateValue]
           : null
-        : (candidateValue as PropValue);
+        : property.type === 'datetime' && typeof candidateValue === 'string'
+          ? new Date(Date.parse(candidateValue)).toISOString()
+          : (candidateValue as PropValue);
     const before = pilotDataCellValue(row.properties, property.id);
     if (!before) {
       return { ok: false, code: 'unsupported', message: 'That cell is not a representable value.' };
@@ -941,7 +948,10 @@ function isPilotDataEditableType(type: PropType): boolean {
     type === 'url' ||
     type === 'checkbox' ||
     type === 'select' ||
-    type === 'multiSelect'
+    type === 'multiSelect' ||
+    type === 'date' ||
+    type === 'datetime' ||
+    type === 'duration'
   );
 }
 
@@ -955,6 +965,24 @@ function validatePilotDataCellCandidate(
         return 'Number cells require a finite number.';
       }
       return validateNumericConstraint(property, candidateValue)?.message ?? null;
+    }
+    case 'date':
+      if (candidateValue === null) return null;
+      return typeof candidateValue === 'string' && isValidCivilDate(candidateValue)
+        ? null
+        : 'Date cells require a valid YYYY-MM-DD calendar date or null.';
+    case 'datetime':
+      if (candidateValue === null) return null;
+      return typeof candidateValue === 'string' && isValidIsoDateTime(candidateValue)
+        ? null
+        : 'Date/time cells require a valid ISO timestamp with timezone or null.';
+    case 'duration': {
+      if (candidateValue === null) return null;
+      if (typeof candidateValue !== 'number') {
+        return 'Duration cells require a finite non-negative number of seconds or null.';
+      }
+      const check = validateDurationValue(candidateValue, property);
+      return check.ok ? null : check.message;
     }
     case 'text':
     case 'email':
@@ -1039,9 +1067,12 @@ function isValidPilotDataCellValue(value: PilotDataHistoryCellValue): boolean {
 function isPilotDataHistoryCellValueForType(value: PilotDataHistoryCellValue, type: PropType): boolean {
   if (value.present === false) return value.value === null;
   if (value.value === null) return isPilotDataEditableType(type);
-  if (type === 'number') return typeof value.value === 'number' && Number.isFinite(value.value);
+  if (type === 'number' || type === 'duration')
+    return typeof value.value === 'number' && Number.isFinite(value.value);
   if (type === 'text' || type === 'email' || type === 'phone' || type === 'url')
     return typeof value.value === 'string' && value.value.length <= 10_000;
+  if (type === 'date' || type === 'datetime')
+    return typeof value.value === 'string' && value.value.length <= 100;
   if (type === 'checkbox') return typeof value.value === 'boolean';
   if (type === 'select') return typeof value.value === 'string' && value.value.length <= 200;
   if (type === 'multiSelect') {
@@ -1092,6 +1123,8 @@ function pilotDataFingerprint(
       page.order,
       page.trashedAt,
       page.encrypted,
+      page.createdAt,
+      page.updatedAt,
       page.properties,
       Object.keys(page.extra)
         .filter((key) => propertyNames.has(key.trim().toLowerCase()))

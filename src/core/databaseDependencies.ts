@@ -773,7 +773,10 @@ export function inspectSourceChangeCompatibility(
         const supported = polarisDadosFilterOperatorsForType(targetProp.type);
         if (!supported.includes(rule.op)) {
           filterIssue =
-            numericOperators.has(rule.op) && targetProp.type !== 'number' && targetProp.type !== 'formula'
+            numericOperators.has(rule.op) &&
+            targetProp.type !== 'number' &&
+            targetProp.type !== 'duration' &&
+            targetProp.type !== 'formula'
               ? {
                   kind: 'not-numeric',
                   propertyId: rule.propertyId,

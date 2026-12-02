@@ -1,4 +1,9 @@
 import {
+  formatCivilDate,
+  formatDuration,
+  formatTimestampDisplay,
+} from '../../core/dateTimeDuration';
+import {
   POLARIS_DADOS_DEFAULT_COLUMN_WIDTH,
   POLARIS_DADOS_DEFAULT_TITLE_WIDTH,
   POLARIS_DADOS_MAX_FROZEN_COLUMNS,
@@ -77,8 +82,29 @@ function rowMatchesQuickSearch(
   if (!needle) return true;
   if (row.title.toLowerCase().includes(needle)) return true;
   return properties.some((property) => {
+    if (property.type === 'createdTime' && typeof row.createdAt === 'number') {
+      return formatTimestampDisplay(row.createdAt, 'en', property.timezone).toLowerCase().includes(needle);
+    }
+    if (property.type === 'updatedTime' && typeof row.updatedAt === 'number') {
+      return formatTimestampDisplay(row.updatedAt, 'en', property.timezone).toLowerCase().includes(needle);
+    }
     const raw = row.properties[property.id];
     if (raw === null || raw === undefined) return false;
+    if (property.type === 'date' && typeof raw === 'string') {
+      return raw.toLowerCase().includes(needle) || formatCivilDate(raw, 'en').toLowerCase().includes(needle);
+    }
+    if (property.type === 'datetime' && typeof raw === 'string') {
+      return (
+        raw.toLowerCase().includes(needle) ||
+        formatTimestampDisplay(raw, 'en', property.timezone).toLowerCase().includes(needle)
+      );
+    }
+    if (property.type === 'duration' && typeof raw === 'number') {
+      return (
+        String(raw).toLowerCase().includes(needle) ||
+        formatDuration(raw, property.durationUnit).toLowerCase().includes(needle)
+      );
+    }
     if (typeof raw === 'string') return raw.toLowerCase().includes(needle);
     if (typeof raw === 'number') return String(raw).toLowerCase().includes(needle);
     if (typeof raw === 'boolean') return (raw ? 'true' : 'false').includes(needle);

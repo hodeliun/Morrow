@@ -6,6 +6,18 @@ import {
   isContactPropType,
   parseContactValue,
 } from './contacts';
+import {
+  dateTimeCalendarDay,
+  formatCivilDate,
+  formatDuration,
+  formatTimestampDisplay,
+  isReadOnlyTimestampPropType,
+  isValidCivilDate,
+  isValidIsoDateTime,
+  parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
+} from './dateTimeDuration';
 import { COLORS, displayTitle } from './model';
 import type {
   ColorName,
@@ -48,7 +60,11 @@ export const VIEW_LABELS: Record<ViewType, string> = {
 export function filterOpsFor(type: PropType | 'title'): FilterOp[] {
   switch (type) {
     case 'number':
+    case 'duration':
     case 'date':
+    case 'datetime':
+    case 'createdTime':
+    case 'updatedTime':
       return ['is', 'isNot', 'gt', 'lt', 'empty', 'notEmpty'];
     case 'checkbox':
       return ['checked', 'unchecked', 'empty', 'notEmpty'];
@@ -66,7 +82,8 @@ export function newOption(name: string, index: number, newId: () => string): Sel
 
 export function newView(type: ViewType, database: DatabaseDef, newId: () => string): ViewDef {
   const select = database.properties.find((prop) => prop.type === 'select');
-  const date = database.properties.find((prop) => prop.type === 'date');
+  const dateProps = database.properties.filter((prop) => prop.type === 'date' || prop.type === 'datetime');
+  const date = database.properties.find((prop) => prop.type === 'date') ?? dateProps[0];
   return {
     id: newId(),
     name: VIEW_LABELS[type],
@@ -77,7 +94,7 @@ export function newView(type: ViewType, database: DatabaseDef, newId: () => stri
     dateProp: type === 'calendar' || type === 'timeline' ? (date?.id ?? null) : null,
     // a timeline ends its bars at a second date when the database has one
     ...(type === 'timeline'
-      ? { endProp: database.properties.filter((prop) => prop.type === 'date')[1]?.id ?? null }
+      ? { endProp: dateProps.filter((prop) => prop.id !== date?.id)[0]?.id ?? null }
       : {}),
     hidden: [],
     // a dashboard starts with the number of rows and charts of what the database already has
@@ -87,8 +104,10 @@ export function newView(type: ViewType, database: DatabaseDef, newId: () => stri
 
 function defaultWidgets(database: DatabaseDef, newId: () => string): Widget[] {
   const select = database.properties.find((prop) => prop.type === 'select');
-  const number = database.properties.find((prop) => prop.type === 'number');
-  const date = database.properties.find((prop) => prop.type === 'date');
+  const number = database.properties.find((prop) => prop.type === 'number' || prop.type === 'duration');
+  const date =
+    database.properties.find((prop) => prop.type === 'date') ??
+    database.properties.find((prop) => prop.type === 'datetime');
   return [
     { id: newId(), kind: 'count', prop: null },
     ...(number ? [{ id: newId(), kind: 'sum' as const, prop: number.id }] : []),
@@ -183,6 +202,8 @@ export function valueOf(page: PageMeta, propId: string, database?: DatabaseDef):
   if (propId === UPDATED_PROP) return page.updatedAt;
   const prop = database?.properties.find((candidate) => candidate.id === propId);
   if (prop?.type === 'formula') return formulaResult(page, prop, database!).value;
+  if (prop?.type === 'createdTime') return page.createdAt;
+  if (prop?.type === 'updatedTime') return page.updatedAt;
   return page.properties[propId] ?? null;
 }
 
@@ -260,9 +281,17 @@ export function formulaResult(
       const target = otherDatabase?.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!target) return null;
       if (target.type === 'formula') return formulaResult(other, target, otherDatabase!, depth + 1).value;
+      if (target.type === 'createdTime') return other.createdAt;
+      if (target.type === 'updatedTime') return other.updatedAt;
       const value = other.properties[target.id] ?? null;
       if (target.type === 'checkbox') return value === true;
-      if (target.type === 'number' || typeof value === 'boolean') return value as FormulaValue;
+      if (
+        target.type === 'number' ||
+        target.type === 'duration' ||
+        target.type === 'datetime' ||
+        typeof value === 'boolean'
+      )
+        return value as FormulaValue;
       const text = formatValue(target, value);
       return text === '' ? null : text;
     });
@@ -280,9 +309,17 @@ export function formulaResult(
         return null;
       }
       if (other.type === 'formula') return formulaResult(page, other, database, depth + 1).value;
+      if (other.type === 'createdTime') return page.createdAt;
+      if (other.type === 'updatedTime') return page.updatedAt;
       const value = page.properties[other.id] ?? null;
       if (other.type === 'checkbox') return value === true;
-      if (other.type === 'number' || typeof value === 'boolean') return value as FormulaValue;
+      if (
+        other.type === 'number' ||
+        other.type === 'duration' ||
+        other.type === 'datetime' ||
+        typeof value === 'boolean'
+      )
+        return value as FormulaValue;
       const text = formatValue(other, value);
       return text === '' ? null : text;
     },
@@ -311,6 +348,15 @@ export function formatValue(prop: PropDef | undefined, value: PropValue): string
         .join(', ');
     case 'checkbox':
       return value === true ? 'Yes' : 'No';
+    case 'datetime':
+      return typeof value === 'string' ? formatTimestampDisplay(value, 'en', prop.timezone) : String(value);
+    case 'duration':
+      return typeof value === 'number' ? formatDuration(value, prop.durationUnit) : String(value);
+    case 'createdTime':
+    case 'updatedTime':
+      return typeof value === 'number' && Number.isFinite(value)
+        ? formatTimestampDisplay(value, 'en', prop.timezone)
+        : '';
     case 'url':
     case 'email':
     case 'phone':
@@ -339,6 +385,11 @@ function compareValues(a: PropValue, b: PropValue, prop: PropDef | undefined): n
   // empty values sort last whichever way the column is sorted
   if (isEmpty(a)) return 1;
   if (isEmpty(b)) return -1;
+  if (prop?.type === 'datetime' && typeof a === 'string' && typeof b === 'string') {
+    const pa = Date.parse(a);
+    const pb = Date.parse(b);
+    if (Number.isFinite(pa) && Number.isFinite(pb)) return pa - pb;
+  }
   if (typeof a === 'number' && typeof b === 'number') return a - b;
   if (typeof a === 'boolean' && typeof b === 'boolean') return Number(b) - Number(a);
   if (prop?.type === 'select') {
@@ -351,6 +402,33 @@ function compareValues(a: PropValue, b: PropValue, prop: PropDef | undefined): n
     numeric: true,
     sensitivity: 'base',
   });
+}
+
+function comparableTimestamp(
+  prop: PropDef | undefined,
+  value: PropValue,
+  wanted: PropValue,
+): { rowMs: number; wantedMs: number } | null {
+  const rowMs =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && isValidIsoDateTime(value)
+        ? Date.parse(value)
+        : NaN;
+  if (!Number.isFinite(rowMs)) return null;
+  if (typeof wanted === 'number' && Number.isFinite(wanted)) {
+    return { rowMs, wantedMs: wanted };
+  }
+  if (typeof wanted !== 'string') return null;
+  const trimmed = wanted.trim();
+  if (isValidCivilDate(trimmed)) {
+    const rowDay = dateTimeCalendarDay(new Date(rowMs).toISOString(), prop?.timezone);
+    if (!rowDay) return null;
+    return { rowMs: Date.parse(`${rowDay}T00:00:00Z`), wantedMs: Date.parse(`${trimmed}T00:00:00Z`) };
+  }
+  const parsed = parseDateTimeInput(trimmed, prop?.timezone);
+  if (!parsed.ok || parsed.value === null) return null;
+  return { rowMs, wantedMs: Date.parse(parsed.value) };
 }
 
 export function matchesFilter(page: PageMeta, rule: FilterRule, database: DatabaseDef): boolean {
@@ -378,6 +456,24 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
     case 'gt':
     case 'lt': {
       if (isEmpty(value) || wanted === null || wanted === '') return false;
+      if (prop?.type === 'datetime' || prop?.type === 'createdTime' || prop?.type === 'updatedTime') {
+        const cmp = comparableTimestamp(prop, value, wanted);
+        if (!cmp) return false;
+        return rule.op === 'gt' ? cmp.rowMs > cmp.wantedMs : cmp.rowMs < cmp.wantedMs;
+      }
+      if (prop?.type === 'duration' && typeof value === 'number') {
+        const target =
+          typeof wanted === 'number'
+            ? wanted
+            : typeof wanted === 'string'
+              ? (() => {
+                  const parsed = parseDurationInput(wanted, prop.durationUnit);
+                  return parsed.ok ? parsed.value : null;
+                })()
+              : null;
+        if (target === null || !Number.isFinite(target)) return false;
+        return rule.op === 'gt' ? value > target : value < target;
+      }
       const order =
         typeof value === 'number' ? value - Number(wanted) : String(value).localeCompare(String(wanted));
       return rule.op === 'gt' ? order > 0 : order < 0;
@@ -387,7 +483,21 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
       let same: boolean;
       if (wanted === null || wanted === '') same = isEmpty(value);
       else if (Array.isArray(value)) same = value.includes(String(wanted));
-      else if (typeof value === 'number') same = value === Number(wanted);
+      else if (prop?.type === 'datetime' || prop?.type === 'createdTime' || prop?.type === 'updatedTime') {
+        const cmp = comparableTimestamp(prop, value, wanted);
+        same = cmp !== null && cmp.rowMs === cmp.wantedMs;
+      } else if (prop?.type === 'duration' && typeof value === 'number') {
+        const target =
+          typeof wanted === 'number'
+            ? wanted
+            : typeof wanted === 'string'
+              ? (() => {
+                  const parsed = parseDurationInput(wanted, prop.durationUnit);
+                  return parsed.ok ? parsed.value : null;
+                })()
+              : null;
+        same = target !== null && value === target;
+      } else if (typeof value === 'number') same = value === Number(wanted);
       else if (prop?.type === 'select' || rule.prop === TITLE_PROP || prop?.type === 'date')
         same = String(value ?? '').toLowerCase() === String(wanted).toLowerCase();
       else if (prop && isContactPropType(prop.type) && typeof value === 'string') {
@@ -431,6 +541,9 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
     if (typeof raw === 'number' && (prop.type === 'number' || prop.type === 'formula')) {
       const displayText = formatPropNumber(raw, prop, resolveDisplayLocale('en')).toLowerCase();
       if (displayText.includes(needle)) return true;
+    }
+    if (prop.type === 'date' && typeof raw === 'string') {
+      if (formatCivilDate(raw, 'en').toLowerCase().includes(needle)) return true;
     }
     if (isContactPropType(prop.type) && typeof raw === 'string') {
       return contactSearchableText(prop.type, raw).toLowerCase().includes(needle);
@@ -538,8 +651,34 @@ export function convertValue(from: PropDef, to: PropDef, value: PropValue): Prop
     }
     case 'checkbox':
       return value === true || /^(yes|true|x|1)$/i.test(text.trim());
-    case 'date':
-      return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : null;
+    case 'date': {
+      if (from.type === 'datetime' && typeof value === 'string' && isValidIsoDateTime(value)) {
+        return dateTimeCalendarDay(value, from.timezone);
+      }
+      if ((from.type === 'createdTime' || from.type === 'updatedTime') && typeof value === 'number') {
+        return dateTimeCalendarDay(new Date(value).toISOString(), from.timezone);
+      }
+      const prefix = /^\d{4}-\d{2}-\d{2}/.exec(text)?.[0];
+      return prefix && isValidCivilDate(prefix) ? prefix : null;
+    }
+    case 'datetime': {
+      if (from.type === 'date' && typeof value === 'string' && isValidCivilDate(value)) {
+        const parsed = parseDateTimeInput(`${value}T00:00`, to.timezone);
+        return parsed.ok ? parsed.value : null;
+      }
+      if ((from.type === 'createdTime' || from.type === 'updatedTime') && typeof value === 'number') {
+        return Number.isFinite(value) ? new Date(value).toISOString() : null;
+      }
+      const parsed = parseDateTimeInput(typeof value === 'string' ? value : text, to.timezone);
+      return parsed.ok ? parsed.value : null;
+    }
+    case 'duration': {
+      if (typeof value === 'number') {
+        return validateDurationValue(value, to).ok ? value : null;
+      }
+      const parsed = parseDurationInput(text, to.durationUnit);
+      return parsed.ok ? parsed.value : null;
+    }
     case 'select': {
       const first = text.split(',')[0]!.trim().toLowerCase();
       return to.options.find((option) => option.name.toLowerCase() === first)?.id ?? null;
@@ -562,6 +701,8 @@ export function convertValue(from: PropDef, to: PropDef, value: PropValue): Prop
             .map((name) => name.trim())
             .filter(Boolean)
         : null;
+    case 'createdTime':
+    case 'updatedTime':
     case 'formula':
       return null;
     default:
@@ -626,11 +767,20 @@ export function parseCellValue(prop: PropDef, raw: string): PropValue {
     case 'checkbox':
       return /^(yes|true)$/i.test(value);
     case 'date': {
+      if (isValidCivilDate(value)) return value;
       const time = Date.parse(value);
       if (Number.isNaN(time)) return null;
       const date = new Date(time);
       const pad = (n: number) => String(n).padStart(2, '0');
       return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    }
+    case 'datetime': {
+      const parsed = parseDateTimeInput(value, prop.timezone);
+      return parsed.ok ? parsed.value : null;
+    }
+    case 'duration': {
+      const parsed = parseDurationInput(value, prop.durationUnit);
+      return parsed.ok ? parsed.value : null;
     }
     case 'select':
       return prop.options.find((option) => option.name.toLowerCase() === value.toLowerCase())?.id ?? null;
@@ -825,7 +975,7 @@ export function planDuplicateProperty(
   const commands: Command[] = [
     { type: 'database.set', id: databaseId, database: nextDatabase, now },
   ];
-  if (includeValues && source.type !== 'formula') {
+  if (includeValues && source.type !== 'formula' && !isReadOnlyTimestampPropType(source.type)) {
     for (const row of rowsOf(state, databaseId)) {
       if (!Object.hasOwn(row.properties, propertyId)) continue;
       const value = row.properties[propertyId];

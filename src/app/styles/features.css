@@ -1705,6 +1705,16 @@ td:hover .prop-empty,
   color: var(--danger, #c62828);
   font-size: var(--text-xs);
 }
+.prop-datetime-edit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+.prop-datetime-edit > input {
+  min-width: 0;
+  flex: 1;
+}
 .db-number-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));

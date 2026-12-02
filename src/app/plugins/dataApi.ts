@@ -31,6 +31,8 @@ export interface DataApiDiagnostic {
 export interface DataApiRow {
   readonly id: PageId;
   readonly title: string;
+  readonly createdAt?: number;
+  readonly updatedAt?: number;
   /** Missing keys and keys whose value is null remain distinct. */
   readonly properties: DeepReadonly<Record<string, PropValue>>;
 }
@@ -147,6 +149,22 @@ export interface DataApi {
     value: string | readonly string[] | null;
     expectedRevision: string;
   }): DataApiPatchResult;
+  /** Stages one civil date (YYYY-MM-DD), zoned ISO timestamp, or null edit for an opted-in date/datetime property. */
+  patchDateCell?(input: {
+    databaseId: PageId;
+    rowId: PageId;
+    propertyId: string;
+    value: string | null;
+    expectedRevision: string;
+  }): DataApiPatchResult;
+  /** Stages one non-negative finite duration in seconds or null edit for an opted-in duration property. */
+  patchDurationCell?(input: {
+    databaseId: PageId;
+    rowId: PageId;
+    propertyId: string;
+    value: number | null;
+    expectedRevision: string;
+  }): DataApiPatchResult;
   /** Restores one contextual data-cell edit in memory; the caller must flush to persist it. */
   history(input: {
     databaseId: PageId;
@@ -206,7 +224,7 @@ export function createDataApi(options: {
 
   const patch = (
     input: unknown,
-    expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice',
+    expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration',
   ): DataApiPatchResult => {
     if (!isActive()) return apiError('owner-inactive', 'This plugin data API handle is no longer active.');
     if (options.isHostReadonly()) return apiError('host-readonly', 'Morrow is in read-only mode.');
@@ -254,6 +272,17 @@ export function createDataApi(options: {
       property.type !== 'multiSelect'
     ) {
       return apiError('read-only', 'Only select and multiSelect properties can be edited by this API method.');
+    }
+    if (
+      expectedValueType === 'date' &&
+      property &&
+      property.type !== 'date' &&
+      property.type !== 'datetime'
+    ) {
+      return apiError('read-only', 'Only date and datetime properties can be edited by this API method.');
+    }
+    if (expectedValueType === 'duration' && property && property.type !== 'duration') {
+      return apiError('read-only', 'Only duration properties can be edited by this API method.');
     }
     const result = backend.patchCell(parsed);
     if (!result.ok) return apiError(result.code as DataApiErrorCode, result.message);
@@ -313,6 +342,24 @@ export function createDataApi(options: {
       expectedRevision: string;
     }): DataApiPatchResult {
       return patch(input, 'choice');
+    },
+    patchDateCell(input: {
+      databaseId: PageId;
+      rowId: PageId;
+      propertyId: string;
+      value: string | null;
+      expectedRevision: string;
+    }): DataApiPatchResult {
+      return patch(input, 'date');
+    },
+    patchDurationCell(input: {
+      databaseId: PageId;
+      rowId: PageId;
+      propertyId: string;
+      value: number | null;
+      expectedRevision: string;
+    }): DataApiPatchResult {
+      return patch(input, 'duration');
     },
     history(input: {
       databaseId: PageId;
@@ -444,7 +491,12 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<number>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'text' | 'contact',
+  expectedValueType: 'duration',
+  revisionValidation?: RevisionValidation,
+): CapturedDataApiCellPatch<number | null>;
+export function captureCellPatchInput(
+  input: unknown,
+  expectedValueType: 'text' | 'contact' | 'date',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<string | null>;
 export function captureCellPatchInput(
@@ -459,12 +511,12 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<string | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice',
+  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice',
+  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration',
   revisionValidation: RevisionValidation = 'native',
 ): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null> {
   const captured = ownDataFields(input, ['databaseId', 'rowId', 'propertyId', 'value', 'expectedRevision']);
@@ -489,7 +541,9 @@ export function captureCellPatchInput(
       value.every((item) => typeof item === 'string' && item.length <= 200));
   if (
     (expectedValueType === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) ||
-    ((expectedValueType === 'text' || expectedValueType === 'contact') &&
+    (expectedValueType === 'duration' &&
+      !(value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0))) ||
+    ((expectedValueType === 'text' || expectedValueType === 'contact' || expectedValueType === 'date') &&
       !(value === null || (typeof value === 'string' && value.length <= 10_000))) ||
     (expectedValueType === 'checkbox' && !(typeof value === 'boolean' || value === null)) ||
     (expectedValueType === 'choice' && !validChoice)

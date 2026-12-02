@@ -1,10 +1,18 @@
 // how one page maps to its markdown file: frontmatter for metadata, the body for content
 import { dailyTitle, parseDateKey } from '../daily';
+import {
+  isTimeZoneEligiblePropType,
+  isValidCivilDate,
+  isValidIsoDateTime,
+  parseDurationInput,
+  validateDurationValue,
+} from '../dateTimeDuration';
 import { isRecord } from '../doc';
 import { normalizeDatabase } from '../migrations';
 import {
   COLORS,
   displayTitle,
+  DURATION_UNITS,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
@@ -13,7 +21,14 @@ import {
   MAX_TITLE_LENGTH,
   validCover,
 } from '../model';
-import type { DatabaseDef, PageKind, PageMeta, PropDef, PropValue, SelectOption } from '../model';
+import type {
+  DatabaseDef,
+  PageKind,
+  PageMeta,
+  PropDef,
+  PropValue,
+  SelectOption,
+} from '../model';
 import {
   findKey,
   joinFrontmatter,
@@ -237,8 +252,16 @@ export function writeProperty(prop: PropDef, value: PropValue | undefined, prese
       return option?.name;
     }
     case 'formula':
+    case 'createdTime':
+    case 'updatedTime':
       // computed every time, never written
       return undefined;
+    case 'date':
+      return typeof value === 'string' && isValidCivilDate(value) ? value : undefined;
+    case 'datetime':
+      return typeof value === 'string' && isValidIsoDateTime(value) ? value : undefined;
+    case 'duration':
+      return typeof value === 'number' && validateDurationValue(value).ok ? value : undefined;
     case 'relation': {
       // links in the frontmatter, the way obsidian writes them, so the related pages show up in its graph too
       const targets = (Array.isArray(value) ? value : [String(value)]).filter(Boolean);
@@ -324,6 +347,8 @@ export function readProperty(
       return { value: ids.length ? [...new Set(ids)] : null, added };
     }
     case 'formula':
+    case 'createdTime':
+    case 'updatedTime':
       return { value: null, added };
     case 'relation': {
       const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/,(?![^[]*\]\])/) : [];
@@ -341,7 +366,28 @@ export function readProperty(
     case 'date': {
       const text = raw instanceof Date ? raw.toISOString() : scalarText(raw);
       const match = text ? /^\d{4}-\d{2}-\d{2}/.exec(text) : null;
-      return { value: match ? match[0] : null, added };
+      return { value: match && isValidCivilDate(match[0]) ? match[0] : null, added };
+    }
+    case 'datetime': {
+      if (raw instanceof Date) {
+        return { value: Number.isFinite(raw.getTime()) ? raw.toISOString() : null, added };
+      }
+      const text = scalarText(raw);
+      if (!text || !isValidIsoDateTime(text)) return { value: null, added };
+      return {
+        value: preserveOptedInValue ? text : new Date(Date.parse(text)).toISOString(),
+        added,
+      };
+    }
+    case 'duration': {
+      if (typeof raw === 'number') {
+        return { value: validateDurationValue(raw).ok ? raw : null, added };
+      }
+      if (!preserveOptedInValue && typeof raw === 'string') {
+        const parsed = parseDurationInput(raw, prop.durationUnit);
+        return { value: parsed.ok ? parsed.value : null, added };
+      }
+      return { value: null, added };
     }
     default: {
       const text = scalarText(raw);
@@ -359,7 +405,7 @@ export function takeProperties(
   newOptionId: () => string,
 ): void {
   for (const prop of database.properties) {
-    if (prop.type === 'formula') continue;
+    if (prop.type === 'formula' || prop.type === 'createdTime' || prop.type === 'updatedTime') continue;
     const key = findKey(extra, prop.name);
     if (key === undefined) continue;
     const raw = extra[key];
@@ -436,8 +482,12 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
           ? prop.max
           : undefined;
       const timezone =
-        prop.type === 'date' && prop.timezone && isValidTimeZone(prop.timezone)
+        isTimeZoneEligiblePropType(prop.type) && prop.timezone && isValidTimeZone(prop.timezone)
           ? prop.timezone.trim()
+          : undefined;
+      const durationUnit =
+        prop.type === 'duration' && prop.durationUnit && DURATION_UNITS.includes(prop.durationUnit)
+          ? prop.durationUnit
           : undefined;
       return {
         id: prop.id,
@@ -456,6 +506,7 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(max !== undefined ? { max } : {}),
         ...(step !== undefined ? { step } : {}),
         ...(timezone ? { timezone } : {}),
+        ...(durationUnit ? { durationUnit } : {}),
         ...(prop.type === 'text' && prop.wrap ? { wrap: true } : {}),
         ...(prop.type === 'relation' && prop.relation ? { relation: prop.relation } : {}),
         ...(prop.type === 'formula' && prop.notify ? { notify: true } : {}),

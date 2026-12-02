@@ -6,6 +6,16 @@ import {
   parseContactValue,
 } from '../../core/contacts';
 import type { ContactPropType } from '../../core/contacts';
+import {
+  formatCivilDate,
+  formatDateTimeForInput,
+  formatDuration,
+  formatTimestampDisplay,
+  isValidCivilDate,
+  parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
+} from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
 import { openExternal } from '../platform/desktop';
 import {
@@ -136,7 +146,30 @@ interface ChoiceDraft extends DraftBase {
   searchQuery: string;
 }
 
-type Draft = NumberDraft | TextDraft | CheckboxDraft | ContactDraft | ChoiceDraft;
+interface DateDraft extends DraftBase {
+  readonly kind: 'date';
+  rawValue: string;
+}
+
+interface DateTimeDraft extends DraftBase {
+  readonly kind: 'datetime';
+  rawValue: string;
+}
+
+interface DurationDraft extends DraftBase {
+  readonly kind: 'duration';
+  rawValue: string;
+}
+
+type Draft =
+  | NumberDraft
+  | TextDraft
+  | CheckboxDraft
+  | ContactDraft
+  | ChoiceDraft
+  | DateDraft
+  | DateTimeDraft
+  | DurationDraft;
 
 interface PendingFlush {
   readonly kind: 'cell' | 'history';
@@ -2466,6 +2499,7 @@ export function mountPolarisDados(
             valInput.type =
               colType === 'number' ? 'number' : colType === 'date' ? 'date' : 'text';
             if (colType === 'number') valInput.step = 'any';
+            if (colType === 'duration') valInput.placeholder = messages.durationPlaceholder;
             valInput.dataset.action = 'view-filter-rule-value';
             valInput.dataset.groupId = group.id;
             valInput.dataset.ruleIndex = String(ruleIndex);
@@ -4731,7 +4765,10 @@ export function mountPolarisDados(
     (property.type === 'checkbox' && typeof data.patchCheckboxCell === 'function') ||
     (isContactPropType(property.type) && typeof data.patchContactCell === 'function') ||
     ((property.type === 'select' || property.type === 'multiSelect') &&
-      typeof data.patchChoiceCell === 'function');
+      typeof data.patchChoiceCell === 'function') ||
+    ((property.type === 'date' || property.type === 'datetime') &&
+      typeof data.patchDateCell === 'function') ||
+    (property.type === 'duration' && typeof data.patchDurationCell === 'function');
 
   const openCellEditor = (
     row: DataApiRow,
@@ -4825,6 +4862,28 @@ export function mountPolarisDados(
         multi: property.type === 'multiSelect',
         selectedIds,
         searchQuery: '',
+      };
+    } else if (property.type === 'date') {
+      if (seedText !== null || typeof data.patchDateCell !== 'function') return false;
+      draft = {
+        ...base,
+        kind: 'date',
+        rawValue: typeof latestValue === 'string' ? latestValue : '',
+      };
+    } else if (property.type === 'datetime') {
+      if (seedText !== null || typeof data.patchDateCell !== 'function') return false;
+      draft = {
+        ...base,
+        kind: 'datetime',
+        rawValue: typeof latestValue === 'string' ? formatDateTimeForInput(latestValue, property.timezone) : '',
+      };
+    } else if (property.type === 'duration') {
+      if (seedText !== null || typeof data.patchDurationCell !== 'function') return false;
+      draft = {
+        ...base,
+        kind: 'duration',
+        rawValue:
+          typeof latestValue === 'number' ? formatDuration(latestValue, property.durationUnit) : '',
       };
     } else if (property.type === 'number') {
       if (seedText !== null) return false;
@@ -4946,17 +5005,42 @@ export function mountPolarisDados(
     if (draft?.kind === 'choice') return renderChoiceEditor(row, property, draft);
     const editor = document.createElement('div');
     editor.dataset.editor = property.id;
+    const isTemporalOrDuration =
+      draft?.kind === 'date' || draft?.kind === 'datetime' || draft?.kind === 'duration';
     const input = document.createElement('input');
-    input.type = 'number';
-    input.step = 'any';
+    input.type =
+      draft?.kind === 'date'
+        ? 'date'
+        : draft?.kind === 'datetime' || draft?.kind === 'duration'
+          ? 'text'
+          : 'number';
+    if (input.type === 'number') input.step = 'any';
+    if (draft?.kind === 'duration') input.placeholder = messages.durationPlaceholder;
+    if (draft?.kind === 'datetime') input.placeholder = 'YYYY-MM-DD HH:mm';
     input.autocomplete = 'off';
-    input.value = draft?.kind === 'number' ? draft.rawValue : '';
+    input.value =
+      draft?.kind === 'number' ||
+      draft?.kind === 'date' ||
+      draft?.kind === 'datetime' ||
+      draft?.kind === 'duration'
+        ? draft.rawValue
+        : '';
     input.dataset.field = property.id;
     input.dataset.rowId = row.id;
     input.dataset.focusKey = focusKey('input', row.id, property.id);
     input.setAttribute('aria-label', messages.editorCell(property.name, row.title));
     input.addEventListener('input', () => {
-      if (draft?.kind !== 'number' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
+      if (
+        !draft ||
+        (draft.kind !== 'number' &&
+          draft.kind !== 'date' &&
+          draft.kind !== 'datetime' &&
+          draft.kind !== 'duration') ||
+        draft.rowId !== row.id ||
+        draft.propertyId !== property.id
+      ) {
+        return;
+      }
       draft.rawValue = input.value;
       if (draft.errorCode === 'stale-revision') return;
       draft.errorCode = null;
@@ -4997,6 +5081,27 @@ export function mountPolarisDados(
     save.textContent = messages.save;
     save.disabled = draftWriteBlocked();
     save.addEventListener('click', () => void saveDraft());
+    actions.append(save);
+    if (isTemporalOrDuration) {
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.dataset.action = 'clear';
+      clearBtn.dataset.focusKey = focusKey('clear', row.id, property.id);
+      clearBtn.textContent = messages.clearValue;
+      clearBtn.disabled = draftWriteBlocked();
+      clearBtn.addEventListener('click', () => {
+        if (
+          !draft ||
+          (draft.kind !== 'date' && draft.kind !== 'datetime' && draft.kind !== 'duration')
+        ) {
+          return;
+        }
+        draft.rawValue = '';
+        input.value = '';
+        void saveDraft();
+      });
+      actions.append(clearBtn);
+    }
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.dataset.action = 'cancel';
@@ -5004,7 +5109,7 @@ export function mountPolarisDados(
     cancel.textContent = messages.cancel;
     cancel.disabled = busy;
     cancel.addEventListener('click', cancelDraft);
-    actions.append(save, cancel);
+    actions.append(cancel);
     editor.append(actions);
     return editor;
   };
@@ -5723,6 +5828,14 @@ export function mountPolarisDados(
       case 'null':
         return { ...evaluated, text: messages.blank, accessibleText: messages.blank };
       case 'number': {
+        if (property.type === 'duration') {
+          const text = formatDuration(evaluated.value, property.durationUnit);
+          return { ...evaluated, text, accessibleText: text };
+        }
+        if (property.type === 'createdTime' || property.type === 'updatedTime') {
+          const text = formatTimestampDisplay(evaluated.value, displayLocale, property.timezone);
+          return { ...evaluated, text, accessibleText: text || messages.blank };
+        }
         const text = formatNumberCell(evaluated.value, property);
         return { ...evaluated, text, accessibleText: text };
       }
@@ -5730,8 +5843,17 @@ export function mountPolarisDados(
         const text = evaluated.value ? messages.trueValue : messages.falseValue;
         return { ...evaluated, text, accessibleText: text };
       }
-      case 'text':
+      case 'text': {
+        if (property.type === 'date') {
+          const text = formatCivilDate(evaluated.value, displayLocale);
+          return { ...evaluated, text, accessibleText: text || messages.blank };
+        }
+        if (property.type === 'datetime') {
+          const text = formatTimestampDisplay(evaluated.value, displayLocale, property.timezone);
+          return { ...evaluated, text, accessibleText: text || messages.blank };
+        }
         return { ...evaluated, text: evaluated.value, accessibleText: evaluated.value || messages.blank };
+      }
       case 'list': {
         const text = evaluated.value.map((item) => String(item)).join(', ');
         return { ...evaluated, text, accessibleText: text || messages.blank };
@@ -6262,8 +6384,27 @@ export function mountPolarisDados(
       refreshDraftUi();
       return;
     }
+    if ((activeDraft.kind === 'date' || activeDraft.kind === 'datetime') && typeof data.patchDateCell !== 'function') {
+      activeDraft.blocked = 'readonly';
+      activeDraft.errorDetail = 'Date editing is not available in this host.';
+      notice = { kind: 'status', message: messages.readonly, detail: activeDraft.errorDetail };
+      refreshDraftUi();
+      return;
+    }
+    if (activeDraft.kind === 'duration' && typeof data.patchDurationCell !== 'function') {
+      activeDraft.blocked = 'readonly';
+      activeDraft.errorDetail = 'Duration editing is not available in this host.';
+      notice = { kind: 'status', message: messages.readonly, detail: activeDraft.errorDetail };
+      refreshDraftUi();
+      return;
+    }
 
     let numberValue: number | null = null;
+    let dateValue: string | null = null;
+    let durationValue: number | null = null;
+    const draftProperty = latest.schema.properties.find(
+      (candidate) => candidate.id === activeDraft.propertyId,
+    );
     if (activeDraft.kind === 'number') {
       const parsed = parseFiniteNumber(activeDraft.rawValue);
       if (!parsed.ok) {
@@ -6273,9 +6414,6 @@ export function mountPolarisDados(
         refreshDraftUi();
         return;
       }
-      const draftProperty = latest.schema.properties.find(
-        (candidate) => candidate.id === activeDraft.propertyId,
-      );
       if (draftProperty) {
         const constraint = validateNumericConstraint(draftProperty, parsed.value);
         if (constraint) {
@@ -6295,6 +6433,56 @@ export function mountPolarisDados(
         }
       }
       numberValue = parsed.value;
+    } else if (activeDraft.kind === 'date') {
+      const trimmed = activeDraft.rawValue.trim();
+      if (trimmed !== '' && !isValidCivilDate(trimmed)) {
+        const detail = messages.invalidDate(draftProperty?.name ?? activeDraft.propertyId);
+        activeDraft.errorCode = 'invalid-value';
+        activeDraft.errorDetail = detail;
+        notice = { kind: 'error', message: detail, detail };
+        refreshDraftUi();
+        return;
+      }
+      dateValue = trimmed === '' ? null : trimmed;
+    } else if (activeDraft.kind === 'datetime') {
+      const parsed = parseDateTimeInput(activeDraft.rawValue, draftProperty?.timezone);
+      if (!parsed.ok) {
+        const detail = messages.invalidDateTime(draftProperty?.name ?? activeDraft.propertyId);
+        activeDraft.errorCode = 'invalid-value';
+        activeDraft.errorDetail = detail;
+        notice = { kind: 'error', message: detail, detail };
+        refreshDraftUi();
+        return;
+      }
+      dateValue = parsed.value;
+    } else if (activeDraft.kind === 'duration') {
+      const parsed = parseDurationInput(activeDraft.rawValue, draftProperty?.durationUnit);
+      if (!parsed.ok) {
+        const detail =
+          parsed.kind === 'max'
+            ? messages.durationTooLarge(draftProperty?.name ?? activeDraft.propertyId)
+            : messages.invalidDuration(draftProperty?.name ?? activeDraft.propertyId);
+        activeDraft.errorCode = 'invalid-value';
+        activeDraft.errorDetail = detail;
+        notice = { kind: 'error', message: detail, detail };
+        refreshDraftUi();
+        return;
+      }
+      if (parsed.value !== null && draftProperty) {
+        const check = validateDurationValue(parsed.value, draftProperty);
+        if (!check.ok) {
+          const detail =
+            check.kind === 'max'
+              ? messages.durationTooLarge(draftProperty.name)
+              : messages.invalidDuration(draftProperty.name);
+          activeDraft.errorCode = 'invalid-value';
+          activeDraft.errorDetail = detail;
+          notice = { kind: 'error', message: detail, detail };
+          refreshDraftUi();
+          return;
+        }
+      }
+      durationValue = parsed.value;
     } else if (activeDraft.kind === 'text' && activeDraft.rawValue.length > 10_000) {
       activeDraft.errorCode = 'invalid-value';
       activeDraft.errorDetail = null;
@@ -6343,25 +6531,41 @@ export function mountPolarisDados(
                   ),
                   expectedRevision: activeDraft.expectedRevision,
                 })
-              : activeDraft.kind === 'choice'
-                ? data.patchChoiceCell!({
-                    databaseId,
-                    rowId: activeDraft.rowId,
-                    propertyId: activeDraft.propertyId,
-                    value: activeDraft.multi
-                      ? activeDraft.selectedIds.length
-                        ? [...activeDraft.selectedIds]
-                        : null
-                      : (activeDraft.selectedIds[0] ?? null),
-                    expectedRevision: activeDraft.expectedRevision,
-                  })
-                : data.patchCheckboxCell!({
-                    databaseId,
-                    rowId: activeDraft.rowId,
-                    propertyId: activeDraft.propertyId,
-                    value: activeDraft.cleared ? null : activeDraft.checked,
-                    expectedRevision: activeDraft.expectedRevision,
-                  });
+                  : activeDraft.kind === 'choice'
+                    ? data.patchChoiceCell!({
+                        databaseId,
+                        rowId: activeDraft.rowId,
+                        propertyId: activeDraft.propertyId,
+                        value: activeDraft.multi
+                          ? activeDraft.selectedIds.length
+                            ? [...activeDraft.selectedIds]
+                            : null
+                          : (activeDraft.selectedIds[0] ?? null),
+                        expectedRevision: activeDraft.expectedRevision,
+                      })
+                    : activeDraft.kind === 'date' || activeDraft.kind === 'datetime'
+                      ? data.patchDateCell!({
+                          databaseId,
+                          rowId: activeDraft.rowId,
+                          propertyId: activeDraft.propertyId,
+                          value: dateValue,
+                          expectedRevision: activeDraft.expectedRevision,
+                        })
+                      : activeDraft.kind === 'duration'
+                        ? data.patchDurationCell!({
+                            databaseId,
+                            rowId: activeDraft.rowId,
+                            propertyId: activeDraft.propertyId,
+                            value: durationValue,
+                            expectedRevision: activeDraft.expectedRevision,
+                          })
+                        : data.patchCheckboxCell!({
+                            databaseId,
+                            rowId: activeDraft.rowId,
+                            propertyId: activeDraft.propertyId,
+                            value: activeDraft.cleared ? null : activeDraft.checked,
+                            expectedRevision: activeDraft.expectedRevision,
+                          });
     } catch (error) {
       result = {
         status: 'error' as const,
@@ -6857,6 +7061,8 @@ function propFormatSignature(property: ProviderProperty): string {
     property.min ?? null,
     property.max ?? null,
     property.step ?? null,
+    property.timezone ?? '',
+    property.durationUnit ?? '',
   ]);
 }
 
@@ -6877,7 +7083,9 @@ function isTextEditingTarget(target: EventTarget | null, document: Document): bo
   if (!view || !(target instanceof view.HTMLElement)) return false;
   if (target instanceof view.HTMLTextAreaElement) return true;
   if (target instanceof view.HTMLInputElement) {
-    return ['text', 'number', 'search', 'email', 'url', 'tel', 'password'].includes(target.type);
+    return ['text', 'number', 'search', 'email', 'url', 'tel', 'password', 'date', 'datetime-local'].includes(
+      target.type,
+    );
   }
   let ancestor: HTMLElement | null = target;
   while (ancestor) {

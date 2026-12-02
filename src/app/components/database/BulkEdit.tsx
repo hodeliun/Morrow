@@ -1,5 +1,12 @@
 import { Check, Pencil, Plus, X } from 'lucide-react';
 import { useState } from 'react';
+import {
+  isReadOnlyTimestampPropType,
+  isValidCivilDate,
+  parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
+} from '../../../core/dateTimeDuration';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue } from '../../../core/model';
 import { displayTitle } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
@@ -64,7 +71,20 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
       const number = Number(trimmed);
       return Number.isFinite(number) ? number : null;
     }
-    case 'date':
+    case 'date': {
+      const trimmed = action.text.trim();
+      return trimmed && isValidCivilDate(trimmed) ? trimmed : null;
+    }
+    case 'datetime': {
+      const parsed = parseDateTimeInput(action.text, prop.timezone);
+      return parsed.ok ? parsed.value : null;
+    }
+    case 'duration': {
+      const parsed = parseDurationInput(action.text, prop.durationUnit);
+      return parsed.ok && parsed.value !== null && validateDurationValue(parsed.value, prop).ok
+        ? parsed.value
+        : null;
+    }
     case 'url':
     case 'email':
       return action.text.trim() || null;
@@ -165,7 +185,9 @@ function BulkEditPopover({
   onClose: () => void;
 }) {
   const state = useWorkspace();
-  const editableProps = database.properties.filter((prop) => prop.type !== 'formula');
+  const editableProps = database.properties.filter(
+    (prop) => prop.type !== 'formula' && !isReadOnlyTimestampPropType(prop.type),
+  );
   const [propId, setPropId] = useState<string>(() => editableProps[0]?.id ?? '');
   const prop = editableProps.find((candidate) => candidate.id === propId) ?? editableProps[0] ?? null;
 
@@ -205,6 +227,8 @@ function BulkEditPopover({
       case 'number':
         return text.trim() !== '' && Number.isFinite(Number(text));
       case 'date':
+      case 'datetime':
+      case 'duration':
       case 'url':
         return text.trim().length > 0;
       default:
@@ -228,6 +252,24 @@ function BulkEditPopover({
       const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
       if (err) {
         toast(localizedNumericError(prop.name, err), { tone: 'error' });
+        return;
+      }
+    }
+    if (prop.type === 'date' && !isValidCivilDate(text.trim())) {
+      toast(t('database.invalidDate', { name: prop.name }), { tone: 'error' });
+      return;
+    }
+    if (prop.type === 'datetime') {
+      const parsed = parseDateTimeInput(text, prop.timezone);
+      if (!parsed.ok) {
+        toast(t('database.invalidDateTime', { name: prop.name }), { tone: 'error' });
+        return;
+      }
+    }
+    if (prop.type === 'duration') {
+      const parsed = parseDurationInput(text, prop.durationUnit);
+      if (!parsed.ok || (parsed.value !== null && !validateDurationValue(parsed.value, prop).ok)) {
+        toast(t('database.invalidDuration', { name: prop.name }), { tone: 'error' });
         return;
       }
     }
@@ -407,6 +449,8 @@ function BulkEditPopover({
         );
       case 'number':
       case 'date':
+      case 'datetime':
+      case 'duration':
       case 'url':
       case 'email':
       case 'phone':
@@ -430,7 +474,13 @@ function BulkEditPopover({
                         : 'text'
             }
             aria-label={t('database.value')}
-            placeholder={t('database.value')}
+            placeholder={
+              prop.type === 'duration'
+                ? t('database.durationPlaceholder')
+                : prop.type === 'datetime'
+                  ? 'YYYY-MM-DD HH:mm'
+                  : t('database.value')
+            }
             value={text}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {

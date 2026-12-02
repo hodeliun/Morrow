@@ -1,8 +1,10 @@
 import { normalizeAutomations } from './automations';
+import { isTimeZoneEligiblePropType } from './dateTimeDuration';
 import { isRecord, validateDoc } from './doc';
 import { normalizeExtra } from './vault/frontmatter';
 import {
   COLORS,
+  DURATION_UNITS,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
@@ -20,6 +22,7 @@ import type {
   ColorName,
   DatabaseDef,
   DocNode,
+  DurationUnit,
   FilterOp,
   PageId,
   PageKind,
@@ -211,8 +214,16 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       ? raw.step
       : undefined;
   const timezone =
-    raw.type === 'date' && typeof raw.timezone === 'string' && isValidTimeZone(raw.timezone)
+    isTimeZoneEligiblePropType(raw.type as PropType) &&
+    typeof raw.timezone === 'string' &&
+    isValidTimeZone(raw.timezone)
       ? raw.timezone.trim()
+      : undefined;
+  const durationUnit =
+    raw.type === 'duration' &&
+    typeof raw.durationUnit === 'string' &&
+    DURATION_UNITS.includes(raw.durationUnit as DurationUnit)
+      ? (raw.durationUnit as DurationUnit)
       : undefined;
   return {
     id: raw.id,
@@ -239,6 +250,7 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(max !== undefined ? { max } : {}),
     ...(step !== undefined ? { step } : {}),
     ...(timezone ? { timezone } : {}),
+    ...(durationUnit ? { durationUnit } : {}),
     ...(raw.wrap === true && raw.type === 'text' ? { wrap: true } : {}),
     ...(raw.type === 'relation' && validId(raw.relation) ? { relation: raw.relation as string } : {}),
     ...(raw.type === 'formula' && raw.notify === true ? { notify: true } : {}),

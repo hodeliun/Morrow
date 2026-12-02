@@ -5,7 +5,17 @@ import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../co
 import { Check, ExternalLink, Mail, Pencil, Phone, Plus, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatValue, formulaResult } from '../../../core/database';
-import { displayTitle } from '../../../core/model';
+import {
+  formatCivilDate,
+  formatDateTimeForInput,
+  formatDuration,
+  formatTimestampDisplay,
+  isTimeZoneEligiblePropType,
+  parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
+} from '../../../core/dateTimeDuration';
+import { displayTitle, DURATION_UNITS } from '../../../core/model';
 import {
   formatPropNumber,
   progressBarMetrics,
@@ -23,6 +33,7 @@ import { dateLocale, t } from '../../i18n';
 import { toast } from '../../ui';
 import type {
   DatabaseDef,
+  DurationUnit,
   PageId,
   PageMeta,
   PropDef,
@@ -169,6 +180,25 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
       );
     case 'date':
       return <span className="prop-text">{formatDay(String(value), prop.timezone)}</span>;
+    case 'datetime':
+      return (
+        <span className="prop-text" data-value-kind="datetime">
+          {formatTimestampDisplay(String(value), dateLocale(), prop.timezone)}
+        </span>
+      );
+    case 'duration':
+      return (
+        <span className="prop-text" data-value-kind="duration">
+          {typeof value === 'number' ? formatDuration(value, prop.durationUnit) : String(value)}
+        </span>
+      );
+    case 'createdTime':
+    case 'updatedTime':
+      return typeof value === 'number' && Number.isFinite(value) ? (
+        <span className="prop-text" data-value-kind={prop.type}>
+          {formatTimestampDisplay(value, dateLocale(), prop.timezone)}
+        </span>
+      ) : null;
     case 'url':
     case 'email':
     case 'phone': {
@@ -237,24 +267,8 @@ export function RelationChips({ targets }: { targets: string[] }) {
   );
 }
 
-export function formatDay(key: string, timezone?: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
-  if (!match) return key;
-  if (timezone) {
-    try {
-      const utcMidday = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
-      return utcMidday.toLocaleDateString(dateLocale(), {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-        timeZone: timezone,
-      });
-    } catch {
-      // Fallback to local date formatting if timezone is invalid.
-    }
-  }
-  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  return date.toLocaleDateString(dateLocale(), { day: 'numeric', month: 'short', year: 'numeric' });
+export function formatDay(key: string, _timezone?: string): string {
+  return formatCivilDate(key, dateLocale());
 }
 
 // the editor for one value of one row, used in table cells and on row pages
@@ -324,6 +338,18 @@ export function PropertyInput({
           editable={editable}
         />
       );
+    case 'createdTime':
+      return (
+        <span className="prop-text" data-value-kind="createdTime" aria-label={label}>
+          {formatTimestampDisplay(row.createdAt, dateLocale(), prop.timezone)}
+        </span>
+      );
+    case 'updatedTime':
+      return (
+        <span className="prop-text" data-value-kind="updatedTime" aria-label={label}>
+          {formatTimestampDisplay(row.updatedAt, dateLocale(), prop.timezone)}
+        </span>
+      );
     case 'date':
       return (
         <DateField
@@ -331,6 +357,26 @@ export function PropertyInput({
           value={typeof value === 'string' ? value : null}
           disabled={!editable}
           onChange={(next) => setValue(row.id, prop.id, next)}
+        />
+      );
+    case 'datetime':
+      return (
+        <DateTimeCell
+          rowId={row.id}
+          prop={prop}
+          value={typeof value === 'string' ? value : null}
+          label={label}
+          editable={editable}
+        />
+      );
+    case 'duration':
+      return (
+        <DurationCell
+          rowId={row.id}
+          prop={prop}
+          value={typeof value === 'number' ? value : null}
+          label={label}
+          editable={editable}
         />
       );
     case 'url':
@@ -540,6 +586,284 @@ function NumberCell({
       ) : (
         input
       )}
+      {error && (
+        <span className="prop-number-error" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function DateTimeCell({
+  rowId,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  rowId: PageId;
+  prop: PropDef;
+  value: string | null;
+  label: string;
+  editable: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const settled = useRef(false);
+  const initialWall = value ? formatDateTimeForInput(value, prop.timezone) : '';
+
+  const startEditing = () => {
+    if (!editable) return;
+    settled.current = false;
+    setDraft(initialWall);
+    setError(null);
+    setEditing(true);
+  };
+
+  const commit = (keepOpenOnError: boolean) => {
+    const parsed = parseDateTimeInput(draft, prop.timezone);
+    if (!parsed.ok) {
+      const message = t('database.invalidDateTime', { name: prop.name });
+      setError(message);
+      toast(message, { tone: 'error' });
+      if (!keepOpenOnError) setEditing(false);
+      return false;
+    }
+    if (parsed.value !== value) {
+      setValue(rowId, prop.id, parsed.value);
+    }
+    setError(null);
+    setEditing(false);
+    return true;
+  };
+
+  if (!editing) {
+    return (
+      <span className="prop-number-cell">
+        <button
+          type="button"
+          className="prop-select prop-number-display"
+          aria-label={label}
+          data-prop-type="datetime"
+          disabled={!editable}
+          onClick={startEditing}
+        >
+          {value ? (
+            <PropertyDisplay prop={prop} value={value} />
+          ) : (
+            editable && <span className="prop-empty">{t('database.empty')}</span>
+          )}
+        </button>
+        {error && (
+          <span className="prop-number-error" role="alert">
+            {error}
+          </span>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <span className="prop-number-cell">
+      <span className="prop-datetime-edit">
+        <input
+          type="text"
+          autoFocus
+          className="prop-input"
+          aria-label={label}
+          data-prop-input="datetime"
+          placeholder="YYYY-MM-DD HH:mm"
+          value={draft}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            if (error) setError(null);
+          }}
+          onBlur={() => {
+            if (settled.current) {
+              settled.current = false;
+              return;
+            }
+            if (draft === initialWall) {
+              setError(null);
+              setEditing(false);
+              return;
+            }
+            commit(false);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault();
+              const ok = commit(true);
+              if (ok) {
+                settled.current = true;
+                event.currentTarget.blur();
+              }
+            } else if (event.key === 'Escape') {
+              event.preventDefault();
+              setError(null);
+              settled.current = true;
+              setEditing(false);
+            }
+          }}
+        />
+        {value && (
+          <button
+            type="button"
+            className="icon-button tiny"
+            data-action="datetime-clear"
+            aria-label={t('common.clear')}
+            title={t('common.clear')}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              settled.current = true;
+              setError(null);
+              setValue(rowId, prop.id, null);
+              setEditing(false);
+            }}
+          >
+            <X size={12} />
+          </button>
+        )}
+      </span>
+      {error && (
+        <span className="prop-number-error" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function DurationCell({
+  rowId,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  rowId: PageId;
+  prop: PropDef;
+  value: number | null;
+  label: string;
+  editable: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const settled = useRef(false);
+  const initialDisplay = value !== null ? formatDuration(value, prop.durationUnit) : '';
+
+  const startEditing = () => {
+    if (!editable) return;
+    settled.current = false;
+    setDraft(initialDisplay);
+    setError(null);
+    setEditing(true);
+  };
+
+  const commit = (keepOpenOnError: boolean) => {
+    const parsed = parseDurationInput(draft, prop.durationUnit);
+    if (!parsed.ok) {
+      const message =
+        parsed.kind === 'max'
+          ? t('database.durationTooLarge', { name: prop.name })
+          : t('database.invalidDuration', { name: prop.name });
+      setError(message);
+      toast(message, { tone: 'error' });
+      if (!keepOpenOnError) setEditing(false);
+      return false;
+    }
+    if (parsed.value !== null) {
+      const check = validateDurationValue(parsed.value, prop);
+      if (!check.ok) {
+        const message =
+          check.kind === 'max'
+            ? t('database.durationTooLarge', { name: prop.name })
+            : t('database.invalidDuration', { name: prop.name });
+        setError(message);
+        toast(message, { tone: 'error' });
+        if (!keepOpenOnError) setEditing(false);
+        return false;
+      }
+    }
+    if (parsed.value !== value) {
+      setValue(rowId, prop.id, parsed.value);
+    }
+    setError(null);
+    setEditing(false);
+    return true;
+  };
+
+  if (!editing) {
+    return (
+      <span className="prop-number-cell">
+        <button
+          type="button"
+          className="prop-select prop-number-display"
+          aria-label={label}
+          data-prop-type="duration"
+          disabled={!editable}
+          onClick={startEditing}
+        >
+          {value !== null ? (
+            <PropertyDisplay prop={prop} value={value} />
+          ) : (
+            editable && <span className="prop-empty">{t('database.empty')}</span>
+          )}
+        </button>
+        {error && (
+          <span className="prop-number-error" role="alert">
+            {error}
+          </span>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <span className="prop-number-cell">
+      <input
+        type="text"
+        autoFocus
+        className="prop-input"
+        aria-label={label}
+        data-prop-input="duration"
+        placeholder={t('database.durationPlaceholder')}
+        value={draft}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          if (error) setError(null);
+        }}
+        onBlur={() => {
+          if (settled.current) {
+            settled.current = false;
+            return;
+          }
+          if (draft === initialDisplay) {
+            setError(null);
+            setEditing(false);
+            return;
+          }
+          commit(false);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            const ok = commit(true);
+            if (ok) {
+              settled.current = true;
+              event.currentTarget.blur();
+            }
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            setError(null);
+            settled.current = true;
+            setEditing(false);
+          }
+        }}
+      />
       {error && (
         <span className="prop-number-error" role="alert">
           {error}
@@ -1080,6 +1404,7 @@ export function PropertyCreationForm({
   const [icon, setIcon] = useState<string | undefined>(undefined);
   const [currency, setCurrency] = useState<string | undefined>(undefined);
   const [timezone, setTimezone] = useState<string | undefined>(undefined);
+  const [durationUnit, setDurationUnit] = useState<DurationUnit | undefined>(undefined);
 
   const locale = dateLocale();
   const typeOptions = useMemo(() => propertyTypeOptions(), []);
@@ -1104,13 +1429,15 @@ export function PropertyCreationForm({
       options: [],
       ...(icon ? { icon } : {}),
       ...(type === 'number' && currency ? { display: 'currency' as const, currency } : {}),
-      ...(type === 'date' && timezone ? { timezone } : {}),
+      ...(isTimeZoneEligiblePropType(type) && timezone ? { timezone } : {}),
+      ...(type === 'duration' && durationUnit ? { durationUnit } : {}),
     };
     if (onCreate(created)) {
       setName('');
       setIcon(undefined);
       setCurrency(undefined);
       setTimezone(undefined);
+      setDurationUnit(undefined);
     }
   };
 
@@ -1152,7 +1479,8 @@ export function PropertyCreationForm({
           onChange={(nextType) => {
             setType(nextType);
             if (nextType !== 'number') setCurrency(undefined);
-            if (nextType !== 'date') setTimezone(undefined);
+            if (!isTimeZoneEligiblePropType(nextType)) setTimezone(undefined);
+            if (nextType !== 'duration') setDurationUnit(undefined);
           }}
         />
         {actions?.legacyType && (
@@ -1166,7 +1494,8 @@ export function PropertyCreationForm({
               const nextType = event.target.value as PropType;
               setType(nextType);
               if (nextType !== 'number') setCurrency(undefined);
-              if (nextType !== 'date') setTimezone(undefined);
+              if (!isTimeZoneEligiblePropType(nextType)) setTimezone(undefined);
+              if (nextType !== 'duration') setDurationUnit(undefined);
             }}
           >
             {typeOptions.map((item) => (
@@ -1199,7 +1528,7 @@ export function PropertyCreationForm({
           />
         </div>
       )}
-      {type === 'date' && (
+      {isTimeZoneEligiblePropType(type) && (
         <div className="db-new-property-extra">
           <Select<string>
             label={t('database.timeZone')}
@@ -1218,6 +1547,29 @@ export function PropertyCreationForm({
             }
             onChange={(zone) => setTimezone(zone)}
           />
+        </div>
+      )}
+      {type === 'duration' && (
+        <div className="db-new-property-extra">
+          <select
+            className="text-input small"
+            aria-label={t('database.durationUnit')}
+            data-action="prop-create-duration-unit"
+            value={durationUnit ?? ''}
+            onChange={(event) =>
+              setDurationUnit(
+                DURATION_UNITS.includes(event.target.value as DurationUnit)
+                  ? (event.target.value as DurationUnit)
+                  : undefined,
+              )
+            }
+          >
+            <option value="">{t('database.durationAuto')}</option>
+            <option value="seconds">{t('database.durationSeconds')}</option>
+            <option value="minutes">{t('database.durationMinutes')}</option>
+            <option value="hours">{t('database.durationHours')}</option>
+            <option value="days">{t('database.durationDays')}</option>
+          </select>
         </div>
       )}
     </form>

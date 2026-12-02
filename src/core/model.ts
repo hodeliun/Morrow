@@ -65,6 +65,10 @@ export type PropType =
   | 'select'
   | 'multiSelect'
   | 'date'
+  | 'datetime'
+  | 'duration'
+  | 'createdTime'
+  | 'updatedTime'
   | 'checkbox'
   | 'url'
   | 'email'
@@ -77,6 +81,10 @@ export const PROP_TYPES: readonly PropType[] = [
   'select',
   'multiSelect',
   'date',
+  'datetime',
+  'duration',
+  'createdTime',
+  'updatedTime',
   'checkbox',
   'url',
   'email',
@@ -105,6 +113,8 @@ export interface SelectOption {
 
 export type NumberDisplayMode = 'bar' | 'currency' | 'percent' | 'scale';
 export type NumberNegativeStyle = 'minus' | 'parentheses';
+export type DurationUnit = 'seconds' | 'minutes' | 'hours' | 'days';
+export const DURATION_UNITS: readonly DurationUnit[] = ['seconds', 'minutes', 'hours', 'days'];
 
 export interface PropDef {
   id: string;
@@ -128,8 +138,10 @@ export interface PropDef {
   precision?: number;
   locale?: string;
   negativeStyle?: NumberNegativeStyle;
-  // IANA time zone identifier (e.g. 'UTC', 'America/Sao_Paulo') for date properties; omitted when default
+  // IANA time zone identifier (e.g. 'UTC', 'America/Sao_Paulo') for date/time properties; omitted when default
   timezone?: string;
+  // optional display/input unit for duration properties; omitted for automatic compound format
+  durationUnit?: DurationUnit;
   // a text property shown in full over as many lines as it takes, rather than cut off at the cell's edge
   wrap?: boolean;
   // a relation to the rows of one database, by its id, rather than to any page

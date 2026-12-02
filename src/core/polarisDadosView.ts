@@ -603,6 +603,7 @@ export function polarisDadosFilterOperatorsForType(
 ): readonly PolarisDadosFilterOperator[] {
   switch (type) {
     case 'number':
+    case 'duration':
       return NUMBER_FILTER_OPERATORS;
     case 'checkbox':
       return CHECKBOX_FILTER_OPERATORS;
@@ -611,6 +612,9 @@ export function polarisDadosFilterOperatorsForType(
     case 'relation':
       return SELECT_FILTER_OPERATORS;
     case 'date':
+    case 'datetime':
+    case 'createdTime':
+    case 'updatedTime':
       return DATE_FILTER_OPERATORS;
     case 'formula':
       return FORMULA_FILTER_OPERATORS;

@@ -188,6 +188,11 @@ export interface ProviderMessages {
   readonly numberBelowMin: (property: string, min: number) => string;
   readonly numberAboveMax: (property: string, max: number) => string;
   readonly numberInvalidStep: (property: string, step: number) => string;
+  readonly invalidDate: (property: string) => string;
+  readonly invalidDateTime: (property: string) => string;
+  readonly invalidDuration: (property: string) => string;
+  readonly durationTooLarge: (property: string) => string;
+  readonly durationPlaceholder: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -401,6 +406,12 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     numberBelowMin: (property, min) => `${property} deve ser no mínimo ${min}.`,
     numberAboveMax: (property, max) => `${property} deve ser no máximo ${max}.`,
     numberInvalidStep: (property, step) => `${property} deve usar passos de ${step}.`,
+    invalidDate: (property) => `${property} deve ser uma data válida (AAAA-MM-DD).`,
+    invalidDateTime: (property) => `${property} deve ser uma data e hora válida.`,
+    invalidDuration: (property) =>
+      `${property} deve ser uma duração válida e não negativa (ex.: 1h 30m, 90m, 01:30:00).`,
+    durationTooLarge: (property) => `${property} excede a duração máxima suportada.`,
+    durationPlaceholder: 'ex.: 1h 30m, 90m, 01:30:00',
   },
   en: {
     region: 'Polaris Data',
@@ -608,6 +619,12 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     numberBelowMin: (property, min) => `${property} must be at least ${min}.`,
     numberAboveMax: (property, max) => `${property} must be at most ${max}.`,
     numberInvalidStep: (property, step) => `${property} must use steps of ${step}.`,
+    invalidDate: (property) => `${property} must be a valid calendar date (YYYY-MM-DD).`,
+    invalidDateTime: (property) => `${property} must be a valid date and time.`,
+    invalidDuration: (property) =>
+      `${property} must be a valid non-negative duration (e.g. 1h 30m, 90m, 01:30:00).`,
+    durationTooLarge: (property) => `${property} exceeds the maximum supported duration.`,
+    durationPlaceholder: 'e.g. 1h 30m, 90m, 01:30:00',
   },
   es: {
     region: 'Polaris Datos',
@@ -821,6 +838,12 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     numberBelowMin: (property, min) => `${property} debe ser al menos ${min}.`,
     numberAboveMax: (property, max) => `${property} debe ser como máximo ${max}.`,
     numberInvalidStep: (property, step) => `${property} debe usar pasos de ${step}.`,
+    invalidDate: (property) => `${property} debe ser una fecha válida (AAAA-MM-DD).`,
+    invalidDateTime: (property) => `${property} debe ser una fecha y hora válida.`,
+    invalidDuration: (property) =>
+      `${property} debe ser una duración válida y no negativa (p. ej., 1h 30m, 90m, 01:30:00).`,
+    durationTooLarge: (property) => `${property} excede la duración máxima admitida.`,
+    durationPlaceholder: 'p. ej., 1h 30m, 90m, 01:30:00',
   },
 };
 

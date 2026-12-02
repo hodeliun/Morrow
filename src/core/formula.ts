@@ -1,3 +1,5 @@
+import { isValidCivilDate, isValidIsoDateTime } from './dateTimeDuration';
+
 // formula properties: a small expression language in the style of notion's, read and run without eval
 //   prop("Price") * prop("Count")
 //   if(prop("Done"), "✅", "⏳")
@@ -173,10 +175,12 @@ const truthy = (value: FormulaValue): boolean =>
 
 const DAY = 86_400_000;
 function toDate(value: FormulaValue): Date | null {
-  if (typeof value === 'number') return new Date(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? new Date(value) : null;
   if (typeof value !== 'string') return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
-  if (!match) return null;
+  const trimmed = value.trim();
+  if (isValidIsoDateTime(trimmed)) return new Date(Date.parse(trimmed));
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (!match || !isValidCivilDate(match[0])) return null;
   return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
 }
 const dateText = (date: Date) =>

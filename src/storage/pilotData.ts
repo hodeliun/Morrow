@@ -49,7 +49,13 @@ function snapshot(session: WorkspaceSession, databaseId: PageId): DataApiSnapsho
   const rows = Object.values(state.pages)
     .filter((page) => page.parentId === database.id && !isEffectivelyTrashed(state.pages, page.id))
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-    .map((page) => ({ id: page.id, title: displayTitle(page), properties: structuredClone(page.properties) }));
+    .map((page) => ({
+      id: page.id,
+      title: displayTitle(page),
+      createdAt: page.createdAt,
+      updatedAt: page.updatedAt,
+      properties: structuredClone(page.properties),
+    }));
   const schema: DatabaseDef = structuredClone(database.database!);
   return freeze({
     version: 1,
@@ -150,7 +156,9 @@ function databaseDiagnostic(
 }
 
 function propertyValueRoundTrips(property: PropDef, value: unknown): boolean {
-  if (property.type === 'formula') return false;
+  if (property.type === 'formula' || property.type === 'createdTime' || property.type === 'updatedTime') {
+    return false;
+  }
   const serialized = writeProperty(property, value as PropValue | undefined, true);
   if (serialized === undefined) return false;
   const roundTrip = readProperty(property, serialized, () => '__polaris_unsupported_option__', true);

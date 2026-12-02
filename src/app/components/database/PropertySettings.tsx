@@ -9,10 +9,12 @@ import {
   rowsOf,
 } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
-import { COLORS, displayTitle, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
+import { isTimeZoneEligiblePropType } from '../../../core/dateTimeDuration';
+import { COLORS, displayTitle, DURATION_UNITS, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
 import type {
   ColorName,
   DatabaseDef,
+  DurationUnit,
   FilterOp,
   NumberDisplayMode,
   NumberNegativeStyle,
@@ -822,7 +824,7 @@ export function PropertySettings({
           </div>
         </>
       )}
-      {prop.type === 'date' && (
+      {isTimeZoneEligiblePropType(prop.type) && (
         <div className="field">
           <span>{t('database.timeZone')}</span>
           <Select<string>
@@ -852,6 +854,32 @@ export function PropertySettings({
             }
           />
         </div>
+      )}
+      {prop.type === 'duration' && (
+        <label className="field">
+          <span>{t('database.durationUnit')}</span>
+          <select
+            className="text-input small"
+            aria-label={t('database.durationUnit')}
+            data-action="prop-duration-unit-select"
+            value={prop.durationUnit ?? ''}
+            onChange={(event) => {
+              const raw = event.target.value;
+              updateProp(dbId, prop.id, (current) => {
+                const { durationUnit: _old, ...rest } = current;
+                return DURATION_UNITS.includes(raw as DurationUnit)
+                  ? { ...rest, durationUnit: raw as DurationUnit }
+                  : rest;
+              });
+            }}
+          >
+            <option value="">{t('database.durationAuto')}</option>
+            <option value="seconds">{t('database.durationSeconds')}</option>
+            <option value="minutes">{t('database.durationMinutes')}</option>
+            <option value="hours">{t('database.durationHours')}</option>
+            <option value="days">{t('database.durationDays')}</option>
+          </select>
+        </label>
       )}
       {prop.type === 'text' && (
         <label className="field-inline">

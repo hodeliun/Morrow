@@ -3,6 +3,18 @@ import { contactHref, isContactPropType } from './contacts';
 import { formatValue, optionsFromValues, rowsOf } from './database';
 import { inspectPropertyDeletionImpact } from './databaseDependencies';
 import type { PropertyDependencyImpact } from './databaseDependencies';
+import {
+  dateTimeCalendarDay,
+  formatDuration,
+  formatTimestampDisplay,
+  isReadOnlyTimestampPropType,
+  isTimeZoneEligiblePropType,
+  isValidCivilDate,
+  isValidIsoDateTime,
+  parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
+} from './dateTimeDuration';
 import { displayTitle } from './model';
 import type { PageId, PageMeta, PropDef, PropType, PropValue, WorkspaceState } from './model';
 import { childrenOf } from './tree';
@@ -20,6 +32,8 @@ export type PropertyConversionBlocker =
 export type PropertyConversionRowReason =
   | 'invalid-number'
   | 'invalid-date'
+  | 'invalid-datetime'
+  | 'invalid-duration'
   | 'invalid-checkbox'
   | 'invalid-url'
   | 'invalid-email'
@@ -203,7 +217,8 @@ export function buildConvertedPropDef(
     ...(sourceProp.description ? { description: sourceProp.description } : {}),
     ...(targetType === 'text' && sourceProp.wrap ? { wrap: true } : {}),
     ...(targetType === 'number' ? numericMetadata(sourceProp) : {}),
-    ...(targetType === 'date' && sourceProp.timezone ? { timezone: sourceProp.timezone } : {}),
+    ...(isTimeZoneEligiblePropType(targetType) && sourceProp.timezone ? { timezone: sourceProp.timezone } : {}),
+    ...(targetType === 'duration' && sourceProp.durationUnit ? { durationUnit: sourceProp.durationUnit } : {}),
     ...(targetType === 'relation' && sourceProp.relation ? { relation: sourceProp.relation } : {}),
     ...(targetType === 'formula' && sourceProp.type === 'formula'
       ? {
@@ -222,7 +237,12 @@ function classifyRowConversion(
   row: PageMeta,
 ): PropertyConversionRowResult {
   const rowTitle = displayTitle(row);
-  const rawValue = row.properties[sourceProp.id] ?? null;
+  const rawValue =
+    sourceProp.type === 'createdTime'
+      ? row.createdAt
+      : sourceProp.type === 'updatedTime'
+        ? row.updatedAt
+        : (row.properties[sourceProp.id] ?? null);
 
   if (sourceProp.type === 'checkbox' && rawValue === false && targetProp.type === 'text') {
     return {
@@ -264,6 +284,8 @@ function classifyRowConversion(
 
   switch (targetProp.type) {
     case 'formula':
+    case 'createdTime':
+    case 'updatedTime':
       return {
         rowId: row.id,
         rowTitle,
@@ -301,7 +323,12 @@ function classifyRowConversion(
     }
 
     case 'date': {
-      const parsed = parseStrictDate(beforeLabel);
+      const parsed =
+        sourceProp.type === 'datetime' && typeof rawValue === 'string' && isValidIsoDateTime(rawValue)
+          ? dateTimeCalendarDay(rawValue, sourceProp.timezone)
+          : isReadOnlyTimestampPropType(sourceProp.type) && typeof rawValue === 'number'
+            ? dateTimeCalendarDay(new Date(rawValue).toISOString(), sourceProp.timezone)
+            : parseStrictDate(beforeLabel);
       if (!parsed) {
         return {
           rowId: row.id,
@@ -322,6 +349,79 @@ function classifyRowConversion(
         beforeLabel,
         afterValue: parsed,
         afterLabel: parsed,
+      };
+    }
+
+    case 'datetime': {
+      let converted: string | null = null;
+      if (sourceProp.type === 'date' && typeof rawValue === 'string' && isValidCivilDate(rawValue)) {
+        const parsed = parseDateTimeInput(`${rawValue}T00:00`, targetProp.timezone);
+        if (parsed.ok) converted = parsed.value;
+      } else if (isReadOnlyTimestampPropType(sourceProp.type) && typeof rawValue === 'number') {
+        converted = Number.isFinite(rawValue) ? new Date(rawValue).toISOString() : null;
+      } else {
+        const parsed = parseDateTimeInput(
+          typeof rawValue === 'string' ? rawValue : beforeLabel,
+          targetProp.timezone,
+        );
+        if (parsed.ok) converted = parsed.value;
+      }
+      if (!converted) {
+        return {
+          rowId: row.id,
+          rowTitle,
+          status: 'incompatible',
+          beforeValue: rawValue,
+          beforeLabel,
+          afterValue: null,
+          afterLabel: '',
+          reason: 'invalid-datetime',
+        };
+      }
+      return {
+        rowId: row.id,
+        rowTitle,
+        status: 'converted',
+        beforeValue: rawValue,
+        beforeLabel,
+        afterValue: converted,
+        afterLabel: formatTimestampDisplay(converted, 'en', targetProp.timezone),
+      };
+    }
+
+    case 'duration': {
+      let converted: number | null = null;
+      if (typeof rawValue === 'number') {
+        converted = validateDurationValue(rawValue, targetProp).ok ? rawValue : null;
+      } else {
+        const parsed = parseDurationInput(
+          typeof rawValue === 'string' ? rawValue : beforeLabel,
+          targetProp.durationUnit,
+        );
+        if (parsed.ok && parsed.value !== null && validateDurationValue(parsed.value, targetProp).ok) {
+          converted = parsed.value;
+        }
+      }
+      if (converted === null) {
+        return {
+          rowId: row.id,
+          rowTitle,
+          status: 'incompatible',
+          beforeValue: rawValue,
+          beforeLabel,
+          afterValue: null,
+          afterLabel: '',
+          reason: 'invalid-duration',
+        };
+      }
+      return {
+        rowId: row.id,
+        rowTitle,
+        status: 'converted',
+        beforeValue: rawValue,
+        beforeLabel,
+        afterValue: converted,
+        afterLabel: formatDuration(converted, targetProp.durationUnit),
       };
     }
 

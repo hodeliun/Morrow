@@ -1,5 +1,12 @@
 import { contactDisplayText, contactSearchableText, parseContactValue } from '../../core/contacts';
-import type { PropType } from '../../core/model';
+import {
+  dateTimeCalendarDay,
+  isValidCivilDate,
+  isValidIsoDateTime,
+  parseDateTimeInput,
+  parseDurationInput,
+} from '../../core/dateTimeDuration';
+import type { DurationUnit, PropType } from '../../core/model';
 import {
   POLARIS_DADOS_ROW_TITLE_COLUMN,
   polarisDadosFilterOperatorsForType,
@@ -166,6 +173,83 @@ function matchDate(value: unknown, op: PolarisDadosFilterOperator, rawTarget: un
   }
 }
 
+function matchTimestamp(
+  value: unknown,
+  op: PolarisDadosFilterOperator,
+  rawTarget: unknown,
+  timeZone?: string,
+): boolean {
+  const rowMs =
+    typeof value === 'number' && Number.isFinite(value)
+      ? value
+      : typeof value === 'string' && isValidIsoDateTime(value)
+        ? Date.parse(value)
+        : NaN;
+  const hasRow = Number.isFinite(rowMs);
+  if (op === 'is_empty') return !hasRow;
+  if (op === 'is_not_empty') return hasRow;
+  if (!hasRow) return false;
+  if (typeof rawTarget === 'string' && isValidCivilDate(rawTarget.trim())) {
+    const rowDay = dateTimeCalendarDay(new Date(rowMs).toISOString(), timeZone);
+    if (!rowDay) return false;
+    const targetDay = rawTarget.trim();
+    switch (op) {
+      case 'eq':
+        return rowDay === targetDay;
+      case 'neq':
+        return rowDay !== targetDay;
+      case 'before':
+        return rowDay < targetDay;
+      case 'after':
+        return rowDay > targetDay;
+      default:
+        return false;
+    }
+  }
+  const parsedTarget =
+    typeof rawTarget === 'number' && Number.isFinite(rawTarget)
+      ? rawTarget
+      : typeof rawTarget === 'string'
+        ? (() => {
+            const parsed = parseDateTimeInput(rawTarget, timeZone);
+            return parsed.ok && parsed.value ? Date.parse(parsed.value) : NaN;
+          })()
+        : NaN;
+  if (!Number.isFinite(parsedTarget)) return false;
+  switch (op) {
+    case 'eq':
+      return rowMs === parsedTarget;
+    case 'neq':
+      return rowMs !== parsedTarget;
+    case 'before':
+      return rowMs < parsedTarget;
+    case 'after':
+      return rowMs > parsedTarget;
+    default:
+      return false;
+  }
+}
+
+function matchDuration(
+  raw: unknown,
+  op: PolarisDadosFilterOperator,
+  rawTarget: unknown,
+  unit?: DurationUnit,
+): boolean {
+  const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+  if (op === 'is_empty') return num === null;
+  if (op === 'is_not_empty') return num !== null;
+  let target: number | null = null;
+  if (typeof rawTarget === 'number' && Number.isFinite(rawTarget)) {
+    target = rawTarget;
+  } else if (typeof rawTarget === 'string') {
+    const parsed = parseDurationInput(rawTarget, unit);
+    if (parsed.ok) target = parsed.value;
+  }
+  if (target === null) return false;
+  return matchNumber(num, op, target);
+}
+
 function matchSelectLike(
   property: ProviderProperty,
   raw: unknown,
@@ -260,10 +344,30 @@ export function matchesFilterRule(
       const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
       return { matched: matchNumber(num, rule.op, rule.value), unavailable: false };
     }
+    case 'duration':
+      return {
+        matched: matchDuration(raw, rule.op, rule.value, property.durationUnit),
+        unavailable: false,
+      };
     case 'checkbox':
       return { matched: matchBoolean(raw, rule.op, rule.value), unavailable: false };
     case 'date':
       return { matched: matchDate(raw, rule.op, rule.value), unavailable: false };
+    case 'datetime':
+      return {
+        matched: matchTimestamp(raw, rule.op, rule.value, property.timezone),
+        unavailable: false,
+      };
+    case 'createdTime':
+      return {
+        matched: matchTimestamp(row.createdAt, rule.op, rule.value, property.timezone),
+        unavailable: false,
+      };
+    case 'updatedTime':
+      return {
+        matched: matchTimestamp(row.updatedAt, rule.op, rule.value, property.timezone),
+        unavailable: false,
+      };
     case 'select':
     case 'multiSelect':
     case 'relation':

@@ -34,6 +34,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
+import { dateTimeCalendarDay, isValidCivilDate, parseDateTimeInput } from '../../../core/dateTimeDuration';
 import { inspectDatabaseDependencies } from '../../../core/databaseDependencies';
 import type { DatabaseDependencyMap } from '../../../core/databaseDependencies';
 import {
@@ -1178,7 +1179,7 @@ function Toolbar({
               {database.properties
                 .filter((prop) =>
                   view.type === 'calendar' || view.type === 'timeline'
-                    ? prop.type === 'date'
+                    ? prop.type === 'date' || prop.type === 'datetime'
                     : ['select', 'multiSelect', 'checkbox'].includes(prop.type),
                 )
                 .map((prop) => (
@@ -1203,7 +1204,7 @@ function Toolbar({
               >
                 <option value="">{t('database.timelineOneDay')}</option>
                 {database.properties
-                  .filter((prop) => prop.type === 'date' && prop.id !== view.dateProp)
+                  .filter((prop) => (prop.type === 'date' || prop.type === 'datetime') && prop.id !== view.dateProp)
                   .map((prop) => (
                     <option key={prop.id} value={prop.id}>
                       {prop.name}
@@ -2194,11 +2195,23 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
   const byDay = new Map<string, PageMeta[]>();
   for (const row of rows) {
     const value = row.properties[prop.id];
-    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) {
-      const dayKey = value.slice(0, 10);
-      byDay.set(dayKey, [...(byDay.get(dayKey) ?? []), row]);
+    if (typeof value === 'string') {
+      const dayKey =
+        prop.type === 'datetime'
+          ? dateTimeCalendarDay(value, prop.timezone)
+          : isValidCivilDate(value)
+            ? value
+            : null;
+      if (dayKey) byDay.set(dayKey, [...(byDay.get(dayKey) ?? []), row]);
     }
   }
+  const calendarValueForDay = (dayKey: string): string => {
+    if (prop.type === 'datetime') {
+      const parsed = parseDateTimeInput(`${dayKey}T09:00`, prop.timezone);
+      if (parsed.ok && parsed.value) return parsed.value;
+    }
+    return dayKey;
+  };
   const today = dateKey(new Date());
   const shift = (delta: number) => setMonth(new Date(month.getFullYear(), month.getMonth() + delta, 1));
   return (
@@ -2272,7 +2285,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
               onDrop={(event) => {
                 setOver(null);
                 const id = event.dataTransfer.getData(DRAG);
-                if (id) setValue(id, prop.id, key);
+                if (id) setValue(id, prop.id, calendarValueForDay(key));
               }}
             >
               <span className="db-day-number">{day.getDate()}</span>
@@ -2303,7 +2316,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                   type="button"
                   className="db-day-add"
                   aria-label={t('database.newRowOn', { date: day.toLocaleDateString(dateLocale()) })}
-                  onClick={() => newRowAndOpen(dbId, { [prop.id]: key })}
+                  onClick={() => newRowAndOpen(dbId, { [prop.id]: calendarValueForDay(key) })}
                 >
                   <Plus size={12} />
                 </button>

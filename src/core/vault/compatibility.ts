@@ -1,10 +1,12 @@
 // Detect Markdown data the 2.3.0 model cannot represent before pageFile normalizes it.
 import MarkdownIt from 'markdown-it';
+import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
 import { markdownToDoc } from '../markdown/parse';
 import { toggleLevel } from '../markdown/serialize';
 import {
   COLORS,
+  DURATION_UNITS,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
@@ -17,7 +19,7 @@ import {
   VIEW_TYPES,
   WIDGET_KINDS,
 } from '../model';
-import type { DocNode } from '../model';
+import type { DocNode, DurationUnit, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
 import { isUnambiguousFrontmatter, MANAGED_KEYS, normalizeExtra, readTags, splitFrontmatter } from './frontmatter';
 
@@ -55,6 +57,7 @@ const PROPERTY_KEYS = new Set([
   'locale',
   'negativeStyle',
   'timezone',
+  'durationUnit',
   'wrap',
   'relation',
   'notify',
@@ -493,8 +496,21 @@ function propertyIssue(raw: unknown): string | null {
     }
   }
   if (Object.hasOwn(raw, 'timezone')) {
-    if (raw.type !== 'date' || typeof raw.timezone !== 'string' || !isValidTimeZone(raw.timezone)) {
+    if (
+      !isTimeZoneEligiblePropType(raw.type as PropType) ||
+      typeof raw.timezone !== 'string' ||
+      !isValidTimeZone(raw.timezone)
+    ) {
       return 'A database property timezone uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'durationUnit')) {
+    if (
+      raw.type !== 'duration' ||
+      typeof raw.durationUnit !== 'string' ||
+      !DURATION_UNITS.includes(raw.durationUnit as DurationUnit)
+    ) {
+      return 'A database property duration unit uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'min')) {

@@ -1,6 +1,7 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { dateKey, parseDateKey } from '../../../core/daily';
+import { dateTimeCalendarDay } from '../../../core/dateTimeDuration';
 import { databaseRowLabel } from '../../../core/database';
 import type { DatabaseDef, PageId, PageMeta, ViewDef } from '../../../core/model';
 import { dateLocale, t } from '../../i18n';
@@ -27,10 +28,16 @@ export function rowSpan(
   row: PageMeta,
   startProp: string,
   endProp: string | null | undefined,
+  startTimezone?: string,
+  endTimezone?: string,
 ): { start: Date; end: Date } | null {
-  const start = parseDateKey(String(row.properties[startProp] ?? ''));
+  const rawStart = String(row.properties[startProp] ?? '');
+  const startDay = rawStart.includes('T') ? (dateTimeCalendarDay(rawStart, startTimezone) ?? rawStart) : rawStart;
+  const start = parseDateKey(startDay);
   if (!start) return null;
-  const end = endProp ? parseDateKey(String(row.properties[endProp] ?? '')) : null;
+  const rawEnd = endProp ? String(row.properties[endProp] ?? '') : '';
+  const endDay = rawEnd && rawEnd.includes('T') ? (dateTimeCalendarDay(rawEnd, endTimezone) ?? rawEnd) : rawEnd;
+  const end = endDay ? parseDateKey(endDay) : null;
   return { start, end: end && end >= start ? end : start };
 }
 
@@ -73,15 +80,19 @@ export function TimelineView({
   const [offset, setOffset] = useState(0);
   const [drag, setDrag] = useState<{ id: PageId; part: 'move' | 'start' | 'end'; days: number } | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  const startProp = database.properties.find((prop) => prop.id === view.dateProp && prop.type === 'date');
-  const endProp = database.properties.find((prop) => prop.id === view.endProp && prop.type === 'date');
+  const startProp = database.properties.find(
+    (prop) => prop.id === view.dateProp && (prop.type === 'date' || prop.type === 'datetime'),
+  );
+  const endProp = database.properties.find(
+    (prop) => prop.id === view.endProp && (prop.type === 'date' || prop.type === 'datetime'),
+  );
   const width = DAY_WIDTH[scale];
 
   const placed = useMemo(
     () =>
       startProp
         ? rows.flatMap((row) => {
-            const span = rowSpan(row, startProp.id, endProp?.id);
+            const span = rowSpan(row, startProp.id, endProp?.id, startProp.timezone, endProp?.timezone);
             return span ? [{ row, span }] : [];
           })
         : [],

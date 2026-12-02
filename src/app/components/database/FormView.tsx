@@ -1,6 +1,13 @@
 import { Check } from 'lucide-react';
 import { useState } from 'react';
 import { titleColumnLabel } from '../../../core/database';
+import {
+  isReadOnlyTimestampPropType,
+  isValidCivilDate,
+  parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
+} from '../../../core/dateTimeDuration';
 import type { DatabaseDef, PageId, PropDef, PropValue } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { t } from '../../i18n';
@@ -12,7 +19,9 @@ import { localizedNumericError } from './PropertyValue';
 
 // the properties a form asks for: all but those worked out by themselves
 export function formFields(database: DatabaseDef, hidden: string[]): PropDef[] {
-  return database.properties.filter((prop) => prop.type !== 'formula' && !hidden.includes(prop.id));
+  return database.properties.filter(
+    (prop) => prop.type !== 'formula' && !isReadOnlyTimestampPropType(prop.type) && !hidden.includes(prop.id),
+  );
 }
 
 // a filled in form as a row's values, the empty answers left out
@@ -25,6 +34,22 @@ export function formValues(fields: PropDef[], answers: Record<string, PropValue>
     if (prop.type === 'number') {
       const number = Number(value);
       if (Number.isFinite(number)) values[prop.id] = number;
+      continue;
+    }
+    if (prop.type === 'datetime' && typeof value === 'string') {
+      const parsed = parseDateTimeInput(value, prop.timezone);
+      if (parsed.ok && parsed.value) values[prop.id] = parsed.value;
+      continue;
+    }
+    if (prop.type === 'duration') {
+      if (typeof value === 'number' && validateDurationValue(value, prop).ok) {
+        values[prop.id] = value;
+      } else if (typeof value === 'string') {
+        const parsed = parseDurationInput(value, prop.durationUnit);
+        if (parsed.ok && parsed.value !== null && validateDurationValue(parsed.value, prop).ok) {
+          values[prop.id] = parsed.value;
+        }
+      }
       continue;
     }
     if (prop.type === 'relation' && typeof value === 'string') {
@@ -63,14 +88,35 @@ export function FormView({
       return;
     }
     for (const prop of fields) {
-      if (prop.type !== 'number') continue;
       const raw = answers[prop.id];
       if (raw === undefined || raw === null || raw === '') continue;
-      const parsed = Number(raw);
-      const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
-      if (err) {
-        toast(localizedNumericError(prop.name, err), { tone: 'error' });
-        return;
+      if (prop.type === 'number') {
+        const parsed = Number(raw);
+        const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
+        if (err) {
+          toast(localizedNumericError(prop.name, err), { tone: 'error' });
+          return;
+        }
+      } else if (prop.type === 'date') {
+        if (typeof raw !== 'string' || !isValidCivilDate(raw)) {
+          toast(t('database.invalidDate', { name: prop.name }), { tone: 'error' });
+          return;
+        }
+      } else if (prop.type === 'datetime') {
+        const parsed = typeof raw === 'string' ? parseDateTimeInput(raw, prop.timezone) : { ok: false as const };
+        if (!parsed.ok) {
+          toast(t('database.invalidDateTime', { name: prop.name }), { tone: 'error' });
+          return;
+        }
+      } else if (prop.type === 'duration') {
+        const parsed =
+          typeof raw === 'number'
+            ? { ok: true as const, value: raw }
+            : parseDurationInput(String(raw), prop.durationUnit);
+        if (!parsed.ok || (parsed.value !== null && !validateDurationValue(parsed.value, prop).ok)) {
+          toast(t('database.invalidDuration', { name: prop.name }), { tone: 'error' });
+          return;
+        }
       }
     }
     if (createRow(dbId, formValues(fields, answers), title.trim())) {
@@ -138,6 +184,30 @@ function FormInput({
           disabled={!editable}
           placeholder={t('database.formPickDate')}
           onChange={onChange}
+        />
+      );
+    case 'datetime':
+      return (
+        <input
+          className="text-input"
+          aria-label={prop.name}
+          type="text"
+          placeholder="YYYY-MM-DD HH:mm"
+          value={typeof value === 'string' ? value : ''}
+          disabled={!editable}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      );
+    case 'duration':
+      return (
+        <input
+          className="text-input"
+          aria-label={prop.name}
+          type="text"
+          placeholder={t('database.durationPlaceholder')}
+          value={typeof value === 'string' || typeof value === 'number' ? String(value) : ''}
+          disabled={!editable}
+          onChange={(event) => onChange(event.target.value)}
         />
       );
     case 'select':
