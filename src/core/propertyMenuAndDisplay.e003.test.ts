@@ -209,4 +209,41 @@ describe('E003-G61 (#369) core schema, titleLabel, displayPropertyId, insert & d
     expect(next.pages.r1!.title).toBe('Alpha');
     expect(next.pages.r1!.id).toBe('r1');
   });
+
+  it('formats displayPropertyId for formatted numbers (currency/precision) and labeled contacts (#369/#372/#373)', () => {
+    const database: DatabaseDef = {
+      displayPropertyId: 'price',
+      properties: [
+        {
+          id: 'price',
+          name: 'Price',
+          type: 'number',
+          options: [],
+          currency: 'USD',
+          precision: 2,
+        },
+        {
+          id: 'contact',
+          name: 'Contact',
+          type: 'email',
+          options: [],
+        },
+      ],
+      views: [],
+    };
+    const db = newPageMeta({ id: 'db-fmt', parentId: null, title: 'Catalog', kind: 'database', database });
+    const row = newPageMeta({
+      id: 'row-fmt',
+      parentId: 'db-fmt',
+      title: 'Fallback Title',
+      properties: {
+        price: 9.996,
+        contact: '[Suporte](suporte@example.org)',
+      },
+    });
+    const state: WorkspaceState = { pages: { 'db-fmt': db, 'row-fmt': row }, docs: {} };
+
+    expect(databaseRowLabel(state, row)).toBe('$10.00');
+    expect(databaseRowLabel(state, row, 'contact')).toBe('Suporte');
+  });
 });

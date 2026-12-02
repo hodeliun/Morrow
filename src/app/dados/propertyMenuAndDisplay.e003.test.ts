@@ -776,4 +776,114 @@ Code: PROT-99
       ).toContain(item.dupValues);
     }
   });
+
+  it('formats linkedRowDisplayLabel in PolarisDadosView gallery/list for labeled contacts and formatted numbers (#369/#372/#373)', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const dbId = 'db-fmt';
+    const rowId = 'row-fmt';
+    const hostId = 'host-fmt';
+
+    const dbMarkdown = `---
+kind: database
+database:
+  displayPropertyId: contact
+  properties:
+    - id: contact
+      name: Contact
+      type: email
+    - id: price
+      name: Price
+      type: number
+      currency: USD
+      precision: 2
+  views:
+    - id: tbl
+      name: Table
+      type: table
+---
+# Contacts & Pricing
+`;
+    const rowMarkdown = `---
+Contact: "[Suporte](suporte@example.org)"
+Price: 9.996
+---
+Row body.
+`;
+    const lvGallery: PolarisDadosViewData = {
+      version: 1,
+      viewId: 'lv-gal',
+      sourceDatabaseId: dbId,
+      title: 'Gallery View',
+      layout: 'gallery',
+      columnOrder: ['contact', 'price'],
+      filter: null,
+    };
+    const lvList: PolarisDadosViewData = {
+      version: 1,
+      viewId: 'lv-lst',
+      sourceDatabaseId: dbId,
+      title: 'List View',
+      layout: 'list',
+      columnOrder: ['contact', 'price'],
+      filter: null,
+    };
+    const hostMarkdown = `# Host\n\n${viewMarker(lvGallery)}\n\n${viewMarker(lvList)}\n`;
+
+    const vault = new MemoryVault({
+      'Catalog.md': dbMarkdown,
+      'Catalog/Item One.md': rowMarkdown,
+      'Host.md': hostMarkdown,
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: {
+          'Catalog.md': { id: dbId, created: 1, order: 0 },
+          'Catalog/Item One.md': { id: rowId, parent: dbId, created: 2, order: 0 },
+          'Host.md': { id: hostId, created: 3, order: 1 },
+        },
+      }),
+      '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+    });
+
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const noteHost = document.createElement('div');
+    document.body.append(noteHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => noteRoot.unmount());
+      noteHost.remove();
+    });
+
+    await act(async () => {
+      noteRoot.render(
+        createElement(PageEditor, {
+          pageId: hostId,
+          doc: session.getState().docs[hostId]!,
+          editable: true,
+          find: null,
+          onExitTop: () => {},
+          onDirty: () => {},
+        }),
+      );
+    });
+    await flushTicks(6);
+
+    const lvRoots = noteHost.querySelectorAll<HTMLElement>('.polaris-dados-linked-provider-root');
+    expect(lvRoots).toHaveLength(2);
+    expect(lvRoots[0]!.querySelector('.polaris-dados-record-title')?.textContent).toBe('Suporte');
+    expect(lvRoots[1]!.querySelector('.polaris-dados-record-title')?.textContent).toBe('Suporte');
+
+    // Switch displayPropertyId to formatted currency/precision number -> "$10.00"
+    await act(async () => {
+      expect(setDisplayProperty(dbId, 'price')).toBe(true);
+    });
+    await flushTicks(4);
+
+    expect(lvRoots[0]!.querySelector('.polaris-dados-record-title')?.textContent).toBe('$10.00');
+    expect(lvRoots[1]!.querySelector('.polaris-dados-record-title')?.textContent).toBe('$10.00');
+  });
 });

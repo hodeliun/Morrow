@@ -1,4 +1,5 @@
 import {
+  contactDisplayText,
   contactHref,
   formatContactStoredValue,
   isContactPropType,
@@ -3902,6 +3903,9 @@ export function mountPolarisDados(
     const display = displayCell(row, snapshot.schema.properties, property, formulaScope);
     if (display.kind === 'missing' || display.kind === 'null' || display.kind === 'error') {
       return row.title;
+    }
+    if (isContactPropType(property.type) && display.kind === 'text') {
+      return contactDisplayText(property.type, display.value).trim() || row.title;
     }
     return display.text.trim() || row.title;
   };

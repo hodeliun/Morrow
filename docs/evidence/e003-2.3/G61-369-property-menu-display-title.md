@@ -60,3 +60,12 @@ Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public
 1. **Ambiente sintético (`happy-dom`):** os testes de interface (`DatabaseView`, `PropertySettings`, `PageEditor`, `PolarisDadosView`, `RelationChips`) e persistência em disco simulado foram executados em `happy-dom` com `MemoryVault` + `VaultRepository` + `WorkspaceSession`, sem abertura do aplicativo desktop nem de cofres reais.
 2. **Toolchain Rust (`rustc` / `cargo`):** não utilizada nesta entrega (sem alterações em `src-tauri/`).
 3. **Referências em menus de busca/Quick Switcher fora de cartões/chips/views:** `displayPropertyId` foi aplicado nas views nativas (`TableView` indicador, `Card` em `BoardView`/`GalleryView`, `ListView`, `CalendarView`, `TimelineView`), chips de relação (`RelationChips`/`RelationPicker`), links `[[...]]` no `PageEditor` e views vinculadas (`PolarisDadosView`); a pesquisa global (`search.ts`) e a árvore lateral (`Sidebar`) continuam exibindo `page.title` para preservar localização canônica de arquivos/notas.
+
+---
+
+## 5. Adendo pós-Revisão (`#369` × `#372`/`#373`)
+
+- **`src/core/database.ts` (`databaseRowLabel`):** sem alterar `formatValue`, passa a formatar números/fórmulas com formatação numérica configurada (`display`, `currency`, `precision`, `locale`, `negativeStyle`) via `formatPropNumber(raw, property, resolveDisplayLocale('en'))`, preservando fallback `.trim() || displayTitle(row)`.
+- **`src/app/dados/mount.ts` (`linkedRowDisplayLabel`):** sem alterar `displayCell`, importa `contactDisplayText` de `../../core/contacts` e retorna `contactDisplayText(property.type, display.value).trim() || row.title` quando `isContactPropType(property.type) && display.kind === 'text'`.
+- **Novos testes de regressão:** `src/core/propertyMenuAndDisplay.e003.test.ts` (**4 testes**) e `src/app/dados/propertyMenuAndDisplay.e003.test.ts` (**4 testes**) cobrem `displayPropertyId` com número formatado (`currency: 'USD', precision: 2`, `9.996` → `"$10.00"`) e contato com rótulo (`"[Suporte](suporte@example.org)"` → `"Suporte"`).
+- **`npm run check` após a correção:** **PASS** (exit `0`) — `typecheck`, `lint`, `vitest run` (**63 arquivos**, **477 testes passados**, 0 falhos, 0 pulados), `build:web` (`4625` módulos no renderer) e `build:mcp` (`467` módulos, `dist-mcp/index.js` `1,986.15 kB` | gzip `546.67 kB`).

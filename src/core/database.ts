@@ -726,8 +726,18 @@ export function databaseRowLabel(
   const selected = propertyId ?? database?.displayPropertyId;
   const property = selected ? database?.properties.find((candidate) => candidate.id === selected) : undefined;
   if (!property || !database) return displayTitle(row);
-  const formatted = formatValue(property, valueOf(row, property.id, database)).trim();
-  return formatted || displayTitle(row);
+  const raw = valueOf(row, property.id, database);
+  const formatted =
+    typeof raw === 'number' &&
+    (property.type === 'number' || property.type === 'formula') &&
+    (property.display ||
+      property.currency ||
+      property.precision !== undefined ||
+      property.locale ||
+      property.negativeStyle)
+      ? formatPropNumber(raw, property, resolveDisplayLocale('en'))
+      : formatValue(property, raw);
+  return formatted.trim() || displayTitle(row);
 }
 
 function insertColumnOrder(
