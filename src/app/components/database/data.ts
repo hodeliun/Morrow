@@ -1,9 +1,16 @@
 import type { Command } from '../../../core/commands';
-import { newOption, rowsOf } from '../../../core/database';
+import {
+  insertPropertyInDatabase,
+  newOption,
+  planDuplicateProperty,
+  rowsOf,
+  titleLabelMatchesProperty,
+} from '../../../core/database';
 import type { DatabaseDef, PageId, PropDef, PropValue, SelectOption, ViewDef } from '../../../core/model';
 import { adoptRows } from '../../../core/properties';
 import { newId } from '../../platform/files';
-import { getState, run, runAll } from '../../workspace';
+import { toast } from '../../ui';
+import { getSession, getState, run, runAll } from '../../workspace';
 
 export function databaseOf(id: PageId): DatabaseDef | null {
   return getState().pages[id]?.database ?? null;
@@ -84,4 +91,69 @@ export function createRow(dbId: PageId, values: Record<string, PropValue> = {}, 
   const id = newId();
   const result = run({ type: 'page.create', id, parentId: dbId, now: Date.now(), title, properties: values });
   return result.ok ? id : null;
+}
+
+export function titleLabelConflicts(database: DatabaseDef, label: string): boolean {
+  return titleLabelMatchesProperty(database, label);
+}
+
+export function setTitleLabel(dbId: PageId, label: string | null): boolean {
+  const clean = label?.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200) ?? '';
+  return updateDatabase(dbId, (database) => {
+    const { titleLabel: _old, ...rest } = database;
+    return clean ? { ...rest, titleLabel: clean } : rest;
+  });
+}
+
+export function setDisplayProperty(dbId: PageId, propertyId: string | null): boolean {
+  return updateDatabase(dbId, (database) => {
+    const { displayPropertyId: _old, ...rest } = database;
+    return propertyId ? { ...rest, displayPropertyId: propertyId } : rest;
+  });
+}
+
+export function insertPropertyAt(
+  dbId: PageId,
+  anchorKey: string,
+  position: 'before' | 'after',
+  property: PropDef,
+  activeViewId?: string,
+): boolean {
+  return updateDatabase(dbId, (database) =>
+    insertPropertyInDatabase(database, anchorKey, position, property, activeViewId),
+  );
+}
+
+export function duplicateProperty(
+  dbId: PageId,
+  propertyId: string,
+  includeValues: boolean,
+  copySuffix: string,
+): PropDef | null {
+  const session = getSession();
+  const state = session.getState();
+  if (includeValues) {
+    const blockedRow = rowsOf(state, dbId).find(
+      (row) => session.unreadable.has(row.id) || session.protectedReasons.has(row.id) || row.encrypted,
+    );
+    if (blockedRow) {
+      toast(
+        session.protectedReasons.get(blockedRow.id) ??
+          'A protected row cannot be copied into a new property.',
+        { tone: 'error' },
+      );
+      return null;
+    }
+  }
+  const plan = planDuplicateProperty(
+    state,
+    dbId,
+    propertyId,
+    newId(),
+    includeValues,
+    Date.now(),
+    copySuffix,
+  );
+  if (!plan) return null;
+  return runAll(plan.commands).ok ? plan.property : null;
 }

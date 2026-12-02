@@ -178,6 +178,7 @@ export interface ProviderMessages {
   readonly rowHeightTall: string;
   readonly expandCell: (column: string, row: string) => string;
   readonly collapseCell: (column: string, row: string) => string;
+  readonly displayPropertyIndicator: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -381,6 +382,7 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     rowHeightTall: 'Alta',
     expandCell: (column, row) => `Expandir ${column} de ${row}`,
     collapseCell: (column, row) => `Recolher ${column} de ${row}`,
+    displayPropertyIndicator: 'Propriedade de exibição',
   },
   en: {
     region: 'Polaris Data',
@@ -578,6 +580,7 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     rowHeightTall: 'Tall',
     expandCell: (column, row) => `Expand ${column} for ${row}`,
     collapseCell: (column, row) => `Collapse ${column} for ${row}`,
+    displayPropertyIndicator: 'Display property',
   },
   es: {
     region: 'Polaris Datos',
@@ -781,6 +784,7 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     rowHeightTall: 'Alta',
     expandCell: (column, row) => `Expandir ${column} para ${row}`,
     collapseCell: (column, row) => `Contraer ${column} para ${row}`,
+    displayPropertyIndicator: 'Propiedad de visualización',
   },
 };
 

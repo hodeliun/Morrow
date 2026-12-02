@@ -33,7 +33,7 @@ const FILTER_OPS = new Set([
   'unchecked',
 ]);
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
-const DATABASE_KEYS = new Set(['properties', 'views', 'automations']);
+const DATABASE_KEYS = new Set(['properties', 'views', 'automations', 'titleLabel', 'displayPropertyId']);
 const PROPERTY_KEYS = new Set([
   'id',
   'name',
@@ -320,6 +320,30 @@ function databaseIssue(raw: unknown): string | null {
   for (const property of raw.properties ?? []) {
     const reason = propertyIssue(property);
     if (reason) return reason;
+  }
+  if (Object.hasOwn(raw, 'titleLabel')) {
+    if (
+      typeof raw.titleLabel !== 'string' ||
+      /[\r\n\t]/.test(raw.titleLabel) ||
+      !raw.titleLabel.trim() ||
+      raw.titleLabel.length > 200
+    ) {
+      return 'The database title label uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'displayPropertyId')) {
+    const propertyIds = new Set(
+      (raw.properties ?? []).flatMap((property) =>
+        isRecord(property) && typeof property.id === 'string' ? [property.id] : [],
+      ),
+    );
+    if (
+      typeof raw.displayPropertyId !== 'string' ||
+      !ID.test(raw.displayPropertyId) ||
+      !propertyIds.has(raw.displayPropertyId)
+    ) {
+      return 'The database display property uses a format this version cannot preserve.';
+    }
   }
   for (const view of raw.views ?? []) {
     const reason = viewIssue(view);

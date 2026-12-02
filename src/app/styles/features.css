@@ -482,9 +482,13 @@
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+.polaris-dados-col-header-row {
+  width: calc(100% - 8px);
+}
 .polaris-dados-col-header-btn {
   display: block;
-  width: calc(100% - 8px);
+  flex: 1;
+  min-width: 0;
   border: 0;
   background: transparent;
   color: inherit;
@@ -1283,7 +1287,35 @@ textarea.text-input.small {
 .db-bulk-footer {
   justify-content: space-between;
 }
+.db-header-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.db-display-indicator {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  color: var(--text-faint);
+}
+.db-col-filter-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.db-col-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.field-error {
+  color: var(--danger, #dc2626);
+  font-size: 12px;
+}
 .db-header {
+  flex: 1;
+  min-width: 0;
   width: 100%;
   height: 32px;
   text-align: left;

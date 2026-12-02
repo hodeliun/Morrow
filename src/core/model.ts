@@ -161,6 +161,10 @@ export interface ViewDef {
 export interface DatabaseDef {
   properties: PropDef[];
   views: ViewDef[];
+  // optional custom header label for the virtual title column, omitted when default
+  titleLabel?: string;
+  // optional property id used as row display label in references, chips, cards and views; omitted when default
+  displayPropertyId?: string | null;
   // properties set by themselves when another comes to have a value, see core/automations
   automations?: Automation[];
 }

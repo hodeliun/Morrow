@@ -1,7 +1,9 @@
 import {
   ArrowDown,
+  ArrowDownAZ,
   ArrowDownUp,
   ArrowUp,
+  ArrowUpAZ,
   Calendar,
   ChevronDown,
   ChevronLeft,
@@ -30,11 +32,12 @@ import {
   Zap,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
 import { inspectDatabaseDependencies } from '../../../core/databaseDependencies';
 import type { DatabaseDependencyMap } from '../../../core/databaseDependencies';
 import {
+  databaseRowLabel,
   filterOpsFor,
   arrangeGroups,
   groupKey,
@@ -43,6 +46,7 @@ import {
   propType,
   rowsOf,
   TITLE_PROP,
+  titleColumnLabel,
   moveKey,
   viewColumns,
   VIEW_LABELS,
@@ -50,8 +54,9 @@ import {
   newView,
   valueOf,
 } from '../../../core/database';
-import { displayTitle, VIEW_TYPES } from '../../../core/model';
+import { displayTitle, PROP_TYPES, VIEW_TYPES } from '../../../core/model';
 import { unclaimedKeys } from '../../../core/properties';
+import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from '../../../core/migrations';
 import type {
   DocNode,
@@ -60,6 +65,7 @@ import type {
   PageId,
   PageMeta,
   PropDef,
+  PropType,
   PropValue,
   ViewDef,
   ViewType,
@@ -76,7 +82,17 @@ import { Popover } from '../Popover';
 import { Switch } from '../primitives';
 import { Emoji } from '../Emoji';
 import { PageIcon } from '../Sidebar';
-import { addColumnsFromPages, createRow, setValue, updateDatabase, updateView } from './data';
+import {
+  addColumnsFromPages,
+  createRow,
+  insertPropertyAt,
+  setDisplayProperty,
+  setTitleLabel,
+  setValue,
+  titleLabelConflicts,
+  updateDatabase,
+  updateView,
+} from './data';
 import { BulkEditBar, toggleRowSelection } from './BulkEdit';
 import { Grouped, Limited } from './Grouped';
 import { AutomationsPanel } from './AutomationsPanel';
@@ -84,7 +100,7 @@ import { DashboardView } from './DashboardView';
 import { FormView } from './FormView';
 import { TimelineView } from './TimelineView';
 import { Chip, DraftInput, NewProperty, PropertyDisplay, PropertyInput } from './PropertyValue';
-import { PropertySettings } from './PropertySettings';
+import { ColumnFilterControl, PropertySettings } from './PropertySettings';
 import { dateLocale, t, tp, useTranslation } from '../../i18n';
 import { filterLabel, propLabel, viewLabel, viewName } from '../../i18n/labels';
 
@@ -684,7 +700,10 @@ function Toolbar({
   const optionsAnchorRef = useRef<HTMLButtonElement>(null);
   const open = (kind: ToolPanel) => (event: React.MouseEvent<HTMLElement>) =>
     setPanel({ kind, anchor: event.currentTarget });
-  const names = [{ id: TITLE_PROP, name: 'Name', type: 'text' as const }, ...database.properties];
+  const names = [
+    { id: TITLE_PROP, name: titleColumnLabel(database, t('database.name')), type: 'text' as const },
+    ...database.properties,
+  ];
   const activeCount = view.filters.length + (searchDraft.trim() ? 1 : 0);
   const changeViewType = (type: ViewType) =>
     updateView(dbId, view.id, (current) => withViewType(current, type, database));
@@ -1449,12 +1468,14 @@ interface ViewProps {
 
 function RowTitle({
   row,
+  titleLabel,
   editable,
   autoFocus,
   expanded,
   onToggleExpand,
 }: {
   row: PageMeta;
+  titleLabel?: string;
   editable: boolean;
   autoFocus?: boolean;
   expanded?: boolean;
@@ -1467,7 +1488,7 @@ function RowTitle({
       </span>
       <DraftInput
         type="text"
-        label={t('database.name')}
+        label={titleLabel ?? t('database.name')}
         className="db-title-input"
         value={row.title}
         placeholder={t('page.untitled')}
@@ -1609,9 +1630,16 @@ function TableView({
   onToggleAll: (ids: PageId[], checked: boolean) => void;
 }) {
   const [header, setHeader] = useState<{ prop: PropDef; anchor: HTMLElement } | null>(null);
+  const [titleMenuAnchor, setTitleMenuAnchor] = useState<HTMLElement | null>(null);
+  const [inserting, setInserting] = useState<{
+    anchorKey: string;
+    position: 'before' | 'after';
+    anchor: HTMLElement;
+  } | null>(null);
   const [adding, setAdding] = useState<HTMLElement | null>(null);
   const [focusNew, setFocusNew] = useState<string | null>(null);
   const [expandedByView, setExpandedByView] = useState<Record<string, boolean>>({});
+  const titleLabel = titleColumnLabel(database, t('database.name'));
   const shiftKeyRef = useRef(false);
   // the width being dragged, saved to the view once the drag ends
   const [dragging, setDragging] = useState<{ key: string; width: number } | null>(null);
@@ -1738,11 +1766,27 @@ function TableView({
                   <th
                     key={key}
                     scope="col"
+                    data-col-id={TITLE_PROP}
+                    data-display-property={!database.displayPropertyId ? 'true' : undefined}
                     className={`db-col-title${moving === key ? ' is-moving' : ''}${stuckClass(index)}`}
                     style={stuck(index, true)}
                     {...drag}
                   >
-                    {t('database.name')}
+                    <div className="db-header-row">
+                      <button
+                        type="button"
+                        className="db-header db-title-header"
+                        disabled={!editable}
+                        onClick={(event) => {
+                          setHeader(null);
+                          setInserting(null);
+                          setTitleMenuAnchor(event.currentTarget);
+                        }}
+                      >
+                        {titleLabel}
+                      </button>
+                      {!database.displayPropertyId && <DefaultDisplayIndicator />}
+                    </div>
                     {resizer(TITLE_PROP)}
                   </th>
                 );
@@ -1750,18 +1794,27 @@ function TableView({
                 <th
                   key={key}
                   scope="col"
+                  data-col-id={column.id}
+                  data-display-property={database.displayPropertyId === column.id ? 'true' : undefined}
                   className={`${moving === key ? 'is-moving' : ''}${stuckClass(index)}` || undefined}
                   style={stuck(index, true)}
                   {...drag}
                 >
-                  <button
-                    type="button"
-                    className="db-header"
-                    disabled={!editable}
-                    onClick={(event) => setHeader({ prop: column, anchor: event.currentTarget })}
-                  >
-                    {column.name}
-                  </button>
+                  <div className="db-header-row">
+                    <button
+                      type="button"
+                      className="db-header"
+                      disabled={!editable}
+                      onClick={(event) => {
+                        setTitleMenuAnchor(null);
+                        setInserting(null);
+                        setHeader({ prop: column, anchor: event.currentTarget });
+                      }}
+                    >
+                      {column.name}
+                    </button>
+                    {database.displayPropertyId === column.id && <DefaultDisplayIndicator />}
+                  </div>
                   {resizer(column.id)}
                 </th>
               );
@@ -1832,6 +1885,7 @@ function TableView({
                     <td key={TITLE_PROP} className={`db-col-title${stuckClass(index)}`} style={stuck(index, false)}>
                       <RowTitle
                         row={row}
+                        titleLabel={titleLabel}
                         editable={editable}
                         autoFocus={focusNew === row.id}
                         expanded={isExpanded}
@@ -1877,6 +1931,20 @@ function TableView({
           <Plus size={14} /> {t('database.new')}
         </button>
       )}
+      {titleMenuAnchor && (
+        <TitleColumnSettings
+          dbId={dbId}
+          database={database}
+          view={view}
+          anchor={titleMenuAnchor}
+          onInsertColumn={(position) => {
+            const anchor = titleMenuAnchor;
+            setTitleMenuAnchor(null);
+            setInserting({ anchorKey: TITLE_PROP, position, anchor });
+          }}
+          onClose={() => setTitleMenuAnchor(null)}
+        />
+      )}
       {header && (
         <PropertySettings
           dbId={dbId}
@@ -1884,7 +1952,24 @@ function TableView({
           prop={header.prop}
           view={view}
           anchor={header.anchor}
+          onInsertColumn={(position) => {
+            const anchor = header.anchor;
+            const anchorKey = header.prop.id;
+            setHeader(null);
+            setInserting({ anchorKey, position, anchor });
+          }}
           onClose={() => setHeader(null)}
+        />
+      )}
+      {inserting && (
+        <InsertColumnPopover
+          dbId={dbId}
+          database={database}
+          view={view}
+          anchor={inserting.anchor}
+          anchorKey={inserting.anchorKey}
+          position={inserting.position}
+          onClose={() => setInserting(null)}
         />
       )}
       {adding && (
@@ -1956,7 +2041,7 @@ function Card({
         ))}
       <span className="db-card-title">
         {row.icon && <Emoji emoji={row.icon} className="db-card-icon" />}
-        {displayTitle(row)}
+        {databaseRowLabel(state, row)}
       </span>
       <span className="db-card-props">
         {props.map((prop) => (
@@ -2066,6 +2151,7 @@ function BoardView({ dbId, database, view, rows, props, editable }: ViewProps) {
 }
 
 function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps) {
+  const state = useWorkspace();
   const [month, setMonth] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -2177,7 +2263,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                 >
                   <span className="db-event-title">
                     {row.icon && <Emoji emoji={row.icon} className="db-card-icon" />}
-                    {displayTitle(row)}
+                    {databaseRowLabel(state, row)}
                   </span>
                   {shown.length > 0 && (
                     <span className="db-event-props">
@@ -2207,6 +2293,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
 }
 
 function ListView({ rows, props, database }: { rows: PageMeta[]; props: PropDef[]; database: DatabaseDef }) {
+  const state = useWorkspace();
   return (
     <ul className="link-list db-list">
       {rows.map((row) => (
@@ -2215,7 +2302,7 @@ function ListView({ rows, props, database }: { rows: PageMeta[]; props: PropDef[
             <span className="tree-icon">
               <PageIcon page={row} />
             </span>
-            <span className="link-row-title">{displayTitle(row)}</span>
+            <span className="link-row-title">{databaseRowLabel(state, row)}</span>
             <span className="db-card-props">
               {props.map((prop) => (
                 <PropertyDisplay key={prop.id} prop={prop} value={valueOf(row, prop.id, database)} />
@@ -2399,5 +2486,248 @@ function DatabaseDependenciesPanel({
         </>
       )}
     </div>
+  );
+}
+
+function DefaultDisplayIndicator() {
+  const label = t('database.defaultDisplayColumn');
+  return (
+    <span className="db-display-indicator" data-display-property="true" role="img" aria-label={label} title={label}>
+      <Eye size={13} aria-hidden="true" />
+    </span>
+  );
+}
+
+function TitleColumnSettings({
+  dbId,
+  database,
+  view,
+  anchor,
+  onInsertColumn,
+  onClose,
+}: {
+  dbId: PageId;
+  database: DatabaseDef;
+  view: ViewDef;
+  anchor: HTMLElement;
+  onInsertColumn: (position: 'before' | 'after') => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState(database.titleLabel ?? '');
+  const [conflict, setConflict] = useState(false);
+  const errorId = useId();
+
+  const saveLabel = () => {
+    const clean = draft.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 200);
+    if (!clean) return;
+    if (titleLabelConflicts(database, clean)) {
+      setConflict(true);
+      return;
+    }
+    if (clean === database.titleLabel || setTitleLabel(dbId, clean)) onClose();
+  };
+
+  const restoreLabel = () => {
+    if (setTitleLabel(dbId, null)) onClose();
+  };
+
+  return (
+    <Popover
+      anchor={anchor}
+      onClose={onClose}
+      label={t('database.renameNameColumn')}
+      className="db-panel"
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          saveLabel();
+        }}
+      >
+        <label className="field">
+          <span>{t('database.nameColumnLabel')}</span>
+          <input
+            type="text"
+            className="text-input small"
+            data-action="db-title-label-input"
+            data-autofocus
+            maxLength={200}
+            value={draft}
+            placeholder={t('database.name')}
+            aria-invalid={conflict || undefined}
+            aria-describedby={conflict ? errorId : undefined}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setConflict(false);
+            }}
+          />
+        </label>
+        {conflict && (
+          <div className="field-error" id={errorId} role="alert">
+            {t('database.titleLabelAlreadyUsed')}
+          </div>
+        )}
+        <div className="popover-actions">
+          <button
+            type="submit"
+            className="button small primary"
+            data-action="db-title-label-save"
+            disabled={!draft.trim()}
+          >
+            {t('common.save')}
+          </button>
+          <button
+            type="button"
+            className="button small"
+            data-action="db-title-label-restore"
+            disabled={!database.titleLabel}
+            onClick={restoreLabel}
+          >
+            {t('database.restoreNameColumn')}
+          </button>
+        </div>
+      </form>
+      <ColumnFilterControl dbId={dbId} view={view} propId={TITLE_PROP} propType="title" />
+      <div className="popover-actions">
+        {database.displayPropertyId ? (
+          <button
+            type="button"
+            className="button small"
+            data-action="db-display-property-restore"
+            onClick={() => setDisplayProperty(dbId, null)}
+          >
+            <Eye size={13} /> {t('database.useTitleForDisplay')}
+          </button>
+        ) : (
+          <span className="muted small" data-display-property-active="true">
+            <Eye size={13} /> {t('database.defaultDisplayColumn')}
+          </span>
+        )}
+        <button
+          type="button"
+          className="button small"
+          data-action="col-sort-asc"
+          onClick={() => {
+            updateView(dbId, view.id, (current) => ({
+              ...current,
+              sorts: [{ prop: TITLE_PROP, dir: 'asc' }],
+            }));
+            onClose();
+          }}
+        >
+          <ArrowUpAZ size={13} /> {t('database.sortAscending')}
+        </button>
+        <button
+          type="button"
+          className="button small"
+          data-action="col-sort-desc"
+          onClick={() => {
+            updateView(dbId, view.id, (current) => ({
+              ...current,
+              sorts: [{ prop: TITLE_PROP, dir: 'desc' }],
+            }));
+            onClose();
+          }}
+        >
+          <ArrowDownAZ size={13} /> {t('database.sortDescending')}
+        </button>
+        <button
+          type="button"
+          className="button small"
+          data-action="col-insert-left"
+          onClick={() => onInsertColumn('before')}
+        >
+          <Plus size={13} /> {t('database.insertColumnBefore')}
+        </button>
+        <button
+          type="button"
+          className="button small"
+          data-action="col-insert-right"
+          onClick={() => onInsertColumn('after')}
+        >
+          <Plus size={13} /> {t('database.insertColumnAfter')}
+        </button>
+      </div>
+    </Popover>
+  );
+}
+
+function InsertColumnPopover({
+  dbId,
+  database,
+  view,
+  anchor,
+  anchorKey,
+  position,
+  onClose,
+}: {
+  dbId: PageId;
+  database: DatabaseDef;
+  view: ViewDef;
+  anchor: HTMLElement;
+  anchorKey: string;
+  position: 'before' | 'after';
+  onClose: () => void;
+}) {
+  const [name, setName] = useState('');
+  const [type, setType] = useState<PropType>('text');
+  const add = () => {
+    const clean = name.trim();
+    if (!clean) return;
+    if (
+      reservedPropertyName(clean) ||
+      titleLabelConflicts(database, clean) ||
+      database.properties.some((prop) => prop.name.toLowerCase() === clean.toLowerCase())
+    ) {
+      toast(t('toasts.propNameDuplicate', { name: clean }), { tone: 'error' });
+      return;
+    }
+    const created: PropDef = { id: newId(), name: clean, type, options: [] };
+    if (insertPropertyAt(dbId, anchorKey, position, created, view.id)) {
+      onClose();
+    }
+  };
+  return (
+    <Popover
+      anchor={anchor}
+      onClose={onClose}
+      label={t(position === 'before' ? 'database.insertColumnBefore' : 'database.insertColumnAfter')}
+      className="db-panel"
+    >
+      <form
+        className="db-rule"
+        data-action="col-insert-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          add();
+        }}
+      >
+        <input
+          className="text-input small"
+          data-action="col-insert-name"
+          data-autofocus
+          placeholder={t('database.newProperty')}
+          aria-label={t('page.newPropertyNameAria')}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+        <select
+          className="text-input small"
+          data-action="col-insert-type"
+          aria-label={t('database.type')}
+          value={type}
+          onChange={(event) => setType(event.target.value as PropType)}
+        >
+          {PROP_TYPES.map((item) => (
+            <option key={item} value={item}>
+              {propLabel(item)}
+            </option>
+          ))}
+        </select>
+        <button type="submit" className="button small" data-action="col-insert-submit" disabled={!name.trim()}>
+          {t('common.add')}
+        </button>
+      </form>
+    </Popover>
   );
 }

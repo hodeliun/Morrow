@@ -29,6 +29,8 @@ function databaseNote(database: unknown, extra: Record<string, unknown> = {}): s
 describe('vault representability guard for Morrow 2.3.0', () => {
   it('accepts official 2.3.0 database schemas including timeline, form, relation, notify, frozen, and automations', () => {
     const note = databaseNote({
+      titleLabel: 'Item',
+      displayPropertyId: 'name',
       properties: [
         { id: 'name', name: 'Name', type: 'text', wrap: true },
         { id: 'start', name: 'Start', type: 'date' },
@@ -169,12 +171,30 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     expect(
       findUnrepresentablePageContent(
         databaseNote({
-          displayPropertyId: 'name',
+          titleAlias: 'Record',
           properties: [{ id: 'name', name: 'Name', type: 'text' }],
           views: [],
         }),
       ),
     ).toMatch(/unsupported fields/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote({
+          displayPropertyId: 'missing',
+          properties: [{ id: 'name', name: 'Name', type: 'text' }],
+          views: [],
+        }),
+      ),
+    ).toMatch(/display property/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote({
+          titleLabel: '   ',
+          properties: [{ id: 'name', name: 'Name', type: 'text' }],
+          views: [],
+        }),
+      ),
+    ).toMatch(/title label/i);
     expect(
       findUnrepresentablePageContent(
         databaseNote({

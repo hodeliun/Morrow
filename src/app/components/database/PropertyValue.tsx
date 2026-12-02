@@ -1,5 +1,5 @@
 import { DateField } from '../MonthPicker';
-import { rowsOf } from '../../../core/database';
+import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
 import { Check, ExternalLink, Plus, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatValue, formulaResult } from '../../../core/database';
@@ -86,6 +86,7 @@ export function RelationChips({ targets }: { targets: string[] }) {
       {targets.map((target) => {
         const id = resolveLinkTarget(state, target);
         const page = id ? state.pages[id] : undefined;
+        const label = page ? databaseRowLabel(state, page) : target;
         return (
           <span
             key={target}
@@ -95,7 +96,7 @@ export function RelationChips({ targets }: { targets: string[] }) {
             data-page-id={page?.id}
             title={
               page
-                ? t('database.openTitle', { title: displayTitle(page) })
+                ? t('database.openTitle', { title: label })
                 : t('database.doesNotExist', { target })
             }
             onClick={(event) => {
@@ -106,7 +107,7 @@ export function RelationChips({ targets }: { targets: string[] }) {
             onKeyDown={(event) => event.key === 'Enter' && page && openPage(page.id)}
           >
             {page && <PageIcon page={page} />}
-            {page ? displayTitle(page) : target}
+            {label}
           </span>
         );
       })}
@@ -568,6 +569,7 @@ export function NewProperty({
     if (!clean) return;
     if (
       reservedPropertyName(clean) ||
+      titleLabelMatchesProperty(database, clean) ||
       database.properties.some((prop) => prop.name.toLowerCase() === clean.toLowerCase())
     ) {
       toast(t('toasts.propNameDuplicate', { name: clean }), { tone: 'error' });
@@ -652,7 +654,10 @@ function RelationPicker({
     prop.relation
       ? rowsOf(state, prop.relation)
           .filter(
-            (page) => !query.trim() || displayTitle(page).toLowerCase().includes(query.trim().toLowerCase()),
+            (page) =>
+              !query.trim() ||
+              displayTitle(page).toLowerCase().includes(query.trim().toLowerCase()) ||
+              databaseRowLabel(state, page).toLowerCase().includes(query.trim().toLowerCase()),
           )
           .slice(0, 50)
       : findPagesByTitle(state, query, 12)
@@ -667,7 +672,7 @@ function RelationPicker({
     <Popover
       anchor={anchor}
       onClose={onClose}
-      label={t('database.relate', { title: displayTitle(row) })}
+      label={t('database.relate', { title: databaseRowLabel(state, row) })}
       className="db-panel relation-picker"
     >
       <input
@@ -681,6 +686,7 @@ function RelationPicker({
       <ul className="relation-list">
         {found.map((page) => {
           const title = displayTitle(page);
+          const label = databaseRowLabel(state, page);
           const on = chosen.has(title.toLowerCase());
           return (
             <li key={page.id}>
@@ -690,7 +696,7 @@ function RelationPicker({
                 onClick={() => toggle(title)}
               >
                 <PageIcon page={page} />
-                <span>{title}</span>
+                <span>{label}</span>
                 {on && <Check size={13} />}
               </button>
             </li>

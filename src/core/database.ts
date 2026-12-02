@@ -1,4 +1,5 @@
 // databases are pages whose subpages are rows, each row keeps its values in its frontmatter
+import type { Command } from './commands';
 import { COLORS, displayTitle } from './model';
 import type {
   ColorName,
@@ -659,4 +660,134 @@ export function moveKey(keys: string[], key: string, before: string): string[] {
   const at = rest.indexOf(before);
   rest.splice(at < 0 ? rest.length : at, 0, key);
   return rest;
+}
+
+/** Resolve the table header label for the virtual row-title column without altering row page titles. */
+export function titleColumnLabel(
+  database: Pick<DatabaseDef, 'titleLabel'> | null | undefined,
+  fallback: string,
+): string {
+  return database?.titleLabel?.trim() || fallback;
+}
+
+/** Check whether a candidate label collides case-insensitively with any custom database property name. */
+export function titleLabelMatchesProperty(database: DatabaseDef, label: string): boolean {
+  const normalized = label.trim().toLowerCase();
+  if (!normalized) return false;
+  return database.properties.some((prop) => prop.name.trim().toLowerCase() === normalized);
+}
+
+/** Resolve the row display label from database.displayPropertyId, falling back to the page title. */
+export function databaseRowLabel(
+  state: WorkspaceState,
+  row: PageMeta,
+  propertyId?: string | null,
+): string {
+  const database = findDatabaseOf(state, row)?.database;
+  const selected = propertyId ?? database?.displayPropertyId;
+  const property = selected ? database?.properties.find((candidate) => candidate.id === selected) : undefined;
+  if (!property || !database) return displayTitle(row);
+  const formatted = formatValue(property, valueOf(row, property.id, database)).trim();
+  return formatted || displayTitle(row);
+}
+
+function insertColumnOrder(
+  view: ViewDef,
+  beforeProps: PropDef[],
+  anchorKey: string,
+  position: 'before' | 'after',
+  newPropertyId: string,
+  forceOrder: boolean,
+): ViewDef {
+  if (!view.columns && !forceOrder) return view;
+  const baseOrder = viewColumns(view, beforeProps).map((column) =>
+    column === TITLE_PROP ? TITLE_PROP : column.id,
+  );
+  const anchorIndex = baseOrder.indexOf(anchorKey);
+  if (anchorIndex < 0) return view;
+  const nextOrder = [...baseOrder];
+  nextOrder.splice(position === 'before' ? anchorIndex : anchorIndex + 1, 0, newPropertyId);
+  return { ...view, columns: nextOrder };
+}
+
+/** Insert a new property left or right of an existing column in the database and matching views. */
+export function insertPropertyInDatabase(
+  database: DatabaseDef,
+  anchorKey: string,
+  position: 'before' | 'after',
+  property: PropDef,
+  activeViewId?: string,
+): DatabaseDef {
+  const properties = [...database.properties];
+  if (anchorKey === TITLE_PROP) {
+    properties.unshift(property);
+  } else {
+    const anchorIndex = properties.findIndex((item) => item.id === anchorKey);
+    if (anchorIndex < 0) properties.push(property);
+    else properties.splice(position === 'before' ? anchorIndex : anchorIndex + 1, 0, property);
+  }
+  const views = database.views.map((view) =>
+    insertColumnOrder(
+      view,
+      database.properties,
+      anchorKey,
+      position,
+      property.id,
+      anchorKey === TITLE_PROP && position === 'before' && (!activeViewId || view.id === activeViewId),
+    ),
+  );
+  return { ...database, properties, views };
+}
+
+function duplicatePropertyName(database: DatabaseDef, sourceName: string, suffix: string): string {
+  const taken = new Set(database.properties.map((prop) => prop.name.trim().toLowerCase()));
+  if (database.titleLabel?.trim()) taken.add(database.titleLabel.trim().toLowerCase());
+  const base = `${sourceName} ${suffix}`.trim();
+  let candidate = base;
+  let index = 2;
+  while (taken.has(candidate.toLowerCase())) {
+    candidate = `${base} ${index++}`;
+  }
+  return candidate;
+}
+
+/** Plan an atomic property duplication (structure only or with all row values copied). */
+export function planDuplicateProperty(
+  state: WorkspaceState,
+  databaseId: PageId,
+  propertyId: string,
+  newPropertyId: string,
+  includeValues: boolean,
+  now: number,
+  copySuffix = '(copy)',
+): { property: PropDef; commands: Command[] } | null {
+  const page = state.pages[databaseId];
+  const database = page?.database;
+  if (!page || page.kind !== 'database' || !database) return null;
+  const source = database.properties.find((prop) => prop.id === propertyId);
+  if (!source || database.properties.some((prop) => prop.id === newPropertyId)) return null;
+
+  const property: PropDef = {
+    ...structuredClone(source),
+    id: newPropertyId,
+    name: duplicatePropertyName(database, source.name, copySuffix),
+  };
+  const nextDatabase = insertPropertyInDatabase(database, propertyId, 'after', property);
+  const commands: Command[] = [
+    { type: 'database.set', id: databaseId, database: nextDatabase, now },
+  ];
+  if (includeValues && source.type !== 'formula') {
+    for (const row of rowsOf(state, databaseId)) {
+      if (!Object.hasOwn(row.properties, propertyId)) continue;
+      const value = row.properties[propertyId];
+      if (value === null || value === undefined) continue;
+      commands.push({
+        type: 'page.setProperties',
+        id: row.id,
+        values: { [newPropertyId]: structuredClone(value) },
+        now,
+      });
+    }
+  }
+  return { property, commands };
 }

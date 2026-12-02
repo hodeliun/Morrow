@@ -355,7 +355,15 @@ function scalarText(value: unknown): string | null {
 }
 
 function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
+  const titleLabel = database.titleLabel?.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200);
+  const displayPropertyId =
+    database.displayPropertyId &&
+    database.properties.some((prop) => prop.id === database.displayPropertyId)
+      ? database.displayPropertyId
+      : undefined;
   return {
+    ...(titleLabel ? { titleLabel } : {}),
+    ...(displayPropertyId ? { displayPropertyId } : {}),
     properties: database.properties.map((prop) => ({
       id: prop.id,
       name: prop.name,

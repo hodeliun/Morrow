@@ -265,9 +265,23 @@ function normalizeWidths(raw: Record<string, unknown>): Record<string, number> {
 
 export function normalizeDatabase(raw: unknown): DatabaseDef | null {
   if (!isRecord(raw)) return null;
+  const properties = records(raw.properties).flatMap((prop) => normalizeProp(prop) ?? []);
+  const views = records(raw.views).flatMap((view) => normalizeView(view) ?? []);
+  const titleLabel =
+    typeof raw.titleLabel === 'string'
+      ? raw.titleLabel.replace(/[\r\n\t]+/g, ' ').trim().slice(0, MAX_NAME_LENGTH)
+      : '';
+  const displayPropertyId =
+    typeof raw.displayPropertyId === 'string' &&
+    validId(raw.displayPropertyId) &&
+    properties.some((prop) => prop.id === raw.displayPropertyId)
+      ? raw.displayPropertyId
+      : undefined;
   return {
-    properties: records(raw.properties).flatMap((prop) => normalizeProp(prop) ?? []),
-    views: records(raw.views).flatMap((view) => normalizeView(view) ?? []),
+    properties,
+    views,
+    ...(titleLabel ? { titleLabel } : {}),
+    ...(displayPropertyId ? { displayPropertyId } : {}),
     ...(Array.isArray(raw.automations) && raw.automations.length
       ? { automations: normalizeAutomations(raw.automations) }
       : {}),

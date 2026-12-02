@@ -14,6 +14,7 @@ import type { DocNode, PageId } from '../../core/model';
 import { findPagesByTitle, foldText, pageIdByTitle, resolveLinkTarget } from '../../core/search';
 import { ancestorsOf, isEffectivelyTrashed } from '../../core/tree';
 import { dateKey } from '../../core/daily';
+import { databaseRowLabel } from '../../core/database';
 import { Bell, BellOff, BookPlus, CalendarCog, CalendarDays, Clock } from 'lucide-react';
 import { MonthPickerPopover } from '../components/MonthPicker';
 import { CropDialog } from './CropDialog';
@@ -495,8 +496,9 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     });
 
     const titleOf = (id: PageId) => {
-      const pages = getState().pages;
-      return pages[id] && !isEffectivelyTrashed(pages, id) ? displayTitle(pages[id]) : null;
+      const state = getState();
+      const targetPage = state.pages[id];
+      return targetPage && !isEffectivelyTrashed(state.pages, id) ? databaseRowLabel(state, targetPage) : null;
     };
 
     const instance = new Editor({

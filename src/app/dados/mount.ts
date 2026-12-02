@@ -951,8 +951,11 @@ export function mountPolarisDados(
       ? (localLayout ?? currentViewSnapshot.config.layout ?? 'table')
       : 'table';
 
+  const rowTitleLabelFor = (snapshot: ReadySnapshot): string =>
+    snapshot.schema.titleLabel?.trim() || messages.rowTitleColumn;
+
   const linkedProjection = (snapshot: ReadySnapshot, config: LinkedViewConfig) =>
-    projectLinkedView(snapshot, config, messages.rowTitleColumn, {
+    projectLinkedView(snapshot, config, rowTitleLabelFor(snapshot), {
       ...(quickSearchDraft !== null ? { searchOverride: quickSearchDraft } : {}),
       ...(localCollapsed !== null ? { collapsedOverride: localCollapsed } : {}),
       ...(localLayout !== null ? { layoutOverride: localLayout } : {}),
@@ -2313,7 +2316,8 @@ export function mountPolarisDados(
 
         const titleOpt = document.createElement('option');
         titleOpt.value = ROW_TITLE_COLUMN_KEY;
-        titleOpt.textContent = messages.rowTitleColumn;
+        titleOpt.textContent =
+          currentSnapshot?.status === 'ready' ? rowTitleLabelFor(currentSnapshot) : messages.rowTitleColumn;
         propSelect.append(titleOpt);
         const propExists =
           rule.propertyId === ROW_TITLE_COLUMN_KEY ||
@@ -3811,6 +3815,50 @@ export function mountPolarisDados(
     return btn;
   };
 
+  const renderDisplayPropertyIndicator = (): HTMLSpanElement => {
+    const badge = document.createElement('span');
+    badge.className = 'db-display-indicator';
+    badge.dataset.displayProperty = 'true';
+    badge.setAttribute('role', 'img');
+    badge.setAttribute('aria-label', messages.displayPropertyIndicator);
+    badge.title = messages.displayPropertyIndicator;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z');
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', '12');
+    circle.setAttribute('cy', '12');
+    circle.setAttribute('r', '3');
+    svg.append(path, circle);
+    badge.append(svg);
+    return badge;
+  };
+
+  const linkedRowDisplayLabel = (
+    snapshot: ReadySnapshot,
+    row: DataApiRow,
+    formulaScope: FormulaEvaluationScope,
+  ): string => {
+    const displayPropId = snapshot.schema.displayPropertyId;
+    if (!displayPropId) return row.title;
+    const property = snapshot.schema.properties.find((candidate) => candidate.id === displayPropId);
+    if (!property) return row.title;
+    const display = displayCell(row, snapshot.schema.properties, property, formulaScope);
+    if (display.kind === 'missing' || display.kind === 'null' || display.kind === 'error') {
+      return row.title;
+    }
+    return display.text.trim() || row.title;
+  };
+
   const renderLinkedGrid = (snapshot: ReadySnapshot, config: LinkedViewConfig): HTMLTableElement => {
     const formulaScope = formulaScopeForRender(snapshot);
     const projection = linkedProjection(snapshot, config);
@@ -3820,11 +3868,13 @@ export function mountPolarisDados(
     const totalWidth = projection.properties.reduce((sum, column) => sum + widthOf(column), 0);
     const frozen = Math.min(projection.frozenColumns, projection.properties.length);
     const offsets = stickyLeftOffsets(projection.properties, frozen, widthOf);
+    const displayTargetId = snapshot.schema.displayPropertyId ?? ROW_TITLE_COLUMN_KEY;
 
     const table = document.createElement('table');
     table.className = `polaris-dados-grid is-row-${projection.rowHeight}`;
     table.dataset.frozenColumns = String(frozen);
     table.dataset.rowHeight = projection.rowHeight;
+    table.dataset.displayPropertyId = snapshot.schema.displayPropertyId ?? '';
     table.setAttribute('aria-label', projection.hideTitle ? messages.linkedViewRegion : projection.title);
     table.style.borderCollapse = 'collapse';
     table.style.tableLayout = 'fixed';
@@ -3917,6 +3967,8 @@ export function mountPolarisDados(
         });
       }
 
+      const headerRow = document.createElement('div');
+      headerRow.className = 'db-header-row polaris-dados-col-header-row';
       const headerBtn = document.createElement('button');
       headerBtn.type = 'button';
       headerBtn.className = 'polaris-dados-col-header-btn';
@@ -3948,7 +4000,12 @@ export function mountPolarisDados(
           }
         }
       });
-      heading.append(headerBtn);
+      headerRow.append(headerBtn);
+      if (column.columnId === displayTargetId) {
+        heading.dataset.displayProperty = 'true';
+        headerRow.append(renderDisplayPropertyIndicator());
+      }
+      heading.append(headerRow);
 
       if (!readOnly) {
         const resizer = document.createElement('span');
@@ -4127,7 +4184,7 @@ export function mountPolarisDados(
       item.dataset.rowId = row.id;
       const title = document.createElement('div');
       title.className = 'polaris-dados-record-title';
-      title.textContent = row.title;
+      title.textContent = linkedRowDisplayLabel(snapshot, row, formulaScope);
       item.append(title, renderLinkedRowFields(snapshot, row, projection.properties, formulaScope));
       list.append(item);
     }
@@ -4148,7 +4205,7 @@ export function mountPolarisDados(
       card.dataset.rowId = row.id;
       const title = document.createElement('div');
       title.className = 'polaris-dados-record-title';
-      title.textContent = row.title;
+      title.textContent = linkedRowDisplayLabel(snapshot, row, formulaScope);
       card.append(title, renderLinkedRowFields(snapshot, row, projection.properties, formulaScope));
       gallery.append(card);
     }
@@ -4444,7 +4501,8 @@ export function mountPolarisDados(
     const frozen = Math.min(projection.frozenColumns, projection.properties.length);
     if (
       table.dataset.frozenColumns !== String(frozen) ||
-      table.dataset.rowHeight !== projection.rowHeight
+      table.dataset.rowHeight !== projection.rowHeight ||
+      (table.dataset.displayPropertyId ?? '') !== (snapshot.schema.displayPropertyId ?? '')
     ) {
       return false;
     }
@@ -4489,9 +4547,14 @@ export function mountPolarisDados(
       inlineInput.value = projection.title;
     }
     for (let column = 0; column < projection.properties.length; column += 1) {
+      const colProp = projection.properties[column]!;
       const headerBtn = headings[column]!.querySelector<HTMLButtonElement>('[data-action="col-header-menu"]');
-      if (headerBtn) headerBtn.textContent = projection.properties[column]!.name;
-      else headings[column]!.textContent = projection.properties[column]!.name;
+      if (headerBtn) {
+        headerBtn.textContent = colProp.name;
+        headerBtn.setAttribute('aria-label', messages.columnActionsLabel(colProp.name));
+      } else {
+        headings[column]!.textContent = colProp.name;
+      }
     }
     const offsets = stickyLeftOffsets(projection.properties, frozen, (column) => column.width);
     for (let rowIndex = 0; rowIndex < projection.rows.length; rowIndex += 1) {

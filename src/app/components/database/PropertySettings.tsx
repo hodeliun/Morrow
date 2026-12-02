@@ -1,10 +1,27 @@
-import { EyeOff, Trash2, X } from 'lucide-react';
+import { ArrowDownAZ, ArrowUpAZ, Copy, Eye, EyeOff, Filter, Plus, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { Command } from '../../../core/commands';
-import { convertValue, formatValue, formulaResult, optionsFromValues, rowsOf } from '../../../core/database';
+import {
+  convertValue,
+  filterOpsFor,
+  formatValue,
+  formulaResult,
+  optionsFromValues,
+  rowsOf,
+} from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
 import { COLORS, displayTitle, PROP_TYPES } from '../../../core/model';
-import type { ColorName, DatabaseDef, PageId, PropDef, PropType, ViewDef } from '../../../core/model';
+import type {
+  ColorName,
+  DatabaseDef,
+  FilterOp,
+  PageId,
+  PropDef,
+  PropType,
+  PropValue,
+  SelectOption,
+  ViewDef,
+} from '../../../core/model';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { confirmAction, toast } from '../../ui';
@@ -12,11 +29,169 @@ import { runAll, useWorkspace } from '../../workspace';
 import { Popover } from '../Popover';
 import { Select } from '../Select';
 import { Switch } from '../primitives';
-import { updateDatabase, updateProp, updateView } from './data';
+import {
+  duplicateProperty,
+  setDisplayProperty,
+  titleLabelConflicts,
+  updateDatabase,
+  updateProp,
+  updateView,
+} from './data';
 import { DraftInput } from './PropertyValue';
 import { t } from '../../i18n';
 import { tr } from '../../i18n/rich';
-import { colorLabel, propLabel } from '../../i18n/labels';
+import { colorLabel, filterLabel, propLabel } from '../../i18n/labels';
+
+export function ColumnFilterControl({
+  dbId,
+  view,
+  propId,
+  propType,
+  options = [],
+}: {
+  dbId: PageId;
+  view: ViewDef;
+  propId: string;
+  propType: PropType | 'title';
+  options?: SelectOption[];
+}) {
+  const existing = view.filters.find((rule) => rule.prop === propId);
+  const ops = filterOpsFor(propType === 'title' ? 'text' : propType);
+  const [open, setOpen] = useState(Boolean(existing));
+  const [draftOp, setDraftOp] = useState<FilterOp>(existing?.op ?? ops[0]!);
+  const [draftValue, setDraftValue] = useState<string>(
+    existing?.value === null || existing?.value === undefined ? '' : String(existing.value),
+  );
+  const activeOp = existing?.op ?? draftOp;
+  const activeVal =
+    existing !== undefined
+      ? existing.value === null || existing.value === undefined
+        ? ''
+        : String(existing.value)
+      : draftValue;
+  const needsValue = !['empty', 'notEmpty', 'checked', 'unchecked'].includes(activeOp);
+
+  const upsertFilter = (op: FilterOp, value: PropValue) => {
+    updateView(dbId, view.id, (current) => {
+      const idx = current.filters.findIndex((rule) => rule.prop === propId);
+      const nextRule = { id: idx >= 0 ? current.filters[idx]!.id : newId(), prop: propId, op, value };
+      const filters =
+        idx >= 0
+          ? current.filters.map((rule, i) => (i === idx ? nextRule : rule))
+          : [...current.filters, nextRule];
+      return { ...current, filters };
+    });
+  };
+
+  const clearFilter = () => {
+    setDraftValue('');
+    updateView(dbId, view.id, (current) => ({
+      ...current,
+      filters: current.filters.filter((rule) => rule.prop !== propId),
+    }));
+  };
+
+  return (
+    <div className="db-col-filter-wrap">
+      <button
+        type="button"
+        className={`button small${existing ? ' is-active' : ''}`}
+        data-action="col-filter"
+        aria-expanded={open}
+        onClick={() => {
+          const nextOpen = !open;
+          setOpen(nextOpen);
+          if (nextOpen && !existing && !needsValue) {
+            upsertFilter(activeOp, null);
+          }
+        }}
+      >
+        <Filter size={13} /> {t('database.filter')}
+      </button>
+      {open && (
+        <div className="db-col-filter" data-col-filter-panel="true">
+          <select
+            className="text-input small"
+            data-action="col-filter-op"
+            aria-label={t('database.condition')}
+            value={activeOp}
+            onChange={(event) => {
+              const nextOp = event.target.value as FilterOp;
+              setDraftOp(nextOp);
+              const opNeedsValue = !['empty', 'notEmpty', 'checked', 'unchecked'].includes(nextOp);
+              if (!opNeedsValue) {
+                upsertFilter(nextOp, null);
+              } else if (activeVal !== '') {
+                const parsed = propType === 'number' ? Number(activeVal) : activeVal;
+                upsertFilter(nextOp, parsed);
+              } else if (existing) {
+                upsertFilter(nextOp, existing.value);
+              }
+            }}
+          >
+            {ops.map((op) => (
+              <option key={op} value={op}>
+                {filterLabel(op)}
+              </option>
+            ))}
+          </select>
+          {needsValue &&
+            (propType === 'select' || propType === 'multiSelect' ? (
+              <select
+                className="text-input small"
+                data-action="col-filter-value"
+                aria-label={t('database.value')}
+                value={activeVal}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  setDraftValue(val);
+                  if (val) upsertFilter(activeOp, val);
+                  else clearFilter();
+                }}
+              >
+                <option value="">{t('database.choose')}</option>
+                {options.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="text-input small"
+                data-action="col-filter-value"
+                aria-label={t('database.value')}
+                type={propType === 'number' ? 'number' : propType === 'date' ? 'date' : 'text'}
+                value={activeVal}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  setDraftValue(raw);
+                  if (raw === '') {
+                    if (existing) clearFilter();
+                    return;
+                  }
+                  const parsed = propType === 'number' ? Number(raw) : raw;
+                  if (propType === 'number' && !Number.isFinite(parsed)) return;
+                  upsertFilter(activeOp, parsed);
+                }}
+              />
+            ))}
+          {existing && (
+            <button
+              type="button"
+              className="icon-button tiny"
+              data-action="col-filter-clear"
+              aria-label={t('database.removeFilter')}
+              onClick={clearFilter}
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // rename a property, change its type, options or how it shows. opened from a column, or from a page's
 // properties, where there is no view to sort or hide in
@@ -26,6 +201,7 @@ export function PropertySettings({
   prop: opened,
   view,
   anchor,
+  onInsertColumn,
   onClose,
 }: {
   dbId: PageId;
@@ -33,6 +209,7 @@ export function PropertySettings({
   prop: PropDef;
   view?: ViewDef;
   anchor: HTMLElement;
+  onInsertColumn?: (position: 'before' | 'after') => void;
   onClose: () => void;
 }) {
   const state = useWorkspace();
@@ -95,6 +272,7 @@ export function PropertySettings({
             if (
               !clean ||
               reservedPropertyName(clean) ||
+              titleLabelConflicts(database, clean) ||
               database.properties.some(
                 (item) => item.id !== prop.id && item.name.toLowerCase() === clean.toLowerCase(),
               )
@@ -278,12 +456,45 @@ export function PropertySettings({
           })}
         </p>
       )}
+      {view && (
+        <ColumnFilterControl
+          dbId={dbId}
+          view={view}
+          propId={prop.id}
+          propType={prop.type}
+          options={prop.options}
+        />
+      )}
       <div className="popover-actions">
+        {database.displayPropertyId === prop.id ? (
+          <button
+            type="button"
+            className="button small is-active"
+            data-action="col-display-property-restore"
+            onClick={() => {
+              setDisplayProperty(dbId, null);
+            }}
+          >
+            <Eye size={13} /> {t('database.useTitleForDisplay')}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="button small"
+            data-action="col-set-display-property"
+            onClick={() => {
+              setDisplayProperty(dbId, prop.id);
+            }}
+          >
+            <Eye size={13} /> {t('database.setDisplayColumn')}
+          </button>
+        )}
         {view && (
           <>
             <button
               type="button"
               className="button small"
+              data-action="col-sort-asc"
               onClick={() => {
                 updateView(dbId, view!.id, (current) => ({
                   ...current,
@@ -292,11 +503,46 @@ export function PropertySettings({
                 onClose();
               }}
             >
-              {t('database.sortAscending')}
+              <ArrowUpAZ size={13} /> {t('database.sortAscending')}
             </button>
             <button
               type="button"
               className="button small"
+              data-action="col-sort-desc"
+              onClick={() => {
+                updateView(dbId, view!.id, (current) => ({
+                  ...current,
+                  sorts: [{ prop: prop.id, dir: 'desc' }],
+                }));
+                onClose();
+              }}
+            >
+              <ArrowDownAZ size={13} /> {t('database.sortDescending')}
+            </button>
+            {onInsertColumn && (
+              <>
+                <button
+                  type="button"
+                  className="button small"
+                  data-action="col-insert-left"
+                  onClick={() => onInsertColumn('before')}
+                >
+                  <Plus size={13} /> {t('database.insertColumnBefore')}
+                </button>
+                <button
+                  type="button"
+                  className="button small"
+                  data-action="col-insert-right"
+                  onClick={() => onInsertColumn('after')}
+                >
+                  <Plus size={13} /> {t('database.insertColumnAfter')}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="button small"
+              data-action="col-hide"
               onClick={() => {
                 updateView(dbId, view!.id, (current) => ({
                   ...current,
@@ -311,20 +557,51 @@ export function PropertySettings({
         )}
         <button
           type="button"
+          className="button small"
+          data-action="col-duplicate-empty"
+          onClick={() => {
+            if (duplicateProperty(dbId, prop.id, false, t('database.copySuffix'))) onClose();
+          }}
+        >
+          <Copy size={13} /> {t('database.duplicateColumnEmpty')}
+        </button>
+        {prop.type !== 'formula' && (
+          <button
+            type="button"
+            className="button small"
+            data-action="col-duplicate-values"
+            onClick={() => {
+              if (duplicateProperty(dbId, prop.id, true, t('database.copySuffix'))) onClose();
+            }}
+          >
+            <Copy size={13} /> {t('database.duplicateColumnValues')}
+          </button>
+        )}
+        <button
+          type="button"
           className="button small danger"
           onClick={() => {
             const performDelete = () => {
-              updateDatabase(dbId, (current) => ({
-                properties: current.properties.filter((item) => item.id !== prop.id),
-                views: current.views.map((item) => ({
-                  ...item,
-                  filters: item.filters.filter((rule) => rule.prop !== prop.id),
-                  sorts: item.sorts.filter((sort) => sort.prop !== prop.id),
-                  hidden: item.hidden.filter((id) => id !== prop.id),
-                  groupBy: item.groupBy === prop.id ? null : item.groupBy,
-                  dateProp: item.dateProp === prop.id ? null : item.dateProp,
-                })),
-              }));
+              updateDatabase(dbId, (current) => {
+                const { displayPropertyId: currentDisplay, ...rest } = current;
+                return {
+                  ...rest,
+                  ...(currentDisplay && currentDisplay !== prop.id
+                    ? { displayPropertyId: currentDisplay }
+                    : {}),
+                  properties: current.properties.filter((item) => item.id !== prop.id),
+                  views: current.views.map((item) => ({
+                    ...item,
+                    filters: item.filters.filter((rule) => rule.prop !== prop.id),
+                    sorts: item.sorts.filter((sort) => sort.prop !== prop.id),
+                    hidden: item.hidden.filter((id) => id !== prop.id),
+                    columns: item.columns?.filter((id) => id !== prop.id),
+                    groupBy: item.groupBy === prop.id ? null : item.groupBy,
+                    dateProp: item.dateProp === prop.id ? null : item.dateProp,
+                    endProp: item.endProp === prop.id ? null : item.endProp,
+                  })),
+                };
+              });
               onClose();
             };
             if (!impact.hasDependencies) {

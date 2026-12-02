@@ -1,5 +1,6 @@
 import { Check } from 'lucide-react';
 import { useState } from 'react';
+import { titleColumnLabel } from '../../../core/database';
 import type { DatabaseDef, PageId, PropDef, PropValue } from '../../../core/model';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
@@ -75,7 +76,7 @@ export function FormView({
     >
       <label className="db-form-field">
         <span className="db-form-label">
-          {t('database.name')} <span className="db-form-required">*</span>
+          {titleColumnLabel(database, t('database.name'))} <span className="db-form-required">*</span>
         </span>
         <input
           className="text-input"

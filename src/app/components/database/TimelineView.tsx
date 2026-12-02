@@ -1,11 +1,11 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { dateKey, parseDateKey } from '../../../core/daily';
-import { displayTitle } from '../../../core/model';
+import { databaseRowLabel } from '../../../core/database';
 import type { DatabaseDef, PageId, PageMeta, ViewDef } from '../../../core/model';
 import { dateLocale, t } from '../../i18n';
 import { openPage } from '../../router';
-import { run } from '../../workspace';
+import { run, useWorkspace } from '../../workspace';
 
 const DAY = 86_400_000;
 export type TimelineScale = 'week' | 'month' | 'quarter';
@@ -68,6 +68,7 @@ export function TimelineView({
   rows: PageMeta[];
   editable: boolean;
 }) {
+  const state = useWorkspace();
   const [scale, setScale] = useState<TimelineScale>('month');
   const [offset, setOffset] = useState(0);
   const [drag, setDrag] = useState<{ id: PageId; part: 'move' | 'start' | 'end'; days: number } | null>(null);
@@ -221,10 +222,11 @@ export function TimelineView({
             const moving = drag?.id === row.id ? shiftSpan(span, drag.part, drag.days) : span;
             const left = daysBetween(origin, moving.start) * width;
             const length = (daysBetween(moving.start, moving.end) + 1) * width;
+            const label = databaseRowLabel(state, row);
             return (
               <div key={row.id} className="db-timeline-row">
                 <button type="button" className="db-timeline-title" onClick={() => openPage(row.id)}>
-                  {displayTitle(row)}
+                  {label}
                 </button>
                 <div className="db-timeline-lane" style={{ width: count * width }}>
                   {todayIndex >= 0 && todayIndex < count && (
@@ -233,7 +235,7 @@ export function TimelineView({
                   <div
                     className={`db-timeline-item${drag?.id === row.id ? ' is-dragging' : ''}`}
                     style={{ left, width: Math.max(length, 6) }}
-                    title={`${displayTitle(row)} · ${moving.start.toLocaleDateString(dateLocale())}${
+                    title={`${label} · ${moving.start.toLocaleDateString(dateLocale())}${
                       endProp ? ` – ${moving.end.toLocaleDateString(dateLocale())}` : ''
                     }`}
                     onPointerDown={begin(row, 'move')}
@@ -241,7 +243,7 @@ export function TimelineView({
                     {editable && endProp && (
                       <span className="db-timeline-handle is-start" onPointerDown={begin(row, 'start')} />
                     )}
-                    <span className="db-timeline-label">{length >= 40 ? displayTitle(row) : ''}</span>
+                    <span className="db-timeline-label">{length >= 40 ? label : ''}</span>
                     {editable && endProp && (
                       <span className="db-timeline-handle is-end" onPointerDown={begin(row, 'end')} />
                     )}
@@ -273,7 +275,7 @@ export function TimelineView({
                     } else openPage(row.id);
                   }}
                 >
-                  {displayTitle(row)}
+                  {databaseRowLabel(state, row)}
                 </button>
               </li>
             ))}

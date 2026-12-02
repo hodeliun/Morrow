@@ -393,15 +393,92 @@ describe('E003 legacy YAML, Pilot 2.2, native 2.3.0 codecs, and safe refusal', (
     }
   });
 
+  it('opens a schema-12 database carrying displayPropertyId as editable and preserves it across reopen (#369)', async () => {
+    const { vault, session } = await openObservedVault({
+      [E003_FORMAT12_DATABASE_PATH]: E003_FORMAT12_DATABASE,
+      [E003_FORMAT12_ROW_PATH]: E003_FORMAT12_ROW,
+    });
+    try {
+      const dbId = pageIdAt(session, E003_FORMAT12_DATABASE_PATH);
+      expect(session.unreadable.has(dbId)).toBe(false);
+      expect(session.getState().pages[dbId]?.database?.displayPropertyId).toBe('name');
+      expect(
+        session.execute({
+          type: 'database.set',
+          id: dbId,
+          now: 65,
+          database: {
+            ...session.getState().pages[dbId]!.database!,
+            titleLabel: 'Record',
+          },
+        }).ok,
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      const saved = vault.text(E003_FORMAT12_DATABASE_PATH)!;
+      expect(saved).toContain('titleLabel: Record');
+      expect(saved).toContain('displayPropertyId: name');
+
+      await session.close();
+      const reopenedRes = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+      if (!reopenedRes.ok) throw new Error(reopenedRes.error);
+      const reopened = reopenedRes.value;
+      try {
+        const reopenedDb = reopened.getState().pages[pageIdAt(reopened, E003_FORMAT12_DATABASE_PATH)]!.database!;
+        expect(reopenedDb.titleLabel).toBe('Record');
+        expect(reopenedDb.displayPropertyId).toBe('name');
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
   it('safely refuses writes to incompatible Electron fork, Pilot 2.2, and future formats without mutating bytes on disk', async () => {
     await expectProtectedSample({
       files: {
-        [E003_FORMAT12_DATABASE_PATH]: E003_FORMAT12_DATABASE,
-        [E003_FORMAT12_ROW_PATH]: E003_FORMAT12_ROW,
+        'Records 12 Unsupported.md': [
+          '---',
+          'kind: database',
+          'database:',
+          '  displayPropertyId: name',
+          '  properties:',
+          '    - id: name',
+          '      name: Name',
+          '      type: text',
+          '      fillMode: default',
+          '  views: []',
+          '---',
+          '# Records 12 Unsupported',
+          '',
+        ].join('\n'),
+        'Records 12 Unsupported/Widget.md': E003_FORMAT12_ROW,
       },
-      protectedPath: E003_FORMAT12_DATABASE_PATH,
-      rowPath: E003_FORMAT12_ROW_PATH,
-      reason: /database schema has unsupported fields/i,
+      protectedPath: 'Records 12 Unsupported.md',
+      rowPath: 'Records 12 Unsupported/Widget.md',
+      reason: /database property has fields this version cannot preserve/i,
+    });
+
+    await expectProtectedSample({
+      files: {
+        'Dangling Display.md': [
+          '---',
+          'kind: database',
+          'database:',
+          '  displayPropertyId: missing_prop',
+          '  properties:',
+          '    - id: name',
+          '      name: Name',
+          '      type: text',
+          '  views: []',
+          '---',
+          '# Dangling Display',
+          '',
+        ].join('\n'),
+      },
+      protectedPath: 'Dangling Display.md',
+      reason: /display property/i,
     });
 
     await expectProtectedSample({
