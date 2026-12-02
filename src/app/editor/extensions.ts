@@ -23,6 +23,8 @@ import { ColumnGrip } from './ColumnGrip';
 import { CustomEmojiText } from './CustomEmojiText';
 import { PageLink } from './PageLink';
 import type { PageLinkOptions } from './PageLink';
+import { PolarisDadosView } from './PolarisDadosView';
+import type { PolarisDadosViewMountContext } from './PolarisDadosView';
 import { SlashCommand } from './SlashCommand';
 import { Spelling } from './Spelling';
 import { TextDirection } from './TextDirection';
@@ -34,6 +36,7 @@ import type { Node as PMNode } from '@tiptap/pm/model';
 import { Column, Columns, DateMention, RepeatingTasks, TableOfContents } from './Structure';
 
 export interface ExtensionOptions extends PageLinkOptions {
+  linkedViewContext?: PolarisDadosViewMountContext;
   onBlockMenu: (request: BlockMenuRequest) => void;
   resolvePage: (title: string) => string | null;
   openTag: (tag: string) => void;
@@ -324,6 +327,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     Highlight,
     TextColor,
     RawBlock,
+    PolarisDadosView.configure({ mountContext: options.linkedViewContext ?? null }),
     ...mathExtensions(),
     MathViewTracker,
     Tags(options.openTag),

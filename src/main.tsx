@@ -31,6 +31,7 @@ import { desktopVaultBridge } from './app/platform/vault';
 import { resolvedTheme, getPreferences } from './app/platform/preferences';
 import { toast } from './app/ui';
 import { setSession } from './app/workspace';
+import { ensureBuiltinDadosProvider } from './app/dados/builtinDados';
 import { startPlugins } from './app/plugins';
 
 type BootState =
@@ -80,6 +81,7 @@ async function openWorkspace(): Promise<BootState> {
   }
   await session.markInitialized();
   setSession(session);
+  ensureBuiltinDadosProvider(session);
   startRecurring();
   emptyOldTrash();
   startReminders();

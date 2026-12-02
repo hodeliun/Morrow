@@ -258,6 +258,7 @@ export const KNOWN_NODE_TYPES = new Set([
   'webEmbed',
   'bookmark',
   'linkMention',
+  'polarisDadosView',
 ]);
 
 export const KNOWN_MARK_TYPES = new Set([

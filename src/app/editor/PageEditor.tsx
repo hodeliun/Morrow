@@ -1,8 +1,7 @@
 import { Editor, Extension } from '@tiptap/core';
 import type { JSONContent } from '@tiptap/core';
-import { Fragment } from '@tiptap/pm/model';
 import { EditorState, TextSelection } from '@tiptap/pm/state';
-import type { Node as ProseNode, Slice } from '@tiptap/pm/model';
+import type { Fragment, Node as ProseNode, Slice } from '@tiptap/pm/model';
 import { EditorContent } from '@tiptap/react';
 import katex from 'katex';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -30,11 +29,13 @@ import { Popover } from '../components/Popover';
 import { createPage, openToday } from '../operations';
 import { navigate, openPage } from '../router';
 import { targetPane, usePane } from '../tabs';
-import { getSession, getState, run } from '../workspace';
+import { getSession, getState } from '../workspace';
 import type { BlockMenuRequest } from './BlockHandle';
-import { registerCommit, setFocusedEditor } from './commits';
+import { focusedEditor, setFocusedEditor } from './commits';
+import { registerPageEditorCoordinator } from './pageEditorCoordination';
+import type { PageEditorCoordinator } from './pageEditorCoordination';
 import { revealAt } from './Blocks';
-import { linkedBlockIds, pageIdFromHref } from '../../core/links';
+import { pageIdFromHref } from '../../core/links';
 import { openTab } from '../tabs';
 import {
   BlockMenu,
@@ -61,8 +62,6 @@ interface Props {
   onDirty: (dirty: boolean) => void;
   onReady?: (editor: Editor) => void;
 }
-
-const COMMIT_DELAY_MS = 250;
 
 import { viewName } from '../i18n/labels';
 const EmbeddedDatabase = lazy(() =>
@@ -147,30 +146,6 @@ function embedHtml(id: PageId, hostId: PageId, anchor: string | null): string | 
   });
   byAnchor.set(anchor ?? '', html);
   return html;
-}
-
-// the editor adds an empty line after a list or table that ends a page, so there is somewhere to type.
-// that line is never saved, so on its own it is not an edit
-function withoutTrailingEmpty(doc: ProseNode): ProseNode {
-  let count = doc.childCount;
-  while (
-    count > 0 &&
-    doc.child(count - 1).type.name === 'paragraph' &&
-    doc.child(count - 1).content.size === 0
-  )
-    count--;
-  if (count === doc.childCount) return doc;
-  const children: ProseNode[] = [];
-  for (let i = 0; i < count; i++) children.push(doc.child(i));
-  return doc.copy(Fragment.from(children));
-}
-
-function sameContent(editor: Editor, saved: DocNode): boolean {
-  try {
-    return withoutTrailingEmpty(editor.schema.nodeFromJSON(saved)).eq(withoutTrailingEmpty(editor.state.doc));
-  } catch {
-    return false;
-  }
 }
 
 // what other apps get as plain text. words from inside one block copy as they read, more than one block
@@ -373,22 +348,6 @@ function ReminderTime({
   );
 }
 
-// a ^id nothing links to any more goes as the page is saved, unless its link was just copied and waits to
-// be pasted. it isn't an undo step
-function dropUnlinkedBlockIds(editor: Editor, pageId: PageId): void {
-  const { tr, doc } = editor.state;
-  let linked: Set<string> | null = null;
-  doc.descendants((node, pos) => {
-    const id = node.attrs.blockId;
-    if (typeof id !== 'string' || !id) return true;
-    linked ??= linkedBlockIds(getState(), pageId);
-    if (!linked.has(id) && !isCopiedBlockId(id))
-      tr.setNodeMarkup(pos, undefined, { ...node.attrs, blockId: null });
-    return true;
-  });
-  if (tr.docChanged) editor.view.dispatch(tr.setMeta('addToHistory', false));
-}
-
 // keeps one editor instance per page and writes changes back through commands
 // editors that opened at a block, a heading or a match, rather than where the page was last left
 const openedAtPlace = new WeakSet<Editor>();
@@ -456,31 +415,26 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
   const committed = useRef<DocNode>(doc);
   // the editor that already holds its page
   const filled = useRef<Editor | null>(null);
+  const coordinatorRef = useRef<PageEditorCoordinator | null>(null);
   const callbacks = useRef({ onExitTop, onDirty, onReady });
   useEffect(() => {
     callbacks.current = { onExitTop, onDirty, onReady };
   });
 
   useEffect(() => {
-    let dirty = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     // what this page holds as the editor is made, the editor is filled with it once it is in the window
     committed.current = doc;
-
-    const commit = () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      if (!dirty || instance.isDestroyed) return;
-      dropUnlinkedBlockIds(instance, pageId);
-      if (timer) clearTimeout(timer);
-      timer = null;
-      dirty = false;
-      callbacks.current.onDirty(false);
-      if (sameContent(instance, committed.current)) return;
-      const next = instance.getJSON() as DocNode;
-      committed.current = next;
-      run({ type: 'page.setDoc', id: pageId, doc: next, now: Date.now() });
-    };
+    const session = getSession();
+    const coordinator = registerPageEditorCoordinator(
+      session,
+      pageId,
+      committed.current,
+      editable,
+      (value) => callbacks.current.onDirty(value),
+      pane,
+      isCopiedBlockId,
+    );
+    coordinatorRef.current = coordinator;
 
     const shortcuts = Extension.create({
       name: 'morrowShortcuts',
@@ -508,7 +462,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
             return true;
           },
           'Mod-s': () => {
-            commit();
+            coordinator.commit();
             void getSession().flush();
             return true;
           },
@@ -584,7 +538,9 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           dateMenu: (date, anchor, time) => setDateMenu({ date, anchor, time }),
           onBlockMenu: setBlockMenu,
           resolvePage: (title) => pageIdByTitle(getState(), title),
+          linkedViewContext: { session, pageId },
         }),
+        coordinator.extension,
         shortcuts,
       ],
       // the editor starts empty and gets the page once it is in the window, see below
@@ -646,24 +602,18 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
         },
       },
       // only real edits count, tiptap also reports an update when nothing in the page changed
-      onUpdate: ({ transaction, appendedTransactions }) => {
-        if (!transaction.docChanged && !appendedTransactions.some((tr) => tr.docChanged)) return;
-        if (!dirty) callbacks.current.onDirty(true);
-        dirty = true;
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(commit, COMMIT_DELAY_MS);
-      },
+      onUpdate: coordinator.handleUpdate,
     });
 
+    coordinator.attach(instance);
     instance.on('focus', () => setFocusedEditor(instance));
-    const unregister = registerCommit(commit);
     setEditor(instance);
     callbacks.current.onReady?.(instance);
 
     return () => {
-      commit();
-      unregister();
-      setFocusedEditor(null);
+      coordinator.dispose();
+      if (focusedEditor() === instance) setFocusedEditor(null);
+      if (coordinatorRef.current === coordinator) coordinatorRef.current = null;
       setEditor(null);
       setBlockMenu(null);
       // menus unregister their plugins during the same unmount, destroy once they are done
@@ -679,7 +629,8 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
   useLayoutEffect(() => {
     if (!editor || editor.isDestroyed || filled.current === editor) return;
     filled.current = editor;
-    const content = committed.current;
+    const coordinator = coordinatorRef.current;
+    const content = coordinator?.content() ?? committed.current;
     try {
       editor.view.updateState(
         EditorState.create({ doc: editor.schema.nodeFromJSON(content), plugins: editor.state.plugins }),
@@ -688,18 +639,26 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
       // content the schema does not take as it is goes through tiptap, which mends what it can
       editor.commands.setContent(content as JSONContent, { emitUpdate: false });
     }
+    coordinator?.ready();
   }, [editor]);
 
-  // content changed outside this editor, for example a task ticked in the tasks view
+  // content changed outside this editor, for example a task ticked in the tasks view or linked view config saved
   useEffect(() => {
-    if (!editor || editor.isDestroyed || doc === committed.current) return;
-    committed.current = doc;
-    editor.commands.setContent(doc as JSONContent, { emitUpdate: false });
+    if (!editor || editor.isDestroyed) return;
+    coordinatorRef.current?.observeSessionDoc(doc);
   }, [doc, editor]);
 
   useEffect(() => {
-    if (editor && !editor.isDestroyed) editor.setEditable(editable, false);
+    if (editor && !editor.isDestroyed) {
+      editor.setEditable(editable, false);
+      coordinatorRef.current?.setEditable(editable);
+      editor.view.dom.dispatchEvent(new Event('morrow:linked-view-context'));
+    }
   }, [editor, editable]);
+
+  useLayoutEffect(() => {
+    coordinatorRef.current?.setPane(pane);
+  }, [pane]);
 
   // opens with the search match selected and in view
   useEffect(() => {

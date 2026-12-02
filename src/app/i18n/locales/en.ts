@@ -1219,6 +1219,11 @@ export const en = {
         description: 'A database shown right on this page',
         keywords: 'inline table board embedded view',
       },
+      linkedView: {
+        title: 'Linked database view',
+        description: 'Embed an independent view of an existing database',
+        keywords: 'linked view database embed polaris dados',
+      },
       inlineCanvas: {
         title: 'Inline canvas',
         description: 'A whiteboard shown right on this page',

@@ -15,6 +15,8 @@ export interface WriteBatch {
   removed: PageId[];
   /** Pages whose only queued change is navigation metadata such as lastOpenedAt. */
   quietPageIds?: PageId[];
+  /** Pages that must remain unchanged on disk while applying related row edits. */
+  checkPages?: PageId[];
   snapshots?: Snapshot[];
   // the whole workspace at the time of the write, file based storage lays out pages from it
   state?: WorkspaceState;

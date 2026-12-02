@@ -14,6 +14,7 @@ import {
   WIDGET_KINDS,
 } from '../model';
 import type { DocNode } from '../model';
+import { decodePolarisDadosViewMarker } from '../polarisDadosView';
 import { isUnambiguousFrontmatter, MANAGED_KEYS, normalizeExtra, readTags, splitFrontmatter } from './frontmatter';
 
 const markerMarkdown = new MarkdownIt('commonmark', { html: true }).enable(['table', 'strikethrough']);
@@ -600,13 +601,63 @@ function unknownKey(raw: Record<string, unknown>, accepted: ReadonlySet<string>)
 }
 
 function unsupportedMarkerIssue(body: string): string | null {
+  if (hasOverdeepPolarisDadosView(body)) {
+    return 'The page contains a Morrow block marker beyond the supported wrapper depth.';
+  }
+  const viewIds = new Set<string>();
+  const allowedViewMarkers = new Map<string, number>();
   for (const token of markerTokens(body)) {
-    if (/<!--[ \t\r\n]*morrow:[a-z][\w-]*/i.test(token.content)) {
-      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    const markers = /<!--[ \t\r\n]*morrow:([a-z][\w-]*)/gi;
+    let match: RegExpExecArray | null;
+    while ((match = markers.exec(token.content))) {
+      const markerName = match[1]!.toLowerCase();
+      const commentStart = match.index;
+      const commentEnd = token.content.indexOf('-->', commentStart);
+      if (commentEnd === -1) {
+        return 'The page contains a Morrow block marker this version cannot safely edit.';
+      }
+      const comment = token.content.slice(commentStart, commentEnd + 3).trim();
+      if (markerName !== 'polaris-dados-view') {
+        return 'The page contains a Morrow block marker this version cannot safely edit.';
+      }
+      if (token.type !== 'html_block' || token.content.trim() !== comment || token.invalidListPosition) {
+        return 'The page contains a Morrow block marker this version cannot safely edit.';
+      }
+      const view = decodePolarisDadosViewMarker(comment);
+      if (!view || viewIds.has(view.viewId)) {
+        return 'The page contains a Morrow block marker this version cannot safely edit.';
+      }
+      viewIds.add(view.viewId);
+      allowedViewMarkers.set(comment, (allowedViewMarkers.get(comment) ?? 0) + 1);
     }
   }
-  if (rawMorrowComments(body).length > 0) {
-    return 'The page contains a Morrow block marker this version cannot safely edit.';
+  for (const marker of rawMorrowComments(body)) {
+    if (marker.name !== 'polaris-dados-view' || !marker.closed) {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
+    const remaining = allowedViewMarkers.get(marker.comment) ?? 0;
+    if (remaining === 0) return 'The page contains a Morrow block marker this version cannot safely edit.';
+    allowedViewMarkers.set(marker.comment, remaining - 1);
+  }
+  if (viewIds.size > 0) {
+    let parsed: DocNode;
+    try {
+      parsed = markdownToDoc(body);
+    } catch {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
+    if (!validateDoc(parsed).ok) {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
+    const parsedViewIds: string[] = [];
+    walk(parsed, (node) => {
+      if (node.type === 'polarisDadosView' && typeof node.attrs?.viewId === 'string') {
+        parsedViewIds.push(node.attrs.viewId);
+      }
+    });
+    if (parsedViewIds.length !== viewIds.size || parsedViewIds.some((viewId) => !viewIds.has(viewId))) {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
   }
 
   const columnIssue = columnLayoutIssue(body);
@@ -975,25 +1026,92 @@ function withoutInlineCode(line: string): string {
   return output;
 }
 
-function markerTokens(body: string, depth = 0): Array<{ type: string; content: string }> {
-  const found: Array<{ type: string; content: string }> = [];
+function hasOverdeepPolarisDadosView(body: string): boolean {
+  const source = markdownOutsideFences(body);
+  const structure =
+    /<\/?(?:details|aside)\b[^>]*>|<div\b[^>]*data-(?:columns|column)\b[^>]*>|<\/div\s*>|<!--[ \t\r\n]*morrow:polaris-dados-view\s*:/gi;
+  let depth = 0;
+  let match: RegExpExecArray | null;
+  while ((match = structure.exec(source))) {
+    const token = match[0];
+    if (/^<!--[ \t\r\n]*morrow:/i.test(token)) {
+      if (depth > MAX_DOC_DEPTH) return true;
+    } else if (/^<\/(?:details|aside|div)\b/i.test(token)) {
+      depth = Math.max(0, depth - 1);
+    } else {
+      depth++;
+    }
+  }
+  return false;
+}
+
+interface MarkerToken {
+  type: string;
+  content: string;
+  invalidListPosition: boolean;
+}
+
+function markerTokens(body: string, depth = 0, invalidListAncestor = false): MarkerToken[] {
+  const found: MarkerToken[] = [];
+  const listItems: Array<{ level: number; hasBlock: boolean; leadingParagraph: boolean }> = [];
+  const blockTokens = new Set([
+    'blockquote_open',
+    'bullet_list_open',
+    'ordered_list_open',
+    'heading_open',
+    'fence',
+    'code_block',
+    'hr',
+    'table_open',
+    'html_block',
+  ]);
   for (const token of markerMarkdown.parse(body, {})) {
+    if (token.type === 'list_item_open') {
+      listItems.push({ level: token.level, hasBlock: false, leadingParagraph: false });
+      continue;
+    }
+    if (token.type === 'list_item_close') {
+      while (listItems.length > 0 && listItems[listItems.length - 1]!.level >= token.level) listItems.pop();
+      continue;
+    }
+    const listItem = listItems[listItems.length - 1];
+    const directListBlock = listItem !== undefined && token.level === listItem.level + 1;
+    if (token.type === 'paragraph_open' && directListBlock && !listItem!.hasBlock) {
+      listItem!.leadingParagraph = true;
+    }
     if (token.type === 'html_block') {
+      const invalidListPosition = invalidListAncestor || listItems.some((item) => !item.leadingParagraph);
+      if (directListBlock && !listItem!.hasBlock && /^<br\s*\/?>$/i.test(token.content.trim())) {
+        listItem!.leadingParagraph = true;
+      }
+      if (directListBlock) listItem!.hasBlock = true;
       const nested = depth < MAX_DOC_DEPTH ? nestedHtmlMarkdown(token.content) : null;
       if (nested) {
         if (/<!--[ \t\r\n]*morrow:/i.test(nested.outside)) {
-          found.push({ type: token.type, content: token.content });
+          found.push({ type: token.type, content: token.content, invalidListPosition });
         } else {
-          found.push(...markerTokens(nested.body, depth + 1));
+          found.push(...markerTokens(nested.body, depth + 1, invalidListPosition));
         }
       } else {
-        found.push({ type: token.type, content: token.content });
+        found.push({ type: token.type, content: token.content, invalidListPosition });
       }
+    }
+    if (
+      directListBlock &&
+      blockTokens.has(token.type) &&
+      token.type !== 'html_block' &&
+      token.type !== 'paragraph_open'
+    ) {
+      listItem!.hasBlock = true;
     }
     if (token.type === 'inline') {
       for (const child of token.children ?? []) {
         if (child.type === 'html_inline') {
-          found.push({ type: child.type, content: child.content });
+          found.push({
+            type: child.type,
+            content: child.content,
+            invalidListPosition: invalidListAncestor || listItems.some((item) => !item.leadingParagraph),
+          });
         }
       }
     }

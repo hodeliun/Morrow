@@ -81,6 +81,7 @@ import { chooseVaultFolder } from './vaults';
 import { getPreferences, resolvedTheme, setPreferences } from './platform/preferences';
 import { activeRoute, navigate } from './router';
 import { pluginActions } from './plugins/registry';
+import { openBuiltinLinkedViewPicker } from './dados/builtinDados';
 import { getUi, openDialog, setUi, toast } from './ui';
 import { t } from './i18n';
 import { getState } from './workspace';
@@ -586,6 +587,15 @@ export const ACTIONS: Action[] = [
     keywords: 'print pdf save document',
     enabled: ({ pageId }) => pageId !== null && desktop !== null,
     run: ({ pageId }) => pageId && void exportPagePdf(pageId),
+  },
+  {
+    id: 'page.insertLinkedView',
+    label: 'Insert linked database view…',
+    group: 'Page',
+    icon: Table2,
+    keywords: 'database linked view embed polaris dados',
+    enabled: onLivePage,
+    run: () => openBuiltinLinkedViewPicker(),
   },
   {
     id: 'page.trash',

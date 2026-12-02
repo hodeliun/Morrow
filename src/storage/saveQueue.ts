@@ -30,6 +30,7 @@ export class SaveQueue {
   private readonly dirtyPages = new Set<PageId>();
   private readonly dirtyDocs = new Set<PageId>();
   private readonly removed = new Set<PageId>();
+  private readonly checkPages = new Set<PageId>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
   private listeners = new Set<() => void>();
@@ -104,7 +105,7 @@ export class SaveQueue {
 
   // a quiet change, like a page being opened, is written with the next real save or after a while, and the
   // save status never shows it, opening pages is not editing them
-  enqueue(changes: Changes, quiet = false): void {
+  enqueue(changes: Changes, quiet = false, checkPages: PageId[] = []): void {
     if (this.disposed) return;
     if (quiet) {
       let added = false;
@@ -119,6 +120,7 @@ export class SaveQueue {
       return;
     }
     this.retryBlocked = false;
+    for (const id of checkPages) this.checkPages.add(id);
     for (const id of [...changes.pages, ...changes.docs, ...changes.removed]) this.quiet.delete(id);
     for (const id of changes.pages) this.dirtyPages.add(id);
     for (const id of changes.docs) this.dirtyDocs.add(id);
@@ -153,9 +155,11 @@ export class SaveQueue {
     const pages = [...this.dirtyPages];
     const docs = [...this.dirtyDocs];
     const removed = [...this.removed];
+    const checkPages = [...this.checkPages];
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
     this.removed.clear();
+    this.checkPages.clear();
     const quietPages = new Set(pages.filter((id) => this.quiet.has(id)));
     const quietOnly =
       pages.length > 0 && docs.length === 0 && removed.length === 0 && quietPages.size === pages.length;
@@ -169,6 +173,7 @@ export class SaveQueue {
       docs: [],
       removed: [],
       quietPageIds: [...quietPages].filter((id) => state.pages[id]),
+      ...(checkPages.length > 0 ? { checkPages } : {}),
       state,
     };
     for (const id of pages) {
@@ -204,6 +209,7 @@ export class SaveQueue {
       if (more && this.timer === null) this.schedule(moreReal ? this.delayMs : this.quietDelayMs);
     } catch (error) {
       // put the ids back so the next attempt writes the latest version of each record
+      for (const id of checkPages) this.checkPages.add(id);
       for (const id of docs) if (!this.removed.has(id)) this.dirtyDocs.add(id);
       for (const id of removed) this.removed.add(id);
       for (const id of pages) {

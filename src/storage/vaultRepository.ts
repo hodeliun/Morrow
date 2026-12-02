@@ -534,6 +534,19 @@ export class VaultRepository implements WorkspaceRepository {
       { op: 'check', path: REGISTRY_PATH, expect: this.registryText },
       { op: 'check', path: RECENT_PATH, expect: this.recentText },
     ];
+    const guardedCheckPages = new Set(batch.checkPages ?? []);
+    for (const id of guardedCheckPages) {
+      const source = this.layout.get(id);
+      const baseline = this.texts.get(id);
+      if (!source?.file || baseline === undefined) {
+        throw new WorkspaceWriteError(
+          'save-conflict',
+          'The source database for a staged data edit is no longer available.',
+          false,
+        );
+      }
+      ops.push({ op: 'check', path: source.file, expect: baseline, id });
+    }
     for (const id of linkReferrers) {
       const file = previous.get(id)?.file;
       if (!file || !this.texts.has(id) || this.locked.has(id)) continue;
@@ -710,6 +723,7 @@ export class VaultRepository implements WorkspaceRepository {
       ops,
       next,
       linkReferrers,
+      guardedCheckPages,
       plannedSources,
       plannedLinkRetargets,
       replacedPendingRetargets,
@@ -873,6 +887,7 @@ export class VaultRepository implements WorkspaceRepository {
     ops: VaultOp[],
     next: Map<PageId, Placement>,
     guardedLinkReferrers: ReadonlySet<PageId>,
+    guardedCheckPages: ReadonlySet<PageId>,
     plannedSources: ReadonlyMap<PageId, PageSource>,
     plannedLinkRetargets: ReadonlyMap<PageId, ReadonlyMap<string, PendingLinkRetarget>>,
     replacedPendingRetargets: ReadonlySet<PageId>,
@@ -886,6 +901,7 @@ export class VaultRepository implements WorkspaceRepository {
         ops,
         next,
         guardedLinkReferrers,
+        guardedCheckPages,
         plannedSources,
         plannedLinkRetargets,
         replacedPendingRetargets,
@@ -905,6 +921,7 @@ export class VaultRepository implements WorkspaceRepository {
     ops: VaultOp[],
     next: Map<PageId, Placement>,
     guardedLinkReferrers: ReadonlySet<PageId>,
+    guardedCheckPages: ReadonlySet<PageId>,
     plannedSources: ReadonlyMap<PageId, PageSource>,
     plannedLinkRetargets: ReadonlyMap<PageId, ReadonlyMap<string, PendingLinkRetarget>>,
     replacedPendingRetargets: ReadonlySet<PageId>,
@@ -950,6 +967,19 @@ export class VaultRepository implements WorkspaceRepository {
         if (failedAt === -1) throw new Error('The desktop shell stopped before finishing the save.');
         const failed = results[failedAt]!;
         const op = pending[failedAt]!;
+        if (
+          !failed.ok &&
+          failed.code === 'conflict' &&
+          op.op === 'check' &&
+          op.id &&
+          guardedCheckPages.has(op.id)
+        ) {
+          throw new WorkspaceWriteError(
+            'save-conflict',
+            'The source database changed on disk. The staged row was kept in memory and not written; reopen the vault to review the external version.',
+            false,
+          );
+        }
         if (
           !failed.ok &&
           failed.code === 'conflict' &&

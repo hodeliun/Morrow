@@ -1229,6 +1229,11 @@ export const es: TranslationSchema = {
         description: 'Una base de datos mostrada en esta página',
         keywords: 'base datos en linea tabla tablero incrustada inline database',
       },
+      linkedView: {
+        title: 'Vista vinculada de base de datos',
+        description: 'Insertar una vista independiente de una base de datos existente',
+        keywords: 'vista vinculada base datos incrustar polaris dados linked view',
+      },
       inlineCanvas: {
         title: 'Lienzo en línea',
         description: 'Una pizarra mostrada en esta página',

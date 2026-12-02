@@ -74,6 +74,7 @@ const linkChild = (
 };
 
 import { pluginBlocks } from '../plugins/registry';
+import { openBuiltinLinkedViewPicker } from '../dados/builtinDados';
 import { SAMPLE_BASE } from './bases';
 
 const SAMPLE_DIAGRAM = `flowchart LR
@@ -347,6 +348,17 @@ export const BLOCK_ITEMS: BlockItem[] = [
     run: (e, r, options) => linkChild(e, r, options, 'database', true),
   },
   {
+    id: 'linkedView',
+    title: 'Linked database view',
+    description: 'Embed a view of an existing database',
+    icon: Table2,
+    keywords: 'linked view database embed polaris dados',
+    run: (e, r) => {
+      chain(e, r).run();
+      openBuiltinLinkedViewPicker({ editor: e });
+    },
+  },
+  {
     id: 'inlineCanvas',
     title: 'Inline canvas',
     description: 'A whiteboard shown right on this page',
@@ -519,7 +531,7 @@ const SECTIONS: Array<[string, string[], TranslationKey]> = [
   ['layout', ['columns2', 'columns3', 'columns4', 'columns5', 'table', 'toc'], 'slash.sections.layout'],
   [
     'pagesAndData',
-    ['link', 'embed', 'date', 'database', 'inlineDatabase', 'canvas', 'inlineCanvas'],
+    ['link', 'embed', 'date', 'database', 'inlineDatabase', 'linkedView', 'canvas', 'inlineCanvas'],
     'slash.sections.pagesAndData',
   ],
   [

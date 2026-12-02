@@ -1229,6 +1229,11 @@ export const pt: TranslationSchema = {
         description: 'Um banco de dados exibido nesta página',
         keywords: 'banco dados em linha tabela quadro incorporada inline database',
       },
+      linkedView: {
+        title: 'Visão vinculada de banco de dados',
+        description: 'Incorporar uma visão independente de um banco de dados existente',
+        keywords: 'visão vinculada banco dados incorporar polaris dados linked view',
+      },
       inlineCanvas: {
         title: 'Quadro visual em linha',
         description: 'Um quadro branco exibido nesta página',

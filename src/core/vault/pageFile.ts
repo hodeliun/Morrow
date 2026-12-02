@@ -207,13 +207,17 @@ export function renderPageText(
   return joinFrontmatter(frontmatter, body);
 }
 
-export function writeProperty(prop: PropDef, value: PropValue | undefined): unknown {
-  if (value === null || value === undefined || value === '') return undefined;
+export function writeProperty(prop: PropDef, value: PropValue | undefined, preserveNull = false): unknown {
+  if (value === null && preserveNull) return null;
+  if (value === null || value === undefined || (value === '' && !(preserveNull && prop.type === 'text')))
+    return undefined;
   switch (prop.type) {
+    case 'text':
+      return typeof value === 'string' ? value : preserveNull ? undefined : String(value);
     case 'number':
       return typeof value === 'number' ? value : undefined;
     case 'checkbox':
-      return value === true ? true : undefined;
+      return typeof value === 'boolean' ? value : undefined;
     case 'select': {
       const option = prop.options.find((candidate) => candidate.id === value);
       return option?.name;
@@ -242,6 +246,7 @@ export function readProperty(
   prop: PropDef,
   raw: unknown,
   newOptionId: () => string,
+  preserveOptedInValue = false,
 ): { value: PropValue; added: SelectOption[] } {
   const added: SelectOption[] = [];
   const optionFor = (name: string): string => {
@@ -257,12 +262,28 @@ export function readProperty(
     added.push(option);
     return option.id;
   };
+  if (preserveOptedInValue && prop.type === 'text') {
+    return {
+      value: typeof raw === 'string' && raw.length <= 10_000 ? raw : null,
+      added,
+    };
+  }
   switch (prop.type) {
     case 'number': {
       const value = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
       return { value: Number.isFinite(value) && raw !== '' ? value : null, added };
     }
     case 'checkbox':
+      if (preserveOptedInValue) {
+        if (raw === null) return { value: null, added };
+        if (typeof raw === 'boolean') return { value: raw, added };
+        if (typeof raw === 'string') {
+          const text = raw.trim();
+          if (/^(true|yes|x|1)$/i.test(text)) return { value: true, added };
+          if (/^(false|no|0)$/i.test(text)) return { value: false, added };
+        }
+        return { value: null, added };
+      }
       return {
         value: raw === true || (typeof raw === 'string' && /^(true|yes|x)$/i.test(raw.trim())),
         added,
