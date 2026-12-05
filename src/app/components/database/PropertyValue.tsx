@@ -3,7 +3,9 @@ import { contactHref, formatContactStoredValue, parseContactValue } from '../../
 import type { ContactPropType } from '../../../core/contacts';
 import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
 import { Check, ExternalLink, FileText, Image as ImageIcon, Mail, Paperclip, Pencil, Phone, Plus, Upload, X } from 'lucide-react';
+import type { CompositionEvent as ReactCompositionEvent } from 'react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isImeComposingEvent, numberEditStartKey } from '../../dados/cellEditing';
 import { formatValue, formulaResult } from '../../../core/database';
 import {
   formatCivilDate,
@@ -480,6 +482,43 @@ export function PropertyInput({
   }
 }
 
+function useCellButtonFocus(editing: boolean) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!editing && returnFocusRef.current) {
+      returnFocusRef.current = false;
+      buttonRef.current?.focus({ preventScroll: true });
+    }
+  }, [editing]);
+  const requestFocusReturn = () => {
+    returnFocusRef.current = true;
+  };
+  const cancelFocusReturn = () => {
+    returnFocusRef.current = false;
+  };
+  return { buttonRef, requestFocusReturn, cancelFocusReturn };
+}
+
+function useImeComposition(onSync?: (value: string) => void) {
+  const composingRef = useRef(false);
+  return {
+    isComposing: () => composingRef.current,
+    compositionHandlers: {
+      onCompositionStart: () => {
+        composingRef.current = true;
+      },
+      onCompositionUpdate: () => {
+        composingRef.current = true;
+      },
+      onCompositionEnd: (event: ReactCompositionEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+        composingRef.current = false;
+        onSync?.(event.currentTarget.value);
+      },
+    },
+  };
+}
+
 function NumberCell({
   rowId,
   prop,
@@ -497,12 +536,18 @@ function NumberCell({
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const settled = useRef(false);
+  const { buttonRef, requestFocusReturn, cancelFocusReturn } = useCellButtonFocus(editing);
+  const { isComposing, compositionHandlers } = useImeComposition((next) => {
+    setDraft(next);
+    if (error) setError(null);
+  });
   const initialRaw = value === null ? '' : String(value);
 
-  const startEditing = () => {
+  const startEditing = (seedText?: string) => {
     if (!editable) return;
     settled.current = false;
-    setDraft(initialRaw);
+    cancelFocusReturn();
+    setDraft(seedText ?? initialRaw);
     setError(null);
     setEditing(true);
   };
@@ -536,12 +581,29 @@ function NumberCell({
     return (
       <span className="prop-number-cell">
         <button
+          ref={buttonRef}
           type="button"
           className="prop-select prop-number-display"
           aria-label={label}
           data-prop-display={prop.display ?? 'number'}
           disabled={!editable}
-          onClick={startEditing}
+          onClick={() => startEditing()}
+          onKeyDown={(event) => {
+            if (!editable || event.defaultPrevented || event.target !== event.currentTarget) return;
+            const startKey = numberEditStartKey({
+              key: event.key,
+              ctrlKey: event.ctrlKey,
+              metaKey: event.metaKey,
+              altKey: event.altKey,
+              altGraph: event.getModifierState('AltGraph'),
+              isComposing: event.nativeEvent.isComposing,
+              keyCode: event.nativeEvent.keyCode,
+            });
+            if (startKey.kind !== 'text') return;
+            event.preventDefault();
+            event.stopPropagation();
+            startEditing(startKey.text);
+          }}
         >
           {value !== null ? (
             <PropertyDisplay prop={prop} value={value} />
@@ -566,6 +628,7 @@ function NumberCell({
       className="prop-input"
       aria-label={label}
       value={draft}
+      {...compositionHandlers}
       onChange={(event) => {
         setDraft(event.target.value);
         if (error) setError(null);
@@ -575,6 +638,7 @@ function NumberCell({
           settled.current = false;
           return;
         }
+        if (isComposing()) return;
         if (draft === initialRaw) {
           setError(null);
           setEditing(false);
@@ -583,16 +647,18 @@ function NumberCell({
         commit(false);
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' && !event.shiftKey) {
+        if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
+        if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
           event.preventDefault();
           const ok = commit(true);
           if (ok) {
+            requestFocusReturn();
             settled.current = true;
-            event.currentTarget.blur();
           }
         } else if (event.key === 'Escape') {
           event.preventDefault();
           setError(null);
+          requestFocusReturn();
           settled.current = true;
           setEditing(false);
         } else {
@@ -601,6 +667,7 @@ function NumberCell({
             if (draft === initialRaw) {
               event.preventDefault();
               stepProperties(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+              requestFocusReturn();
               settled.current = true;
               setEditing(false);
             }
@@ -646,11 +713,17 @@ function DateTimeCell({
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const settled = useRef(false);
+  const { buttonRef, requestFocusReturn, cancelFocusReturn } = useCellButtonFocus(editing);
+  const { isComposing, compositionHandlers } = useImeComposition((next) => {
+    setDraft(next);
+    if (error) setError(null);
+  });
   const initialWall = value ? formatDateTimeForInput(value, prop.timezone) : '';
 
   const startEditing = () => {
     if (!editable) return;
     settled.current = false;
+    cancelFocusReturn();
     setDraft(initialWall);
     setError(null);
     setEditing(true);
@@ -677,6 +750,7 @@ function DateTimeCell({
     return (
       <span className="prop-number-cell">
         <button
+          ref={buttonRef}
           type="button"
           className="prop-select prop-number-display"
           aria-label={label}
@@ -710,6 +784,7 @@ function DateTimeCell({
           data-prop-input="datetime"
           placeholder="YYYY-MM-DD HH:mm"
           value={draft}
+          {...compositionHandlers}
           onChange={(event) => {
             setDraft(event.target.value);
             if (error) setError(null);
@@ -719,6 +794,7 @@ function DateTimeCell({
               settled.current = false;
               return;
             }
+            if (isComposing()) return;
             if (draft === initialWall) {
               setError(null);
               setEditing(false);
@@ -727,16 +803,18 @@ function DateTimeCell({
             commit(false);
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey) {
+            if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
+            if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
               event.preventDefault();
               const ok = commit(true);
               if (ok) {
+                requestFocusReturn();
                 settled.current = true;
-                event.currentTarget.blur();
               }
             } else if (event.key === 'Escape') {
               event.preventDefault();
               setError(null);
+              requestFocusReturn();
               settled.current = true;
               setEditing(false);
             }
@@ -787,11 +865,17 @@ function DurationCell({
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const settled = useRef(false);
+  const { buttonRef, requestFocusReturn, cancelFocusReturn } = useCellButtonFocus(editing);
+  const { isComposing, compositionHandlers } = useImeComposition((next) => {
+    setDraft(next);
+    if (error) setError(null);
+  });
   const initialDisplay = value !== null ? formatDuration(value, prop.durationUnit) : '';
 
   const startEditing = () => {
     if (!editable) return;
     settled.current = false;
+    cancelFocusReturn();
     setDraft(initialDisplay);
     setError(null);
     setEditing(true);
@@ -834,6 +918,7 @@ function DurationCell({
     return (
       <span className="prop-number-cell">
         <button
+          ref={buttonRef}
           type="button"
           className="prop-select prop-number-display"
           aria-label={label}
@@ -866,6 +951,7 @@ function DurationCell({
         data-prop-input="duration"
         placeholder={t('database.durationPlaceholder')}
         value={draft}
+        {...compositionHandlers}
         onChange={(event) => {
           setDraft(event.target.value);
           if (error) setError(null);
@@ -875,6 +961,7 @@ function DurationCell({
             settled.current = false;
             return;
           }
+          if (isComposing()) return;
           if (draft === initialDisplay) {
             setError(null);
             setEditing(false);
@@ -883,16 +970,18 @@ function DurationCell({
           commit(false);
         }}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
+          if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
+          if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
             event.preventDefault();
             const ok = commit(true);
             if (ok) {
+              requestFocusReturn();
               settled.current = true;
-              event.currentTarget.blur();
             }
           } else if (event.key === 'Escape') {
             event.preventDefault();
             setError(null);
+            requestFocusReturn();
             settled.current = true;
             setEditing(false);
           }
@@ -1607,6 +1696,9 @@ function WrappedText({
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
+  const { isComposing, compositionHandlers } = useImeComposition((current) => {
+    if (draft !== null || current !== value) setDraft(current);
+  });
   const shown = draft ?? value;
   useLayoutEffect(() => {
     const element = box.current;
@@ -1626,16 +1718,20 @@ function WrappedText({
       rows={1}
       value={shown}
       readOnly={!editable}
+      {...compositionHandlers}
       onChange={(event) => setDraft(event.target.value)}
-      onBlur={commit}
+      onBlur={() => {
+        if (isComposing()) return;
+        commit();
+      }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' && !event.shiftKey) {
+        if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
+        if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
           event.preventDefault();
           commit();
-          event.currentTarget.blur();
         } else if (event.key === 'Escape') {
+          event.preventDefault();
           setDraft(null);
-          event.currentTarget.blur();
         }
       }}
     />
@@ -1669,6 +1765,9 @@ export function DraftInput({
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const { isComposing, compositionHandlers } = useImeComposition((current) => {
+    if (draft !== null || current !== value) setDraft(current);
+  });
   // the values this field saved, so undo inside it steps back through them. the browser's own undo knows
   // nothing of values set from outside the field and can empty it instead
   const undone = useRef<Array<{ before: string; after: string }>>([]);
@@ -1730,23 +1829,36 @@ export function DraftInput({
       placeholder={placeholder ?? (editable ? t('database.empty') : '')}
       value={draft ?? value}
       readOnly={!editable}
+      {...compositionHandlers}
       onChange={(event) => setDraft(event.target.value)}
       onBlur={() => {
-        if (!settled.current) return commit();
-        settled.current = false;
+        if (settled.current) {
+          settled.current = false;
+          return;
+        }
+        if (isComposing()) return;
+        commit();
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' && !event.shiftKey) {
+        if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
+        if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
           event.preventDefault();
           commit();
-          settled.current = true;
-          event.currentTarget.blur();
+          if (onDone) {
+            settled.current = true;
+            event.currentTarget.blur();
+          }
+          return;
         }
         if (event.key === 'Escape') {
+          event.preventDefault();
           setDraft(null);
           onDone?.();
-          settled.current = true;
-          event.currentTarget.blur();
+          if (onDone) {
+            settled.current = true;
+            event.currentTarget.blur();
+          }
+          return;
         }
         const key = event.key.toLowerCase();
         if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === 'z' || key === 'y')) {

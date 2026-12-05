@@ -1874,6 +1874,8 @@ function TableView({
                   const inPlainTextInput =
                     target instanceof HTMLInputElement && target.closest('td')?.dataset.propType === 'text';
                   if (
+                    !event.nativeEvent.isComposing &&
+                    event.nativeEvent.keyCode !== 229 &&
                     event.shiftKey &&
                     event.key === 'Enter' &&
                     !event.ctrlKey &&

@@ -96,7 +96,7 @@ import {
   filterOperatorsForType,
   isUnaryFilterOperator,
 } from './linkedViewFilters';
-import { cellEditStartKey } from './cellEditing';
+import { cellEditStartKey, isImeComposingEvent, numberEditStartKey } from './cellEditing';
 import { providerMessages } from './locale';
 import {
   formatFormulaNumber,
@@ -122,7 +122,9 @@ interface DraftBase {
 
 interface NumberDraft extends DraftBase {
   readonly kind: 'number';
+  readonly initialRawValue: string;
   rawValue: string;
+  composing: boolean;
 }
 
 interface TextDraft extends DraftBase {
@@ -171,16 +173,19 @@ interface ChoiceDraft extends DraftBase {
 interface DateDraft extends DraftBase {
   readonly kind: 'date';
   rawValue: string;
+  composing?: boolean;
 }
 
 interface DateTimeDraft extends DraftBase {
   readonly kind: 'datetime';
   rawValue: string;
+  composing?: boolean;
 }
 
 interface DurationDraft extends DraftBase {
   readonly kind: 'duration';
   rawValue: string;
+  composing?: boolean;
 }
 
 interface FileDraft extends DraftBase {
@@ -5026,11 +5031,14 @@ export function mountPolarisDados(
       });
       return true;
     } else if (property.type === 'number') {
-      if (seedText !== null) return false;
+      if (typeof data.patchCell !== 'function') return false;
+      const initialRawValue = value.kind === 'number' ? String(value.value) : '';
       draft = {
         ...base,
         kind: 'number',
-        rawValue: value.kind === 'number' ? String(value.value) : '',
+        initialRawValue,
+        rawValue: seedText ?? initialRawValue,
+        composing: false,
       };
     } else return false;
     notice = null;
@@ -5168,7 +5176,7 @@ export function mountPolarisDados(
     button.addEventListener('click', () => {
       openCellEditor(row, property, value, revision, null);
     });
-    if (property.type === 'text') {
+    if (property.type === 'text' || property.type === 'number') {
       button.addEventListener('keydown', (event) => {
         if (
           event.defaultPrevented ||
@@ -5177,7 +5185,7 @@ export function mountPolarisDados(
           button.ownerDocument.activeElement !== button
         )
           return;
-        const startKey = cellEditStartKey({
+        const startEvent = {
           key: event.key,
           ctrlKey: event.ctrlKey,
           metaKey: event.metaKey,
@@ -5185,13 +5193,92 @@ export function mountPolarisDados(
           altGraph: event.getModifierState('AltGraph'),
           isComposing: event.isComposing,
           keyCode: event.keyCode,
-        });
+        };
+        const startKey =
+          property.type === 'number' ? numberEditStartKey(startEvent) : cellEditStartKey(startEvent);
         if (startKey.kind !== 'text' || !openCellEditor(row, property, value, revision, startKey.text)) return;
         event.preventDefault();
         event.stopPropagation();
       });
     }
     return button;
+  };
+
+  const attachExternalBlurCommit = (
+    editor: HTMLElement,
+    control: HTMLElement,
+    activeDraft: Draft,
+    isComposing: () => boolean,
+    onBlurCheckpoint?: () => void,
+  ): void => {
+    let blurSaveGeneration = 0;
+    let blurSaveTimer: number | null = null;
+    const cancelDeferredBlurSave = () => {
+      blurSaveGeneration += 1;
+      if (blurSaveTimer !== null) document.defaultView?.clearTimeout(blurSaveTimer);
+      blurSaveTimer = null;
+    };
+    const saveAfterLeavingEditor = (event: FocusEvent) => {
+      onBlurCheckpoint?.();
+      const next = event.relatedTarget;
+      const focusWindow = document.defaultView;
+      if (
+        isComposing() ||
+        !focusWindow ||
+        !(next instanceof focusWindow.HTMLElement) ||
+        next === document.body ||
+        next === document.documentElement ||
+        editor.contains(next) ||
+        (next.hasAttribute('data-row-id') && next.hasAttribute('data-field')) ||
+        next.closest('[role="tab"], .brand, .history-buttons, a[href]')
+      )
+        return;
+
+      const generation = ++blurSaveGeneration;
+      const saveIfStillOutside = () => {
+        if (generation !== blurSaveGeneration) return;
+        if (pointerGesture) {
+          pointerGesture.afterClick.push(saveIfStillOutside);
+          return;
+        }
+        blurSaveTimer = focusWindow.setTimeout(() => {
+          blurSaveTimer = null;
+          const hostPane = element.closest<HTMLElement>('.pane');
+          if (
+            generation !== blurSaveGeneration ||
+            disposed ||
+            signal.aborted ||
+            !element.isConnected ||
+            !editor.isConnected ||
+            !container.contains(control) ||
+            (hostPane &&
+              (hostPane.classList.contains('is-cached') ||
+                hostPane.inert ||
+                hostPane.getAttribute('aria-hidden') === 'true' ||
+                hostPane.style.display === 'none')) ||
+            draft !== activeDraft ||
+            isComposing() ||
+            busy ||
+            pendingFlush ||
+            !editable ||
+            document.activeElement !== next
+          )
+            return;
+          if (activeDraft.kind === 'number' && activeDraft.rawValue === activeDraft.initialRawValue) {
+            draft = null;
+            notice = null;
+            render(false, null, true);
+            return;
+          }
+          void saveDraft({ preserveFocus: true });
+        }, 0);
+      };
+      // A pointerdown may blur the editor well before click activates navigation. Wait for that
+      // click, then revalidate this exact draft and mount before committing.
+      saveIfStillOutside();
+    };
+    editor.addEventListener('focusin', cancelDeferredBlurSave);
+    editor.addEventListener('focusout', saveAfterLeavingEditor);
   };
 
   const renderEditor = (row: DataApiRow, property: ProviderProperty): HTMLElement => {
@@ -5226,7 +5313,8 @@ export function mountPolarisDados(
     input.dataset.rowId = row.id;
     input.dataset.focusKey = focusKey('input', row.id, property.id);
     input.setAttribute('aria-label', messages.editorCell(property.name, row.title));
-    input.addEventListener('input', () => {
+    const activeInputDraft = draft;
+    const syncInputDraft = () => {
       if (
         !draft ||
         (draft.kind !== 'number' &&
@@ -5244,16 +5332,65 @@ export function mountPolarisDados(
       draft.errorDetail = null;
       notice = null;
       if (currentSnapshot?.status === 'ready') updateGridInPlace(currentSnapshot);
+    };
+    let inputComposing = false;
+    input.addEventListener('input', syncInputDraft);
+    input.addEventListener('compositionstart', () => {
+      inputComposing = true;
+      if (
+        draft &&
+        (draft.kind === 'number' ||
+          draft.kind === 'date' ||
+          draft.kind === 'datetime' ||
+          draft.kind === 'duration') &&
+        draft.rowId === row.id &&
+        draft.propertyId === property.id
+      ) {
+        draft.composing = true;
+      }
+    });
+    input.addEventListener('compositionupdate', () => {
+      inputComposing = true;
+      if (
+        draft &&
+        (draft.kind === 'number' ||
+          draft.kind === 'date' ||
+          draft.kind === 'datetime' ||
+          draft.kind === 'duration') &&
+        draft.rowId === row.id &&
+        draft.propertyId === property.id
+      ) {
+        draft.composing = true;
+      }
+    });
+    input.addEventListener('compositionend', () => {
+      inputComposing = false;
+      if (
+        draft &&
+        (draft.kind === 'number' ||
+          draft.kind === 'date' ||
+          draft.kind === 'datetime' ||
+          draft.kind === 'duration') &&
+        draft.rowId === row.id &&
+        draft.propertyId === property.id
+      ) {
+        draft.composing = false;
+      }
+      syncInputDraft();
     });
     input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
+      if (isImeComposingEvent(event, inputComposing)) {
+        event.stopPropagation();
+        return;
+      }
+      if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
         event.preventDefault();
         event.stopPropagation();
-        void saveDraft();
+        void saveDraft({ preserveFocus: true, returnFocusToCell: true });
       } else if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        cancelDraft();
+        cancelDraft({ returnFocusToCell: true });
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
         // WebKitGTK may not bind Ctrl+Z to the focused input's undo manager. Invoke its native
         // command explicitly; the resulting input event keeps the local draft in sync.
@@ -5267,6 +5404,20 @@ export function mountPolarisDados(
       }
     });
     editor.append(input);
+    if (
+      activeInputDraft &&
+      (activeInputDraft.kind === 'number' ||
+        activeInputDraft.kind === 'date' ||
+        activeInputDraft.kind === 'datetime' ||
+        activeInputDraft.kind === 'duration')
+    ) {
+      attachExternalBlurCommit(
+        editor,
+        input,
+        activeInputDraft,
+        () => inputComposing || Boolean(activeInputDraft.composing),
+      );
+    }
 
     const actions = document.createElement('div');
     actions.style.display = 'flex';
@@ -5305,7 +5456,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
     cancel.textContent = messages.cancel;
     cancel.disabled = busy;
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     actions.append(cancel);
     editor.append(actions);
     return editor;
@@ -5375,7 +5526,7 @@ export function mountPolarisDados(
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        cancelDraft();
+        cancelDraft({ returnFocusToCell: true });
       } else if (event.key === ' ') {
         // Keep Space's browser checkbox action. Stop only host-level key handling.
         event.stopPropagation();
@@ -5426,7 +5577,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
     cancel.textContent = messages.cancel;
     cancel.disabled = busy || pendingFlush?.kind === 'cell';
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     actions.append(save, clearBtn, cancel);
     editor.append(actions);
     return editor;
@@ -5484,7 +5635,7 @@ export function mountPolarisDados(
       } else if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        cancelDraft();
+        cancelDraft({ returnFocusToCell: true });
       }
     };
     targetInput.addEventListener('keydown', onKeyDown);
@@ -5519,7 +5670,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
     cancel.textContent = messages.cancel;
     cancel.disabled = busy;
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     actions.append(save, clearBtn, cancel);
     editor.append(actions);
     return editor;
@@ -5598,7 +5749,7 @@ export function mountPolarisDados(
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        cancelDraft();
+        cancelDraft({ returnFocusToCell: true });
       } else if (event.key === 'Enter') {
         event.preventDefault();
         event.stopPropagation();
@@ -5635,7 +5786,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
     cancel.textContent = messages.cancel;
     cancel.disabled = busy;
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     actions.append(save, clearBtn, cancel);
     editor.append(actions);
     return editor;
@@ -5755,7 +5906,7 @@ export function mountPolarisDados(
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        cancelDraft();
+        cancelDraft({ returnFocusToCell: true });
       } else if (event.key === 'Enter') {
         event.preventDefault();
         event.stopPropagation();
@@ -5811,7 +5962,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
     cancel.textContent = messages.cancel;
     cancel.disabled = busy;
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     actions.append(save, clearBtn, cancel);
     editor.append(actions);
     return editor;
@@ -5837,34 +5988,35 @@ export function mountPolarisDados(
     textarea.dataset.rowId = row.id;
     textarea.dataset.focusKey = focusKey('input', row.id, property.id);
     textarea.setAttribute('aria-label', messages.editorCell(property.name, row.title));
-    textarea.addEventListener('input', () => {
+    const syncTextDraftFromTextarea = () => {
       if (draft?.kind !== 'text' || draft.rowId !== row.id || draft.propertyId !== property.id) return;
-      const activeDraft = draft;
+      const currentDraft = draft;
       if (
-        activeDraft.blocked === 'stale' ||
-        activeDraft.blocked === 'readonly' ||
-        activeDraft.blocked === 'disabled' ||
+        currentDraft.blocked === 'stale' ||
+        currentDraft.blocked === 'readonly' ||
+        currentDraft.blocked === 'disabled' ||
         pendingFlush?.kind === 'cell' ||
         !editable ||
         currentSnapshot?.status !== 'ready' ||
         currentSnapshot.readonly
       ) {
-        textarea.value = normalizeTextAreaValue(activeDraft.rawValue);
+        textarea.value = normalizeTextAreaValue(currentDraft.rawValue);
         return;
       }
       const visibleValue = normalizeTextAreaValue(textarea.value);
       // Keep the exact original host string when edits return to the opening value, including CRLFs.
-      activeDraft.rawValue =
-        visibleValue === activeDraft.initialVisibleValue ? activeDraft.initialRawValue : visibleValue;
-      activeDraft.focused = true;
-      activeDraft.selectionStart = textarea.selectionStart;
-      activeDraft.selectionEnd = textarea.selectionEnd;
-      activeDraft.errorCode = null;
-      activeDraft.errorDetail = null;
+      currentDraft.rawValue =
+        visibleValue === currentDraft.initialVisibleValue ? currentDraft.initialRawValue : visibleValue;
+      currentDraft.focused = true;
+      currentDraft.selectionStart = textarea.selectionStart;
+      currentDraft.selectionEnd = textarea.selectionEnd;
+      currentDraft.errorCode = null;
+      currentDraft.errorDetail = null;
       notice = null;
       checkpointDraft();
       if (currentSnapshot?.status === 'ready') updateGridInPlace(currentSnapshot);
-    });
+    };
+    textarea.addEventListener('input', syncTextDraftFromTextarea);
     const checkpointTextSelection = () => {
       if (
         disposed ||
@@ -5880,81 +6032,30 @@ export function mountPolarisDados(
       draft.selectionEnd = textarea.selectionEnd;
       checkpointDraft();
     };
-    const saveAfterLeavingEditor = (event: FocusEvent) => {
-      checkpointTextSelection();
-      const next = event.relatedTarget;
-      const focusWindow = document.defaultView;
-      if (
-        activeDraft.composing ||
-        !focusWindow ||
-        !(next instanceof focusWindow.HTMLElement) ||
-        next === document.body ||
-        next === document.documentElement ||
-        editor.contains(next) ||
-        (next.hasAttribute('data-row-id') && next.hasAttribute('data-field')) ||
-        next.closest('[role="tab"], .brand, .history-buttons, a[href]')
-      )
-        return;
-
-      const generation = ++blurSaveGeneration;
-      const saveIfStillOutside = () => {
-        if (generation !== blurSaveGeneration) return;
-        if (pointerGesture) {
-          pointerGesture.afterClick.push(saveIfStillOutside);
-          return;
-        }
-        blurSaveTimer = focusWindow.setTimeout(() => {
-          blurSaveTimer = null;
-          const hostPane = element.closest<HTMLElement>('.pane');
-          if (
-            generation !== blurSaveGeneration ||
-            disposed ||
-            signal.aborted ||
-            !element.isConnected ||
-            !editor.isConnected ||
-            !container.contains(textarea) ||
-            (hostPane &&
-              (hostPane.classList.contains('is-cached') ||
-                hostPane.inert ||
-                hostPane.getAttribute('aria-hidden') === 'true' ||
-                hostPane.style.display === 'none')) ||
-            draft !== activeDraft ||
-            activeDraft.composing ||
-            busy ||
-            pendingFlush ||
-            !editable ||
-            document.activeElement !== next
-          )
-            return;
-          void saveDraft({ preserveFocus: true });
-        }, 0);
-      };
-      // A pointerdown may blur the editor well before click activates navigation. Wait for that
-      // click, then revalidate this exact draft and mount before committing.
-      saveIfStillOutside();
-    };
-    let blurSaveGeneration = 0;
-    let blurSaveTimer: number | null = null;
-    const cancelDeferredBlurSave = () => {
-      blurSaveGeneration += 1;
-      if (blurSaveTimer !== null) document.defaultView?.clearTimeout(blurSaveTimer);
-      blurSaveTimer = null;
-    };
     textarea.addEventListener('focus', checkpointTextSelection);
     textarea.addEventListener('blur', checkpointTextSelection);
-    editor.addEventListener('focusin', cancelDeferredBlurSave);
-    editor.addEventListener('focusout', saveAfterLeavingEditor);
+    attachExternalBlurCommit(
+      editor,
+      textarea,
+      activeDraft,
+      () => activeDraft.composing,
+      checkpointTextSelection,
+    );
     textarea.addEventListener('compositionstart', () => {
+      if (draft === activeDraft) activeDraft.composing = true;
+    });
+    textarea.addEventListener('compositionupdate', () => {
       if (draft === activeDraft) activeDraft.composing = true;
     });
     textarea.addEventListener('compositionend', () => {
       if (draft === activeDraft) activeDraft.composing = false;
+      syncTextDraftFromTextarea();
     });
     textarea.addEventListener('select', checkpointTextSelection);
     textarea.addEventListener('keyup', checkpointTextSelection);
     textarea.addEventListener('click', checkpointTextSelection);
     textarea.addEventListener('keydown', (event) => {
-      if (event.isComposing || activeDraft.composing) {
+      if (isImeComposingEvent(event, activeDraft.composing)) {
         event.stopPropagation();
         return;
       }
@@ -5968,7 +6069,7 @@ export function mountPolarisDados(
       } else if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        cancelDraft();
+        cancelDraft({ returnFocusToCell: true });
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
         // Keep text undo local to the textarea and away from contextual host history.
         event.stopPropagation();
@@ -5992,7 +6093,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = focusKey('cancel', row.id, property.id);
     cancel.textContent = messages.cancel;
     cancel.disabled = busy;
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     actions.append(save, cancel);
     editor.append(actions);
     return editor;
@@ -6638,7 +6739,7 @@ export function mountPolarisDados(
     cancel.dataset.focusKey = 'cancel-detached-draft';
     cancel.textContent = messages.cancel;
     cancel.disabled = busy || pendingFlush?.kind === 'cell';
-    cancel.addEventListener('click', cancelDraft);
+    cancel.addEventListener('click', () => cancelDraft());
     wrapper.append(cancel);
     return wrapper;
   };
@@ -6766,16 +6867,22 @@ export function mountPolarisDados(
     render();
   }
 
-  function cancelDraft(): void {
+  function cancelDraft(options: { readonly returnFocusToCell?: boolean } = {}): void {
     if (!draft || busy || pendingFlush?.kind === 'cell' || disposed) return;
+    const closedDraft = draft;
     const wasCheckpointed = draft.kind === 'text' || draft.kind === 'checkbox';
+    const returnFocusKey =
+      options.returnFocusToCell && closedDraft.kind !== 'richText'
+        ? focusKey('edit', closedDraft.rowId, closedDraft.propertyId)
+        : null;
     closeActiveRichModal();
     draft = null;
     patchIntentPending = false;
     restoreDraftFocusPending = false;
     if (wasCheckpointed) clearDraftCheckpoint();
     notice = null;
-    render(true);
+    if (returnFocusKey) render(false, returnFocusKey);
+    else render(true);
   }
 
   async function saveDraft(
@@ -6785,7 +6892,6 @@ export function mountPolarisDados(
     const activeDraft = draft;
     const returnFocusKey =
       options.returnFocusToCell &&
-      activeDraft.kind === 'text' &&
       captureFocus().key === focusKey('input', activeDraft.rowId, activeDraft.propertyId)
         ? focusKey('edit', activeDraft.rowId, activeDraft.propertyId)
         : null;
@@ -7155,7 +7261,7 @@ export function mountPolarisDados(
     }
     notice = { kind: 'status', message: messages.saving };
     const returnFocusIntent =
-      returnFocusKey && activeDraft.kind === 'text'
+      returnFocusKey
         ? createTextFocusReturnIntent(
             focusKey('input', activeDraft.rowId, activeDraft.propertyId),
             returnFocusKey,
