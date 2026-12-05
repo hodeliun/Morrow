@@ -451,6 +451,40 @@ function comparableTimestamp(
   return { rowMs, wantedMs: Date.parse(parsed.value) };
 }
 
+function relationSearchTerms(prop: PropDef | undefined, value: PropValue): string[] {
+  const rawTargets = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : typeof value === 'string' && value.trim()
+      ? [value]
+      : [];
+  if (rawTargets.length === 0) return [];
+  const terms = new Set<string>(rawTargets.map((target) => target.trim().toLowerCase()));
+  if (relatedLookup) {
+    for (const { page: other, database: otherDatabase } of relatedLookup(rawTargets, prop?.relation)) {
+      terms.add(displayTitle(other).trim().toLowerCase());
+      const displayId = otherDatabase?.displayPropertyId;
+      const displayProp = displayId
+        ? otherDatabase?.properties.find((candidate) => candidate.id === displayId)
+        : undefined;
+      if (displayProp && otherDatabase) {
+        const rawLabel = valueOf(other, displayProp.id, otherDatabase);
+        const label =
+          typeof rawLabel === 'number' &&
+          (displayProp.type === 'number' || displayProp.type === 'formula') &&
+          (displayProp.display ||
+            displayProp.currency ||
+            displayProp.precision !== undefined ||
+            displayProp.locale ||
+            displayProp.negativeStyle)
+            ? formatPropNumber(rawLabel, displayProp, resolveDisplayLocale('en'))
+            : formatValue(displayProp, rawLabel);
+        if (label.trim()) terms.add(label.trim().toLowerCase());
+      }
+    }
+  }
+  return [...terms];
+}
+
 export function matchesFilter(page: PageMeta, rule: FilterRule, database: DatabaseDef): boolean {
   const prop = database.properties.find((candidate) => candidate.id === rule.prop);
   const value = valueOf(page, rule.prop, database);
@@ -473,10 +507,22 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
       return value === true;
     case 'unchecked':
       return value !== true;
-    case 'contains':
+    case 'contains': {
+      const needle = String(wanted ?? '').trim().toLowerCase();
+      if (prop?.type === 'relation') {
+        if (!needle) return true;
+        return relationSearchTerms(prop, value).some((term) => term.includes(needle));
+      }
       return searchable.includes(String(wanted ?? '').toLowerCase());
-    case 'notContains':
+    }
+    case 'notContains': {
+      const needle = String(wanted ?? '').trim().toLowerCase();
+      if (prop?.type === 'relation') {
+        if (!needle) return false;
+        return !relationSearchTerms(prop, value).some((term) => term.includes(needle));
+      }
       return !searchable.includes(String(wanted ?? '').toLowerCase());
+    }
     case 'gt':
     case 'lt': {
       if (isEmpty(value) || wanted === null || wanted === '') return false;
@@ -506,7 +552,10 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
     case 'isNot': {
       let same: boolean;
       if (wanted === null || wanted === '') same = isEmpty(value);
-      else if (Array.isArray(value)) same = value.includes(String(wanted));
+      else if (prop?.type === 'relation') {
+        const needle = String(wanted).trim().toLowerCase();
+        same = needle !== '' && relationSearchTerms(prop, value).some((term) => term === needle);
+      } else if (Array.isArray(value)) same = value.includes(String(wanted));
       else if (prop?.type === 'datetime' || prop?.type === 'createdTime' || prop?.type === 'updatedTime') {
         const cmp = comparableTimestamp(prop, value, wanted);
         same = cmp !== null && cmp.rowMs === cmp.wantedMs;
@@ -583,6 +632,9 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
     }
     if (isRichTextPropType(prop.type) && typeof raw === 'string') {
       return richCellSearchableText(raw).toLowerCase().includes(needle);
+    }
+    if (prop.type === 'relation') {
+      return relationSearchTerms(prop, raw).some((term) => term.includes(needle));
     }
     return false;
   });
@@ -1040,8 +1092,10 @@ export function planDuplicateProperty(
   const source = database.properties.find((prop) => prop.id === propertyId);
   if (!source || database.properties.some((prop) => prop.id === newPropertyId)) return null;
 
+  const cloned = structuredClone(source);
+  delete cloned.inversePropertyId;
   const property: PropDef = {
-    ...structuredClone(source),
+    ...cloned,
     id: newPropertyId,
     name: duplicatePropertyName(database, source.name, copySuffix),
   };

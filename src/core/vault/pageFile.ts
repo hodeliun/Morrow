@@ -531,6 +531,10 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(durationUnit ? { durationUnit } : {}),
         ...(prop.type === 'text' && prop.wrap ? { wrap: true } : {}),
         ...(prop.type === 'relation' && prop.relation ? { relation: prop.relation } : {}),
+        ...(prop.type === 'relation' && prop.relationLimit === 'single' ? { relationLimit: 'single' } : {}),
+        ...(prop.type === 'relation' && prop.relation && prop.inversePropertyId
+          ? { inversePropertyId: prop.inversePropertyId }
+          : {}),
         ...(prop.type === 'formula' && prop.notify ? { notify: true } : {}),
         ...(prop.type === 'formula' && prop.notify && prop.notifyWhen ? { notifyWhen: prop.notifyWhen } : {}),
       };

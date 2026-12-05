@@ -17,6 +17,8 @@ import {
   validateDurationValue,
 } from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
+import { databaseRowLabel } from '../../core/database';
+import { resolveRelationTargetRow } from '../../core/relations';
 import {
   isVaultFilePropType,
   isVaultImageFile,
@@ -6673,7 +6675,17 @@ export function mountPolarisDados(
         return { ...evaluated, text: evaluated.value, accessibleText: evaluated.value || messages.blank };
       }
       case 'list': {
-        const text = evaluated.value.map((item) => String(item)).join(', ');
+        const relationTargetDbId = property.type === 'relation' ? property.relation : undefined;
+        const state = relationTargetDbId ? getSession().getState() : null;
+        const items =
+          state && relationTargetDbId
+            ? evaluated.value.map((item) => {
+                const target = String(item);
+                const row = resolveRelationTargetRow(state, relationTargetDbId, target);
+                return row ? databaseRowLabel(state, row) : target;
+              })
+            : evaluated.value.map((item) => String(item));
+        const text = items.join(', ');
         return { ...evaluated, text, accessibleText: text || messages.blank };
       }
       case 'error': {

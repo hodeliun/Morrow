@@ -60,6 +60,8 @@ const PROPERTY_KEYS = new Set([
   'durationUnit',
   'wrap',
   'relation',
+  'relationLimit',
+  'inversePropertyId',
   'notify',
   'notifyWhen',
 ]);
@@ -547,6 +549,25 @@ function propertyIssue(raw: unknown): string | null {
   if (Object.hasOwn(raw, 'relation')) {
     if (raw.type !== 'relation' || typeof raw.relation !== 'string' || !ID.test(raw.relation)) {
       return 'A database relation setting uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'relationLimit')) {
+    if (
+      raw.type !== 'relation' ||
+      (raw.relationLimit !== 'single' && raw.relationLimit !== 'multiple')
+    ) {
+      return 'A database relation cardinality setting uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'inversePropertyId')) {
+    if (
+      raw.type !== 'relation' ||
+      typeof raw.relation !== 'string' ||
+      !ID.test(raw.relation) ||
+      typeof raw.inversePropertyId !== 'string' ||
+      !ID.test(raw.inversePropertyId)
+    ) {
+      return 'A database inverse relation link uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'notify')) {

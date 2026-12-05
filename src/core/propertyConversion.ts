@@ -16,6 +16,7 @@ import {
   validateDurationValue,
 } from './dateTimeDuration';
 import { displayTitle } from './model';
+import { planUnlinkInverseRelation } from './relations';
 import type { PageId, PageMeta, PropDef, PropType, PropValue, WorkspaceState } from './model';
 import {
   formatRichLinkMarkdown,
@@ -908,8 +909,60 @@ export function planPropertyConversion(input: PlanPropertyConversionInput): Prop
   }
 
   const rowById = new Map(activeRows.map((row) => [row.id, row]));
-  const commands: Command[] = [
-    {
+  const commands: Command[] = [];
+  if (sourceProp.type === 'relation' && sourceProp.inversePropertyId && targetType !== 'relation') {
+    const unlinkPlan = planUnlinkInverseRelation({
+      state,
+      dbId: databaseId,
+      propId: propertyId,
+      protectedIds: input.protectedRowIds,
+      now,
+    });
+    if (!unlinkPlan.ok) {
+      return {
+        ok: false,
+        blocker: 'protected',
+        reason: unlinkPlan.reason,
+        preview,
+      };
+    }
+    // Apply unlink on partner database if separate; local database.set below replaces sourceProp anyway.
+    for (const cmd of unlinkPlan.commands) {
+      if (cmd.type === 'database.set' && cmd.id !== databaseId) {
+        commands.push(cmd);
+      }
+    }
+    if (sourceProp.relation === databaseId) {
+      const targetPropId = sourceProp.inversePropertyId;
+      commands.push({
+        type: 'database.set',
+        id: databaseId,
+        now,
+        database: {
+          ...database,
+          properties: database.properties.map((item) => {
+            if (item.id === propertyId) return preview.targetProp;
+            if (item.id === targetPropId) {
+              const { inversePropertyId: _old, ...rest } = item;
+              return rest;
+            }
+            return item;
+          }),
+        },
+      });
+    } else {
+      commands.push({
+        type: 'database.set',
+        id: databaseId,
+        now,
+        database: {
+          ...database,
+          properties: database.properties.map((item) => (item.id === propertyId ? preview.targetProp : item)),
+        },
+      });
+    }
+  } else {
+    commands.push({
       type: 'database.set',
       id: databaseId,
       now,
@@ -917,8 +970,8 @@ export function planPropertyConversion(input: PlanPropertyConversionInput): Prop
         ...database,
         properties: database.properties.map((item) => (item.id === propertyId ? preview.targetProp : item)),
       },
-    },
-  ];
+    });
+  }
   for (const rowResult of preview.rows) {
     const existingRow = rowById.get(rowResult.rowId);
     if (!existingRow) continue;

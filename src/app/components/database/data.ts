@@ -6,8 +6,16 @@ import {
   rowsOf,
   titleLabelMatchesProperty,
 } from '../../../core/database';
-import type { DatabaseDef, PageId, PropDef, PropValue, SelectOption, ViewDef } from '../../../core/model';
+import type { DatabaseDef, PageId, PropDef, PropValue, RelationLimit, SelectOption, ViewDef } from '../../../core/model';
 import { adoptRows } from '../../../core/properties';
+import {
+  planCreateRelationProperty,
+  planDeletePropertyWithCleanup,
+  planEnableInverseRelation,
+  planRelationBatchUpdate,
+  planUnlinkInverseRelation,
+  planUpdateRelationSettings,
+} from '../../../core/relations';
 import { newId } from '../../platform/files';
 import { toast } from '../../ui';
 import { getSession, getState, run, runAll } from '../../workspace';
@@ -58,13 +66,45 @@ export function updateView(dbId: PageId, viewId: string, change: (view: ViewDef)
   }));
 }
 
+export function protectedIdsFromSession(): Set<PageId> {
+  const session = getSession();
+  const ids = new Set<PageId>(session.unreadable);
+  for (const id of session.protectedReasons.keys()) ids.add(id);
+  return ids;
+}
+
+function touchesRelationProperty(updates: ReadonlyArray<{ rowId: PageId; propId: string }>): boolean {
+  const state = getState();
+  return updates.some(({ rowId, propId }) => {
+    const row = state.pages[rowId];
+    const db = row?.parentId ? state.pages[row.parentId]?.database : undefined;
+    return db?.properties.some((candidate) => candidate.id === propId && candidate.type === 'relation') ?? false;
+  });
+}
+
 export function setValue(rowId: PageId, propId: string, value: PropValue): boolean {
-  return run({ type: 'page.setProperties', id: rowId, values: { [propId]: value }, now: Date.now() }).ok;
+  return setValues([{ rowId, propId, value }]);
 }
 
 export function setValues(updates: Array<{ rowId: PageId; propId: string; value: PropValue }>): boolean {
   if (updates.length === 0) return true;
+  if (touchesRelationProperty(updates)) {
+    const plan = planRelationBatchUpdate(getState(), updates, {
+      protectedIds: protectedIdsFromSession(),
+      now: Date.now(),
+    });
+    if (!plan.ok) {
+      toast(plan.reason, { tone: 'error' });
+      return false;
+    }
+    if (plan.commands.length === 0) return true;
+    return runAll(plan.commands).ok;
+  }
   const now = Date.now();
+  if (updates.length === 1) {
+    const [{ rowId, propId, value }] = updates as [{ rowId: PageId; propId: string; value: PropValue }];
+    return run({ type: 'page.setProperties', id: rowId, values: { [propId]: value }, now }).ok;
+  }
   return runAll(
     updates.map(({ rowId, propId, value }): Command => ({
       type: 'page.setProperties',
@@ -156,4 +196,141 @@ export function duplicateProperty(
   );
   if (!plan) return null;
   return runAll(plan.commands).ok ? plan.property : null;
+}
+
+export function createRelationProperty(
+  dbId: PageId,
+  property: PropDef,
+  inverse?: { create: boolean; inverseName: string; inverseLimit?: RelationLimit },
+): boolean {
+  const plan = planCreateRelationProperty({
+    state: getState(),
+    dbId,
+    property,
+    ...(inverse?.create
+      ? {
+          inverse: {
+            create: true,
+            inversePropId: newId(),
+            inverseName: inverse.inverseName,
+            inverseLimit: inverse.inverseLimit,
+          },
+        }
+      : {}),
+    protectedIds: protectedIdsFromSession(),
+    now: Date.now(),
+  });
+  if (!plan.ok) {
+    toast(plan.reason, { tone: 'error' });
+    return false;
+  }
+  return runAll(plan.commands).ok;
+}
+
+export function insertRelationPropertyAt(
+  dbId: PageId,
+  anchorKey: string,
+  position: 'before' | 'after',
+  property: PropDef,
+  activeViewId?: string,
+  inverse?: { create: boolean; inverseName: string; inverseLimit?: RelationLimit },
+): boolean {
+  const plan = planCreateRelationProperty({
+    state: getState(),
+    dbId,
+    property,
+    insertAt: { anchorKey, position, activeViewId },
+    ...(inverse?.create
+      ? {
+          inverse: {
+            create: true,
+            inversePropId: newId(),
+            inverseName: inverse.inverseName,
+            inverseLimit: inverse.inverseLimit,
+          },
+        }
+      : {}),
+    protectedIds: protectedIdsFromSession(),
+    now: Date.now(),
+  });
+  if (!plan.ok) {
+    toast(plan.reason, { tone: 'error' });
+    return false;
+  }
+  return runAll(plan.commands).ok;
+}
+
+export function enableInverseRelation(
+  dbId: PageId,
+  propId: string,
+  options:
+    | { mode: 'create'; inverseName: string; inverseLimit?: RelationLimit }
+    | { mode: 'link'; inversePropId: string },
+): boolean {
+  const plan = planEnableInverseRelation({
+    state: getState(),
+    dbId,
+    propId,
+    mode: options.mode,
+    inversePropId: options.mode === 'create' ? newId() : options.inversePropId,
+    inverseName: options.mode === 'create' ? options.inverseName : undefined,
+    inverseLimit: options.mode === 'create' ? options.inverseLimit : undefined,
+    protectedIds: protectedIdsFromSession(),
+    now: Date.now(),
+  });
+  if (!plan.ok) {
+    toast(plan.reason, { tone: 'error' });
+    return false;
+  }
+  return plan.commands.length === 0 ? true : runAll(plan.commands).ok;
+}
+
+export function unlinkInverseRelation(dbId: PageId, propId: string): boolean {
+  const plan = planUnlinkInverseRelation({
+    state: getState(),
+    dbId,
+    propId,
+    protectedIds: protectedIdsFromSession(),
+    now: Date.now(),
+  });
+  if (!plan.ok) {
+    toast(plan.reason, { tone: 'error' });
+    return false;
+  }
+  return plan.commands.length === 0 ? true : runAll(plan.commands).ok;
+}
+
+export function updateRelationSettings(
+  dbId: PageId,
+  propId: string,
+  options: { nextRelation?: string | undefined; nextLimit?: RelationLimit },
+): boolean {
+  const plan = planUpdateRelationSettings({
+    state: getState(),
+    dbId,
+    propId,
+    ...options,
+    protectedIds: protectedIdsFromSession(),
+    now: Date.now(),
+  });
+  if (!plan.ok) {
+    toast(plan.reason, { tone: 'error' });
+    return false;
+  }
+  return plan.commands.length === 0 ? true : runAll(plan.commands).ok;
+}
+
+export function deletePropertyWithCleanup(dbId: PageId, propId: string): boolean {
+  const plan = planDeletePropertyWithCleanup({
+    state: getState(),
+    dbId,
+    propId,
+    protectedIds: protectedIdsFromSession(),
+    now: Date.now(),
+  });
+  if (!plan.ok) {
+    toast(plan.reason, { tone: 'error' });
+    return false;
+  }
+  return runAll(plan.commands).ok;
 }

@@ -225,6 +225,12 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     DURATION_UNITS.includes(raw.durationUnit as DurationUnit)
       ? (raw.durationUnit as DurationUnit)
       : undefined;
+  const relationTarget =
+    raw.type === 'relation' && validId(raw.relation) ? (raw.relation as string) : undefined;
+  const relationLimit =
+    raw.type === 'relation' && raw.relationLimit === 'single' ? ('single' as const) : undefined;
+  const inversePropertyId =
+    relationTarget && validId(raw.inversePropertyId) ? (raw.inversePropertyId as string) : undefined;
   return {
     id: raw.id,
     name: nameOf(raw.name, ''),
@@ -252,7 +258,9 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(timezone ? { timezone } : {}),
     ...(durationUnit ? { durationUnit } : {}),
     ...(raw.wrap === true && raw.type === 'text' ? { wrap: true } : {}),
-    ...(raw.type === 'relation' && validId(raw.relation) ? { relation: raw.relation as string } : {}),
+    ...(relationTarget ? { relation: relationTarget } : {}),
+    ...(relationLimit ? { relationLimit } : {}),
+    ...(inversePropertyId ? { inversePropertyId } : {}),
     ...(raw.type === 'formula' && raw.notify === true ? { notify: true } : {}),
     ...(raw.type === 'formula' && typeof raw.notifyWhen === 'string' && raw.notifyWhen.trim()
       ? { notifyWhen: raw.notifyWhen.slice(0, 100) }

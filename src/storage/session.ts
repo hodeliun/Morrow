@@ -1,4 +1,5 @@
 import { applyCommand } from '../core/commands';
+import { planRelationBatchUpdate } from '../core/relations';
 import {
   isValidCivilDate,
   isValidIsoDateTime,
@@ -437,9 +438,13 @@ export class WorkspaceSession {
         ? candidateValue.length > 0
           ? [...candidateValue]
           : null
-        : property.type === 'datetime' && typeof candidateValue === 'string'
-          ? new Date(Date.parse(candidateValue)).toISOString()
-          : (candidateValue as PropValue);
+        : property.type === 'relation' && Array.isArray(candidateValue)
+          ? candidateValue.length > 0
+            ? candidateValue.map((item) => String(item).trim())
+            : null
+          : property.type === 'datetime' && typeof candidateValue === 'string'
+            ? new Date(Date.parse(candidateValue)).toISOString()
+            : (candidateValue as PropValue);
     const before = pilotDataCellValue(row.properties, property.id);
     if (!before) {
       return { ok: false, code: 'unsupported', message: 'That cell is not a representable value.' };
@@ -450,6 +455,63 @@ export class WorkspaceSession {
     if ((!before.present && value === null) || (before.present && samePilotDataRawValue(before.value, value))) {
       return { ok: true, revision };
     }
+
+    if (property.type === 'relation') {
+      const plan = planRelationBatchUpdate(
+        this.state,
+        [{ rowId: row.id, propId: property.id, value }],
+        { protectedIds: this.protectedPilotIds(), now: Date.now() },
+      );
+      if (!plan.ok) return { ok: false, code: 'read-only', message: plan.reason };
+      if (plan.commands.length === 0) return { ok: true, revision };
+
+      const beforeByCell = new Map<string, PilotDataHistoryCellValue>();
+      const otherDatabaseIds = new Set<PageId>();
+      for (const cell of plan.touchedCells) {
+        const cellRow = ownPage(this.state.pages, cell.rowId);
+        if (!cellRow) continue;
+        if (cellRow.parentId && cellRow.parentId !== database.id) {
+          otherDatabaseIds.add(cellRow.parentId);
+        }
+        const snap = pilotDataCellValue(cellRow.properties, cell.propertyId);
+        if (snap) beforeByCell.set(`${cell.rowId}\0${cell.propertyId}`, snap);
+      }
+
+      let stagedRevision = revision;
+      const result = this.executePilotDataCommands(plan.commands, database.id, () => {
+        for (const otherDbId of otherDatabaseIds) {
+          this.pilotDataHistory.invalidate(otherDbId);
+        }
+        stagedRevision = this.pilotDataRevision(database.id);
+        const changes: PilotDataHistoryCellChange[] = [];
+        for (const cell of plan.touchedCells) {
+          const cellBefore = beforeByCell.get(`${cell.rowId}\0${cell.propertyId}`);
+          if (!cellBefore) continue;
+          const updatedRow = ownPage(this.state.pages, cell.rowId);
+          const after =
+            (updatedRow ? pilotDataCellValue(updatedRow.properties, cell.propertyId) : null) ?? {
+              present: false as const,
+              value: null,
+            };
+          if (!samePilotDataCellValue(cellBefore, after)) {
+            changes.push({
+              rowId: cell.rowId,
+              propertyId: cell.propertyId,
+              before: cellBefore,
+              after,
+            });
+          }
+        }
+        if (changes.length === 1) {
+          this.pilotDataHistory.record(database.id, changes[0]!);
+        } else if (changes.length > 1) {
+          this.pilotDataHistory.record(database.id, { kind: 'batch', changes });
+        }
+      });
+      if (!result.ok) return { ok: false, code: 'read-only', message: result.error };
+      return { ok: true, revision: stagedRevision };
+    }
+
     let stagedRevision = revision;
     const result = this.executePilotDataCommand(
       {
@@ -552,12 +614,20 @@ export class WorkspaceSession {
 
     const updatedPages = { ...this.state.pages };
     const touchedRowIds = new Set<PageId>();
+    const touchedDatabaseIds = new Set<PageId>([database.id]);
     const now = Date.now();
     for (const change of changes) {
       const row = ownPage(updatedPages, change.rowId);
+      const rowDb = row?.parentId ? ownPage(this.state.pages, row.parentId) : undefined;
       if (
         !row ||
-        row.parentId !== database.id ||
+        !rowDb ||
+        rowDb.kind !== 'database' ||
+        !rowDb.database ||
+        isEffectivelyTrashed(this.state.pages, rowDb.id) ||
+        rowDb.encrypted ||
+        this.unreadable.has(rowDb.id) ||
+        this.protectedReasons.has(rowDb.id) ||
         isEffectivelyTrashed(this.state.pages, row.id) ||
         row.encrypted ||
         this.unreadable.has(row.id) ||
@@ -565,7 +635,7 @@ export class WorkspaceSession {
       ) {
         return { ok: false, code: 'row-not-found', message: 'That history row is no longer available.' };
       }
-      const properties = database.database.properties.filter((candidate) => candidate.id === change.propertyId);
+      const properties = rowDb.database.properties.filter((candidate) => candidate.id === change.propertyId);
       if (properties.length === 0) {
         return { ok: false, code: 'property-not-found', message: 'That history property no longer exists.' };
       }
@@ -576,6 +646,9 @@ export class WorkspaceSession {
           code: 'unsupported',
           message: 'That history property is no longer an editable Polaris Dados property.',
         };
+      }
+      if (rowDb.id !== database.id && property.type !== 'relation') {
+        return { ok: false, code: 'row-not-found', message: 'That history row is no longer available.' };
       }
       const expectedBefore = direction === 'undo' ? change.after : change.before;
       const target = direction === 'undo' ? change.before : change.after;
@@ -602,6 +675,7 @@ export class WorkspaceSession {
 
       updatedPages[row.id] = { ...row, properties: nextProperties, updatedAt: now };
       touchedRowIds.add(row.id);
+      touchedDatabaseIds.add(rowDb.id);
     }
 
     const nextState: WorkspaceState = {
@@ -625,7 +699,10 @@ export class WorkspaceSession {
       this.pilotDataRevisionClock = previousRevisionClock;
       return { ok: false, code: 'stale-revision', message: 'That history step changed before it could be applied.' };
     }
-    this.queue.enqueue(stateChanges, false, [database.id]);
+    for (const touchedDbId of touchedDatabaseIds) {
+      if (touchedDbId !== database.id) this.pilotDataHistory.invalidate(touchedDbId);
+    }
+    this.queue.enqueue(stateChanges, false, [...touchedDatabaseIds]);
     for (const listener of this.listeners) listener();
     return { ok: true, status: 'staged', revision: stagedRevision };
   }
@@ -737,38 +814,47 @@ export class WorkspaceSession {
     }
 
     const now = Date.now();
-    const byRow = new Map<PageId, Record<string, PropValue>>();
-    for (const item of pendingClears) {
-      let values = byRow.get(item.rowId);
-      if (!values) {
-        values = {};
-        byRow.set(item.rowId, values);
+    const plan = planRelationBatchUpdate(
+      this.state,
+      pendingClears.map((item) => ({ rowId: item.rowId, propId: item.propertyId, value: null })),
+      { protectedIds: this.protectedPilotIds(), now },
+    );
+    if (!plan.ok) return { ok: false, code: 'read-only', message: plan.reason };
+    if (plan.commands.length === 0) return { ok: true, clearedCount: 0, revision };
+
+    const beforeByCell = new Map<string, PilotDataHistoryCellValue>();
+    const otherDatabaseIds = new Set<PageId>();
+    for (const cell of plan.touchedCells) {
+      const cellRow = ownPage(this.state.pages, cell.rowId);
+      if (!cellRow) continue;
+      if (cellRow.parentId && cellRow.parentId !== database.id) {
+        otherDatabaseIds.add(cellRow.parentId);
       }
-      setOwnPropertyValue(values, item.propertyId, null);
+      const snap = pilotDataCellValue(cellRow.properties, cell.propertyId);
+      if (snap) beforeByCell.set(`${cell.rowId}\0${cell.propertyId}`, snap);
     }
-    const commands: Command[] = [...byRow.entries()].map(([rowId, values]) => ({
-      type: 'page.setProperties',
-      id: rowId,
-      values,
-      now,
-    }));
 
     let stagedRevision = revision;
-    const result = this.executePilotDataCommands(commands, database.id, () => {
+    const result = this.executePilotDataCommands(plan.commands, database.id, () => {
+      for (const otherDbId of otherDatabaseIds) {
+        this.pilotDataHistory.invalidate(otherDbId);
+      }
       stagedRevision = this.pilotDataRevision(database.id);
       const changes: PilotDataHistoryCellChange[] = [];
-      for (const item of pendingClears) {
-        const updatedRow = ownPage(this.state.pages, item.rowId);
+      for (const cell of plan.touchedCells) {
+        const cellBefore = beforeByCell.get(`${cell.rowId}\0${cell.propertyId}`);
+        if (!cellBefore) continue;
+        const updatedRow = ownPage(this.state.pages, cell.rowId);
         const after =
-          (updatedRow ? pilotDataCellValue(updatedRow.properties, item.propertyId) : null) ?? {
+          (updatedRow ? pilotDataCellValue(updatedRow.properties, cell.propertyId) : null) ?? {
             present: false as const,
             value: null,
           };
-        if (!samePilotDataCellValue(item.before, after)) {
+        if (!samePilotDataCellValue(cellBefore, after)) {
           changes.push({
-            rowId: item.rowId,
-            propertyId: item.propertyId,
-            before: item.before,
+            rowId: cell.rowId,
+            propertyId: cell.propertyId,
+            before: cellBefore,
             after,
           });
         }
@@ -1031,6 +1117,12 @@ export class WorkspaceSession {
     }
   }
 
+  private protectedPilotIds(): Set<PageId> {
+    const ids = new Set<PageId>(this.unreadable);
+    for (const id of this.protectedReasons.keys()) ids.add(id);
+    return ids;
+  }
+
   private protectionMessage(id: PageId): string {
     const reason = this.protectedReasons.get(id);
     return reason
@@ -1158,6 +1250,7 @@ function isPilotDataEditableType(type: PropType): boolean {
     type === 'date' ||
     type === 'datetime' ||
     type === 'duration' ||
+    type === 'relation' ||
     isVaultFilePropType(type) ||
     isRichTextPropType(type)
   );
@@ -1250,6 +1343,27 @@ function validatePilotDataCellCandidate(
       }
       return null;
     }
+    case 'relation': {
+      if (candidateValue === null) return null;
+      if (!Array.isArray(candidateValue) || candidateValue.length > 200) {
+        return 'Relation cells require a target list or null.';
+      }
+      if (property.relationLimit === 'single' && candidateValue.length > 1) {
+        return 'Single-relation cells allow at most one target.';
+      }
+      const seen = new Set<string>();
+      for (const item of candidateValue) {
+        if (typeof item !== 'string' || !item.trim() || item.length > 500) {
+          return 'Relation targets must be non-empty strings.';
+        }
+        const key = item.trim().toLowerCase();
+        if (seen.has(key)) {
+          return 'Relation targets must be unique.';
+        }
+        seen.add(key);
+      }
+      return null;
+    }
     default:
       return 'That property type is not editable.';
   }
@@ -1315,6 +1429,13 @@ function isPilotDataHistoryCellValueForType(value: PilotDataHistoryCellValue, ty
       Array.isArray(value.value) &&
       value.value.length <= 200 &&
       value.value.every((item) => typeof item === 'string' && item.length <= 200)
+    );
+  }
+  if (type === 'relation') {
+    return (
+      Array.isArray(value.value) &&
+      value.value.length <= 200 &&
+      value.value.every((item) => typeof item === 'string' && item.length <= 500)
     );
   }
   return false;

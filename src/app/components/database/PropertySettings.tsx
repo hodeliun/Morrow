@@ -22,10 +22,12 @@ import type {
   PropDef,
   PropType,
   PropValue,
+  RelationLimit,
   SelectOption,
   ViewDef,
 } from '../../../core/model';
 import { planPropertyConversion, previewPropertyConversion } from '../../../core/propertyConversion';
+import { inspectInverseRelation } from '../../../core/relations';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { confirmAction, toast } from '../../ui';
@@ -35,10 +37,13 @@ import { Select } from '../Select';
 import { Switch } from '../primitives';
 import {
   duplicateProperty,
+  deletePropertyWithCleanup,
+  enableInverseRelation,
   setDisplayProperty,
   titleLabelConflicts,
-  updateDatabase,
+  unlinkInverseRelation,
   updateProp,
+  updateRelationSettings,
   updateView,
 } from './data';
 import {
@@ -1124,27 +1129,7 @@ export function PropertySettings({
           className="button small danger"
           onClick={() => {
             const performDelete = () => {
-              updateDatabase(dbId, (current) => {
-                const { displayPropertyId: currentDisplay, ...rest } = current;
-                return {
-                  ...rest,
-                  ...(currentDisplay && currentDisplay !== prop.id
-                    ? { displayPropertyId: currentDisplay }
-                    : {}),
-                  properties: current.properties.filter((item) => item.id !== prop.id),
-                  views: current.views.map((item) => ({
-                    ...item,
-                    filters: item.filters.filter((rule) => rule.prop !== prop.id),
-                    sorts: item.sorts.filter((sort) => sort.prop !== prop.id),
-                    hidden: item.hidden.filter((id) => id !== prop.id),
-                    columns: item.columns?.filter((id) => id !== prop.id),
-                    groupBy: item.groupBy === prop.id ? null : item.groupBy,
-                    dateProp: item.dateProp === prop.id ? null : item.dateProp,
-                    endProp: item.endProp === prop.id ? null : item.endProp,
-                  })),
-                };
-              });
-              onClose();
+              if (deletePropertyWithCleanup(dbId, prop.id)) onClose();
             };
             if (!impact.hasDependencies) {
               performDelete();
@@ -1175,36 +1160,203 @@ export function PropertySettings({
 const FORMULA_FUNCTIONS =
   'if, empty, round, floor, ceil, abs, min, max, sum, length, concat, join, upper, lower, contains, replace, slice, today, now, dateAdd, dateBetween, year, month, day, rollup';
 
-// which pages a relation picks from: any page, or the rows of one database, this one or another
+// target, cardinality and reciprocal settings all use the atomic relation planners
 function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
   const state = useWorkspace();
   const databases = Object.values(state.pages)
     .filter((page) => page.kind === 'database' && page.trashedAt === null)
     .sort((a, b) => displayTitle(a).localeCompare(displayTitle(b)));
+  const targetPage = prop.relation ? state.pages[prop.relation] : undefined;
+  const targetDatabase = targetPage?.kind === 'database' ? targetPage.database : undefined;
+  const inverse = inspectInverseRelation(state, dbId, prop.id);
+  const candidates =
+    targetDatabase?.properties.filter(
+      (candidate) =>
+        candidate.type === 'relation' &&
+        candidate.id !== prop.id &&
+        (!candidate.relation || candidate.relation === dbId) &&
+        (!candidate.inversePropertyId || candidate.inversePropertyId === prop.id),
+    ) ?? [];
+  const [inverseMode, setInverseMode] = useState<'create' | 'link'>('create');
+  const [inverseName, setInverseName] = useState('');
+  const [inverseLimit, setInverseLimit] = useState<RelationLimit>('multiple');
+  const [candidateId, setCandidateId] = useState('');
+
   return (
-    <label className="field">
-      <span>{t('database.relationTo')}</span>
-      <Select<string>
-        label={t('database.relationTo')}
-        value={prop.relation ?? ''}
-        options={[
-          { value: '', label: t('database.relationAnyPage') },
-          ...databases.map((page) => ({
-            value: page.id,
-            label:
-              page.id === dbId
+    <div className="db-relation-settings">
+      <label className="field">
+        <span>{t('database.relationTo')}</span>
+        <select
+          className="text-input small"
+          aria-label={t('database.relationTo')}
+          data-action="relation-target-select"
+          data-prop-id={prop.id}
+          value={prop.relation ?? ''}
+          onChange={(event) => {
+            if (updateRelationSettings(dbId, prop.id, { nextRelation: event.target.value || undefined })) {
+              setInverseMode('create');
+              setInverseName('');
+              setCandidateId('');
+            }
+          }}
+        >
+          <option value="">{t('database.relationAnyPage')}</option>
+          {databases.map((page) => (
+            <option key={page.id} value={page.id}>
+              {page.id === dbId
                 ? t('database.relationThisDatabase', { title: displayTitle(page) })
-                : displayTitle(page),
-          })),
-        ]}
-        onChange={(relation) =>
-          updateProp(dbId, prop.id, (current) => {
-            const { relation: _old, ...rest } = current;
-            return relation ? { ...rest, relation } : rest;
-          })
-        }
-      />
-    </label>
+                : displayTitle(page)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="field">
+        <span>{t('database.relationCardinality')}</span>
+        <select
+          className="text-input small"
+          aria-label={t('database.relationCardinality')}
+          data-action="relation-limit-select"
+          data-prop-id={prop.id}
+          value={prop.relationLimit ?? 'multiple'}
+          onChange={(event) =>
+            updateRelationSettings(dbId, prop.id, {
+              nextLimit: event.target.value === 'single' ? 'single' : 'multiple',
+            })
+          }
+        >
+          <option value="multiple">{t('database.relationMultiple')}</option>
+          <option value="single">{t('database.relationSingle')}</option>
+        </select>
+      </label>
+      {inverse.status === 'valid' && inverse.targetDb && inverse.targetProp ? (
+        <div className="field db-relation-inverse" data-inverse-status="linked">
+          <span>{t('database.inverseRelation')}</span>
+          <p>{t('database.inverseRelationLinked', {
+            property: inverse.targetProp.name,
+            database: displayTitle(inverse.targetDb),
+          })}</p>
+          <button
+            type="button"
+            className="button small"
+            data-action="relation-inverse-unlink"
+            onClick={() => unlinkInverseRelation(dbId, prop.id)}
+          >
+            {t('database.unlinkInverseRelation')}
+          </button>
+          <p className="muted small">{t('database.inverseUnlinkKeepsData')}</p>
+        </div>
+      ) : inverse.status === 'broken' ? (
+        <div className="field db-relation-inverse" data-inverse-status="broken" role="alert">
+          <span>{t('database.inverseRelation')}</span>
+          <p>{t('database.inverseRelationBroken')}</p>
+          <button
+            type="button"
+            className="button small"
+            data-action="relation-inverse-unlink-broken"
+            onClick={() => unlinkInverseRelation(dbId, prop.id)}
+          >
+            {t('database.removeBrokenInverseLink')}
+          </button>
+        </div>
+      ) : prop.relation && targetDatabase ? (
+        <div className="field db-relation-inverse" data-inverse-status="none">
+          <span>{t('database.inverseRelation')}</span>
+          <label>
+            <span className="sr-only">{t('database.inverseRelationAction')}</span>
+            <select
+              className="text-input small"
+              aria-label={t('database.inverseRelationAction')}
+              data-action="relation-inverse-mode"
+              value={inverseMode}
+              onChange={(event) => setInverseMode(event.target.value === 'link' ? 'link' : 'create')}
+            >
+              <option value="create">{t('database.createInverseRelation')}</option>
+              <option value="link" disabled={candidates.length === 0}>
+                {t('database.linkExistingInverse')}
+              </option>
+            </select>
+          </label>
+          {inverseMode === 'create' ? (
+            <>
+              <input
+                className="text-input small"
+                aria-label={t('database.inversePropertyName')}
+                data-action="relation-inverse-name"
+                placeholder={t('database.inversePropertyName')}
+                value={inverseName}
+                onChange={(event) => setInverseName(event.target.value)}
+              />
+              <label>
+                <span className="sr-only">{t('database.inverseRelationCardinality')}</span>
+                <select
+                  className="text-input small"
+                  aria-label={t('database.inverseRelationCardinality')}
+                  data-action="relation-inverse-limit"
+                  value={inverseLimit}
+                  onChange={(event) =>
+                    setInverseLimit(event.target.value === 'single' ? 'single' : 'multiple')
+                  }
+                >
+                  <option value="multiple">{t('database.relationMultiple')}</option>
+                  <option value="single">{t('database.relationSingle')}</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                className="button small"
+                data-action="relation-inverse-create"
+                disabled={!inverseName.trim()}
+                onClick={() =>
+                  enableInverseRelation(dbId, prop.id, {
+                    mode: 'create',
+                    inverseName: inverseName.trim(),
+                    inverseLimit,
+                  })
+                }
+              >
+                {t('database.createInverseRelation')}
+              </button>
+            </>
+          ) : (
+            <>
+              <label>
+                <span className="sr-only">{t('database.linkExistingInverse')}</span>
+                <select
+                  className="text-input small"
+                  aria-label={t('database.linkExistingInverse')}
+                  data-action="relation-inverse-property"
+                  value={candidateId}
+                  onChange={(event) => setCandidateId(event.target.value)}
+                >
+                  <option value="">{t('database.chooseInverseProperty')}</option>
+                  {candidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="button small"
+                data-action="relation-inverse-link"
+                disabled={!candidateId || !candidates.some((candidate) => candidate.id === candidateId)}
+                onClick={() =>
+                  enableInverseRelation(dbId, prop.id, { mode: 'link', inversePropId: candidateId })
+                }
+              >
+                {t('database.linkExistingInverse')}
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
+        <p className="muted small">{t('database.inverseNeedsTarget')}</p>
+      )}
+      {inverse.status === 'valid' && (
+        <p className="muted small">{t('database.inverseTargetChangeNote')}</p>
+      )}
+    </div>
   );
 }
 

@@ -1397,6 +1397,19 @@ textarea.text-input.small {
   width: 100%;
   max-width: none;
 }
+.db-relation-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.db-relation-inverse {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.db-relation-inverse > p {
+  margin: 0;
+}
 .db-icon-button-label {
   display: inline-flex;
   align-items: center;

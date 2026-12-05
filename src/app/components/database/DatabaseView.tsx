@@ -74,7 +74,7 @@ import {
   type IdCellCoord,
   type IdCellRangeSelection,
 } from '../../../core/cellRange';
-import type { Command } from '../../../core/commands';
+import { getSession, getState, run, stepProperties, useWorkspace } from '../../workspace';
 import { displayTitle, VIEW_TYPES } from '../../../core/model';
 import { formatPropNumber } from '../../../core/numberFormatting';
 import { unclaimedKeys } from '../../../core/properties';
@@ -97,7 +97,6 @@ import { newId, pickFiles, saveFile } from '../../platform/files';
 import { eventsToIcs, parseIcs } from '../../../core/ics';
 import { toast } from '../../ui';
 import { openPage } from '../../router';
-import { getSession, getState, run, runAll, stepProperties, useWorkspace } from '../../workspace';
 import {
   CELL_EDIT_START_EVENT,
   cellEditStartKey,
@@ -115,9 +114,11 @@ import {
   addColumnsFromPages,
   createRow,
   insertPropertyAt,
+  insertRelationPropertyAt,
   setDisplayProperty,
   setTitleLabel,
   setValue,
+  setValues,
   titleLabelConflicts,
   updateDatabase,
   updateView,
@@ -1734,9 +1735,13 @@ function formatOriginCellText(
   }
   if (column.type === 'relation') {
     const targets = Array.isArray(raw) ? raw : [String(raw)];
+    const targetRows = column.relation ? rowsOf(state, column.relation) : null;
     return targets
       .map((target) => {
-        const id = resolveLinkTarget(state, target);
+        const matched = targetRows?.find(
+          (candidate) => displayTitle(candidate).trim().toLowerCase() === target.trim().toLowerCase(),
+        );
+        const id = matched?.id ?? (targetRows ? undefined : resolveLinkTarget(state, target));
         const page = id ? state.pages[id] : undefined;
         return page ? databaseRowLabel(state, page) : target;
       })
@@ -1911,8 +1916,7 @@ function TableView({
       toast(reason, { tone: 'error' });
       return;
     }
-    const byRow = new Map<PageId, Record<string, PropValue>>();
-    let clearedCount = 0;
+    const updates: Array<{ rowId: PageId; propId: string; value: PropValue }> = [];
     for (let r = resolvedRange.bounds.rowStart; r <= resolvedRange.bounds.rowEnd; r += 1) {
       const row = rows[r]!;
       for (let c = resolvedRange.bounds.colStart; c <= resolvedRange.bounds.colEnd; c += 1) {
@@ -1922,25 +1926,12 @@ function TableView({
         if (!Object.hasOwn(row.properties, column.id) || currentValue === null || currentValue === undefined) {
           continue;
         }
-        let values = byRow.get(row.id);
-        if (!values) {
-          values = {};
-          byRow.set(row.id, values);
-        }
-        values[column.id] = null;
-        clearedCount += 1;
+        updates.push({ rowId: row.id, propId: column.id, value: null });
       }
     }
-    if (clearedCount === 0) return;
-    const now = Date.now();
-    const commands: Command[] = [...byRow.entries()].map(([rowId, values]) => ({
-      type: 'page.setProperties',
-      id: rowId,
-      values,
-      now,
-    }));
+    if (updates.length === 0) return;
     pendingCellFocusRef.current = cellRange?.focus ?? null;
-    runAll(commands);
+    setValues(updates);
   };
 
   const moveOrExpandCellRange = (
@@ -3314,6 +3305,7 @@ function InsertColumnPopover({
       className="db-panel"
     >
       <PropertyCreationForm
+        dbId={dbId}
         database={database}
         autoFocus
         actions={{
@@ -3323,8 +3315,11 @@ function InsertColumnPopover({
           legacyType: 'col-insert-type',
           submit: 'col-insert-submit',
         }}
-        onCreate={(created) => {
-          const ok = insertPropertyAt(dbId, anchorKey, position, created, view.id);
+        onCreate={(created, relationInverse) => {
+          const ok =
+            created.type === 'relation'
+              ? insertRelationPropertyAt(dbId, anchorKey, position, created, view.id, relationInverse)
+              : insertPropertyAt(dbId, anchorKey, position, created, view.id);
           if (ok) onClose();
           return ok;
         }}

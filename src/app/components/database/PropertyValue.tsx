@@ -31,6 +31,7 @@ import {
   type NumericConstraintError,
 } from '../../../core/numberFormatting';
 import { findPagesByTitle, resolveLinkTarget } from '../../../core/search';
+import { resolveRelationTargetRow } from '../../../core/relations';
 import { summarizeRichCell } from '../../../core/richCell';
 import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../../core/vaultFiles';
 import { openPage } from '../../router';
@@ -51,12 +52,13 @@ import type {
   PropDef,
   PropType,
   PropValue,
+  RelationLimit,
   SelectOption,
 } from '../../../core/model';
 import { openExternal } from '../../platform/desktop';
 import { Popover } from '../Popover';
 import { Select } from '../Select';
-import { ensureOption, setValue, updateDatabase } from './data';
+import { createRelationProperty, ensureOption, setValue, updateDatabase } from './data';
 import { currencyCatalog, propertyTypeOptions, timeZoneCatalog } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
 import { openRichCellModal, richCellLabelsFromI18n } from './richCellModal';
@@ -237,7 +239,12 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
       );
     }
     case 'relation':
-      return <RelationChips targets={Array.isArray(value) ? value : [String(value)]} />;
+      return (
+        <RelationChips
+          targets={Array.isArray(value) ? value : [String(value)]}
+          targetDatabaseId={prop.relation}
+        />
+      );
     case 'file':
     case 'image':
       return typeof value === 'string' && value.trim() ? (
@@ -251,13 +258,23 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
 }
 
 // related pages as small links, a name that no longer matches a page is shown faded
-export function RelationChips({ targets }: { targets: string[] }) {
+export function RelationChips({
+  targets,
+  targetDatabaseId,
+}: {
+  targets: string[];
+  targetDatabaseId?: string;
+}) {
   const state = useWorkspace();
   return (
     <>
       {targets.map((target) => {
-        const id = resolveLinkTarget(state, target);
-        const page = id ? state.pages[id] : undefined;
+        const page = targetDatabaseId
+          ? resolveRelationTargetRow(state, targetDatabaseId, target)
+          : (() => {
+              const id = resolveLinkTarget(state, target);
+              return id ? state.pages[id] : undefined;
+            })();
         const label = page ? databaseRowLabel(state, page) : target;
         return (
           <span
@@ -324,7 +341,7 @@ export function PropertyInput({
             onClick={(event) => setPicker(event.currentTarget)}
           >
             {targets.length === 0 && editable && <span className="prop-empty">{t('database.empty')}</span>}
-            <RelationChips targets={targets} />
+            <RelationChips targets={targets} targetDatabaseId={prop.relation} />
           </button>
           {picker && (
             <RelationPicker
@@ -2080,13 +2097,18 @@ function OptionPicker({
 }
 
 export function PropertyCreationForm({
+  dbId,
   database,
   onCreate,
   autoFocus = false,
   actions,
 }: {
+  dbId: PageId;
   database: DatabaseDef;
-  onCreate: (property: PropDef) => boolean;
+  onCreate: (
+    property: PropDef,
+    inverse?: { create: true; inverseName: string; inverseLimit: RelationLimit },
+  ) => boolean;
   autoFocus?: boolean;
   actions?: {
     form?: string;
@@ -2102,11 +2124,24 @@ export function PropertyCreationForm({
   const [currency, setCurrency] = useState<string | undefined>(undefined);
   const [timezone, setTimezone] = useState<string | undefined>(undefined);
   const [durationUnit, setDurationUnit] = useState<DurationUnit | undefined>(undefined);
+  const [relationTarget, setRelationTarget] = useState('');
+  const [relationLimit, setRelationLimit] = useState<RelationLimit>('multiple');
+  const [createInverse, setCreateInverse] = useState(false);
+  const [inverseName, setInverseName] = useState('');
+  const [inverseLimit, setInverseLimit] = useState<RelationLimit>('multiple');
+  const state = useWorkspace();
 
   const locale = dateLocale();
   const typeOptions = useMemo(() => propertyTypeOptions(), []);
   const currencyOptions = useMemo(() => currencyCatalog(locale), [locale]);
   const timeZoneOptions = useMemo(() => timeZoneCatalog(), []);
+  const targetDatabases = useMemo(
+    () =>
+      Object.values(state.pages)
+        .filter((page) => page.kind === 'database' && page.trashedAt === null)
+        .sort((a, b) => displayTitle(a).localeCompare(displayTitle(b))),
+    [state.pages],
+  );
 
   const add = () => {
     const clean = name.trim();
@@ -2124,17 +2159,31 @@ export function PropertyCreationForm({
       name: clean,
       type,
       options: [],
+      ...(type === 'relation' && relationTarget ? { relation: relationTarget } : {}),
+      ...(type === 'relation' && relationLimit === 'single' ? { relationLimit: 'single' as const } : {}),
       ...(icon ? { icon } : {}),
       ...(type === 'number' && currency ? { display: 'currency' as const, currency } : {}),
       ...(isTimeZoneEligiblePropType(type) && timezone ? { timezone } : {}),
       ...(type === 'duration' && durationUnit ? { durationUnit } : {}),
     };
-    if (onCreate(created)) {
+    if (
+      onCreate(
+        created,
+        type === 'relation' && createInverse && relationTarget && inverseName.trim()
+          ? { create: true, inverseName: inverseName.trim(), inverseLimit }
+          : undefined,
+      )
+    ) {
       setName('');
       setIcon(undefined);
       setCurrency(undefined);
       setTimezone(undefined);
       setDurationUnit(undefined);
+      setRelationTarget('');
+      setRelationLimit('multiple');
+      setCreateInverse(false);
+      setInverseName('');
+      setInverseLimit('multiple');
     }
   };
 
@@ -2161,7 +2210,7 @@ export function PropertyCreationForm({
           type="submit"
           className="button small"
           data-action={actions?.submit ?? 'prop-create-submit'}
-          disabled={!name.trim()}
+          disabled={!name.trim() || (type === 'relation' && createInverse && (!relationTarget || !inverseName.trim()))}
         >
           {t('common.add')}
         </button>
@@ -2178,6 +2227,10 @@ export function PropertyCreationForm({
             if (nextType !== 'number') setCurrency(undefined);
             if (!isTimeZoneEligiblePropType(nextType)) setTimezone(undefined);
             if (nextType !== 'duration') setDurationUnit(undefined);
+            if (nextType !== 'relation') {
+              setRelationTarget('');
+              setCreateInverse(false);
+            }
           }}
         />
         {actions?.legacyType && (
@@ -2193,6 +2246,10 @@ export function PropertyCreationForm({
               if (nextType !== 'number') setCurrency(undefined);
               if (!isTimeZoneEligiblePropType(nextType)) setTimezone(undefined);
               if (nextType !== 'duration') setDurationUnit(undefined);
+              if (nextType !== 'relation') {
+                setRelationTarget('');
+                setCreateInverse(false);
+              }
             }}
           >
             {typeOptions.map((item) => (
@@ -2204,6 +2261,89 @@ export function PropertyCreationForm({
         )}
         <PropertyIconPicker value={icon} onChange={setIcon} />
       </div>
+      {type === 'relation' && (
+        <div className="db-new-property-extra" data-relation-create-settings>
+          <label className="field">
+            <span>{t('database.relationTo')}</span>
+            <select
+              className="text-input small"
+              aria-label={t('database.relationTo')}
+              data-action="prop-create-relation-target"
+              value={relationTarget}
+              onChange={(event) => {
+                setRelationTarget(event.target.value);
+                setCreateInverse(false);
+              }}
+            >
+              <option value="">{t('database.relationAnyPage')}</option>
+              {targetDatabases.map((page) => (
+                <option key={page.id} value={page.id}>
+                  {page.id === dbId
+                    ? t('database.relationThisDatabase', { title: displayTitle(page) })
+                    : displayTitle(page)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>{t('database.relationCardinality')}</span>
+            <select
+              className="text-input small"
+              aria-label={t('database.relationCardinality')}
+              data-action="prop-create-relation-limit"
+              value={relationLimit}
+              onChange={(event) =>
+                setRelationLimit(event.target.value === 'single' ? 'single' : 'multiple')
+              }
+            >
+              <option value="multiple">{t('database.relationMultiple')}</option>
+              <option value="single">{t('database.relationSingle')}</option>
+            </select>
+          </label>
+          {relationTarget && (
+            <>
+              <label className="field-inline">
+                <span>{t('database.createInverseRelation')}</span>
+                <input
+                  type="checkbox"
+                  data-action="prop-create-inverse-toggle"
+                  checked={createInverse}
+                  onChange={(event) => setCreateInverse(event.target.checked)}
+                />
+              </label>
+              {createInverse && (
+                <>
+                  <label className="field">
+                    <span>{t('database.inversePropertyName')}</span>
+                    <input
+                      className="text-input small"
+                      aria-label={t('database.inversePropertyName')}
+                      data-action="prop-create-inverse-name"
+                      value={inverseName}
+                      onChange={(event) => setInverseName(event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>{t('database.relationCardinality')}</span>
+                    <select
+                      className="text-input small"
+                      aria-label={t('database.inverseRelationCardinality')}
+                      data-action="prop-create-inverse-limit"
+                      value={inverseLimit}
+                      onChange={(event) =>
+                        setInverseLimit(event.target.value === 'single' ? 'single' : 'multiple')
+                      }
+                    >
+                      <option value="multiple">{t('database.relationMultiple')}</option>
+                      <option value="single">{t('database.relationSingle')}</option>
+                    </select>
+                  </label>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
       {type === 'number' && (
         <div className="db-new-property-extra">
           <Select<string>
@@ -2284,12 +2424,16 @@ export function NewProperty({
 }) {
   return (
     <PropertyCreationForm
+      dbId={dbId}
       database={database}
-      onCreate={(created) => {
-        const ok = updateDatabase(dbId, (current) => ({
-          ...current,
-          properties: [...current.properties, created],
-        }));
+      onCreate={(created, inverse) => {
+        const ok =
+          created.type === 'relation'
+            ? createRelationProperty(dbId, created, inverse)
+            : updateDatabase(dbId, (current) => ({
+                ...current,
+                properties: [...current.properties, created],
+              }));
         if (ok) onDone?.();
         return ok;
       }}

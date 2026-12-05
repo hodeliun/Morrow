@@ -120,6 +120,7 @@ export interface SelectOption {
 export type NumberDisplayMode = 'bar' | 'currency' | 'percent' | 'scale';
 export type NumberNegativeStyle = 'minus' | 'parentheses';
 export type DurationUnit = 'seconds' | 'minutes' | 'hours' | 'days';
+export type RelationLimit = 'multiple' | 'single';
 export const DURATION_UNITS: readonly DurationUnit[] = ['seconds', 'minutes', 'hours', 'days'];
 
 export interface PropDef {
@@ -152,6 +153,10 @@ export interface PropDef {
   wrap?: boolean;
   // a relation to the rows of one database, by its id, rather than to any page
   relation?: string;
+  // cardinality limit for relation properties; omitted when 'multiple' (the 2.3.0 default)
+  relationLimit?: RelationLimit;
+  // property id on the target database for a reciprocal/inverse relation; omitted when unidirectional
+  inversePropertyId?: string;
   // a formula notifies when a row's value comes to say notifyWhen, or is true when that is empty
   notify?: boolean;
   notifyWhen?: string;
