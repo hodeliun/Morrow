@@ -35,7 +35,6 @@ import {
   type RichCellModalController,
 } from '../components/database/richCellModal';
 import {
-  fileUrl as resolveSessionFileUrl,
   openVaultFile as openSessionVaultFile,
   resolveVaultFileInfo,
 } from '../platform/attachments';
@@ -5710,13 +5709,14 @@ export function mountPolarisDados(
         iconSlot.className = 'prop-file-picker-icon';
         iconSlot.textContent = isImage ? '🖼' : '📎';
         if (isImage) {
-          void resolveSessionFileUrl(file.id)
+          void vaultFiles
+            .resolveVaultFile(file.id)
             .catch(() => null)
-            .then((url) => {
-              if (!url || disposed || signal.aborted) return;
+            .then((resolved) => {
+              if (!resolved || !resolved.exists || !resolved.url || disposed || signal.aborted) return;
               const img = document.createElement('img');
               img.className = 'prop-file-thumb';
-              img.src = url;
+              img.src = resolved.url;
               img.alt = '';
               img.loading = 'lazy';
               img.draggable = false;

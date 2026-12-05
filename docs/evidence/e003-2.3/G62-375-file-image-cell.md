@@ -94,3 +94,14 @@
 
 - Toda a validação automatizada foi executada em ambiente sintético (`happy-dom` + `MemoryVault`) com `registerVaultFileOpener` simulando a abertura nativa do desktop; nenhum aplicativo Electron pessoal, perfil de usuário ou cofre real foi aberto.
 - A suíte completa `npm run check` (`485` testes em `65` arquivos) foi executada logo após a última edição de código/teste e antes apenas da criação deste documento de evidência em `docs/evidence/e003-2.3/G62-375-file-image-cell.md`.
+
+## Adendo pós-revisão — Correção Bug B (`#375`)
+
+- **`src/app/dados/mount.ts` (`renderFileEditor` → `rebuildOptions`):** substituído `resolveSessionFileUrl(file.id)` por `vaultFiles.resolveVaultFile(file.id)`, validando `!resolved || !resolved.exists || !resolved.url || disposed || signal.aborted` antes de criar e inserir `<img class="prop-file-thumb" src={resolved.url}>`; removido o import não utilizado `fileUrl as resolveSessionFileUrl`.
+- **`src/app/dados/fileImageCell.e003.test.ts`:** adicionado teste de regressão isolado montando `mountPolarisDados` com `hostActions.vaultFiles` customizado e sem chamar `setSession` para o cofre, verificando a chamada a `hostActions.vaultFiles.resolveVaultFile(file.id)`, renderização de `img.prop-file-thumb` no listbox com a URL do host, fallback de opção ausente e ausência de erros ou *Unhandled Rejections*.
+- **Verificação pós-correção (`npm run check`):** executado após as edições finais de código/teste, encerrando com código `0`:
+  - `typecheck`: sem erros;
+  - `lint` (`eslint .`): sem erros;
+  - `vitest run`: `Test Files  66 passed (66)`, `Tests  491 passed (491)` (`11.54s`), incluindo `src/app/dados/fileImageCell.e003.test.ts (5 tests) 3353ms`;
+  - `build:web`: `4629 modules transformed.`, `built in 5.38s`;
+  - `build:mcp`: `470 modules transformed.`, `dist-mcp/index.js 2,003.35 kB`, `built in 211ms`.

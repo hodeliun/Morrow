@@ -30,7 +30,9 @@ import { setPreferences } from '../platform/preferences';
 import { createDataApi } from '../plugins/dataApi';
 import { setSession, useWorkspace } from '../workspace';
 import { evaluateSavedFilterGroups } from './linkedViewFilters';
+import type { LinkedViewHostActions } from './linkedViewHost';
 import { providerMessages } from './locale';
+import { mountPolarisDados } from './mount';
 
 let seq = 0;
 const newId = () => `e003-file-${++seq}`;
@@ -891,5 +893,152 @@ describe('E003-G62 (#375 · PAR-018): vault-scoped file and image cell property'
     expect(propLabel('image')).toBe('Imagen');
     expect(t('database.missingFile')).toBe('Archivo ausente');
     expect(providerMessages('es').missingFile).toBe('Archivo ausente');
+  });
+
+  it('uses hostActions.vaultFiles.resolveVaultFile for file/image picker thumbnails in isolated PolarisDadosView without global session', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const { vault, dbId, rowAlphaId } = makeAssetVault();
+
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    // Intentionally do NOT call setSession(session): PolarisDadosView must work in isolated mode via hostActions.vaultFiles
+    cleanups.push(() => void session.close());
+
+    const dataApi = createDataApi({
+      session,
+      ownerIsActive: () => !session.isClosed,
+      isProviderActive: () => true,
+      isHostReadonly: () => false,
+      registerCleanup: () => {},
+    });
+
+    const resolveCalls: string[] = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+    cleanups.push(() => process.off('unhandledRejection', onUnhandledRejection));
+
+    const hostActions: LinkedViewHostActions = {
+      inspectDependencies: () => null,
+      listSourceCandidates: () => [],
+      previewSourceChange: (_viewConfig, targetDatabaseId) => ({
+        allowed: false,
+        compatible: false,
+        sameSource: false,
+        blocker: 'incompatible-schema',
+        targetDatabaseId,
+        targetTitle: null,
+        targetPropertyCount: 0,
+        missingColumns: [],
+        filterIssue: null,
+        reasons: [],
+      }),
+      changeSource: async () => ({ ok: false, message: 'Not used' }),
+      removeView: async () => ({ ok: false, message: 'Not used' }),
+      isHostWritable: () => true,
+      vaultFiles: {
+        listVaultFiles: async () => [
+          {
+            id: 'attachments/isolated-hero.png',
+            name: 'isolated-hero.png',
+            type: 'image/png',
+            size: 128,
+            createdAt: 1,
+          },
+          {
+            id: 'attachments/missing-thumb.png',
+            name: 'missing-thumb.png',
+            type: 'image/png',
+            size: 64,
+            createdAt: 1,
+          },
+          {
+            id: 'attachments/isolated-manual.pdf',
+            name: 'isolated-manual.pdf',
+            type: 'application/pdf',
+            size: 256,
+            createdAt: 1,
+          },
+        ],
+        resolveVaultFile: async (path) => {
+          resolveCalls.push(path);
+          if (path === 'attachments/isolated-hero.png') {
+            return {
+              exists: true,
+              path,
+              label: 'isolated-hero.png',
+              isImage: true,
+              url: 'custom-host://isolated-hero.png',
+            };
+          }
+          if (path === 'attachments/missing-thumb.png') {
+            return {
+              exists: false,
+              path,
+              label: 'missing-thumb.png',
+              isImage: true,
+              url: null,
+            };
+          }
+          return null;
+        },
+        openVaultFile: async () => false,
+        subscribeVaultFiles: () => () => {},
+      },
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const abortController = new AbortController();
+    const unmount = mountPolarisDados(
+      {
+        element: host,
+        databaseId: dbId,
+        data: dataApi,
+        locale: 'en',
+        editable: true,
+        signal: abortController.signal,
+      },
+      undefined,
+      undefined,
+      hostActions,
+    );
+    cleanups.push(() => {
+      abortController.abort();
+      unmount();
+    });
+
+    const editPreviewBtn = await waitForSelector<HTMLButtonElement>(
+      host,
+      `table tr[data-row-id="${rowAlphaId}"] td[data-field="preview"] button[data-action="edit"]`,
+    );
+    await act(async () => {
+      editPreviewBtn.click();
+    });
+
+    const thumbImg = await waitForSelector<HTMLImageElement>(
+      host,
+      '[role="listbox"] [data-file-option="attachments/isolated-hero.png"] img.prop-file-thumb',
+    );
+    await flushTicks(4);
+
+    expect(resolveCalls).toContain('attachments/isolated-hero.png');
+    expect(resolveCalls).toContain('attachments/missing-thumb.png');
+    expect(thumbImg.getAttribute('src')).toBe('custom-host://isolated-hero.png');
+    expect(
+      host.querySelector('[role="listbox"] [data-file-option="attachments/missing-thumb.png"] img.prop-file-thumb'),
+    ).toBeNull();
+    expect(
+      host.querySelector(
+        '[role="listbox"] [data-file-option="attachments/missing-thumb.png"] .prop-file-picker-icon',
+      ),
+    ).not.toBeNull();
+    expect(
+      host.querySelector('[role="listbox"] [data-file-option="attachments/isolated-manual.pdf"]'),
+    ).toBeNull();
+    expect(unhandledRejections).toEqual([]);
   });
 });
