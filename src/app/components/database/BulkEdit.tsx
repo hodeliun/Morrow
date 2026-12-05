@@ -12,6 +12,7 @@ import { displayTitle } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { findPagesByTitle } from '../../../core/search';
 import { isVaultFilePropType, validateVaultFilePath } from '../../../core/vaultFiles';
+import { isRichTextPropType, validateRichCellMarkdown } from '../../../core/richCell';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { useWorkspace } from '../../workspace';
@@ -92,6 +93,11 @@ export function resolveBulkValue(current: PropValue, prop: PropDef, action: Bulk
     case 'file':
     case 'image': {
       const checked = validateVaultFilePath(action.text);
+      return checked.ok ? checked.value : null;
+    }
+    case 'richText': {
+      if (!action.text.trim()) return null;
+      const checked = validateRichCellMarkdown(action.text);
       return checked.ok ? checked.value : null;
     }
     case 'phone':
@@ -284,6 +290,22 @@ function BulkEditPopover({
     if (isVaultFilePropType(prop.type)) {
       if (!validateVaultFilePath(text).ok) {
         toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
+        return;
+      }
+    }
+    if (isRichTextPropType(prop.type)) {
+      const checked = validateRichCellMarkdown(text);
+      if (!checked.ok) {
+        toast(
+          checked.reason === 'unsafe-link'
+            ? t('database.richUnsafeLink')
+            : checked.reason === 'unsafe-image'
+              ? t('database.richUnsafeImage')
+              : checked.reason === 'too-long'
+                ? t('database.richTooLong')
+                : t('database.richUnsupported'),
+          { tone: 'error' },
+        );
         return;
       }
     }

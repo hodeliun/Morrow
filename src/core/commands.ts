@@ -6,6 +6,7 @@ import {
   validateDurationValue,
 } from './dateTimeDuration';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
+import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
 import { validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
@@ -500,6 +501,13 @@ function validatePropWriteValue(prop: PropDef, value: PropValue): string | null 
     const checked = validateVaultFilePath(value);
     if (!checked.ok || checked.value !== value) {
       return `${prop.name} must be a valid vault-relative file path.`;
+    }
+  }
+  if (isRichTextPropType(prop.type)) {
+    if (typeof value !== 'string') return `${prop.name} must be a valid rich text Markdown string.`;
+    const checked = validateRichCellMarkdown(value);
+    if (!checked.ok) {
+      return `${prop.name} contains unsupported or unsafe rich cell content (${checked.reason}).`;
     }
   }
   return null;

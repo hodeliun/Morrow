@@ -8,6 +8,7 @@ import {
   validateDurationValue,
 } from '../dateTimeDuration';
 import { validateVaultFilePath } from '../vaultFiles';
+import { MAX_RICH_CELL_LENGTH } from '../richCell';
 import { isRecord } from '../doc';
 import { normalizeDatabase } from '../migrations';
 import {
@@ -235,10 +236,15 @@ export function renderPageText(
 
 export function writeProperty(prop: PropDef, value: PropValue | undefined, preserveNull = false): unknown {
   if (value === null && preserveNull) return null;
-  if (value === null || value === undefined || (value === '' && !(preserveNull && prop.type === 'text')))
+  if (
+    value === null ||
+    value === undefined ||
+    (value === '' && !(preserveNull && (prop.type === 'text' || prop.type === 'richText')))
+  )
     return undefined;
   switch (prop.type) {
     case 'text':
+    case 'richText':
       return typeof value === 'string' ? value : preserveNull ? undefined : String(value);
     case 'url':
     case 'email':
@@ -304,9 +310,13 @@ export function readProperty(
     return option.id;
   };
   switch (prop.type) {
-    case 'text': {
+    case 'text':
+    case 'richText': {
       if (preserveOptedInValue) {
-        return { value: typeof raw === 'string' && raw.length <= 10_000 ? raw : null, added };
+        return {
+          value: typeof raw === 'string' && raw.length <= MAX_RICH_CELL_LENGTH ? raw : null,
+          added,
+        };
       }
       if (typeof raw === 'string') return { value: raw.length > 0 ? raw : null, added };
       if (typeof raw === 'number' || typeof raw === 'boolean') return { value: String(raw), added };

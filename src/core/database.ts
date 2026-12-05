@@ -2,6 +2,7 @@
 import type { Command } from './commands';
 import {
   contactDisplayText,
+  contactHref,
   contactSearchableText,
   isContactPropType,
   parseContactValue,
@@ -46,6 +47,14 @@ import {
   validateVaultFilePath,
   vaultFileLabel,
 } from './vaultFiles';
+import {
+  formatRichLinkMarkdown,
+  isRichTextPropType,
+  richCellPlainText,
+  richCellSearchableText,
+  validateRichCellMarkdown,
+  validateSafeRichLinkHref,
+} from './richCell';
 
 // pseudo properties every row has
 export const TITLE_PROP = 'title';
@@ -370,6 +379,8 @@ export function formatValue(prop: PropDef | undefined, value: PropValue): string
     case 'file':
     case 'image':
       return typeof value === 'string' ? vaultFileLabel(value) : String(value);
+    case 'richText':
+      return typeof value === 'string' ? richCellPlainText(value) : String(value);
     case 'relation':
       return (Array.isArray(value) ? value : [value]).join(', ');
     case 'formula':
@@ -449,7 +460,9 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
       ? contactSearchableText(prop.type, value).toLowerCase()
       : prop && isVaultFilePropType(prop.type) && typeof value === 'string'
         ? `${vaultFileLabel(value)} ${value}`.toLowerCase()
-        : text;
+        : prop && isRichTextPropType(prop.type) && typeof value === 'string'
+          ? richCellSearchableText(value).toLowerCase()
+          : text;
   const wanted = rule.value;
   switch (rule.op) {
     case 'empty':
@@ -521,6 +534,9 @@ export function matchesFilter(page: PageMeta, rule: FilterRule, database: Databa
       } else if (prop && isVaultFilePropType(prop.type) && typeof value === 'string') {
         const needle = String(wanted).trim().toLowerCase();
         same = text === needle || value.trim().toLowerCase() === needle;
+      } else if (prop && isRichTextPropType(prop.type) && typeof value === 'string') {
+        const needle = String(wanted).trim().toLowerCase();
+        same = text.toLowerCase() === needle || value.trim().toLowerCase() === needle;
       } else same = text === String(wanted).toLowerCase();
       return rule.op === 'is' ? same : !same;
     }
@@ -564,6 +580,9 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
     }
     if (isVaultFilePropType(prop.type) && typeof raw === 'string') {
       return raw.toLowerCase().includes(needle);
+    }
+    if (isRichTextPropType(prop.type) && typeof raw === 'string') {
+      return richCellSearchableText(raw).toLowerCase().includes(needle);
     }
     return false;
   });
@@ -726,6 +745,23 @@ export function convertValue(from: PropDef, to: PropDef, value: PropValue): Prop
       if (to.type === 'image' && !isVaultImageFile(checked.value)) return null;
       return checked.value;
     }
+    case 'richText': {
+      if (from.type === 'image' && typeof value === 'string') {
+        const checked = validateVaultFilePath(value);
+        if (!checked.ok) return null;
+        return `![${vaultFileLabel(checked.value)}](${checked.value})`;
+      }
+      if (isContactPropType(from.type) && typeof value === 'string') {
+        const href = contactHref(from.type, value);
+        if (!href || !validateSafeRichLinkHref(href).ok) return null;
+        const formatted = formatRichLinkMarkdown(contactDisplayText(from.type, value), href);
+        return formatted.ok ? formatted.markdown : null;
+      }
+      const candidate = from.type === 'text' && typeof value === 'string' ? value : text;
+      if (!candidate.trim()) return null;
+      const checked = validateRichCellMarkdown(candidate);
+      return checked.ok ? checked.value : null;
+    }
     case 'createdTime':
     case 'updatedTime':
     case 'formula':
@@ -823,6 +859,10 @@ export function parseCellValue(prop: PropDef, raw: string): PropValue {
     case 'file':
     case 'image': {
       const checked = validateVaultFilePath(value);
+      return checked.ok ? checked.value : null;
+    }
+    case 'richText': {
+      const checked = validateRichCellMarkdown(value);
       return checked.ok ? checked.value : null;
     }
     default:

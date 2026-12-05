@@ -200,6 +200,30 @@ export interface ProviderMessages {
   readonly fileNoMatches: string;
   readonly openVaultFile: (name: string) => string;
   readonly invalidVaultFilePath: (property: string) => string;
+  readonly richEdit: string;
+  readonly richView: string;
+  readonly richClose: string;
+  readonly richReadonlyBadge: string;
+  readonly richEmpty: string;
+  readonly richAddParagraph: string;
+  readonly richAddBulletList: string;
+  readonly richAddOrderedList: string;
+  readonly richAddImage: string;
+  readonly richAddLink: string;
+  readonly richParagraphPlaceholder: string;
+  readonly richListPlaceholder: string;
+  readonly richLinkLabel: string;
+  readonly richLinkUrl: string;
+  readonly richInsertLink: string;
+  readonly richImagePath: string;
+  readonly richImageAlt: string;
+  readonly richPreview: string;
+  readonly richRemoveBlock: string;
+  readonly richUnsafeLink: string;
+  readonly richUnsafeImage: string;
+  readonly richTooLong: string;
+  readonly richUnsupported: string;
+  readonly richUploadImage: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -426,6 +450,30 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fileNoMatches: 'Nenhum arquivo correspondente neste cofre.',
     openVaultFile: (name) => `Abrir ${name}`,
     invalidVaultFilePath: (property) => `${property} deve ser um caminho relativo válido dentro do cofre atual.`,
+    richEdit: 'Editar conteúdo rico',
+    richView: 'Visualizar conteúdo rico',
+    richClose: 'Fechar',
+    richReadonlyBadge: 'Somente leitura',
+    richEmpty: 'Conteúdo rico vazio',
+    richAddParagraph: 'Parágrafo',
+    richAddBulletList: 'Lista com marcadores',
+    richAddOrderedList: 'Lista numerada',
+    richAddImage: 'Imagem do cofre',
+    richAddLink: 'Link',
+    richParagraphPlaceholder: 'Escreva o parágrafo (suporta [rótulo](https://...))…',
+    richListPlaceholder: 'Um item por linha…',
+    richLinkLabel: 'Rótulo do link',
+    richLinkUrl: 'URL do link',
+    richInsertLink: 'Inserir link',
+    richImagePath: 'Caminho da imagem no cofre',
+    richImageAlt: 'Texto alternativo (opcional)',
+    richPreview: 'Pré-visualização',
+    richRemoveBlock: 'Remover bloco',
+    richUnsafeLink: 'Apenas links http:, https:, mailto: e tel: são permitidos (javascript:, data: e file: são bloqueados).',
+    richUnsafeImage: 'A imagem deve ser um caminho válido de imagem dentro do cofre atual.',
+    richTooLong: 'O conteúdo rico deve ter no máximo 10.000 caracteres.',
+    richUnsupported: 'O conteúdo rico contém um bloco não suportado.',
+    richUploadImage: 'Enviar do dispositivo',
   },
   en: {
     region: 'Polaris Data',
@@ -646,6 +694,30 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fileNoMatches: 'No matching files in this vault.',
     openVaultFile: (name) => `Open ${name}`,
     invalidVaultFilePath: (property) => `${property} must be a valid relative path inside the current vault.`,
+    richEdit: 'Edit rich content',
+    richView: 'View rich content',
+    richClose: 'Close',
+    richReadonlyBadge: 'Read only',
+    richEmpty: 'Empty rich content',
+    richAddParagraph: 'Paragraph',
+    richAddBulletList: 'Bullet list',
+    richAddOrderedList: 'Numbered list',
+    richAddImage: 'Vault image',
+    richAddLink: 'Link',
+    richParagraphPlaceholder: 'Write paragraph text (supports [label](https://...))…',
+    richListPlaceholder: 'One item per line…',
+    richLinkLabel: 'Link label',
+    richLinkUrl: 'Link URL',
+    richInsertLink: 'Insert link',
+    richImagePath: 'Vault image path',
+    richImageAlt: 'Alt text (optional)',
+    richPreview: 'Preview',
+    richRemoveBlock: 'Remove block',
+    richUnsafeLink: 'Only http:, https:, mailto:, and tel: links are allowed (javascript:, data:, and file: are blocked).',
+    richUnsafeImage: 'Image must be a valid image path inside the current vault.',
+    richTooLong: 'Rich content must be at most 10,000 characters.',
+    richUnsupported: 'Rich content contains an unsupported block.',
+    richUploadImage: 'Upload from device',
   },
   es: {
     region: 'Polaris Datos',
@@ -872,6 +944,30 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fileNoMatches: 'No hay archivos coincidentes en este cofre.',
     openVaultFile: (name) => `Abrir ${name}`,
     invalidVaultFilePath: (property) => `${property} debe ser una ruta relativa válida dentro del cofre actual.`,
+    richEdit: 'Editar contenido enriquecido',
+    richView: 'Ver contenido enriquecido',
+    richClose: 'Cerrar',
+    richReadonlyBadge: 'Solo lectura',
+    richEmpty: 'Contenido enriquecido vacío',
+    richAddParagraph: 'Párrafo',
+    richAddBulletList: 'Lista con viñetas',
+    richAddOrderedList: 'Lista numerada',
+    richAddImage: 'Imagen del cofre',
+    richAddLink: 'Enlace',
+    richParagraphPlaceholder: 'Escribe el párrafo (admite [etiqueta](https://...))…',
+    richListPlaceholder: 'Un elemento por línea…',
+    richLinkLabel: 'Etiqueta del enlace',
+    richLinkUrl: 'URL del enlace',
+    richInsertLink: 'Insertar enlace',
+    richImagePath: 'Ruta de imagen en el cofre',
+    richImageAlt: 'Texto alternativo (opcional)',
+    richPreview: 'Vista previa',
+    richRemoveBlock: 'Eliminar bloque',
+    richUnsafeLink: 'Solo se permiten enlaces http:, https:, mailto: y tel: (javascript:, data: y file: están bloqueados).',
+    richUnsafeImage: 'La imagen debe ser una ruta de imagen válida dentro del cofre actual.',
+    richTooLong: 'El contenido enriquecido debe tener como máximo 10.000 caracteres.',
+    richUnsupported: 'El contenido enriquecido contiene un bloque no compatible.',
+    richUploadImage: 'Subir desde el dispositivo',
   },
 };
 

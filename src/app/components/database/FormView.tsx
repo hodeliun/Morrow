@@ -11,6 +11,7 @@ import {
 import type { DatabaseDef, FileMeta, PageId, PropDef, PropValue } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath } from '../../../core/vaultFiles';
+import { isRichTextPropType, validateRichCellMarkdown } from '../../../core/richCell';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { getSession } from '../../workspace';
@@ -65,6 +66,11 @@ export function formValues(fields: PropDef[], answers: Record<string, PropValue>
     if (isVaultFilePropType(prop.type) && typeof value === 'string') {
       const checked = validateVaultFilePath(value);
       if (checked.ok) values[prop.id] = checked.value;
+      continue;
+    }
+    if (isRichTextPropType(prop.type) && typeof value === 'string') {
+      const checked = validateRichCellMarkdown(value);
+      if (checked.ok && value.trim()) values[prop.id] = checked.value;
       continue;
     }
     values[prop.id] = value;
@@ -151,6 +157,11 @@ export function FormView({
       } else if (isVaultFilePropType(prop.type)) {
         if (typeof raw !== 'string' || !validateVaultFilePath(raw).ok) {
           toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
+          return;
+        }
+      } else if (isRichTextPropType(prop.type)) {
+        if (typeof raw !== 'string' || !validateRichCellMarkdown(raw).ok) {
+          toast(t('database.richUnsupported'), { tone: 'error' });
           return;
         }
       }
@@ -247,6 +258,18 @@ function FormInput({
           value={typeof value === 'string' || typeof value === 'number' ? String(value) : ''}
           disabled={!editable}
           onChange={(event) => onChange(event.target.value)}
+        />
+      );
+    case 'richText':
+      return (
+        <textarea
+          className="text-input"
+          aria-label={prop.name}
+          rows={3}
+          placeholder={t('database.richParagraphPlaceholder')}
+          value={typeof value === 'string' ? value : ''}
+          disabled={!editable}
+          onChange={(event) => onChange(event.target.value || null)}
         />
       );
     case 'file':

@@ -6,6 +6,7 @@ import type { TranslationKey } from './types';
 
 const PROP: Record<PropType, TranslationKey> = {
   text: 'database.typeText',
+  richText: 'database.typeRichText',
   number: 'database.typeNumber',
   select: 'database.typeSelect',
   multiSelect: 'database.typeMultiSelect',

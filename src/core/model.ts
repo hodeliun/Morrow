@@ -61,6 +61,7 @@ export const PAGE_KINDS: readonly PageKind[] = ['page', 'journal', 'templates', 
 
 export type PropType =
   | 'text'
+  | 'richText'
   | 'number'
   | 'select'
   | 'multiSelect'
@@ -79,6 +80,7 @@ export type PropType =
   | 'formula';
 export const PROP_TYPES: readonly PropType[] = [
   'text',
+  'richText',
   'number',
   'select',
   'multiSelect',

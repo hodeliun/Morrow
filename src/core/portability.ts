@@ -13,6 +13,7 @@ import { pageIdByTitle } from './search';
 import { childrenOf, livePages } from './tree';
 import { readPageText } from './vault/pageFile';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
+import { isRichTextPropType, richCellImagePaths } from './richCell';
 
 export const BACKUP_FORMAT = 'morrow-backup';
 
@@ -69,11 +70,16 @@ export function referencedFileIds(state: WorkspaceState): Set<FileId> {
     const parentDb = page.parentId ? state.pages[page.parentId]?.database : null;
     if (!parentDb) continue;
     for (const prop of parentDb.properties) {
-      if (!isVaultFilePropType(prop.type)) continue;
-      const raw = page.properties[prop.id];
-      if (typeof raw !== 'string') continue;
-      const checked = validateVaultFilePath(raw);
-      if (checked.ok) ids.add(checked.value);
+      if (isVaultFilePropType(prop.type)) {
+        const raw = page.properties[prop.id];
+        if (typeof raw !== 'string') continue;
+        const checked = validateVaultFilePath(raw);
+        if (checked.ok) ids.add(checked.value);
+      } else if (isRichTextPropType(prop.type)) {
+        const raw = page.properties[prop.id];
+        if (typeof raw !== 'string') continue;
+        for (const path of richCellImagePaths(raw)) ids.add(path);
+      }
     }
   }
   return ids;

@@ -24,6 +24,7 @@ import {
   type NumericConstraintError,
 } from '../../../core/numberFormatting';
 import { findPagesByTitle, resolveLinkTarget } from '../../../core/search';
+import { summarizeRichCell } from '../../../core/richCell';
 import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../../core/vaultFiles';
 import { openPage } from '../../router';
 import { fileUrl, openVaultFile, resolveVaultFileInfo, storeFiles, type VaultFileResolution } from '../../platform/attachments';
@@ -51,6 +52,7 @@ import { Select } from '../Select';
 import { ensureOption, setValue, updateDatabase } from './data';
 import { currencyCatalog, propertyTypeOptions, timeZoneCatalog } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
+import { openRichCellModal, richCellLabelsFromI18n } from './richCellModal';
 
 export function Chip({ option }: { option: Pick<SelectOption, 'name' | 'color'> }) {
   return <span className={`chip color-${option.color}`}>{option.name}</span>;
@@ -234,6 +236,8 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
       return typeof value === 'string' && value.trim() ? (
         <VaultFileChip prop={prop} value={value} interactiveInCard />
       ) : null;
+    case 'richText':
+      return typeof value === 'string' && value.trim() ? <RichTextSummaryDisplay value={value} /> : null;
     default:
       return <span className="prop-text">{formatValue(prop, value)}</span>;
   }
@@ -404,6 +408,16 @@ export function PropertyInput({
     case 'image':
       return (
         <VaultFileCell
+          row={row}
+          prop={prop}
+          value={typeof value === 'string' && value.trim() ? value : null}
+          label={label}
+          editable={editable}
+        />
+      );
+    case 'richText':
+      return (
+        <RichTextCell
           row={row}
           prop={prop}
           value={typeof value === 'string' && value.trim() ? value : null}
@@ -1245,6 +1259,121 @@ function VaultFileChip({
       onClick={open}
     >
       {content}
+    </button>
+  );
+}
+
+function RichTextSummaryDisplay({ value }: { value: string }) {
+  const summary = useMemo(() => summarizeRichCell(value), [value]);
+  if (!summary.hasContent) return null;
+  return (
+    <span
+      className="rich-cell-preview"
+      data-rich-preview="true"
+      data-rich-paragraphs={summary.paragraphCount}
+      data-rich-lists={summary.listCount}
+      data-rich-images={summary.imageCount}
+      data-rich-links={summary.linkCount}
+    >
+      <span className="rich-cell-preview-text">{summary.preview}</span>
+      {(summary.listCount > 0 || summary.imageCount > 0 || summary.linkCount > 0) && (
+        <span className="rich-cell-preview-badges">
+          {summary.listCount > 0 && (
+            <span className="rich-cell-preview-badge" data-rich-badge="list">
+              ☰{summary.listCount}
+            </span>
+          )}
+          {summary.imageCount > 0 && (
+            <span className="rich-cell-preview-badge" data-rich-badge="image">
+              🖼{summary.imageCount}
+            </span>
+          )}
+          {summary.linkCount > 0 && (
+            <span className="rich-cell-preview-badge" data-rich-badge="link">
+              🔗{summary.linkCount}
+            </span>
+          )}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function RichTextCell({
+  row,
+  prop,
+  value,
+  label,
+  editable,
+}: {
+  row: PageMeta;
+  prop: PropDef;
+  value: string | null;
+  label: string;
+  editable: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let session: ReturnType<typeof getSession> | null = null;
+    try {
+      session = getSession();
+    } catch {
+      return;
+    }
+    const controller = openRichCellModal({
+      ownerDocument: document,
+      title: t('database.richModalTitle', { property: prop.name, row: displayTitle(row) }),
+      initialMarkdown: value ?? '',
+      editable,
+      labels: richCellLabelsFromI18n(),
+      vaultFiles: {
+        listVaultFiles: () => session!.listVaultFiles(),
+        resolveVaultFile: (path) => resolveVaultFileInfo(path, session!),
+        subscribeVaultFiles: (listener) => session!.onFilesChange(listener),
+        uploadVaultImage: async () => {
+          const picked = await pickFiles('image/*', false);
+          const [stored] = await storeFiles(picked, row.id);
+          return stored?.id ?? null;
+        },
+      },
+      openExternal,
+      returnFocusTo: triggerRef.current,
+      onSave: (nextValue) => {
+        if (nextValue === (value ?? null)) {
+          setOpen(false);
+          return;
+        }
+        const ok = setValue(row.id, prop.id, nextValue);
+        if (!ok) return false;
+        setOpen(false);
+      },
+      onCancel: () => setOpen(false),
+    });
+    return () => controller.close();
+  }, [open, row, prop.id, prop.name, value, editable]);
+
+  return (
+    <button
+      ref={triggerRef}
+      type="button"
+      className="prop-select prop-rich-trigger"
+      data-action={editable ? 'rich-edit' : 'rich-view'}
+      data-row-id={row.id}
+      data-prop-id={prop.id}
+      aria-label={editable ? `${label} (${t('database.richEdit')})` : `${label} (${t('database.richView')})`}
+      onClick={(event) => {
+        event.stopPropagation();
+        setOpen(true);
+      }}
+    >
+      {value ? (
+        <RichTextSummaryDisplay value={value} />
+      ) : (
+        <span className="prop-empty">{editable ? t('database.empty') : t('database.richEmpty')}</span>
+      )}
     </button>
   );
 }

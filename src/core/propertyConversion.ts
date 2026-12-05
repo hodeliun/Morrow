@@ -1,5 +1,5 @@
 import type { Command } from './commands';
-import { contactHref, isContactPropType } from './contacts';
+import { contactDisplayText, contactHref, isContactPropType } from './contacts';
 import { formatValue, optionsFromValues, rowsOf } from './database';
 import { inspectPropertyDeletionImpact } from './databaseDependencies';
 import type { PropertyDependencyImpact } from './databaseDependencies';
@@ -17,6 +17,12 @@ import {
 } from './dateTimeDuration';
 import { displayTitle } from './model';
 import type { PageId, PageMeta, PropDef, PropType, PropValue, WorkspaceState } from './model';
+import {
+  formatRichLinkMarkdown,
+  richCellPlainText,
+  validateRichCellMarkdown,
+  validateSafeRichLinkHref,
+} from './richCell';
 import { childrenOf } from './tree';
 import {
   isVaultFilePropType,
@@ -45,6 +51,7 @@ export type PropertyConversionRowReason =
   | 'invalid-email'
   | 'invalid-phone'
   | 'invalid-file'
+  | 'invalid-rich-content'
   | 'option-missing'
   | 'multiple-options-truncated'
   | 'formula-discards-values'
@@ -560,6 +567,48 @@ function classifyRowConversion(
         beforeLabel,
         afterValue: checked.value,
         afterLabel: vaultFileLabel(checked.value),
+      };
+    }
+
+    case 'richText': {
+      let candidate: string | null = null;
+      if (sourceProp.type === 'image' && typeof rawValue === 'string') {
+        const checked = validateVaultFilePath(rawValue);
+        if (checked.ok && isVaultImageFile(checked.value)) {
+          candidate = `![${vaultFileLabel(checked.value)}](${checked.value})`;
+        }
+      } else if (isContactPropType(sourceProp.type) && typeof rawValue === 'string') {
+        const href = contactHref(sourceProp.type, rawValue);
+        if (href && validateSafeRichLinkHref(href).ok) {
+          const formatted = formatRichLinkMarkdown(contactDisplayText(sourceProp.type, rawValue), href);
+          if (formatted.ok) candidate = formatted.markdown;
+        }
+      } else {
+        const sourceText =
+          sourceProp.type === 'text' && typeof rawValue === 'string' ? rawValue : beforeLabel;
+        if (sourceText.trim()) candidate = sourceText;
+      }
+      const checked = candidate !== null ? validateRichCellMarkdown(candidate) : null;
+      if (!checked || !checked.ok) {
+        return {
+          rowId: row.id,
+          rowTitle,
+          status: 'incompatible',
+          beforeValue: rawValue,
+          beforeLabel,
+          afterValue: null,
+          afterLabel: '',
+          reason: 'invalid-rich-content',
+        };
+      }
+      return {
+        rowId: row.id,
+        rowTitle,
+        status: 'converted',
+        beforeValue: rawValue,
+        beforeLabel,
+        afterValue: checked.value,
+        afterLabel: richCellPlainText(checked.value) || checked.value,
       };
     }
 

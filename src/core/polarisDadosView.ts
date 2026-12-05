@@ -619,6 +619,7 @@ export function polarisDadosFilterOperatorsForType(
     case 'formula':
       return FORMULA_FILTER_OPERATORS;
     case 'text':
+    case 'richText':
     case 'url':
     case 'email':
     case 'phone':

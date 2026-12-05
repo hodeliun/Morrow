@@ -4,6 +4,7 @@ import {
   formatTimestampDisplay,
 } from '../../core/dateTimeDuration';
 import { isVaultFilePropType, vaultFileLabel } from '../../core/vaultFiles';
+import { isRichTextPropType, richCellSearchableText } from '../../core/richCell';
 import {
   POLARIS_DADOS_DEFAULT_COLUMN_WIDTH,
   POLARIS_DADOS_DEFAULT_TITLE_WIDTH,
@@ -108,6 +109,9 @@ function rowMatchesQuickSearch(
     }
     if (isVaultFilePropType(property.type) && typeof raw === 'string') {
       return raw.toLowerCase().includes(needle) || vaultFileLabel(raw).toLowerCase().includes(needle);
+    }
+    if (isRichTextPropType(property.type) && typeof raw === 'string') {
+      return richCellSearchableText(raw).toLowerCase().includes(needle);
     }
     if (typeof raw === 'string') return raw.toLowerCase().includes(needle);
     if (typeof raw === 'number') return String(raw).toLowerCase().includes(needle);

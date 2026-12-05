@@ -5,6 +5,7 @@ import {
   validateDurationValue,
 } from '../core/dateTimeDuration';
 import { isVaultFilePropType, validateVaultFilePath } from '../core/vaultFiles';
+import { isRichTextPropType, MAX_RICH_CELL_LENGTH, validateRichCellMarkdown } from '../core/richCell';
 import { validateNumericConstraint } from '../core/numberFormatting';
 import type { Command } from '../core/commands';
 import { isDocEmpty } from '../core/doc';
@@ -968,7 +969,8 @@ function isPilotDataEditableType(type: PropType): boolean {
     type === 'date' ||
     type === 'datetime' ||
     type === 'duration' ||
-    isVaultFilePropType(type)
+    isVaultFilePropType(type) ||
+    isRichTextPropType(type)
   );
 }
 
@@ -1008,6 +1010,17 @@ function validatePilotDataCellCandidate(
       return candidateValue === null || (typeof candidateValue === 'string' && candidateValue.length <= 10_000)
         ? null
         : 'Text or contact cells require an exact string of at most 10,000 units or null.';
+    case 'richText': {
+      if (candidateValue === null) return null;
+      if (typeof candidateValue !== 'string') {
+        return 'Rich text cells require a Markdown string or null.';
+      }
+      const checked = validateRichCellMarkdown(candidateValue);
+      if (!checked.ok) {
+        return `Rich text cell rejected (${checked.reason}).`;
+      }
+      return null;
+    }
     case 'file':
     case 'image': {
       if (candidateValue === null) return null;
@@ -1100,6 +1113,8 @@ function isPilotDataHistoryCellValueForType(value: PilotDataHistoryCellValue, ty
     return typeof value.value === 'number' && Number.isFinite(value.value);
   if (type === 'text' || type === 'email' || type === 'phone' || type === 'url')
     return typeof value.value === 'string' && value.value.length <= 10_000;
+  if (type === 'richText')
+    return typeof value.value === 'string' && value.value.length <= MAX_RICH_CELL_LENGTH;
   if (type === 'date' || type === 'datetime')
     return typeof value.value === 'string' && value.value.length <= 100;
   if (type === 'file' || type === 'image')

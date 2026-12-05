@@ -14,6 +14,7 @@ export interface PropertyIconOption {
 
 const TYPE_KEYWORDS: Record<PropType, string> = {
   text: 'text texto plain string',
+  richText: 'richText rich text texto rico contenido enriquecido markdown paragraph list image link',
   number: 'number numero número decimal numeric currency percent percentual scale escala bar barra',
   select: 'select selecao seleção seleccion selección single choice',
   multiSelect: 'multiSelect multi-select multipla seleção selección múltiple tags',

@@ -24,6 +24,17 @@ import {
   vaultFileLabel,
 } from '../../core/vaultFiles';
 import {
+  isRichTextPropType,
+  richCellPlainText,
+  validateRichCellMarkdown,
+} from '../../core/richCell';
+import {
+  openRichCellModal,
+  renderRichCellPreviewElement,
+  richCellLabelsFromProvider,
+  type RichCellModalController,
+} from '../components/database/richCellModal';
+import {
   fileUrl as resolveSessionFileUrl,
   openVaultFile as openSessionVaultFile,
   resolveVaultFileInfo,
@@ -180,6 +191,12 @@ interface FileDraft extends DraftBase {
   searchQuery: string;
 }
 
+interface RichTextDraft extends DraftBase {
+  readonly kind: 'richText';
+  readonly initialRawValue: string;
+  rawValue: string;
+}
+
 type Draft =
   | NumberDraft
   | TextDraft
@@ -189,7 +206,8 @@ type Draft =
   | DateDraft
   | DateTimeDraft
   | DurationDraft
-  | FileDraft;
+  | FileDraft
+  | RichTextDraft;
 
 interface PendingFlush {
   readonly kind: 'cell' | 'history';
@@ -513,6 +531,13 @@ export function mountPolarisDados(
   const cellExpandKey = (rowId: string, columnId: string) => `${rowId}:${columnId}`;
   const expandFocusKey = (rowId: string, columnId: string) => `expand:${rowId}:${columnId}`;
   let pendingFlush: PendingFlush | null = null;
+  let activeRichModal: RichCellModalController | null = null;
+  const closeActiveRichModal = () => {
+    if (!activeRichModal) return;
+    const current = activeRichModal;
+    activeRichModal = null;
+    current.close();
+  };
   let notice: Notice | null = null;
   let busy = false;
   let disposed = false;
@@ -3983,6 +4008,9 @@ export function mountPolarisDados(
     if (isVaultFilePropType(property.type) && display.kind === 'text') {
       return vaultFileLabel(display.value).trim() || row.title;
     }
+    if (isRichTextPropType(property.type) && display.kind === 'text') {
+      return richCellPlainText(display.value).trim() || row.title;
+    }
     return display.text.trim() || row.title;
   };
 
@@ -4286,7 +4314,7 @@ export function mountPolarisDados(
       const valueCell = document.createElement('div');
       valueCell.className = 'polaris-dados-record-value';
       valueCell.dataset.field = column.id;
-      if (draft?.rowId === row.id && draft.propertyId === column.id && pendingFlush?.kind !== 'cell') {
+      if (draft?.rowId === row.id && draft.propertyId === column.id && draft.kind !== 'richText' && pendingFlush?.kind !== 'cell') {
         valueCell.append(renderEditor(row, column.property));
       } else {
         const value = displayCell(row, snapshot.schema.properties, column.property, formulaScope);
@@ -4300,6 +4328,8 @@ export function mountPolarisDados(
           !viewDraft;
         if (canEdit)
           valueCell.append(renderEditableCellControl(row, column.property, value, snapshot.revision));
+        else if (isRichTextPropType(column.property.type))
+          valueCell.append(renderRichViewButton(row, column.property, value));
         else valueCell.append(renderCellValue(column.property, value));
       }
       item.append(label, valueCell);
@@ -4472,7 +4502,7 @@ export function mountPolarisDados(
       applyStickyColumnStyle(cell, stickyLeft, isFrozenLast, false);
       const isEditingThisCell =
         draft?.rowId === row.id && draft.propertyId === column.id && pendingFlush?.kind !== 'cell';
-      if (!isEditingThisCell) {
+      if (!isEditingThisCell && !isRichTextPropType(column.property.type)) {
         const display = displayCell(row, snapshot.schema.properties, column.property, formulaScope);
         if (
           cellExpanded ||
@@ -4538,7 +4568,7 @@ export function mountPolarisDados(
     cell.style.padding = '0.45rem 0.65rem';
     cell.style.borderBottom = '1px solid currentColor';
 
-    if (draft?.rowId === row.id && draft.propertyId === property.id && pendingFlush?.kind !== 'cell') {
+    if (draft?.rowId === row.id && draft.propertyId === property.id && draft.kind !== 'richText' && pendingFlush?.kind !== 'cell') {
       cell.append(renderEditor(row, property));
     } else {
       const value = displayCell(row, snapshot.schema.properties, property, formulaScope);
@@ -4551,6 +4581,7 @@ export function mountPolarisDados(
         !pendingFlush &&
         !viewDraft;
       if (canEdit) cell.append(renderEditableCellControl(row, property, value, snapshot.revision));
+      else if (isRichTextPropType(property.type)) cell.append(renderRichViewButton(row, property, value));
       else cell.append(renderCellValue(property, value));
     }
     return cell;
@@ -4811,7 +4842,8 @@ export function mountPolarisDados(
     ((property.type === 'date' || property.type === 'datetime') &&
       typeof data.patchDateCell === 'function') ||
     (property.type === 'duration' && typeof data.patchDurationCell === 'function') ||
-    (isVaultFilePropType(property.type) && typeof data.patchFileCell === 'function');
+    (isVaultFilePropType(property.type) && typeof data.patchFileCell === 'function') ||
+    (isRichTextPropType(property.type) && typeof data.patchRichTextCell === 'function');
 
   const openCellEditor = (
     row: DataApiRow,
@@ -4937,6 +4969,63 @@ export function mountPolarisDados(
         selectedPath: typeof latestValue === 'string' ? latestValue : '',
         searchQuery: '',
       };
+    } else if (isRichTextPropType(property.type)) {
+      if (seedText !== null || typeof data.patchRichTextCell !== 'function') return false;
+      const initialRawValue = typeof latestValue === 'string' ? latestValue : '';
+      draft = {
+        ...base,
+        kind: 'richText',
+        initialRawValue,
+        rawValue: initialRawValue,
+      };
+      notice = null;
+      closeActiveRichModal();
+      const triggerButton = container.querySelector<HTMLElement>(
+        `[data-focus-key="${focusKey('edit', row.id, property.id)}"]`,
+      );
+      activeRichModal = openRichCellModal({
+        ownerDocument: document,
+        title: `${property.name} · ${row.title}`,
+        initialMarkdown: initialRawValue,
+        editable: true,
+        labels: richCellLabelsFromProvider(messages),
+        vaultFiles,
+        openExternal,
+        returnFocusTo: triggerButton,
+        onSave: async (nextMarkdown) => {
+          if (
+            !draft ||
+            draft.kind !== 'richText' ||
+            draft.rowId !== row.id ||
+            draft.propertyId !== property.id
+          ) {
+            return messages.staleDraft;
+          }
+          if (draft.blocked === 'stale') return messages.staleDraft;
+          if (draft.blocked !== null) return draft.errorDetail ?? messages.readonly;
+          const normalizedNext = nextMarkdown ?? null;
+          const normalizedInitial = draft.initialRawValue.trim() ? draft.initialRawValue : null;
+          if (normalizedNext === normalizedInitial) {
+            activeRichModal = null;
+            draft = null;
+            notice = null;
+            render(true);
+            return true;
+          }
+          draft.rawValue = nextMarkdown ?? '';
+          await saveDraft();
+          if (pendingFlush !== null || draft !== null || notice?.kind === 'error') {
+            return notice?.message ?? 'Save failed.';
+          }
+          activeRichModal = null;
+          return true;
+        },
+        onCancel: () => {
+          activeRichModal = null;
+          cancelDraft();
+        },
+      });
+      return true;
     } else if (property.type === 'number') {
       if (seedText !== null) return false;
       draft = {
@@ -4964,6 +5053,42 @@ export function mountPolarisDados(
       }
     }
     return true;
+  };
+
+  const renderRichViewButton = (
+    row: DataApiRow,
+    property: ProviderProperty,
+    value: CellDisplay,
+  ): HTMLButtonElement => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'prop-select prop-rich-trigger polaris-dados-rich-view-btn';
+    button.dataset.action = 'rich-view';
+    button.dataset.richOpen = 'view';
+    button.dataset.rowId = row.id;
+    button.dataset.field = property.id;
+    button.setAttribute('aria-label', `${property.name} (${messages.richView})`);
+    button.append(renderCellValue(property, value));
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeActiveRichModal();
+      const rawMarkdown = value.kind === 'text' ? value.value : '';
+      activeRichModal = openRichCellModal({
+        ownerDocument: document,
+        title: `${property.name} · ${row.title}`,
+        initialMarkdown: rawMarkdown,
+        editable: false,
+        labels: richCellLabelsFromProvider(messages),
+        vaultFiles,
+        openExternal,
+        returnFocusTo: button,
+        onSave: () => true,
+        onCancel: () => {
+          activeRichModal = null;
+        },
+      });
+    });
+    return button;
   };
 
   const renderEditableCellControl = (
@@ -6050,6 +6175,18 @@ export function mountPolarisDados(
       }
       output.append(openBtn);
       output.setAttribute('aria-label', `${property.name}: ${label}`);
+    } else if (isRichTextPropType(property.type)) {
+      const rawMarkdown = value.kind === 'text' ? value.value : '';
+      const preview = renderRichCellPreviewElement(rawMarkdown, {
+        document,
+        emptyLabel: messages.blank,
+        resolveVaultFile: vaultFiles.resolveVaultFile,
+        signal,
+      });
+      preview.dataset.valueKind = value.kind;
+      preview.dataset.propertyId = property.id;
+      preview.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
+      return preview;
     } else if (property.type === 'select' && value.kind === 'text' && value.value) {
       const opt = property.options.find((candidate) => candidate.name === value.value);
       const chip = document.createElement('span');
@@ -6557,6 +6694,15 @@ export function mountPolarisDados(
           notice = null;
         }
         checkpointDraft();
+        if (draft.kind === 'richText' && activeRichModal) {
+          activeRichModal.setBlocked(draft.blocked !== null);
+          if (draft.blocked === 'stale') activeRichModal.setError(messages.staleDraft);
+          else if (draft.blocked === 'readonly' || draft.blocked === 'disabled') {
+            activeRichModal.setError(draft.errorDetail ?? messages.readonly);
+          } else {
+            activeRichModal.setError(null);
+          }
+        }
       }
       if (view) {
         if (!container.querySelector('[data-linked-body]')) {
@@ -6623,6 +6769,7 @@ export function mountPolarisDados(
   function cancelDraft(): void {
     if (!draft || busy || pendingFlush?.kind === 'cell' || disposed) return;
     const wasCheckpointed = draft.kind === 'text' || draft.kind === 'checkbox';
+    closeActiveRichModal();
     draft = null;
     patchIntentPending = false;
     restoreDraftFocusPending = false;
@@ -6730,11 +6877,19 @@ export function mountPolarisDados(
       refreshDraftUi();
       return;
     }
+    if (activeDraft.kind === 'richText' && typeof data.patchRichTextCell !== 'function') {
+      activeDraft.blocked = 'readonly';
+      activeDraft.errorDetail = 'Rich text editing is not available in this host.';
+      notice = { kind: 'status', message: messages.readonly, detail: activeDraft.errorDetail };
+      refreshDraftUi();
+      return;
+    }
 
     let numberValue: number | null = null;
     let dateValue: string | null = null;
     let durationValue: number | null = null;
     let fileValue: string | null = null;
+    let richTextValue: string | null = null;
     const draftProperty = latest.schema.properties.find(
       (candidate) => candidate.id === activeDraft.propertyId,
     );
@@ -6832,6 +6987,29 @@ export function mountPolarisDados(
       } else {
         fileValue = null;
       }
+    } else if (activeDraft.kind === 'richText') {
+      const trimmed = activeDraft.rawValue.trim();
+      if (trimmed !== '') {
+        const checked = validateRichCellMarkdown(activeDraft.rawValue);
+        if (!checked.ok) {
+          const detail =
+            checked.reason === 'unsafe-link'
+              ? messages.richUnsafeLink
+              : checked.reason === 'unsafe-image'
+                ? messages.richUnsafeImage
+                : checked.reason === 'too-long'
+                  ? messages.richTooLong
+                  : messages.richUnsupported;
+          activeDraft.errorCode = 'invalid-value';
+          activeDraft.errorDetail = detail;
+          notice = { kind: 'error', message: detail, detail };
+          refreshDraftUi();
+          return;
+        }
+        richTextValue = checked.value;
+      } else {
+        richTextValue = null;
+      }
     } else if (activeDraft.kind === 'text' && activeDraft.rawValue.length > 10_000) {
       activeDraft.errorCode = 'invalid-value';
       activeDraft.errorDetail = null;
@@ -6916,7 +7094,15 @@ export function mountPolarisDados(
                               value: fileValue,
                               expectedRevision: activeDraft.expectedRevision,
                             })
-                          : data.patchCheckboxCell!({
+                          : activeDraft.kind === 'richText'
+                            ? data.patchRichTextCell!({
+                                databaseId,
+                                rowId: activeDraft.rowId,
+                                propertyId: activeDraft.propertyId,
+                                value: richTextValue,
+                                expectedRevision: activeDraft.expectedRevision,
+                              })
+                            : data.patchCheckboxCell!({
                               databaseId,
                               rowId: activeDraft.rowId,
                               propertyId: activeDraft.propertyId,
@@ -7337,6 +7523,7 @@ export function mountPolarisDados(
   const cleanup = () => {
     if (disposed) return;
     disposed = true;
+    closeActiveRichModal();
     cancelTextFocusReturnIntent();
     pointerGesture = null;
     unsubscribeData();

@@ -1,5 +1,6 @@
 import type { DatabaseDef, PageId, PropValue } from '../../core/model';
 import { isVaultFilePropType } from '../../core/vaultFiles';
+import { isRichTextPropType } from '../../core/richCell';
 import type { WorkspaceSession } from '../../storage/session';
 import { createPilotDataBackend } from '../../storage/pilotData';
 
@@ -174,6 +175,14 @@ export interface DataApi {
     value: string | null;
     expectedRevision: string;
   }): DataApiPatchResult;
+  /** Stages one rich text Markdown string or null edit for an opted-in richText property. */
+  patchRichTextCell?(input: {
+    databaseId: PageId;
+    rowId: PageId;
+    propertyId: string;
+    value: string | null;
+    expectedRevision: string;
+  }): DataApiPatchResult;
   /** Restores one contextual data-cell edit in memory; the caller must flush to persist it. */
   history(input: {
     databaseId: PageId;
@@ -233,7 +242,16 @@ export function createDataApi(options: {
 
   const patch = (
     input: unknown,
-    expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
+    expectedValueType:
+      | 'number'
+      | 'text'
+      | 'richText'
+      | 'checkbox'
+      | 'contact'
+      | 'choice'
+      | 'date'
+      | 'duration'
+      | 'file',
   ): DataApiPatchResult => {
     if (!isActive()) return apiError('owner-inactive', 'This plugin data API handle is no longer active.');
     if (options.isHostReadonly()) return apiError('host-readonly', 'Morrow is in read-only mode.');
@@ -295,6 +313,9 @@ export function createDataApi(options: {
     }
     if (expectedValueType === 'file' && property && !isVaultFilePropType(property.type)) {
       return apiError('read-only', 'Only file and image properties can be edited by this API method.');
+    }
+    if (expectedValueType === 'richText' && property && !isRichTextPropType(property.type)) {
+      return apiError('read-only', 'Only richText properties can be edited by this API method.');
     }
     const result = backend.patchCell(parsed);
     if (!result.ok) return apiError(result.code as DataApiErrorCode, result.message);
@@ -381,6 +402,15 @@ export function createDataApi(options: {
       expectedRevision: string;
     }): DataApiPatchResult {
       return patch(input, 'file');
+    },
+    patchRichTextCell(input: {
+      databaseId: PageId;
+      rowId: PageId;
+      propertyId: string;
+      value: string | null;
+      expectedRevision: string;
+    }): DataApiPatchResult {
+      return patch(input, 'richText');
     },
     history(input: {
       databaseId: PageId;
@@ -517,7 +547,7 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<number | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'text' | 'contact' | 'date' | 'file',
+  expectedValueType: 'text' | 'richText' | 'contact' | 'date' | 'file',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<string | null>;
 export function captureCellPatchInput(
@@ -532,12 +562,12 @@ export function captureCellPatchInput(
 ): CapturedDataApiCellPatch<string | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
+  expectedValueType: 'number' | 'text' | 'richText' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
   revisionValidation?: RevisionValidation,
 ): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null>;
 export function captureCellPatchInput(
   input: unknown,
-  expectedValueType: 'number' | 'text' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
+  expectedValueType: 'number' | 'text' | 'richText' | 'checkbox' | 'contact' | 'choice' | 'date' | 'duration' | 'file',
   revisionValidation: RevisionValidation = 'native',
 ): CapturedDataApiCellPatch<number | string | boolean | readonly string[] | null> {
   const captured = ownDataFields(input, ['databaseId', 'rowId', 'propertyId', 'value', 'expectedRevision']);
@@ -565,6 +595,7 @@ export function captureCellPatchInput(
     (expectedValueType === 'duration' &&
       !(value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0))) ||
     ((expectedValueType === 'text' ||
+      expectedValueType === 'richText' ||
       expectedValueType === 'contact' ||
       expectedValueType === 'date' ||
       expectedValueType === 'file') &&

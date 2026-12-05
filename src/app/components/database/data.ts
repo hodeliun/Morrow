@@ -58,8 +58,8 @@ export function updateView(dbId: PageId, viewId: string, change: (view: ViewDef)
   }));
 }
 
-export function setValue(rowId: PageId, propId: string, value: PropValue): void {
-  run({ type: 'page.setProperties', id: rowId, values: { [propId]: value }, now: Date.now() });
+export function setValue(rowId: PageId, propId: string, value: PropValue): boolean {
+  return run({ type: 'page.setProperties', id: rowId, values: { [propId]: value }, now: Date.now() }).ok;
 }
 
 export function setValues(updates: Array<{ rowId: PageId; propId: string; value: PropValue }>): boolean {

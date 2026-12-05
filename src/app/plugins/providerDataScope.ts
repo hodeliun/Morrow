@@ -159,6 +159,18 @@ export function createProviderDataScope(
           },
         }
       : {}),
+    ...(source.patchRichTextCell
+      ? {
+          patchRichTextCell(input: Parameters<NonNullable<DataApi['patchRichTextCell']>>[0]) {
+            if (!active()) return inactive();
+            const captured = captureCellPatchInput(input, 'richText', 'opaque');
+            if (captured.databaseId !== null && captured.databaseId !== databaseId) return outOfScope();
+            if (!editable()) return readonly();
+            if (!captured.patch) return invalidValue();
+            return source.patchRichTextCell!(captured.patch);
+          },
+        }
+      : {}),
     history(input) {
       if (!active()) return inactive();
       const captured = captureDataApiHistoryInput(input, 'opaque');
