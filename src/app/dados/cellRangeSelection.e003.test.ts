@@ -1,0 +1,1076 @@
+// @vitest-environment happy-dom
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  cellRangeSize,
+  clampCellCoord,
+  copyPlainTextToClipboard,
+  expandCellRange,
+  isCellInRange,
+  isEditableCellPropertyType,
+  normalizeCellRange,
+  resolveIdCellRange,
+  serializeCellRangeTsv,
+  setCellRangeFocus,
+} from '../../core/cellRange';
+import { t } from '../i18n';
+import { providerMessages } from './locale';
+import { formatTimestampDisplay } from '../../core/dateTimeDuration';
+import { encodePolarisDadosViewMarker, POLARIS_DADOS_ROW_TITLE_COLUMN } from '../../core/polarisDadosView';
+import type { PolarisDadosViewData } from '../../core/polarisDadosView';
+import { MemoryVault } from '../../storage/memoryVault';
+import { WorkspaceSession } from '../../storage/session';
+import { VaultRepository } from '../../storage/vaultRepository';
+import { DatabaseView } from '../components/database/DatabaseView';
+import { PageEditor } from '../editor/PageEditor';
+import { setPreferences } from '../platform/preferences';
+import { createDataApi } from '../plugins/dataApi';
+import { clearPropertyHistory, setSession, stepProperties, useWorkspace } from '../workspace';
+import { mountPolarisDados } from './mount';
+
+let seq = 0;
+const newId = () => `e003-g64-380-${++seq}`;
+const cleanups: Array<() => void> = [];
+
+function LiveDatabaseView({ id, editable }: { id: string; editable: boolean }) {
+  const state = useWorkspace();
+  const page = state.pages[id];
+  if (!page) return null;
+  return createElement(DatabaseView, { page, editable });
+}
+
+async function flushTicks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i++) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+  }
+}
+
+async function waitForSelector<T extends Element>(root: ParentNode, selector: string): Promise<T> {
+  for (let i = 0; i < 60; i++) {
+    const found = root.querySelector<T>(selector);
+    if (found) return found;
+    await flushTicks(1);
+  }
+  throw new Error(`Timed out waiting for selector: ${selector}`);
+}
+
+function dispatchKey(target: EventTarget, options: KeyboardEventInit): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    bubbles: true,
+    cancelable: true,
+    ...options,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+function createClipboardMock() {
+  const writes: string[] = [];
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: vi.fn(async (text: string) => {
+        writes.push(text);
+      }),
+    },
+  });
+  const restore = () => {
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  };
+  return { writes, restore };
+}
+
+function createSyntheticVault() {
+  const dbId = 'db-380';
+  const projectsDbId = 'db-380-proj';
+  const projRowId = 'row-380-proj-1';
+  const rowAlphaId = 'row-380-alpha';
+  const rowBetaId = 'row-380-beta';
+  const rowGammaId = 'row-380-gamma';
+  const hostId = 'note-380-host';
+
+  const projectsDbMarkdown = `---
+kind: database
+database:
+  properties:
+    - id: budget
+      name: Budget
+      type: number
+  views:
+    - id: proj-tbl
+      name: Table
+      type: table
+      columns: [budget]
+---
+# Projects
+`;
+
+  const projectRowMarkdown = `---
+Budget: 150
+---
+Project 1 body.
+`;
+
+  const dbMarkdown = `---
+# Preserve unknown YAML comment #380
+kind: database
+customDbTag: keep-db-380
+database:
+  properties:
+    - id: notes
+      name: Notes
+      type: text
+    - id: score
+      name: Score
+      type: number
+    - id: done
+      name: Done
+      type: checkbox
+    - id: status
+      name: Status
+      type: select
+      options:
+        - id: opt-open
+          name: Open
+          color: blue
+        - id: opt-done
+          name: Done
+          color: green
+    - id: labels
+      name: Labels
+      type: multiSelect
+      options:
+        - id: tag-a
+          name: Core
+          color: purple
+        - id: tag-b
+          name: UI
+          color: orange
+    - id: due
+      name: Due
+      type: date
+    - id: meeting
+      name: Meeting
+      type: datetime
+      timezone: UTC
+    - id: estimate
+      name: Estimate
+      type: duration
+      durationUnit: minutes
+    - id: contact
+      name: Contact
+      type: email
+    - id: link
+      name: Link
+      type: url
+    - id: attachment
+      name: Attachment
+      type: file
+    - id: summary
+      name: Summary
+      type: richText
+    - id: project
+      name: Project
+      type: relation
+      relation: ${projectsDbId}
+    - id: total
+      name: Total
+      type: formula
+      formula: 'prop("Score") * 2 + rollup("Project", "Budget", "sum")'
+    - id: created
+      name: Created
+      type: createdTime
+      timezone: UTC
+  views:
+    - id: tbl
+      name: Table
+      type: table
+      columns: [title, notes, score, done, status, labels, due, meeting, estimate, contact, link, attachment, summary, project, total, created]
+---
+# Tasks
+`;
+
+  const rowAlphaMarkdown = `---
+# Keep row comment & anchor #380
+customRowKey: keep-alpha-380
+anchor: &rowAnchor
+  tag: alpha
+mirror: *rowAnchor
+Notes: Alpha note
+Score: 10
+Done: true
+Status: Open
+Labels: [Core, UI]
+Due: 2026-05-01
+Meeting: "2026-05-01T14:30:00.000Z"
+Estimate: 5400
+Contact: "[Alice](mailto:alice@example.test)"
+Link: "[Docs](https://example.test/docs)"
+Attachment: "attachments/spec.pdf"
+Summary: "Alpha **rich** summary"
+Project: [Website]
+---
+Alpha body.
+`;
+
+  const rowBetaMarkdown = `---
+Notes: Beta note
+Score: 25
+Done: false
+Status: Done
+Labels: [UI]
+Due: 2026-05-02
+Meeting: "2026-05-02T09:00:00.000Z"
+Estimate: 3600
+Contact: "bob@example.test"
+Link: "https://example.test/beta"
+Attachment: "attachments/beta.pdf"
+Summary: "Beta rich summary"
+Project: [Website]
+---
+Beta body.
+`;
+
+  const rowGammaMarkdown = `---
+Notes: Gamma keep
+Score: 99
+Done: true
+---
+Gamma body.
+`;
+
+  const linkedView: PolarisDadosViewData = {
+    version: 1,
+    viewId: 'lv-380',
+    sourceDatabaseId: dbId,
+    title: 'Linked Range Grid',
+    columnOrder: [
+      POLARIS_DADOS_ROW_TITLE_COLUMN,
+      'notes',
+      'score',
+      'done',
+      'status',
+      'labels',
+      'due',
+      'meeting',
+      'estimate',
+      'contact',
+      'link',
+      'attachment',
+      'summary',
+      'total',
+      'created',
+    ],
+    filter: null,
+  };
+
+  const hostMarkdown = `---
+hostMarker: keep-host-380
+---
+# Host Note
+
+${encodePolarisDadosViewMarker(linkedView)}
+`;
+
+  const alphaCreated = 1_700_000_000_000;
+  const betaCreated = 1_700_086_400_000;
+
+  const vault = new MemoryVault({
+    'Projects.md': projectsDbMarkdown,
+    'Projects/Website.md': projectRowMarkdown,
+    'Tasks.md': dbMarkdown,
+    'Tasks/Alpha.md': rowAlphaMarkdown,
+    'Tasks/Beta.md': rowBetaMarkdown,
+    'Tasks/Gamma.md': rowGammaMarkdown,
+    'Host Note.md': hostMarkdown,
+    'attachments/spec.pdf': 'PDF_SPEC',
+    'attachments/beta.pdf': 'PDF_BETA',
+    '.morrow/workspace.json': JSON.stringify({
+      version: 1,
+      pages: {
+        'Projects.md': { id: projectsDbId, created: 1, order: 0 },
+        'Projects/Website.md': { id: projRowId, parent: projectsDbId, created: 2, order: 0 },
+        'Tasks.md': { id: dbId, created: 3, order: 1 },
+        'Tasks/Alpha.md': { id: rowAlphaId, parent: dbId, created: alphaCreated, order: 0 },
+        'Tasks/Beta.md': { id: rowBetaId, parent: dbId, created: betaCreated, order: 1 },
+        'Tasks/Gamma.md': { id: rowGammaId, parent: dbId, created: 1_700_172_800_000, order: 2 },
+        'Host Note.md': { id: hostId, created: 4, order: 2 },
+      },
+    }),
+    '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+  });
+
+  let applyCount = 0;
+  const originalApply = vault.apply.bind(vault);
+  vault.apply = async (ops) => {
+    applyCount += 1;
+    return originalApply(ops);
+  };
+
+  return {
+    vault,
+    getApplyCount: () => applyCount,
+    dbId,
+    rowAlphaId,
+    rowBetaId,
+    rowGammaId,
+    hostId,
+    alphaPath: 'Tasks/Alpha.md',
+    betaPath: 'Tasks/Beta.md',
+    gammaPath: 'Tasks/Gamma.md',
+    alphaCreated,
+    betaCreated,
+  };
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop();
+    cleanup?.();
+  }
+  clearPropertyHistory();
+  document.body.innerHTML = '';
+  await flushTicks(2);
+});
+
+describe('rectangular cell range selection, calculated TSV copy, and atomic clear with undo (#380 · PAR-023)', () => {
+  it('normalizes coordinates, expands Shift+Arrow & pointer ranges, filters editable types, and serializes TSV', () => {
+    expect(clampCellCoord({ rowIndex: -2, colIndex: 10 }, 3, 4)).toEqual({ rowIndex: 0, colIndex: 3 });
+    expect(clampCellCoord({ rowIndex: 0, colIndex: 0 }, 0, 4)).toBeNull();
+
+    const bounds = normalizeCellRange({ rowIndex: 2, colIndex: 3 }, { rowIndex: 1, colIndex: 1 }, 4, 5);
+    expect(bounds).toEqual({ rowStart: 1, rowEnd: 2, colStart: 1, colEnd: 3 });
+    expect(cellRangeSize(bounds)).toBe(6);
+    expect(isCellInRange(bounds, 1, 2)).toBe(true);
+    expect(isCellInRange(bounds, 0, 2)).toBe(false);
+
+    const step1 = expandCellRange(null, { rowIndex: 0, colIndex: 1 }, 'ArrowRight', 3, 4);
+    expect(step1).toEqual({ anchor: { rowIndex: 0, colIndex: 1 }, focus: { rowIndex: 0, colIndex: 2 } });
+    const step2 = expandCellRange(step1, { rowIndex: 0, colIndex: 1 }, 'ArrowDown', 3, 4);
+    expect(step2).toEqual({ anchor: { rowIndex: 0, colIndex: 1 }, focus: { rowIndex: 1, colIndex: 2 } });
+    const clamped = expandCellRange(step2, { rowIndex: 0, colIndex: 1 }, 'ArrowRight', 3, 4);
+    expect(clamped).toEqual({ anchor: { rowIndex: 0, colIndex: 1 }, focus: { rowIndex: 1, colIndex: 3 } });
+
+    const mouseFocus = setCellRangeFocus(step1, { rowIndex: 0, colIndex: 0 }, { rowIndex: 2, colIndex: 0 }, 3, 4);
+    expect(mouseFocus).toEqual({ anchor: { rowIndex: 0, colIndex: 1 }, focus: { rowIndex: 2, colIndex: 0 } });
+
+    expect(resolveIdCellRange({ anchor: { rowId: 'r2', colId: 'c2' }, focus: { rowId: 'r1', colId: 'c1' } }, ['r1', 'r2'], ['c1', 'c2'])).toEqual({
+      anchor: { rowIndex: 1, colIndex: 1 },
+      focus: { rowIndex: 0, colIndex: 0 },
+      bounds: { rowStart: 0, rowEnd: 1, colStart: 0, colEnd: 1 },
+    });
+    expect(resolveIdCellRange({ anchor: { rowId: 'missing', colId: 'c1' }, focus: { rowId: 'r1', colId: 'c1' } }, ['r1'], ['c1'])).toBeNull();
+
+    expect(isEditableCellPropertyType('title')).toBe(false);
+    expect(isEditableCellPropertyType('row-title')).toBe(false);
+    expect(isEditableCellPropertyType('formula')).toBe(false);
+    expect(isEditableCellPropertyType('createdTime')).toBe(false);
+    expect(isEditableCellPropertyType('updatedTime')).toBe(false);
+    for (const editableType of [
+      'text',
+      'number',
+      'checkbox',
+      'select',
+      'multiSelect',
+      'date',
+      'datetime',
+      'duration',
+      'email',
+      'phone',
+      'url',
+      'file',
+      'image',
+      'richText',
+    ] as const) {
+      expect(isEditableCellPropertyType(editableType)).toBe(true);
+    }
+
+    const matrix = [
+      ['Alpha', '10', 'Line 1\nLine 2'],
+      ['Beta', '20\tTabbed', 'Plain "quoted"'],
+    ];
+    expect(
+      serializeCellRangeTsv(
+        { rowStart: 0, rowEnd: 1, colStart: 0, colEnd: 2 },
+        (r, c) => matrix[r]![c]!,
+      ),
+    ).toBe('Alpha\t10\t"Line 1\nLine 2"\nBeta\t"20\tTabbed"\t"Plain ""quoted"""');
+  });
+
+  it('supports mouse & keyboard cell range selection, calculated TSV copy (editable & readonly), atomic clear across editable types, single-step undo, persistence, and #357 protection in Origin DatabaseView', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    clearPropertyHistory();
+    const clipboard = createClipboardMock();
+    cleanups.push(clipboard.restore);
+
+    const fixture = createSyntheticVault();
+    const {
+      vault,
+      getApplyCount,
+      dbId,
+      rowAlphaId,
+      rowBetaId,
+      rowGammaId,
+      alphaPath,
+      betaPath,
+      gammaPath,
+      alphaCreated,
+      betaCreated,
+    } = fixture;
+
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      host.remove();
+    });
+
+    await act(async () => {
+      root.render(createElement(LiveDatabaseView, { id: dbId, editable: true }));
+    });
+    const table = await waitForSelector<HTMLTableElement>(host, 'table.db-table');
+
+    const cellAt = (rowId: string, colId: string) =>
+      table.querySelector<HTMLTableCellElement>(`tbody tr[data-row-id="${rowId}"] td[data-col-id="${colId}"]`)!;
+
+    // 1. Keyboard Shift+Arrow selection from Score of Alpha -> right to Done, down to Beta
+    const alphaScoreBtn = table.querySelector<HTMLButtonElement>('button[aria-label="Score of Alpha"]')!;
+    await act(async () => {
+      alphaScoreBtn.focus();
+      dispatchKey(alphaScoreBtn, { key: 'ArrowRight', shiftKey: true });
+    });
+    await flushTicks(2);
+    expect(cellAt(rowAlphaId, 'score').dataset.cellSelected).toBe('true');
+    expect(cellAt(rowAlphaId, 'score').dataset.cellAnchor).toBe('true');
+    expect(cellAt(rowAlphaId, 'done').dataset.cellSelected).toBe('true');
+    expect(cellAt(rowAlphaId, 'done').dataset.cellFocus).toBe('true');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(table.contains(document.activeElement)).toBe(true);
+    expect(host.querySelector('.db-bulk-bar')).toBeNull();
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowDown', shiftKey: true });
+    });
+    await flushTicks(2);
+    expect(table.querySelectorAll('td[data-cell-selected="true"]').length).toBe(4);
+    expect(cellAt(rowBetaId, 'score').dataset.cellSelected).toBe('true');
+    expect(cellAt(rowBetaId, 'done').dataset.cellSelected).toBe('true');
+
+    // Escape clears range selection without dropping focus to document.body
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Escape' });
+    });
+    await flushTicks(2);
+    expect(table.querySelectorAll('td[data-cell-selected="true"]').length).toBe(0);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(table.contains(document.activeElement)).toBe(true);
+
+    // 2. Mouse Shift+Click selection: Title of Alpha -> Created (formula + createdTime included) of Beta
+    await act(async () => {
+      cellAt(rowAlphaId, 'title').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      cellAt(rowAlphaId, 'title').focus();
+    });
+    await flushTicks(1);
+    await act(async () => {
+      cellAt(rowBetaId, 'created').dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }),
+      );
+      cellAt(rowBetaId, 'created').dispatchEvent(
+        new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await flushTicks(2);
+    // 2 rows * 16 columns (title + 15 props) = 32 cells
+    expect(table.querySelectorAll('td[data-cell-selected="true"]').length).toBe(32);
+
+    // Copy TSV (Ctrl+C) including calculated formula (10*2+150=170, 25*2+150=200) & createdTime
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'c', ctrlKey: true });
+    });
+    await flushTicks(2);
+    expect(clipboard.writes.length).toBe(1);
+    const copiedLines = clipboard.writes[0]!.split('\n');
+    expect(copiedLines.length).toBe(2);
+    const row1Cols = copiedLines[0]!.split('\t');
+    const row2Cols = copiedLines[1]!.split('\t');
+    expect(row1Cols[0]).toBe('Alpha');
+    expect(row1Cols[1]).toBe('Alpha note');
+    expect(row1Cols[2]).toBe('10');
+    expect(row1Cols[14]).toBe('170'); // formula rollup + arithmetic
+    expect(row1Cols[15]).toBe(formatTimestampDisplay(alphaCreated, 'en', 'UTC'));
+    expect(row2Cols[0]).toBe('Beta');
+    expect(row2Cols[14]).toBe('200');
+    expect(row2Cols[15]).toBe(formatTimestampDisplay(betaCreated, 'en', 'UTC'));
+
+    // Also verify native copy event fallback sets clipboardData
+    const copyData = new Map<string, string>();
+    const nativeCopy = new Event('copy', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(nativeCopy, 'clipboardData', {
+      value: { setData: (type: string, val: string) => copyData.set(type, val) },
+    });
+    await act(async () => {
+      document.activeElement!.dispatchEvent(nativeCopy);
+    });
+    expect(nativeCopy.defaultPrevented).toBe(true);
+    expect(copyData.get('text/plain')).toBe(clipboard.writes[0]);
+
+    // 3. Mouse drag selection (pointerdown + pointermove + pointerup) on Notes..Summary of Alpha..Beta
+    await act(async () => {
+      cellAt(rowAlphaId, 'notes').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      cellAt(rowBetaId, 'summary').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+    await flushTicks(2);
+    // 2 rows * 12 editable columns (notes..summary) = 24 cells
+    expect(table.querySelectorAll('td[data-cell-selected="true"]').length).toBe(24);
+    expect(cellAt(rowAlphaId, 'notes').dataset.cellAnchor).toBe('true');
+    expect(cellAt(rowBetaId, 'summary').dataset.cellFocus).toBe('true');
+
+    // Re-select full span including title, editable columns, formula, and createdTime, then press Delete
+    await act(async () => {
+      cellAt(rowAlphaId, 'title').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      cellAt(rowBetaId, 'created').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+    await flushTicks(2);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Delete' });
+    });
+    await flushTicks(6);
+
+    // Editable fields in Alpha & Beta are cleared, while title, formula (now 0*2+150=150), createdTime, and Gamma stay intact
+    const alphaAfterDelete = session.getState().pages[rowAlphaId]!;
+    const betaAfterDelete = session.getState().pages[rowBetaId]!;
+    expect(alphaAfterDelete.title).toBe('Alpha');
+    expect(betaAfterDelete.title).toBe('Beta');
+    expect(alphaAfterDelete.createdAt).toBe(alphaCreated);
+    expect(betaAfterDelete.createdAt).toBe(betaCreated);
+    for (const propId of [
+      'notes',
+      'score',
+      'done',
+      'status',
+      'labels',
+      'due',
+      'meeting',
+      'estimate',
+      'contact',
+      'link',
+      'attachment',
+      'summary',
+    ]) {
+      expect(alphaAfterDelete.properties[propId]).toBeUndefined();
+      expect(betaAfterDelete.properties[propId]).toBeUndefined();
+    }
+    // Gamma outside selection is untouched
+    expect(session.getState().pages[rowGammaId]!.properties.notes).toBe('Gamma keep');
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    // Focus preserved inside table
+    expect(document.activeElement).not.toBe(document.body);
+    expect(table.contains(document.activeElement)).toBe(true);
+
+    // Persistence check after flush & reopen
+    await session.flush();
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!reopened.ok) throw new Error(reopened.error);
+    expect(reopened.value.getState().pages[rowAlphaId]!.properties.notes).toBeUndefined();
+    expect(reopened.value.getState().pages[rowAlphaId]!.title).toBe('Alpha');
+    expect(vault.text(alphaPath)).toContain('# Keep row comment & anchor #380');
+    expect(vault.text(alphaPath)).toContain('mirror: *rowAnchor');
+    await reopened.value.close();
+
+    // 4. SINGLE Undo (Ctrl+Z) restores ALL 24+ cleared cells across Alpha and Beta atomically!
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true });
+    });
+    await flushTicks(6);
+    const alphaRestored = session.getState().pages[rowAlphaId]!;
+    const betaRestored = session.getState().pages[rowBetaId]!;
+    expect(alphaRestored.properties.notes).toBe('Alpha note');
+    expect(alphaRestored.properties.score).toBe(10);
+    expect(alphaRestored.properties.done).toBe(true);
+    expect(alphaRestored.properties.status).toBe('opt-open');
+    expect(alphaRestored.properties.labels).toEqual(['tag-a', 'tag-b']);
+    expect(alphaRestored.properties.due).toBe('2026-05-01');
+    expect(alphaRestored.properties.estimate).toBe(5400);
+    expect(alphaRestored.properties.attachment).toBe('attachments/spec.pdf');
+    expect(alphaRestored.properties.summary).toBe('Alpha **rich** summary');
+    expect(betaRestored.properties.notes).toBe('Beta note');
+    expect(betaRestored.properties.score).toBe(25);
+    expect(betaRestored.properties.done).toBe(false);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(table.contains(document.activeElement)).toBe(true);
+
+    // Backspace also clears in one step and single stepProperties('undo') restores it
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Backspace' });
+    });
+    await flushTicks(4);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBeUndefined();
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBeUndefined();
+    await act(async () => {
+      expect(stepProperties('undo')).toBe(true);
+    });
+    await flushTicks(4);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+
+    // 5. Protected row (#357) in range refuses entire batch without partial changes
+    await session.flush();
+    const alphaBytesBeforeProtected = vault.text(alphaPath);
+    const betaBytesBeforeProtected = vault.text(betaPath);
+    const gammaBytesBeforeProtected = vault.text(gammaPath);
+    const writesBeforeProtected = getApplyCount();
+    session.unreadable.add(rowBetaId);
+    session.protectedReasons.set(rowBetaId, 'Protected synthetic row (#357)');
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Delete' });
+    });
+    await flushTicks(4);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(getApplyCount()).toBe(writesBeforeProtected);
+    expect(vault.text(alphaPath)).toBe(alphaBytesBeforeProtected);
+    expect(vault.text(betaPath)).toBe(betaBytesBeforeProtected);
+    expect(vault.text(gammaPath)).toBe(gammaBytesBeforeProtected);
+    session.unreadable.delete(rowBetaId);
+    session.protectedReasons.delete(rowBetaId);
+
+    // 6. Readonly DatabaseView: Copy TSV works, Delete refuses safely with 0 writes
+    await act(async () => {
+      root.render(createElement(LiveDatabaseView, { id: dbId, editable: false }));
+    });
+    await flushTicks(4);
+    const readonlyTable = await waitForSelector<HTMLTableElement>(host, 'table.db-table');
+    const roCellAlphaScore = readonlyTable.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${rowAlphaId}"] td[data-col-id="score"]`,
+    )!;
+    const roCellBetaTotal = readonlyTable.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${rowBetaId}"] td[data-col-id="total"]`,
+    )!;
+    await act(async () => {
+      roCellAlphaScore.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      roCellAlphaScore.focus();
+      roCellBetaTotal.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }),
+      );
+      roCellBetaTotal.dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    await flushTicks(2);
+    const writesBeforeReadonly = getApplyCount();
+    const writesCountBeforeCopy = clipboard.writes.length;
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'c', ctrlKey: true });
+      dispatchKey(document.activeElement!, { key: 'Delete' });
+    });
+    await flushTicks(4);
+    expect(clipboard.writes.length).toBe(writesCountBeforeCopy + 1);
+    expect(clipboard.writes.at(-1)!).toContain('170');
+    expect(clipboard.writes.at(-1)!).toContain('200');
+    expect(getApplyCount()).toBe(writesBeforeReadonly);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+  });
+
+  it('supports mouse & keyboard cell range selection, calculated TSV copy (editable & readonly), atomic clear across editable types, single-step undo, and focus conservation in PolarisDadosView', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const clipboard = createClipboardMock();
+    cleanups.push(clipboard.restore);
+
+    const fixture = createSyntheticVault();
+    const {
+      vault,
+      getApplyCount,
+      dbId,
+      rowAlphaId,
+      rowBetaId,
+      rowGammaId,
+      hostId,
+      alphaPath,
+      alphaCreated,
+      betaCreated,
+    } = fixture;
+
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const noteHost = document.createElement('div');
+    document.body.append(noteHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => noteRoot.unmount());
+      noteHost.remove();
+    });
+
+    await act(async () => {
+      noteRoot.render(
+        createElement(PageEditor, {
+          pageId: hostId,
+          doc: session.getState().docs[hostId]!,
+          editable: true,
+          find: null,
+          onExitTop: () => {},
+          onDirty: () => {},
+        }),
+      );
+    });
+    const lvRoot = await waitForSelector<HTMLElement>(noteHost, '.polaris-dados-linked-provider-root');
+    await waitForSelector<HTMLTableElement>(lvRoot, 'table.polaris-dados-grid');
+    const getLvTable = () => lvRoot.querySelector<HTMLTableElement>('table.polaris-dados-grid')!;
+
+    const lvCellAt = (rowId: string, colId: string) =>
+      getLvTable().querySelector<HTMLTableCellElement>(
+        `tbody tr[data-row-id="${rowId}"] td[data-col-id="${colId}"]`,
+      )!;
+
+    // 1. Keyboard Shift+Arrow selection starting from Score of Alpha
+    const scoreEditBtn = lvCellAt(rowAlphaId, 'score').querySelector<HTMLButtonElement>('button[data-action="edit"]')!;
+    await act(async () => {
+      scoreEditBtn.focus();
+      dispatchKey(scoreEditBtn, { key: 'ArrowRight', shiftKey: true });
+    });
+    await flushTicks(2);
+    expect(lvCellAt(rowAlphaId, 'score').dataset.cellSelected).toBe('true');
+    expect(lvCellAt(rowAlphaId, 'done').dataset.cellSelected).toBe('true');
+    expect(lvRoot.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowDown', shiftKey: true });
+    });
+    await flushTicks(2);
+    expect(getLvTable().querySelectorAll('td[data-cell-selected="true"]').length).toBe(4);
+    expect(lvCellAt(rowBetaId, 'done').dataset.cellSelected).toBe('true');
+
+    // Escape clears range while keeping focus on cell
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Escape' });
+    });
+    await flushTicks(2);
+    expect(getLvTable().querySelectorAll('td[data-cell-selected="true"]').length).toBe(0);
+    expect(getLvTable().contains(document.activeElement)).toBe(true);
+
+    // #377 first-key editing still works when single cell button is focused after Escape
+    const restoredScoreBtn = lvCellAt(rowAlphaId, 'score').querySelector<HTMLButtonElement>(
+      'button[data-action="edit"]',
+    )!;
+    await act(async () => {
+      restoredScoreBtn.focus();
+      dispatchKey(restoredScoreBtn, { key: '7' });
+    });
+    await flushTicks(2);
+    const numInput = getLvTable().querySelector<HTMLInputElement>('input[data-field="score"]')!;
+    expect(numInput.value).toBe('7');
+    await act(async () => {
+      dispatchKey(numInput, { key: 'Escape' });
+    });
+    await flushTicks(2);
+
+    // 2. Mouse Shift+Click across row-title..created on Alpha..Beta and Copy TSV (including formula + createdTime)
+    await act(async () => {
+      lvCellAt(rowAlphaId, POLARIS_DADOS_ROW_TITLE_COLUMN).dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, bubbles: true }),
+      );
+      lvCellAt(rowAlphaId, POLARIS_DADOS_ROW_TITLE_COLUMN).focus();
+      lvCellAt(rowBetaId, 'created').dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }),
+      );
+      lvCellAt(rowBetaId, 'created').dispatchEvent(
+        new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await flushTicks(2);
+    // 2 rows * 15 columns = 30 cells
+    expect(getLvTable().querySelectorAll('td[data-cell-selected="true"]').length).toBe(30);
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'c', ctrlKey: true });
+    });
+    await flushTicks(2);
+    expect(clipboard.writes.length).toBe(1);
+    const lvLines = clipboard.writes[0]!.split('\n');
+    expect(lvLines.length).toBe(2);
+    const lvRow1 = lvLines[0]!.split('\t');
+    const lvRow2 = lvLines[1]!.split('\t');
+    expect(lvRow1[0]).toBe('Alpha');
+    expect(lvRow1[1]).toBe('Alpha note');
+    expect(lvRow1[2]).toBe('10');
+    expect(lvRow1[13]).toBe('170'); // formula rollup + arithmetic
+    expect(lvRow1[14]).toBe(formatTimestampDisplay(alphaCreated, 'en', 'UTC'));
+    expect(lvRow2[0]).toBe('Beta');
+    expect(lvRow2[13]).toBe('200');
+    expect(lvRow2[14]).toBe(formatTimestampDisplay(betaCreated, 'en', 'UTC'));
+
+    // 3. Mouse drag over Alpha..Beta and atomic Delete clear (preserving row-title, formula, createdTime, and Gamma)
+    await act(async () => {
+      lvCellAt(rowAlphaId, POLARIS_DADOS_ROW_TITLE_COLUMN).dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, bubbles: true }),
+      );
+      lvCellAt(rowBetaId, 'created').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+    await flushTicks(2);
+    expect(getLvTable().querySelectorAll('td[data-cell-selected="true"]').length).toBe(30);
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Delete' });
+    });
+    await flushTicks(6);
+
+    const lvAlphaCleared = session.getState().pages[rowAlphaId]!;
+    const lvBetaCleared = session.getState().pages[rowBetaId]!;
+    expect(lvAlphaCleared.title).toBe('Alpha');
+    expect(lvBetaCleared.title).toBe('Beta');
+    expect(lvAlphaCleared.createdAt).toBe(alphaCreated);
+    expect(lvBetaCleared.createdAt).toBe(betaCreated);
+    for (const propId of [
+      'notes',
+      'score',
+      'done',
+      'status',
+      'labels',
+      'due',
+      'meeting',
+      'estimate',
+      'contact',
+      'link',
+      'attachment',
+      'summary',
+    ]) {
+      expect(lvAlphaCleared.properties[propId]).toBeUndefined();
+      expect(lvBetaCleared.properties[propId]).toBeUndefined();
+    }
+    expect(session.getState().pages[rowGammaId]!.properties.notes).toBe('Gamma keep');
+    expect(lvRoot.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 4. Single Ctrl+Z restores ALL cleared cells in ONE atomic step, and Ctrl+Shift+Z redoes it
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true });
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Alpha note');
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+    expect(session.getState().pages[rowAlphaId]!.properties.done).toBe(true);
+    expect(session.getState().pages[rowAlphaId]!.properties.status).toBe('opt-open');
+    expect(session.getState().pages[rowAlphaId]!.properties.labels).toEqual(['tag-a', 'tag-b']);
+    expect(session.getState().pages[rowAlphaId]!.properties.summary).toBe('Alpha **rich** summary');
+    expect(session.getState().pages[rowBetaId]!.properties.notes).toBe('Beta note');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowBetaId]!.properties.done).toBe(false);
+    expect(lvRoot.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true, shiftKey: true });
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBeUndefined();
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBeUndefined();
+
+    // Undo once more so Alpha/Beta return to initial values cleanly
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true });
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+
+    // Persistence check after clearing with Backspace, flushing, and reopening
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Backspace' });
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBeUndefined();
+    await session.flush();
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!reopened.ok) throw new Error(reopened.error);
+    expect(reopened.value.getState().pages[rowAlphaId]!.properties.notes).toBeUndefined();
+    expect(vault.text(alphaPath)).toContain('# Keep row comment & anchor #380');
+    await reopened.value.close();
+
+    // 5. Standalone readonly PolarisDadosView mount: Copy TSV works, Delete refuses safely
+    const roHost = document.createElement('div');
+    document.body.append(roHost);
+    const controller = new AbortController();
+    const dataApi = createDataApi({
+      session,
+      ownerIsActive: () => !controller.signal.aborted,
+      isProviderActive: () => true,
+      isHostReadonly: () => true,
+      registerCleanup: (fn) => controller.signal.addEventListener('abort', fn, { once: true }),
+    });
+    cleanups.push(() => {
+      controller.abort();
+      roHost.remove();
+    });
+
+    await act(async () => {
+      mountPolarisDados({
+        element: roHost,
+        databaseId: dbId,
+        editable: false,
+        locale: 'en',
+        signal: controller.signal,
+        data: dataApi,
+      });
+    });
+    const roTable = await waitForSelector<HTMLTableElement>(roHost, 'table.polaris-dados-grid');
+    const roScoreCell = roTable.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${rowGammaId}"] td[data-col-id="score"]`,
+    )!;
+    const roTotalCell = roTable.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${rowGammaId}"] td[data-col-id="total"]`,
+    )!;
+    await act(async () => {
+      roScoreCell.focus();
+      dispatchKey(roScoreCell, { key: 'ArrowRight', shiftKey: true });
+    });
+    // Step right across columns to select up to total via Shift+Click
+    await act(async () => {
+      roTotalCell.dispatchEvent(new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }));
+      roTotalCell.dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    await flushTicks(2);
+    const writesBeforeRo = getApplyCount();
+    const copyCountBeforeRo = clipboard.writes.length;
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'c', ctrlKey: true });
+      dispatchKey(document.activeElement!, { key: 'Delete' });
+    });
+    await flushTicks(4);
+    expect(clipboard.writes.length).toBe(copyCountBeforeRo + 1);
+    expect(clipboard.writes.at(-1)!).toContain('99');
+    expect(clipboard.writes.at(-1)!).toContain('198');
+    expect(getApplyCount()).toBe(writesBeforeRo);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+  });
+
+  it('preserves focus in clipboard fallback, keeps BulkEdit & DraftInput intact, enforces session clearPilotDataCells guards, and provides pt/en/es messages', async () => {
+    // 1. Clipboard fallback without navigator.clipboard preserves activeElement
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    const focusBtn = document.createElement('button');
+    focusBtn.type = 'button';
+    focusBtn.textContent = 'Cell Anchor';
+    document.body.append(focusBtn);
+    focusBtn.focus();
+    const fallbackEvents: string[] = [];
+    const onDocCopy = (event: ClipboardEvent) => {
+      if (event.clipboardData) {
+        fallbackEvents.push(event.clipboardData.getData('text/plain'));
+      }
+    };
+    document.addEventListener('copy', onDocCopy);
+    try {
+      await copyPlainTextToClipboard('Alpha\t10\nBeta\t25', document);
+      expect(document.activeElement).toBe(focusBtn);
+    } finally {
+      document.removeEventListener('copy', onDocCopy);
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+      focusBtn.remove();
+    }
+
+    // 2. Translations pt/en/es
+    for (const loc of ['pt', 'en', 'es'] as const) {
+      expect(t('database.cellsCopied', { count: 4 }, loc)).toContain('4');
+      expect(t('database.cellsCleared', { count: 4 }, loc)).toContain('4');
+      expect(t('database.protectedRangeRefused', undefined, loc).length).toBeGreaterThan(5);
+      expect(t('database.readonlyRangeRefused', undefined, loc).length).toBeGreaterThan(5);
+      expect(providerMessages(loc).cellsCopied(3)).toContain('3');
+      expect(providerMessages(loc).cellsCleared(3)).toContain('3');
+    }
+
+    // 3. Session clearPilotDataCells guards (stale revision, #357 protection, all-empty no-op) + BulkEdit coexistence
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId, rowBetaId, rowGammaId } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const rev = session.pilotDataRevision(dbId);
+    const staleRes = session.clearPilotDataCells({
+      databaseId: dbId,
+      cells: [{ rowId: rowAlphaId, propertyId: 'notes' }],
+      expectedRevision: '00000000-0000-0000-0000-000000000000:r999',
+    });
+    expect(staleRes.ok).toBe(false);
+    if (!staleRes.ok) expect(staleRes.code).toBe('stale-revision');
+
+    session.unreadable.add(rowBetaId);
+    session.protectedReasons.set(rowBetaId, 'Protected row #357');
+    const protectedRes = session.clearPilotDataCells({
+      databaseId: dbId,
+      cells: [
+        { rowId: rowAlphaId, propertyId: 'notes' },
+        { rowId: rowBetaId, propertyId: 'notes' },
+      ],
+      expectedRevision: rev,
+    });
+    expect(protectedRes.ok).toBe(false);
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Alpha note');
+    session.unreadable.delete(rowBetaId);
+    session.protectedReasons.delete(rowBetaId);
+
+    const noopRes = session.clearPilotDataCells({
+      databaseId: dbId,
+      cells: [{ rowId: rowGammaId, propertyId: 'status' }],
+      expectedRevision: session.pilotDataRevision(dbId),
+    });
+    expect(noopRes).toEqual({
+      ok: true,
+      clearedCount: 0,
+      revision: session.pilotDataRevision(dbId),
+    });
+
+    // BulkEdit row checkbox + DraftInput 1x1 Delete safety in DatabaseView
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      host.remove();
+    });
+    await act(async () => {
+      root.render(createElement(LiveDatabaseView, { id: dbId, editable: true }));
+    });
+    const table = await waitForSelector<HTMLTableElement>(host, 'table.db-table');
+    const rowCheckbox = table.querySelector<HTMLInputElement>(
+      `tbody tr[data-row-id="${rowAlphaId}"] input.db-row-checkbox`,
+    )!;
+    await act(async () => {
+      rowCheckbox.click();
+    });
+    await flushTicks(2);
+    expect(host.querySelector('.db-bulk-bar')).not.toBeNull();
+    expect(table.querySelectorAll('td[data-cell-selected="true"]').length).toBe(0);
+
+    // 1x1 focus on DraftInput: Delete does NOT clear whole cell via grid shortcut
+    const notesInput = table.querySelector<HTMLInputElement>('input[aria-label="Notes of Alpha"]')!;
+    await act(async () => {
+      notesInput.focus();
+      dispatchKey(notesInput, { key: 'Delete' });
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Alpha note');
+  });
+});

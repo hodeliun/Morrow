@@ -1,6 +1,7 @@
 import type { PageId } from '../../core/model';
 import {
   captureCellPatchInput,
+  captureClearCellsInput,
   captureDataApiHistoryInput,
   type DataApi,
   type DataApiSnapshot,
@@ -168,6 +169,18 @@ export function createProviderDataScope(
             if (!editable()) return readonly();
             if (!captured.patch) return invalidValue();
             return source.patchRichTextCell!(captured.patch);
+          },
+        }
+      : {}),
+    ...(source.clearCells
+      ? {
+          clearCells(input: Parameters<NonNullable<DataApi['clearCells']>>[0]) {
+            if (!active()) return inactive();
+            const captured = captureClearCellsInput(input, 'opaque');
+            if (captured.databaseId !== null && captured.databaseId !== databaseId) return outOfScope();
+            if (!editable()) return readonly();
+            if (!captured.input) return invalidValue();
+            return source.clearCells!(captured.input);
           },
         }
       : {}),

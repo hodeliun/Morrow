@@ -32,14 +32,21 @@ import {
   Zap,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
 import { dateTimeCalendarDay, isValidCivilDate, parseDateTimeInput } from '../../../core/dateTimeDuration';
+import {
+  formatCivilDate,
+  formatDuration,
+  formatTimestampDisplay,
+} from '../../../core/dateTimeDuration';
 import { inspectDatabaseDependencies } from '../../../core/databaseDependencies';
 import type { DatabaseDependencyMap } from '../../../core/databaseDependencies';
 import {
   databaseRowLabel,
   filterOpsFor,
+  formatValue,
+  formulaResult,
   arrangeGroups,
   groupKey,
   groupRows,
@@ -55,8 +62,23 @@ import {
   newView,
   valueOf,
 } from '../../../core/database';
+import {
+  cellRangeSize,
+  copyPlainTextToClipboard,
+  expandCellRange,
+  isCellInRange,
+  isEditableCellPropertyType,
+  resolveIdCellRange,
+  serializeCellRangeTsv,
+  type CellRangeDirection,
+  type IdCellCoord,
+  type IdCellRangeSelection,
+} from '../../../core/cellRange';
+import type { Command } from '../../../core/commands';
 import { displayTitle, VIEW_TYPES } from '../../../core/model';
+import { formatPropNumber } from '../../../core/numberFormatting';
 import { unclaimedKeys } from '../../../core/properties';
+import { resolveLinkTarget } from '../../../core/search';
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from '../../../core/migrations';
 import type {
   DocNode,
@@ -68,13 +90,16 @@ import type {
   PropValue,
   ViewDef,
   ViewType,
+  WorkspaceState,
 } from '../../../core/model';
 import { fileUrl } from '../../platform/attachments';
 import { newId, pickFiles, saveFile } from '../../platform/files';
 import { eventsToIcs, parseIcs } from '../../../core/ics';
 import { toast } from '../../ui';
 import { openPage } from '../../router';
-import { getState, run, useWorkspace } from '../../workspace';
+import { getSession, getState, run, runAll, stepProperties, useWorkspace } from '../../workspace';
+import { isImeComposingEvent } from '../../dados/cellEditing';
+import { ownsUndo } from '../../editor/commits';
 import { usePreferences } from '../../platform/preferences';
 import { Menu } from '../Menu';
 import { Popover } from '../Popover';
@@ -1627,6 +1652,94 @@ function ColumnResizer({
   );
 }
 
+function isOriginTextControl(target: EventTarget | null): boolean {
+  if (target instanceof HTMLTextAreaElement) return true;
+  if (target instanceof HTMLInputElement) {
+    return !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(target.type);
+  }
+  return target instanceof HTMLElement && target.isContentEditable;
+}
+
+function hasOriginTextSelection(target: EventTarget | null): boolean {
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+    if (['checkbox', 'radio', 'button'].includes(target.type)) return false;
+    try {
+      return (
+        typeof target.selectionStart === 'number' &&
+        typeof target.selectionEnd === 'number' &&
+        target.selectionStart !== target.selectionEnd
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function formatOriginCellText(
+  row: PageMeta,
+  column: typeof TITLE_PROP | PropDef,
+  database: DatabaseDef,
+  state: WorkspaceState,
+): string {
+  if (column === TITLE_PROP) return row.title;
+  const locale = dateLocale();
+  if (column.type === 'formula') {
+    const result = formulaResult(row, column, database);
+    if (result.error) return t('database.error');
+    if (typeof result.value === 'number') {
+      if (column.display === 'bar' || column.display === 'scale') {
+        return formatPropNumber(result.value, { ...column, display: undefined }, locale);
+      }
+      if (
+        column.display ||
+        column.currency ||
+        column.precision !== undefined ||
+        column.locale ||
+        column.negativeStyle
+      ) {
+        return formatPropNumber(result.value, column, locale);
+      }
+    }
+    return formatValue(column, result.value);
+  }
+  if (column.type === 'createdTime') {
+    return formatTimestampDisplay(row.createdAt, locale, column.timezone);
+  }
+  if (column.type === 'updatedTime') {
+    return formatTimestampDisplay(row.updatedAt, locale, column.timezone);
+  }
+  const raw = row.properties[column.id] ?? null;
+  if (raw === null || raw === undefined) return '';
+  if (column.type === 'number' && typeof raw === 'number') {
+    const fmt =
+      column.display === 'bar' || column.display === 'scale'
+        ? { ...column, display: undefined }
+        : column;
+    return formatPropNumber(raw, fmt, locale);
+  }
+  if (column.type === 'date' && typeof raw === 'string') {
+    return formatCivilDate(raw, locale);
+  }
+  if (column.type === 'datetime' && typeof raw === 'string') {
+    return formatTimestampDisplay(raw, locale, column.timezone);
+  }
+  if (column.type === 'duration' && typeof raw === 'number') {
+    return formatDuration(raw, column.durationUnit);
+  }
+  if (column.type === 'relation') {
+    const targets = Array.isArray(raw) ? raw : [String(raw)];
+    return targets
+      .map((target) => {
+        const id = resolveLinkTarget(state, target);
+        const page = id ? state.pages[id] : undefined;
+        return page ? databaseRowLabel(state, page) : target;
+      })
+      .join(', ');
+  }
+  return formatValue(column, raw);
+}
+
 function TableView({
   dbId,
   database,
@@ -1642,6 +1755,16 @@ function TableView({
   onToggleRow: (id: PageId, shiftKey: boolean) => void;
   onToggleAll: (ids: PageId[], checked: boolean) => void;
 }) {
+  const state = useWorkspace();
+  const tableRef = useRef<HTMLTableElement>(null);
+  const [cellRange, setCellRange] = useState<IdCellRangeSelection | null>(null);
+  const [isDraggingCells, setIsDraggingCells] = useState(false);
+  const dragAnchorRef = useRef<IdCellCoord | null>(null);
+  const isDraggingRef = useRef(false);
+  const suppressClickRef = useRef(false);
+  const handledShiftPointerRef = useRef(false);
+  const updatingRangeFocusRef = useRef(false);
+  const pendingCellFocusRef = useRef<IdCellCoord | null>(null);
   const [header, setHeader] = useState<{ prop: PropDef; anchor: HTMLElement } | null>(null);
   const [titleMenuAnchor, setTitleMenuAnchor] = useState<HTMLElement | null>(null);
   const [inserting, setInserting] = useState<{
@@ -1665,6 +1788,183 @@ function TableView({
   const rowHeight = view.rowHeight ?? 'normal';
   const columns = viewColumns(view, props);
   const keyOf = (column: (typeof columns)[number]) => (column === TITLE_PROP ? TITLE_PROP : column.id);
+  const rowIds = useMemo(() => rows.map((row) => row.id), [rows]);
+  const colIds = useMemo(
+    () => columns.map((column) => (column === TITLE_PROP ? TITLE_PROP : column.id)),
+    [columns],
+  );
+  const resolvedRange = useMemo(
+    () => resolveIdCellRange(cellRange, rowIds, colIds),
+    [cellRange, rowIds, colIds],
+  );
+  const isMultiCellSelected = resolvedRange ? cellRangeSize(resolvedRange.bounds) > 1 : false;
+
+  const focusTableCell = (coord: IdCellCoord) => {
+    const table = tableRef.current;
+    if (!table) return;
+    const cell = table.querySelector<HTMLTableCellElement>(
+      `tbody tr[data-row-id="${CSS.escape(coord.rowId)}"] td[data-col-id="${CSS.escape(coord.colId)}"]`,
+    );
+    if (!cell) return;
+    updatingRangeFocusRef.current = true;
+    try {
+      cell.focus({ preventScroll: true });
+    } finally {
+      updatingRangeFocusRef.current = false;
+    }
+  };
+
+  useLayoutEffect(() => {
+    const pending = pendingCellFocusRef.current;
+    if (!pending) return;
+    pendingCellFocusRef.current = null;
+    const table = tableRef.current;
+    if (!table) return;
+    if (document.activeElement && table.contains(document.activeElement)) return;
+    focusTableCell(pending);
+  });
+
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent) => {
+      const anchor = dragAnchorRef.current;
+      const table = tableRef.current;
+      if (!anchor || !table) return;
+      const targetEl =
+        event.target && typeof (event.target as Element).closest === 'function'
+          ? (event.target as Element)
+          : null;
+      let cell = targetEl?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+      if ((!cell || cell.closest('table') !== table) && typeof document.elementFromPoint === 'function') {
+        const pointEl = document.elementFromPoint(event.clientX, event.clientY);
+        cell = pointEl?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+      }
+      if (!cell || cell.closest('table') !== table) return;
+      const rowId = cell.dataset.rowId;
+      const colId = cell.dataset.colId;
+      if (!rowId || !colId) return;
+      if (!isDraggingRef.current && rowId === anchor.rowId && colId === anchor.colId) return;
+      isDraggingRef.current = true;
+      setIsDraggingCells(true);
+      window.getSelection()?.removeAllRanges();
+      const focusCoord: IdCellCoord = { rowId, colId };
+      setCellRange({ anchor, focus: focusCoord });
+      focusTableCell(focusCoord);
+    };
+    const finishDrag = () => {
+      if (!dragAnchorRef.current && !isDraggingRef.current) return;
+      if (isDraggingRef.current) {
+        suppressClickRef.current = true;
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+      dragAnchorRef.current = null;
+      isDraggingRef.current = false;
+      setIsDraggingCells(false);
+    };
+    document.addEventListener('pointermove', onPointerMove, true);
+    document.addEventListener('pointerup', finishDrag, true);
+    document.addEventListener('pointercancel', finishDrag, true);
+    return () => {
+      document.removeEventListener('pointermove', onPointerMove, true);
+      document.removeEventListener('pointerup', finishDrag, true);
+      document.removeEventListener('pointercancel', finishDrag, true);
+    };
+  }, []);
+
+  const copySelectedCells = (copyEvent?: ClipboardEvent): boolean => {
+    if (!resolvedRange) return false;
+    const tsv = serializeCellRangeTsv(resolvedRange.bounds, (r, c) =>
+      formatOriginCellText(rows[r]!, columns[c]!, database, state),
+    );
+    void copyPlainTextToClipboard(tsv, document, copyEvent);
+    return true;
+  };
+
+  const clearSelectedCells = (): void => {
+    if (!resolvedRange) return;
+    if (!editable) {
+      toast(t('database.readonlyRangeRefused'), { tone: 'error' });
+      return;
+    }
+    const session = getSession();
+    const affectedRows = rows.slice(resolvedRange.bounds.rowStart, resolvedRange.bounds.rowEnd + 1);
+    const blockedRow = affectedRows.find(
+      (row) => session.unreadable.has(row.id) || session.protectedReasons.has(row.id) || row.encrypted,
+    );
+    if (blockedRow || session.unreadable.has(dbId) || session.protectedReasons.has(dbId)) {
+      const reason =
+        (blockedRow ? session.protectedReasons.get(blockedRow.id) : undefined) ??
+        session.protectedReasons.get(dbId) ??
+        t('database.protectedRangeRefused');
+      toast(reason, { tone: 'error' });
+      return;
+    }
+    const byRow = new Map<PageId, Record<string, PropValue>>();
+    let clearedCount = 0;
+    for (let r = resolvedRange.bounds.rowStart; r <= resolvedRange.bounds.rowEnd; r += 1) {
+      const row = rows[r]!;
+      for (let c = resolvedRange.bounds.colStart; c <= resolvedRange.bounds.colEnd; c += 1) {
+        const column = columns[c]!;
+        if (column === TITLE_PROP || !isEditableCellPropertyType(column.type)) continue;
+        const currentValue = row.properties[column.id];
+        if (!Object.hasOwn(row.properties, column.id) || currentValue === null || currentValue === undefined) {
+          continue;
+        }
+        let values = byRow.get(row.id);
+        if (!values) {
+          values = {};
+          byRow.set(row.id, values);
+        }
+        values[column.id] = null;
+        clearedCount += 1;
+      }
+    }
+    if (clearedCount === 0) return;
+    const now = Date.now();
+    const commands: Command[] = [...byRow.entries()].map(([rowId, values]) => ({
+      type: 'page.setProperties',
+      id: rowId,
+      values,
+      now,
+    }));
+    pendingCellFocusRef.current = cellRange?.focus ?? null;
+    runAll(commands);
+  };
+
+  const moveOrExpandCellRange = (
+    targetCell: HTMLTableCellElement,
+    direction: CellRangeDirection,
+    shiftKey: boolean,
+  ): boolean => {
+    const activeRowId = targetCell.dataset.rowId;
+    const activeColId = targetCell.dataset.colId;
+    if (!activeRowId || !activeColId) return false;
+    const activeRowIdx = rowIds.indexOf(activeRowId);
+    const activeColIdx = colIds.indexOf(activeColId);
+    if (activeRowIdx < 0 || activeColIdx < 0) return false;
+
+    const expanded = expandCellRange(
+      shiftKey && resolvedRange
+        ? { anchor: resolvedRange.anchor, focus: resolvedRange.focus }
+        : null,
+      { rowIndex: activeRowIdx, colIndex: activeColIdx },
+      direction,
+      rowIds.length,
+      colIds.length,
+    );
+    if (!expanded) return false;
+    const nextAnchor: IdCellCoord = shiftKey
+      ? { rowId: rowIds[expanded.anchor.rowIndex]!, colId: colIds[expanded.anchor.colIndex]! }
+      : { rowId: rowIds[expanded.focus.rowIndex]!, colId: colIds[expanded.focus.colIndex]! };
+    const nextFocus: IdCellCoord = {
+      rowId: rowIds[expanded.focus.rowIndex]!,
+      colId: colIds[expanded.focus.colIndex]!,
+    };
+    setCellRange({ anchor: nextAnchor, focus: nextFocus });
+    focusTableCell(nextFocus);
+    return true;
+  };
   const moveColumn = (key: string, before: string) =>
     updateView(dbId, view.id, (current) => ({
       ...current,
@@ -1717,10 +2017,202 @@ function TableView({
   return (
     <div className="db-table-wrap">
       <table
-        className={`db-table${editable ? ' is-filled' : ''} is-row-${rowHeight}`}
+        ref={tableRef}
+        className={`db-table${editable ? ' is-filled' : ''}${isDraggingCells ? ' is-cell-dragging' : ''} is-row-${rowHeight}`}
         data-frozen-columns={frozen}
         data-row-height={rowHeight}
         style={{ width: total }}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          const target = event.target as HTMLElement;
+          if (
+            target.closest(
+              '.db-col-select, .db-resize, thead, [data-action="db-row-expand"], .db-panel, [role="dialog"], [role="menu"]',
+            )
+          ) {
+            return;
+          }
+          const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+          if (!cell || cell.closest('table') !== tableRef.current) return;
+          const rowId = cell.dataset.rowId;
+          const colId = cell.dataset.colId;
+          if (!rowId || !colId) return;
+          const coord: IdCellCoord = { rowId, colId };
+          if (event.shiftKey) {
+            event.preventDefault();
+            handledShiftPointerRef.current = true;
+            const activeCell =
+              document.activeElement instanceof HTMLElement
+                ? document.activeElement.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]')
+                : null;
+            const fallbackCoord: IdCellCoord =
+              activeCell &&
+              activeCell.closest('table') === tableRef.current &&
+              activeCell.dataset.rowId &&
+              activeCell.dataset.colId
+                ? { rowId: activeCell.dataset.rowId, colId: activeCell.dataset.colId }
+                : coord;
+            setCellRange((current) => ({ anchor: current?.anchor ?? fallbackCoord, focus: coord }));
+            focusTableCell(coord);
+            return;
+          }
+          handledShiftPointerRef.current = false;
+          dragAnchorRef.current = coord;
+          isDraggingRef.current = false;
+          setCellRange({ anchor: coord, focus: coord });
+        }}
+        onClickCapture={(event) => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (event.shiftKey) {
+            const target = event.target as HTMLElement;
+            if (
+              target.closest(
+                '.db-col-select, .db-resize, thead, [data-action="db-row-expand"], .db-panel, [role="dialog"], [role="menu"]',
+              )
+            ) {
+              return;
+            }
+            const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+            if (!cell || cell.closest('table') !== tableRef.current) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!handledShiftPointerRef.current) {
+              const rowId = cell.dataset.rowId;
+              const colId = cell.dataset.colId;
+              if (rowId && colId) {
+                const coord: IdCellCoord = { rowId, colId };
+                setCellRange((current) => ({ anchor: current?.anchor ?? coord, focus: coord }));
+                focusTableCell(coord);
+              }
+            }
+            handledShiftPointerRef.current = false;
+          }
+        }}
+        onFocusCapture={(event) => {
+          if (updatingRangeFocusRef.current || isDraggingRef.current) return;
+          const target = event.target as HTMLElement;
+          if (target.closest('.db-col-select, thead, [data-action="db-row-expand"], .db-panel, [role="dialog"], [role="menu"]')) {
+            return;
+          }
+          const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+          if (!cell || cell.closest('table') !== tableRef.current) return;
+          const rowId = cell.dataset.rowId;
+          const colId = cell.dataset.colId;
+          if (!rowId || !colId) return;
+          setCellRange({ anchor: { rowId, colId }, focus: { rowId, colId } });
+        }}
+        onCopy={(event) => {
+          if (!resolvedRange) return;
+          if (!isMultiCellSelected && hasOriginTextSelection(event.target)) return;
+          copySelectedCells(event.nativeEvent);
+        }}
+        onKeyDownCapture={(event) => {
+          if (isImeComposingEvent(event.nativeEvent)) return;
+          const target = event.target as HTMLElement;
+          if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
+          if (
+            isMultiCellSelected &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            (event.key === 'Delete' || event.key === 'Backspace')
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            clearSelectedCells();
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.defaultPrevented || isImeComposingEvent(event.nativeEvent)) return;
+          const target = event.target as HTMLElement;
+          if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
+          const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+          if (!cell || cell.closest('table') !== tableRef.current) return;
+
+          const inText = isOriginTextControl(target);
+          if (
+            ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key) &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey
+          ) {
+            if (event.shiftKey) {
+              const verticalInSingleLineInput =
+                target instanceof HTMLInputElement &&
+                (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+                cell.dataset.propType !== 'number' &&
+                cell.dataset.propType !== 'datetime' &&
+                cell.dataset.propType !== 'duration';
+              if (isMultiCellSelected || !inText || verticalInSingleLineInput) {
+                if (moveOrExpandCellRange(cell, event.key as CellRangeDirection, true)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }
+              }
+              return;
+            }
+            if (!inText) {
+              if (moveOrExpandCellRange(cell, event.key as CellRangeDirection, false)) {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            }
+            return;
+          }
+
+          const key = event.key.toLowerCase();
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === 'c') {
+            if (!resolvedRange) return;
+            if (!isMultiCellSelected && hasOriginTextSelection(target)) return;
+            if (copySelectedCells()) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+            return;
+          }
+
+          if (
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            (event.key === 'Delete' || event.key === 'Backspace')
+          ) {
+            if (!resolvedRange || inText) return;
+            event.preventDefault();
+            event.stopPropagation();
+            clearSelectedCells();
+            return;
+          }
+
+          if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key === 'Escape') {
+            if (cellRange && (isMultiCellSelected || !inText)) {
+              setCellRange(null);
+              event.preventDefault();
+              event.stopPropagation();
+            }
+            return;
+          }
+
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === 'z' || key === 'y')) {
+            if (ownsUndo(target)) return;
+            const redo = key === 'y' || event.shiftKey;
+            const coord =
+              cell.dataset.rowId && cell.dataset.colId
+                ? { rowId: cell.dataset.rowId, colId: cell.dataset.colId }
+                : null;
+            pendingCellFocusRef.current = coord;
+            event.preventDefault();
+            event.stopPropagation();
+            stepProperties(redo ? 'redo' : 'undo');
+          }
+        }}
       >
         <colgroup>
           {editable && <col className="db-col-select" style={{ width: SELECT_WIDTH }} />}
@@ -1859,7 +2351,7 @@ function TableView({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => {
+          {rows.map((row, rowIndex) => {
             const isSelected = editable && selectedIds.has(row.id);
             const isExpanded = Boolean(expandedByView[`${view.id}:${row.id}`]);
             const rowClass = `${isSelected ? 'is-selected' : ''}${isExpanded ? ' is-row-expanded' : ''}`.trim();
@@ -1907,9 +2399,35 @@ function TableView({
                     />
                   </td>
                 )}
-                {columns.map((column, index) =>
-                  column === TITLE_PROP ? (
-                    <td key={TITLE_PROP} className={`db-col-title${stuckClass(index)}`} style={stuck(index, false)}>
+                {columns.map((column, index) => {
+                  const colId = keyOf(column);
+                  const inCellRange = resolvedRange
+                    ? isCellInRange(resolvedRange.bounds, rowIndex, index)
+                    : false;
+                  const isCellAnchor = resolvedRange
+                    ? rowIndex === resolvedRange.anchor.rowIndex && index === resolvedRange.anchor.colIndex
+                    : false;
+                  const isCellFocus = resolvedRange
+                    ? rowIndex === resolvedRange.focus.rowIndex && index === resolvedRange.focus.colIndex
+                    : false;
+                  const rangeClasses = `${inCellRange ? ' is-cell-selected' : ''}${isCellAnchor ? ' is-cell-anchor' : ''}${isCellFocus ? ' is-cell-focus' : ''}`;
+                  const rangeAttrs = {
+                    tabIndex: -1,
+                    'data-row-id': row.id,
+                    'data-col-id': colId,
+                    'data-row-index': rowIndex,
+                    'data-col-index': index,
+                    'data-cell-selected': inCellRange ? 'true' : undefined,
+                    'data-cell-anchor': isCellAnchor ? 'true' : undefined,
+                    'data-cell-focus': isCellFocus ? 'true' : undefined,
+                  } as const;
+                  return column === TITLE_PROP ? (
+                    <td
+                      key={TITLE_PROP}
+                      {...rangeAttrs}
+                      className={`db-col-title${stuckClass(index)}${rangeClasses}`}
+                      style={stuck(index, false)}
+                    >
                       <RowTitle
                         row={row}
                         titleLabel={titleLabel}
@@ -1922,10 +2440,11 @@ function TableView({
                   ) : (
                     <td
                       key={column.id}
+                      {...rangeAttrs}
                       data-prop-type={column.type}
                       className={
                         // a tick box sits in the middle of its column, against the left edge it looked cramped
-                        `${column.type === 'checkbox' ? 'db-col-checkbox' : ''}${stuckClass(index)}`.trim() ||
+                        `${column.type === 'checkbox' ? 'db-col-checkbox' : ''}${stuckClass(index)}${rangeClasses}`.trim() ||
                         undefined
                       }
                       style={stuck(index, false)}
@@ -1938,8 +2457,8 @@ function TableView({
                         expanded={isExpanded}
                       />
                     </td>
-                  ),
-                )}
+                  );
+                })}
                 {editable && <td />}
               </tr>
             );

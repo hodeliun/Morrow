@@ -6,11 +6,22 @@ export type PilotDataHistoryCellValue =
   | { readonly present: false; readonly value: null }
   | { readonly present: true; readonly value: number | string | boolean | readonly string[] | null };
 
-export interface PilotDataHistoryEntry {
+export interface PilotDataHistoryCellChange {
   readonly rowId: PageId;
   readonly propertyId: string;
   readonly before: PilotDataHistoryCellValue;
   readonly after: PilotDataHistoryCellValue;
+}
+
+export interface PilotDataHistoryBatchEntry {
+  readonly kind: 'batch';
+  readonly changes: readonly PilotDataHistoryCellChange[];
+}
+
+export type PilotDataHistoryEntry = PilotDataHistoryCellChange | PilotDataHistoryBatchEntry;
+
+export function isPilotDataHistoryBatch(entry: PilotDataHistoryEntry): entry is PilotDataHistoryBatchEntry {
+  return 'kind' in entry && entry.kind === 'batch';
 }
 
 export interface PilotDataHistorySnapshot {
@@ -90,11 +101,21 @@ function freezeCellValue(value: PilotDataHistoryCellValue): PilotDataHistoryCell
   return Object.freeze({ ...value });
 }
 
-function freezeEntry(entry: PilotDataHistoryEntry): PilotDataHistoryEntry {
+function freezeCellChange(change: PilotDataHistoryCellChange): PilotDataHistoryCellChange {
   return Object.freeze({
-    rowId: entry.rowId,
-    propertyId: entry.propertyId,
-    before: freezeCellValue(entry.before),
-    after: freezeCellValue(entry.after),
+    rowId: change.rowId,
+    propertyId: change.propertyId,
+    before: freezeCellValue(change.before),
+    after: freezeCellValue(change.after),
   });
+}
+
+function freezeEntry(entry: PilotDataHistoryEntry): PilotDataHistoryEntry {
+  if (isPilotDataHistoryBatch(entry)) {
+    return Object.freeze({
+      kind: 'batch' as const,
+      changes: Object.freeze(entry.changes.map(freezeCellChange)),
+    });
+  }
+  return freezeCellChange(entry);
 }

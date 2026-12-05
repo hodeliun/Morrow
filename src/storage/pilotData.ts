@@ -15,6 +15,11 @@ export interface PilotDataBackend {
     value: unknown;
     expectedRevision: string;
   }): { ok: true; revision: string } | { ok: false; code: string; message: string };
+  clearCells(input: {
+    databaseId: PageId;
+    cells: unknown;
+    expectedRevision: string;
+  }): { ok: true; clearedCount: number; revision: string } | { ok: false; code: string; message: string };
   history(input: {
     databaseId: PageId;
     direction: 'undo' | 'redo';
@@ -28,6 +33,7 @@ export function createPilotDataBackend(session: WorkspaceSession): PilotDataBack
   return {
     snapshot: (databaseId) => snapshot(session, databaseId),
     patchCell: (input) => session.patchPilotDataCell(input),
+    clearCells: (input) => session.clearPilotDataCells(input),
     history: (input) => session.pilotDataHistoryChange(input),
     flush: () => session.flush(),
   };

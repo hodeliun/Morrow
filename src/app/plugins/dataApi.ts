@@ -94,6 +94,15 @@ export type DataApiPatchResult =
     }
   | { readonly status: 'error'; readonly code: DataApiErrorCode; readonly message: string };
 
+export type DataApiClearCellsResult =
+  | {
+      readonly status: 'staged';
+      readonly databaseId: PageId;
+      readonly clearedCount: number;
+      readonly revision: string;
+    }
+  | { readonly status: 'error'; readonly code: DataApiErrorCode; readonly message: string };
+
 export type DataApiHistoryResult =
   | {
       readonly status: 'staged' | 'no-op';
@@ -183,6 +192,12 @@ export interface DataApi {
     value: string | null;
     expectedRevision: string;
   }): DataApiPatchResult;
+  /** Atomically clears editable cells in one undoable batch; the caller must flush to persist. */
+  clearCells?(input: {
+    databaseId: PageId;
+    cells: readonly { readonly rowId: PageId; readonly propertyId: string }[];
+    expectedRevision: string;
+  }): DataApiClearCellsResult;
   /** Restores one contextual data-cell edit in memory; the caller must flush to persist it. */
   history(input: {
     databaseId: PageId;
@@ -412,6 +427,33 @@ export function createDataApi(options: {
     }): DataApiPatchResult {
       return patch(input, 'richText');
     },
+    clearCells(input: {
+      databaseId: PageId;
+      cells: readonly { readonly rowId: PageId; readonly propertyId: string }[];
+      expectedRevision: string;
+    }): DataApiClearCellsResult {
+      if (!isActive()) return apiError('owner-inactive', 'This plugin data API handle is no longer active.');
+      if (options.isHostReadonly()) return apiError('host-readonly', 'Morrow is in read-only mode.');
+      const captured = captureClearCellsInput(input);
+      if (captured.databaseId !== null && !options.isProviderActive(captured.databaseId)) {
+        return apiError('provider-inactive', 'No active provider owns this database.');
+      }
+      if (!captured.input) {
+        return apiError('invalid-value', 'Cell clear requires a valid database, cells list, and revision.');
+      }
+      const { databaseId, cells, expectedRevision } = captured.input;
+      const snapshot = backend.snapshot(databaseId);
+      if (snapshot.status === 'missing') return apiError('not-opted-in', 'That database is not opted in.');
+      if (snapshot.status === 'unsupported') return apiError('unsupported', snapshot.diagnostic.message);
+      const result = backend.clearCells({ databaseId, cells, expectedRevision });
+      if (!result.ok) return apiError(result.code as DataApiErrorCode, result.message);
+      return freeze({
+        status: 'staged' as const,
+        databaseId,
+        clearedCount: result.clearedCount,
+        revision: result.revision,
+      });
+    },
     history(input: {
       databaseId: PageId;
       direction: 'undo' | 'redo';
@@ -532,6 +574,17 @@ export interface CapturedDataApiHistoryInput {
   input: DataApiHistoryInput | null;
 }
 
+export interface DataApiClearCellsInput {
+  databaseId: PageId;
+  cells: readonly { readonly rowId: PageId; readonly propertyId: string }[];
+  expectedRevision: string;
+}
+
+export interface CapturedDataApiClearCellsInput {
+  databaseId: PageId | null;
+  input: DataApiClearCellsInput | null;
+}
+
 type RevisionValidation = 'native' | 'opaque';
 
 /** Captures own data fields once and rejects getters/setters before authorization or mutation. */
@@ -641,6 +694,49 @@ export function captureDataApiHistoryInput(
     input: {
       databaseId,
       direction: values.direction,
+      expectedRevision: values.expectedRevision,
+    },
+  };
+}
+
+/** Captures cell-clear batch fields once so provider authorization and mutation use the same values. */
+export function captureClearCellsInput(
+  input: unknown,
+  revisionValidation: RevisionValidation = 'native',
+): CapturedDataApiClearCellsInput {
+  const captured = ownDataFields(input, ['databaseId', 'cells', 'expectedRevision']);
+  const values = captured?.values;
+  const databaseId = values && isValidId(values.databaseId) ? values.databaseId : null;
+  if (
+    !captured?.valid ||
+    !values ||
+    databaseId === null ||
+    !isRevision(values.expectedRevision, revisionValidation) ||
+    !Array.isArray(values.cells) ||
+    values.cells.length === 0 ||
+    values.cells.length > 1000
+  ) {
+    return { databaseId, input: null };
+  }
+  const cells: Array<{ rowId: PageId; propertyId: string }> = [];
+  for (const item of values.cells) {
+    const cellFields = ownDataFields(item, ['rowId', 'propertyId']);
+    const cellValues = cellFields?.values;
+    if (
+      !cellFields?.valid ||
+      !cellValues ||
+      !isValidId(cellValues.rowId) ||
+      !isValidId(cellValues.propertyId)
+    ) {
+      return { databaseId, input: null };
+    }
+    cells.push({ rowId: cellValues.rowId, propertyId: cellValues.propertyId });
+  }
+  return {
+    databaseId,
+    input: {
+      databaseId,
+      cells,
       expectedRevision: values.expectedRevision,
     },
   };

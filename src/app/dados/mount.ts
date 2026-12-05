@@ -97,6 +97,18 @@ import {
   isUnaryFilterOperator,
 } from './linkedViewFilters';
 import { cellEditStartKey, isImeComposingEvent, numberEditStartKey } from './cellEditing';
+import {
+  cellRangeSize,
+  copyPlainTextToClipboard,
+  expandCellRange,
+  isCellInRange,
+  isEditableCellPropertyType,
+  resolveIdCellRange,
+  serializeCellRangeTsv,
+  type CellRangeDirection,
+  type IdCellCoord,
+  type IdCellRangeSelection,
+} from '../../core/cellRange';
 import { providerMessages } from './locale';
 import {
   formatFormulaNumber,
@@ -534,6 +546,12 @@ export function mountPolarisDados(
   const expandedCells = new Set<string>();
   const cellExpandKey = (rowId: string, columnId: string) => `${rowId}:${columnId}`;
   const expandFocusKey = (rowId: string, columnId: string) => `expand:${rowId}:${columnId}`;
+  let cellRange: IdCellRangeSelection | null = null;
+  let dragAnchor: IdCellCoord | null = null;
+  let isDraggingRange = false;
+  let suppressNextRangeClick = false;
+  let handledShiftPointerDown = false;
+  let updatingRangeFocus = false;
   let pendingFlush: PendingFlush | null = null;
   let activeRichModal: RichCellModalController | null = null;
   const closeActiveRichModal = () => {
@@ -626,7 +644,46 @@ export function mountPolarisDados(
   const onDocumentPointerDown = () => {
     pointerGesture = { released: false, afterClick: [] };
   };
+  const onDocumentPointerMove = (event: PointerEvent) => {
+    if (!dragAnchor || disposed || signal.aborted) return;
+    const table = container.querySelector<HTMLTableElement>('table.polaris-dados-grid');
+    if (!table) return;
+    const targetEl =
+      event.target && typeof (event.target as Element).closest === 'function'
+        ? (event.target as Element)
+        : null;
+    let cell = targetEl?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    if ((!cell || cell.closest('table') !== table) && typeof document.elementFromPoint === 'function') {
+      const pointEl = document.elementFromPoint(event.clientX, event.clientY);
+      cell = pointEl?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    }
+    if (!cell || cell.closest('table') !== table) return;
+    const rowId = cell.dataset.rowId;
+    const colId = cell.dataset.colId;
+    if (!rowId || !colId) return;
+    if (!isDraggingRange && rowId === dragAnchor.rowId && colId === dragAnchor.colId) return;
+    isDraggingRange = true;
+    table.classList.add('is-cell-dragging');
+    document.defaultView?.getSelection()?.removeAllRanges();
+    cellRange = { anchor: dragAnchor, focus: { rowId, colId } };
+    updatingRangeFocus = true;
+    try {
+      focusGridCell(cell, true);
+    } finally {
+      updatingRangeFocus = false;
+    }
+    syncGridRangeAttributes(table);
+  };
   const onDocumentPointerUp = () => {
+    if (isDraggingRange) {
+      suppressNextRangeClick = true;
+      document.defaultView?.setTimeout(() => {
+        suppressNextRangeClick = false;
+      }, 0);
+    }
+    dragAnchor = null;
+    isDraggingRange = false;
+    container.querySelector<HTMLTableElement>('table.polaris-dados-grid')?.classList.remove('is-cell-dragging');
     const completedGesture = pointerGesture;
     if (!completedGesture) return;
     completedGesture.released = true;
@@ -635,6 +692,10 @@ export function mountPolarisDados(
     }, 0);
   };
   const onDocumentPointerCancel = () => {
+    dragAnchor = null;
+    isDraggingRange = false;
+    suppressNextRangeClick = false;
+    container.querySelector<HTMLTableElement>('table.polaris-dados-grid')?.classList.remove('is-cell-dragging');
     pointerGesture = null;
   };
   const onDocumentClick = () => {
@@ -918,19 +979,24 @@ export function mountPolarisDados(
   };
 
   const focusGridTarget = (target: HTMLElement): HTMLElement | null => {
-    if (target.matches('td[data-focus-key]')) focusGridCell(target as HTMLTableCellElement, true);
-    else if (
-      target instanceof document.defaultView!.HTMLButtonElement &&
-      target.matches('button[data-action="edit"]') &&
-      (target.disabled || target.getAttribute('aria-disabled') === 'true' || target.tabIndex < 0)
-    ) {
-      return null;
-    } else target.focus({ preventScroll: true });
-    const active = document.activeElement;
-    return active instanceof document.defaultView!.HTMLElement &&
-      (target === active || target.contains(active))
-      ? active
-      : null;
+    updatingRangeFocus = true;
+    try {
+      if (target.matches('td[data-focus-key]')) focusGridCell(target as HTMLTableCellElement, true);
+      else if (
+        target instanceof document.defaultView!.HTMLButtonElement &&
+        target.matches('button[data-action="edit"]') &&
+        (target.disabled || target.getAttribute('aria-disabled') === 'true' || target.tabIndex < 0)
+      ) {
+        return null;
+      } else target.focus({ preventScroll: true });
+      const active = document.activeElement;
+      return active instanceof document.defaultView!.HTMLElement &&
+        (target === active || target.contains(active))
+        ? active
+        : null;
+    } finally {
+      updatingRangeFocus = false;
+    }
   };
 
   const restoreGridFocus = (
@@ -3635,6 +3701,149 @@ export function mountPolarisDados(
     if (cancel) cancel.disabled = busy || pendingFlush?.kind === 'cell';
   };
 
+  const syncGridRangeAttributes = (table: HTMLTableElement | null): void => {
+    if (!table) return;
+    const rows = [...table.querySelectorAll<HTMLTableRowElement>('tbody tr[data-row-id]')];
+    const rowIds = rows.map((row) => row.dataset.rowId!);
+    const firstCells = rows[0] ? [...rows[0].querySelectorAll<HTMLTableCellElement>('td[data-col-id]')] : [];
+    const colIds = firstCells.map((cell) => cell.dataset.colId!);
+    const resolved = resolveIdCellRange(cellRange, rowIds, colIds);
+    for (let r = 0; r < rows.length; r += 1) {
+      const cells = [...rows[r]!.querySelectorAll<HTMLTableCellElement>('td[data-col-id]')];
+      for (let c = 0; c < cells.length; c += 1) {
+        const cell = cells[c]!;
+        cell.dataset.rowIndex = String(r);
+        cell.dataset.colIndex = String(c);
+        const inRange = resolved ? isCellInRange(resolved.bounds, r, c) : false;
+        const isAnchor = resolved ? r === resolved.anchor.rowIndex && c === resolved.anchor.colIndex : false;
+        const isFocus = resolved ? r === resolved.focus.rowIndex && c === resolved.focus.colIndex : false;
+        if (inRange) cell.dataset.cellSelected = 'true';
+        else delete cell.dataset.cellSelected;
+        cell.classList.toggle('is-cell-selected', inRange);
+        if (isAnchor) cell.dataset.cellAnchor = 'true';
+        else delete cell.dataset.cellAnchor;
+        cell.classList.toggle('is-cell-anchor', isAnchor);
+        if (isFocus) cell.dataset.cellFocus = 'true';
+        else delete cell.dataset.cellFocus;
+        cell.classList.toggle('is-cell-focus', isFocus);
+      }
+    }
+  };
+
+  const attachGridRangeListeners = (table: HTMLTableElement): void => {
+    table.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || draft || viewDraft || viewPanelOpen) return;
+      const target =
+        event.target && typeof (event.target as Element).closest === 'function'
+          ? (event.target as Element)
+          : null;
+      if (!target) return;
+      if (
+        target.closest(
+          '.polaris-dados-col-resize, thead, [data-action="toggle-expand"], [data-col-menu], [role="dialog"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+      const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+      if (!cell || cell.closest('table') !== table) return;
+      const rowId = cell.dataset.rowId;
+      const colId = cell.dataset.colId;
+      if (!rowId || !colId) return;
+      const coord: IdCellCoord = { rowId, colId };
+      if (event.shiftKey) {
+        event.preventDefault();
+        handledShiftPointerDown = true;
+        const activeCell =
+          document.activeElement instanceof document.defaultView!.Element
+            ? document.activeElement.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]')
+            : null;
+        const fallbackCoord: IdCellCoord =
+          activeCell && activeCell.closest('table') === table && activeCell.dataset.rowId && activeCell.dataset.colId
+            ? { rowId: activeCell.dataset.rowId, colId: activeCell.dataset.colId }
+            : coord;
+        const anchor = cellRange?.anchor ?? fallbackCoord;
+        cellRange = { anchor, focus: coord };
+        updatingRangeFocus = true;
+        try {
+          focusGridCell(cell, true);
+        } finally {
+          updatingRangeFocus = false;
+        }
+        syncGridRangeAttributes(table);
+        return;
+      }
+      handledShiftPointerDown = false;
+      dragAnchor = coord;
+      isDraggingRange = false;
+      cellRange = { anchor: coord, focus: coord };
+      syncGridRangeAttributes(table);
+    });
+
+    table.addEventListener(
+      'click',
+      (event) => {
+        if (suppressNextRangeClick) {
+          suppressNextRangeClick = false;
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        if (event.shiftKey) {
+          const target =
+            event.target && typeof (event.target as Element).closest === 'function'
+              ? (event.target as Element)
+              : null;
+          if (
+            target?.closest(
+              '.polaris-dados-col-resize, thead, [data-action="toggle-expand"], [data-col-menu], [role="dialog"], [role="menu"]',
+            )
+          ) {
+            return;
+          }
+          const cell = target?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+          if (!cell || cell.closest('table') !== table) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!handledShiftPointerDown) {
+            const rowId = cell.dataset.rowId;
+            const colId = cell.dataset.colId;
+            if (rowId && colId) {
+              const coord: IdCellCoord = { rowId, colId };
+              const anchor = cellRange?.anchor ?? coord;
+              cellRange = { anchor, focus: coord };
+              updatingRangeFocus = true;
+              try {
+                focusGridCell(cell, true);
+              } finally {
+                updatingRangeFocus = false;
+              }
+              syncGridRangeAttributes(table);
+            }
+          }
+          handledShiftPointerDown = false;
+        }
+      },
+      true,
+    );
+
+    table.addEventListener('focusin', (event) => {
+      if (updatingRangeFocus || isDraggingRange || draft) return;
+      const target =
+        event.target && typeof (event.target as Element).closest === 'function'
+          ? (event.target as Element)
+          : null;
+      if (!target || target.closest('thead, [data-action="toggle-expand"]')) return;
+      const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+      if (!cell || cell.closest('table') !== table) return;
+      const rowId = cell.dataset.rowId;
+      const colId = cell.dataset.colId;
+      if (!rowId || !colId) return;
+      cellRange = { anchor: { rowId, colId }, focus: { rowId, colId } };
+      syncGridRangeAttributes(table);
+    });
+  };
+
   const renderGrid = (snapshot: ReadySnapshot): HTMLTableElement => {
     const formulaScope = formulaScopeForRender(snapshot);
     const table = document.createElement('table');
@@ -3662,6 +3871,8 @@ export function mountPolarisDados(
     const body = document.createElement('tbody');
     for (const row of snapshot.rows) body.append(renderRow(snapshot, row, formulaScope));
     table.append(body);
+    attachGridRangeListeners(table);
+    syncGridRangeAttributes(table);
     return table;
   };
 
@@ -4297,6 +4508,8 @@ export function mountPolarisDados(
       );
     }
     table.append(body);
+    attachGridRangeListeners(table);
+    syncGridRangeAttributes(table);
     return table;
   };
 
@@ -4524,6 +4737,7 @@ export function mountPolarisDados(
       return cell;
     }
     const cell = document.createElement('td');
+    cell.dataset.rowId = row.id;
     cell.dataset.columnKey = column.key;
     cell.dataset.colId = column.columnId;
     cell.dataset.rowTitle = 'true';
@@ -4566,6 +4780,8 @@ export function mountPolarisDados(
     formulaScope: FormulaEvaluationScope,
   ): HTMLTableCellElement => {
     const cell = document.createElement('td');
+    cell.dataset.rowId = row.id;
+    cell.dataset.colId = property.id;
     cell.dataset.field = property.id;
     cell.dataset.focusKey = gridCellFocusKey(row.id, `property:${property.id}`);
     cell.tabIndex = -1;
@@ -4655,6 +4871,7 @@ export function mountPolarisDados(
       }
     }
     refreshNotices(snapshot);
+    syncGridRangeAttributes(table);
     if (gridFocus) restoreGridFocus(gridFocus, table);
     return true;
   };
@@ -4807,6 +5024,7 @@ export function mountPolarisDados(
       }
     }
     refreshNotices(snapshot);
+    syncGridRangeAttributes(table);
     if (gridFocus) restoreGridFocus(gridFocus, table);
     return true;
   };
@@ -7296,9 +7514,11 @@ export function mountPolarisDados(
       return;
     }
 
+    const hadGridFocus = captureGridFocus(container.querySelector<HTMLTableElement>('table.polaris-dados-grid'));
     busy = true;
     notice = { kind: 'status', message: messages.saving };
-    render(true);
+    if (hadGridFocus) render(false, null, true);
+    else render(true);
     let result;
     try {
       result = data.history({ databaseId, direction, expectedRevision: snapshot.revision });
@@ -7313,7 +7533,8 @@ export function mountPolarisDados(
     if (result.status === 'error') {
       busy = false;
       notice = { kind: 'error', message: messages.saveError(result.message), detail: result.message };
-      render(true);
+      if (hadGridFocus) render(false, null, true);
+      else render(true);
       return;
     }
     if (result.status === 'no-op') {
@@ -7322,11 +7543,12 @@ export function mountPolarisDados(
         kind: 'status',
         message: direction === 'undo' ? messages.nothingToUndo : messages.nothingToRedo,
       };
-      render(true);
+      if (hadGridFocus) render(false, null, true);
+      else render(true);
       return;
     }
     pendingFlush = { kind: 'history', errorDetail: null, retryAvailable: false };
-    await flushPending();
+    await flushPending(hadGridFocus ? { preserveFocus: true } : {});
   }
 
   async function flushPending(
@@ -7468,8 +7690,321 @@ export function mountPolarisDados(
 
     event.preventDefault();
     const nextCell = rows[nextRowIndex]?.cells[nextColumnIndex];
-    if (nextCell) focusGridCell(nextCell);
+    if (nextCell) {
+      const nextRowId = nextCell.dataset.rowId;
+      const nextColId = nextCell.dataset.colId;
+      if (nextRowId && nextColId) {
+        cellRange = {
+          anchor: { rowId: nextRowId, colId: nextColId },
+          focus: { rowId: nextRowId, colId: nextColId },
+        };
+      }
+      updatingRangeFocus = true;
+      try {
+        focusGridCell(nextCell);
+      } finally {
+        updatingRangeFocus = false;
+      }
+      syncGridRangeAttributes(table);
+    }
     return true;
+  };
+
+  const getActiveGridTableModel = (): {
+    readonly table: HTMLTableElement;
+    readonly snapshot: ReadySnapshot;
+    readonly rows: readonly DataApiRow[];
+    readonly columns: readonly (
+      | { readonly kind: 'row-title'; readonly colId: string }
+      | { readonly kind: 'property'; readonly colId: string; readonly property: ProviderProperty }
+    )[];
+    readonly formulaScope: FormulaEvaluationScope;
+  } | null => {
+    const table = container.querySelector<HTMLTableElement>('table.polaris-dados-grid');
+    if (!table || !container.contains(table) || currentSnapshot?.status !== 'ready') return null;
+    const snapshot = currentSnapshot;
+    const formulaScope = formulaScopeForRender(snapshot);
+    if (view && currentViewSnapshot?.status === 'ready') {
+      const projection = linkedProjection(snapshot, currentViewSnapshot.config);
+      if (projection.collapsed || projection.layout !== 'table') return null;
+      return {
+        table,
+        snapshot,
+        rows: projection.rows,
+        columns: projection.properties.map((col) =>
+          col.kind === 'row-title'
+            ? { kind: 'row-title' as const, colId: col.columnId }
+            : { kind: 'property' as const, colId: col.columnId, property: col.property },
+        ),
+        formulaScope,
+      };
+    }
+    return {
+      table,
+      snapshot,
+      rows: snapshot.rows,
+      columns: snapshot.schema.properties.map((property) => ({
+        kind: 'property' as const,
+        colId: property.id,
+        property,
+      })),
+      formulaScope,
+    };
+  };
+
+  const formatClipboardCell = (
+    snapshot: ReadySnapshot,
+    row: DataApiRow,
+    column:
+      | { readonly kind: 'row-title'; readonly colId: string }
+      | { readonly kind: 'property'; readonly colId: string; readonly property: ProviderProperty },
+    formulaScope: FormulaEvaluationScope,
+  ): string => {
+    if (column.kind === 'row-title') return row.title;
+    const { property } = column;
+    const value = displayCell(row, snapshot.schema.properties, property, formulaScope);
+    if (value.kind === 'missing' || value.kind === 'null') return '';
+    if (isContactPropType(property.type) && value.kind === 'text') {
+      const parsed = parseContactValue(property.type, value.value);
+      return parsed.label ?? parsed.target;
+    }
+    if (isVaultFilePropType(property.type) && value.kind === 'text') {
+      return vaultFileLabel(value.value) || value.value;
+    }
+    if (isRichTextPropType(property.type) && value.kind === 'text') {
+      return richCellPlainText(value.value);
+    }
+    return value.text;
+  };
+
+  const copySelectedRange = async (copyEvent?: ClipboardEvent): Promise<boolean> => {
+    const model = getActiveGridTableModel();
+    if (!model || !cellRange) return false;
+    const rowIds = model.rows.map((row) => row.id);
+    const colIds = model.columns.map((col) => col.colId);
+    const resolved = resolveIdCellRange(cellRange, rowIds, colIds);
+    if (!resolved) return false;
+    const tsv = serializeCellRangeTsv(resolved.bounds, (r, c) =>
+      formatClipboardCell(model.snapshot, model.rows[r]!, model.columns[c]!, model.formulaScope),
+    );
+    await copyPlainTextToClipboard(tsv, document, copyEvent);
+    notice = { kind: 'status', message: messages.cellsCopied(cellRangeSize(resolved.bounds)) };
+    refreshCurrentNotice();
+    return true;
+  };
+
+  const clearSelectedRange = async (): Promise<void> => {
+    if (busy || pendingFlush || draft || viewDraft || viewPanelOpen || disposed || signal.aborted) return;
+    const model = getActiveGridTableModel();
+    if (!model || !cellRange) return;
+    const readOnly =
+      !editable ||
+      model.snapshot.readonly ||
+      (view !== null && isLinkedReadOnly()) ||
+      viewBusy ||
+      !!viewPendingFlush;
+    if (readOnly) {
+      notice = { kind: 'status', message: messages.readonly };
+      refreshCurrentNotice();
+      return;
+    }
+    const rowIds = model.rows.map((row) => row.id);
+    const colIds = model.columns.map((col) => col.colId);
+    const resolved = resolveIdCellRange(cellRange, rowIds, colIds);
+    if (!resolved) return;
+
+    const cellsToClear: Array<{ rowId: string; propertyId: string }> = [];
+    for (let r = resolved.bounds.rowStart; r <= resolved.bounds.rowEnd; r += 1) {
+      const row = model.rows[r]!;
+      for (let c = resolved.bounds.colStart; c <= resolved.bounds.colEnd; c += 1) {
+        const col = model.columns[c]!;
+        if (col.kind !== 'property') continue;
+        if (!isEditableCellPropertyType(col.property.type) || !canEditProperty(col.property)) continue;
+        cellsToClear.push({ rowId: row.id, propertyId: col.property.id });
+      }
+    }
+    if (cellsToClear.length === 0) return;
+    if (typeof data.clearCells !== 'function') {
+      notice = { kind: 'status', message: messages.readonly };
+      refreshCurrentNotice();
+      return;
+    }
+
+    let latestSnapshot: DataApiSnapshot;
+    try {
+      latestSnapshot = data.snapshot(databaseId);
+    } catch (error) {
+      notice = { kind: 'error', message: messages.saveError(String(error)), detail: String(error) };
+      refreshCurrentNotice();
+      return;
+    }
+    if (latestSnapshot.status !== 'ready' || latestSnapshot.readonly) {
+      notice = { kind: 'status', message: messages.readonly, detail: latestSnapshot.status === 'ready' ? latestSnapshot.diagnostic?.message : undefined };
+      refreshCurrentNotice();
+      return;
+    }
+
+    const hadGridFocus = captureGridFocus(model.table);
+    busy = true;
+    let result: ReturnType<NonNullable<DataApi['clearCells']>>;
+    try {
+      result = data.clearCells({
+        databaseId,
+        cells: cellsToClear,
+        expectedRevision: latestSnapshot.revision,
+      });
+    } catch (error) {
+      result = {
+        status: 'error' as const,
+        code: 'save-failed' as const,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (signal.aborted || disposed) return;
+    if (result.status === 'error') {
+      busy = false;
+      notice = { kind: 'error', message: messages.saveError(result.message), detail: result.message };
+      refreshCurrentNotice();
+      return;
+    }
+    if (result.clearedCount === 0) {
+      busy = false;
+      return;
+    }
+    pendingFlush = { kind: 'history', errorDetail: null, retryAvailable: false };
+    await flushPending({
+      preserveFocus: true,
+      returnFocusKey: hadGridFocus?.key ?? hadGridFocus?.cellKey ?? null,
+    });
+    if (signal.aborted || disposed) return;
+    if (notice?.kind !== 'error') {
+      notice = { kind: 'status', message: messages.cellsCleared(result.clearedCount) };
+      refreshCurrentNotice();
+    }
+  };
+
+  const handleRangeShiftArrow = (event: KeyboardEvent): boolean => {
+    if (
+      event.defaultPrevented ||
+      isImeComposingEvent(event) ||
+      !event.shiftKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key) ||
+      viewPanelOpen ||
+      viewDraft ||
+      draft
+    ) {
+      return false;
+    }
+    const target = event.target;
+    if (!(target instanceof document.defaultView!.HTMLElement) || document.activeElement !== target) {
+      return false;
+    }
+    if (!element.contains(target) || isTextEditingTarget(target, document)) return false;
+    const excluded = target.closest<HTMLElement>(
+      'input, textarea, select, [contenteditable="true"], [data-view-settings], [data-view-toolbar], [data-col-menu], [role="dialog"], [role="menu"], [role="separator"], thead, button:not([data-action="edit"]):not([data-action="rich-view"]), summary',
+    );
+    if (excluded && element.contains(excluded)) return false;
+    const model = getActiveGridTableModel();
+    if (!model || model.rows.length === 0 || model.columns.length === 0) return false;
+    const currentCell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
+    if (!currentCell || currentCell.closest('table') !== model.table) return false;
+    const rowIds = model.rows.map((row) => row.id);
+    const colIds = model.columns.map((col) => col.colId);
+    const activeRowIdx = rowIds.indexOf(currentCell.dataset.rowId ?? '');
+    const activeColIdx = colIds.indexOf(currentCell.dataset.colId ?? '');
+    if (activeRowIdx < 0 || activeColIdx < 0) return false;
+
+    const currentResolved = resolveIdCellRange(cellRange, rowIds, colIds);
+    const expanded = expandCellRange(
+      currentResolved ? { anchor: currentResolved.anchor, focus: currentResolved.focus } : null,
+      { rowIndex: activeRowIdx, colIndex: activeColIdx },
+      event.key as CellRangeDirection,
+      rowIds.length,
+      colIds.length,
+    );
+    if (!expanded) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    cellRange = {
+      anchor: { rowId: rowIds[expanded.anchor.rowIndex]!, colId: colIds[expanded.anchor.colIndex]! },
+      focus: { rowId: rowIds[expanded.focus.rowIndex]!, colId: colIds[expanded.focus.colIndex]! },
+    };
+    const nextCell =
+      model.table.querySelector<HTMLTableCellElement>(
+        `tbody tr[data-row-id="${CSS.escape(cellRange.focus.rowId)}"] td[data-col-id="${CSS.escape(cellRange.focus.colId)}"]`,
+      ) ?? null;
+    if (nextCell) {
+      updatingRangeFocus = true;
+      try {
+        focusGridCell(nextCell, true);
+      } finally {
+        updatingRangeFocus = false;
+      }
+    }
+    syncGridRangeAttributes(model.table);
+    return true;
+  };
+
+  const handleRangeKeyAction = (event: KeyboardEvent): boolean => {
+    if (event.defaultPrevented || isImeComposingEvent(event) || viewPanelOpen || viewDraft || draft) {
+      return false;
+    }
+    const target = event.target;
+    if (!(target instanceof document.defaultView!.HTMLElement)) return false;
+    if (!element.contains(target)) return false;
+    if (
+      target.closest(
+        '[data-view-settings], [data-view-toolbar], [data-col-menu], [role="dialog"], [role="menu"]',
+      )
+    ) {
+      return false;
+    }
+    if (isTextEditingTarget(target, document) || isTextEditingTarget(document.activeElement, document)) {
+      return false;
+    }
+
+    const key = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === 'c') {
+      if (!cellRange) return false;
+      const model = getActiveGridTableModel();
+      if (!model) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      void copySelectedRange();
+      return true;
+    }
+
+    if (
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.key === 'Delete' || event.key === 'Backspace')
+    ) {
+      if (!cellRange) return false;
+      const model = getActiveGridTableModel();
+      if (!model) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      void clearSelectedRange();
+      return true;
+    }
+
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key === 'Escape') {
+      if (!cellRange) return false;
+      const table = container.querySelector<HTMLTableElement>('table.polaris-dados-grid');
+      if (!table) return false;
+      cellRange = null;
+      syncGridRangeAttributes(table);
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    }
+
+    return false;
   };
 
   const openLinkedRowFromTitle = (event: KeyboardEvent): boolean => {
@@ -7601,6 +8136,8 @@ export function mountPolarisDados(
   const onRootKeyDown = (event: KeyboardEvent) => {
     if (openLinkedRowFromTitle(event)) return;
     if (toggleLinkedCellFromKeyboard(event)) return;
+    if (handleRangeShiftArrow(event)) return;
+    if (handleRangeKeyAction(event)) return;
     if (navigateGridArrow(event)) return;
     if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
     const activeElement = document.activeElement;
@@ -7621,6 +8158,13 @@ export function mountPolarisDados(
     else void applyHistory(event.shiftKey ? 'redo' : 'undo');
   };
 
+  const onRootCopy = (event: ClipboardEvent) => {
+    if (viewPanelOpen || viewDraft || draft || !cellRange) return;
+    const active = document.activeElement;
+    if (isTextEditingTarget(active, document) || isTextEditingTarget(event.target, document)) return;
+    void copySelectedRange(event);
+  };
+
   const onUserInteraction = () => {
     restoreDraftFocusPending = false;
   };
@@ -7632,14 +8176,18 @@ export function mountPolarisDados(
     closeActiveRichModal();
     cancelTextFocusReturnIntent();
     pointerGesture = null;
+    dragAnchor = null;
+    isDraggingRange = false;
     unsubscribeData();
     unsubscribeView();
     unsubscribeFiles();
     element.removeEventListener('keydown', onRootKeyDown);
+    element.removeEventListener('copy', onRootCopy);
     element.removeEventListener('pointerdown', onUserInteraction, true);
     element.removeEventListener('focusin', onUserInteraction, true);
     element.removeEventListener('keydown', onUserInteraction, true);
     document.removeEventListener('pointerdown', onDocumentPointerDown, true);
+    document.removeEventListener('pointermove', onDocumentPointerMove, true);
     document.removeEventListener('pointerup', onDocumentPointerUp, true);
     document.removeEventListener('pointercancel', onDocumentPointerCancel, true);
     document.removeEventListener('click', onDocumentClick, true);
@@ -7653,10 +8201,12 @@ export function mountPolarisDados(
   };
 
   element.addEventListener('keydown', onRootKeyDown);
+  element.addEventListener('copy', onRootCopy);
   element.addEventListener('pointerdown', onUserInteraction, true);
   element.addEventListener('focusin', onUserInteraction, true);
   element.addEventListener('keydown', onUserInteraction, true);
   document.addEventListener('pointerdown', onDocumentPointerDown, true);
+  document.addEventListener('pointermove', onDocumentPointerMove, true);
   document.addEventListener('pointerup', onDocumentPointerUp, true);
   document.addEventListener('pointercancel', onDocumentPointerCancel, true);
   document.addEventListener('click', onDocumentClick, true);

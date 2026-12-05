@@ -15,8 +15,13 @@ import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, 
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { isEffectivelyTrashed } from '../core/tree';
-import { PilotDataHistory } from './pilotDataHistory';
-import type { PilotDataHistoryCellValue, PilotDataHistoryDirection, PilotDataHistorySnapshot } from './pilotDataHistory';
+import { isPilotDataHistoryBatch, PilotDataHistory } from './pilotDataHistory';
+import type {
+  PilotDataHistoryCellChange,
+  PilotDataHistoryCellValue,
+  PilotDataHistoryDirection,
+  PilotDataHistorySnapshot,
+} from './pilotDataHistory';
 import { openRepository } from './repository';
 import type { ExternalPatch, FilePlace, StoredFile, WorkspaceRepository, WriteBatch } from './repository';
 import { SaveQueue } from './saveQueue';
@@ -540,60 +545,71 @@ export class WorkspaceSession {
     }
     const entry = this.pilotDataHistory.peek(database.id, direction);
     if (!entry) return { ok: true, status: 'no-op', revision };
+    const changes: readonly PilotDataHistoryCellChange[] = isPilotDataHistoryBatch(entry)
+      ? entry.changes
+      : [entry];
+    if (changes.length === 0) return { ok: true, status: 'no-op', revision };
 
-    const row = ownPage(this.state.pages, entry.rowId);
-    if (
-      !row ||
-      row.parentId !== database.id ||
-      isEffectivelyTrashed(this.state.pages, row.id) ||
-      row.encrypted ||
-      this.unreadable.has(row.id) ||
-      this.protectedReasons.has(row.id)
-    ) {
-      return { ok: false, code: 'row-not-found', message: 'That history row is no longer available.' };
-    }
-    const properties = database.database.properties.filter((candidate) => candidate.id === entry.propertyId);
-    if (properties.length === 0) {
-      return { ok: false, code: 'property-not-found', message: 'That history property no longer exists.' };
-    }
-    const property = properties[0]!;
-    if (properties.length !== 1 || !isPilotDataEditableType(property.type)) {
-      return {
-        ok: false,
-        code: 'unsupported',
-        message: 'That history property is no longer an editable Polaris Dados property.',
-      };
-    }
-    const expectedBefore = direction === 'undo' ? entry.after : entry.before;
-    const target = direction === 'undo' ? entry.before : entry.after;
-    if (
-      !isValidPilotDataCellValue(expectedBefore) ||
-      !isValidPilotDataCellValue(target) ||
-      !isPilotDataHistoryCellValueForType(expectedBefore, property.type) ||
-      !isPilotDataHistoryCellValueForType(target, property.type)
-    ) {
-      return { ok: false, code: 'unsupported', message: 'That history cell is not a representable value.' };
-    }
-    const current = pilotDataCellValue(row.properties, property.id);
-    if (!current || !samePilotDataCellValue(current, expectedBefore)) {
-      return { ok: false, code: 'stale-revision', message: 'That cell changed after this edit was recorded.' };
+    const updatedPages = { ...this.state.pages };
+    const touchedRowIds = new Set<PageId>();
+    const now = Date.now();
+    for (const change of changes) {
+      const row = ownPage(updatedPages, change.rowId);
+      if (
+        !row ||
+        row.parentId !== database.id ||
+        isEffectivelyTrashed(this.state.pages, row.id) ||
+        row.encrypted ||
+        this.unreadable.has(row.id) ||
+        this.protectedReasons.has(row.id)
+      ) {
+        return { ok: false, code: 'row-not-found', message: 'That history row is no longer available.' };
+      }
+      const properties = database.database.properties.filter((candidate) => candidate.id === change.propertyId);
+      if (properties.length === 0) {
+        return { ok: false, code: 'property-not-found', message: 'That history property no longer exists.' };
+      }
+      const property = properties[0]!;
+      if (properties.length !== 1 || !isPilotDataEditableType(property.type)) {
+        return {
+          ok: false,
+          code: 'unsupported',
+          message: 'That history property is no longer an editable Polaris Dados property.',
+        };
+      }
+      const expectedBefore = direction === 'undo' ? change.after : change.before;
+      const target = direction === 'undo' ? change.before : change.after;
+      if (
+        !isValidPilotDataCellValue(expectedBefore) ||
+        !isValidPilotDataCellValue(target) ||
+        !isPilotDataHistoryCellValueForType(expectedBefore, property.type) ||
+        !isPilotDataHistoryCellValueForType(target, property.type)
+      ) {
+        return { ok: false, code: 'unsupported', message: 'That history cell is not a representable value.' };
+      }
+      const current = pilotDataCellValue(row.properties, property.id);
+      if (!current || !samePilotDataCellValue(current, expectedBefore)) {
+        return { ok: false, code: 'stale-revision', message: 'That cell changed after this edit was recorded.' };
+      }
+
+      const nextProperties = { ...row.properties };
+      if (target.present) {
+        const nextVal: PropValue = Array.isArray(target.value)
+          ? [...target.value]
+          : (target.value as string | number | boolean | null);
+        setOwnPropertyValue(nextProperties, property.id, nextVal);
+      } else delete nextProperties[property.id];
+
+      updatedPages[row.id] = { ...row, properties: nextProperties, updatedAt: now };
+      touchedRowIds.add(row.id);
     }
 
-    const nextProperties = { ...row.properties };
-    if (target.present) {
-      const nextVal: PropValue = Array.isArray(target.value)
-        ? [...target.value]
-        : (target.value as string | number | boolean | null);
-      setOwnPropertyValue(nextProperties, property.id, nextVal);
-    } else delete nextProperties[property.id];
-
-    const updatedRow: PageMeta = { ...row, properties: nextProperties, updatedAt: Date.now() };
     const nextState: WorkspaceState = {
       ...this.state,
-      pages: { ...this.state.pages, [row.id]: updatedRow },
+      pages: updatedPages,
     };
-    const changes = { pages: new Set<PageId>([row.id]), docs: new Set<PageId>(), removed: new Set<PageId>() };
-    const refusal = this.validateChanges(changes, nextState);
+    const stateChanges = { pages: touchedRowIds, docs: new Set<PageId>(), removed: new Set<PageId>() };
+    const refusal = this.validateChanges(stateChanges, nextState);
     if (refusal) return { ok: false, code: 'read-only', message: refusal };
 
     const previousState = this.state;
@@ -609,9 +625,162 @@ export class WorkspaceSession {
       this.pilotDataRevisionClock = previousRevisionClock;
       return { ok: false, code: 'stale-revision', message: 'That history step changed before it could be applied.' };
     }
-    this.queue.enqueue(changes, false, [database.id]);
+    this.queue.enqueue(stateChanges, false, [database.id]);
     for (const listener of this.listeners) listener();
     return { ok: true, status: 'staged', revision: stagedRevision };
+  }
+
+  clearPilotDataCells(input: {
+    databaseId: PageId;
+    cells: unknown;
+    expectedRevision: string;
+  }): { ok: true; clearedCount: number; revision: string } | { ok: false; code: string; message: string } {
+    if (this.closed) return { ok: false, code: 'session-closed', message: 'The workspace session is closed.' };
+    if (this.isMutationFenced) return { ok: false, code: 'read-only', message: MUTATION_FENCE_MESSAGE };
+    const captured = ownDataFields(input, ['databaseId', 'cells', 'expectedRevision']);
+    const raw = captured?.values;
+    if (!captured?.valid || !raw || !isPilotDataId(raw.databaseId)) {
+      return { ok: false, code: 'invalid-value', message: 'Cell clear requires a valid database identifier.' };
+    }
+    const databaseId = raw.databaseId;
+    const expectedRevision = raw.expectedRevision;
+    if (!isPilotDataRevision(expectedRevision) || !Array.isArray(raw.cells) || raw.cells.length === 0 || raw.cells.length > 1000) {
+      return { ok: false, code: 'invalid-value', message: 'Cell clear requires between 1 and 1,000 valid cells.' };
+    }
+    const requestedCells: Array<{ rowId: PageId; propertyId: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const item of raw.cells) {
+      const cellFields = ownDataFields(item, ['rowId', 'propertyId']);
+      const cellValues = cellFields?.values;
+      if (
+        !cellFields?.valid ||
+        !cellValues ||
+        !isPilotDataId(cellValues.rowId) ||
+        !isPilotDataId(cellValues.propertyId)
+      ) {
+        return { ok: false, code: 'invalid-value', message: 'Cell clear contains an invalid cell coordinate.' };
+      }
+      const key = `${cellValues.rowId}\0${cellValues.propertyId}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      requestedCells.push({ rowId: cellValues.rowId, propertyId: cellValues.propertyId });
+    }
+    const database = ownPage(this.state.pages, databaseId);
+    if (!database || database.kind !== 'database') {
+      return { ok: false, code: 'not-opted-in', message: 'That database is not available.' };
+    }
+    if (
+      !database.database ||
+      database.encrypted ||
+      this.unreadable.has(database.id) ||
+      this.protectedReasons.has(database.id) ||
+      isEffectivelyTrashed(this.state.pages, database.id)
+    ) {
+      return { ok: false, code: 'unsupported', message: 'That database is unavailable or protected.' };
+    }
+    if (hasLiveCanvasRow(this.state.pages, database.id)) {
+      return { ok: false, code: 'unsupported', message: 'Canvas rows are not supported by Polaris Dados.' };
+    }
+    const revision = this.pilotDataRevision(database.id);
+    if (expectedRevision !== revision) {
+      return { ok: false, code: 'stale-revision', message: 'The database changed after this snapshot was read.' };
+    }
+    if (this.queue.status.errorCode === 'save-conflict') {
+      return {
+        ok: false,
+        code: 'save-conflict',
+        message:
+          this.queue.status.error ??
+          'A prior save conflicted with external changes; reopen the vault before editing again.',
+      };
+    }
+
+    const pendingClears: Array<{ rowId: PageId; propertyId: string; before: PilotDataHistoryCellValue }> = [];
+    for (const cell of requestedCells) {
+      const row = ownPage(this.state.pages, cell.rowId);
+      if (
+        !row ||
+        row.parentId !== database.id ||
+        isEffectivelyTrashed(this.state.pages, row.id) ||
+        row.encrypted ||
+        this.unreadable.has(row.id) ||
+        this.protectedReasons.has(row.id)
+      ) {
+        return { ok: false, code: 'row-not-found', message: 'That database row is unavailable or read only.' };
+      }
+      const matchingProperties = database.database.properties.filter((candidate) => candidate.id === cell.propertyId);
+      if (matchingProperties.length === 0) {
+        return { ok: false, code: 'property-not-found', message: 'That database property no longer exists.' };
+      }
+      if (matchingProperties.length !== 1) {
+        return { ok: false, code: 'unsupported', message: 'That database property identifier is ambiguous.' };
+      }
+      const property = matchingProperties[0]!;
+      if (!isPilotDataEditableType(property.type)) {
+        continue;
+      }
+      const before = pilotDataCellValue(row.properties, property.id);
+      if (!before) {
+        return { ok: false, code: 'unsupported', message: 'That cell is not a representable value.' };
+      }
+      if (!isPilotDataHistoryCellValueForType(before, property.type)) {
+        return { ok: false, code: 'unsupported', message: 'That cell value does not match its property type.' };
+      }
+      if (!before.present || before.value === null) {
+        continue;
+      }
+      pendingClears.push({ rowId: row.id, propertyId: property.id, before });
+    }
+
+    if (pendingClears.length === 0) {
+      return { ok: true, clearedCount: 0, revision };
+    }
+
+    const now = Date.now();
+    const byRow = new Map<PageId, Record<string, PropValue>>();
+    for (const item of pendingClears) {
+      let values = byRow.get(item.rowId);
+      if (!values) {
+        values = {};
+        byRow.set(item.rowId, values);
+      }
+      setOwnPropertyValue(values, item.propertyId, null);
+    }
+    const commands: Command[] = [...byRow.entries()].map(([rowId, values]) => ({
+      type: 'page.setProperties',
+      id: rowId,
+      values,
+      now,
+    }));
+
+    let stagedRevision = revision;
+    const result = this.executePilotDataCommands(commands, database.id, () => {
+      stagedRevision = this.pilotDataRevision(database.id);
+      const changes: PilotDataHistoryCellChange[] = [];
+      for (const item of pendingClears) {
+        const updatedRow = ownPage(this.state.pages, item.rowId);
+        const after =
+          (updatedRow ? pilotDataCellValue(updatedRow.properties, item.propertyId) : null) ?? {
+            present: false as const,
+            value: null,
+          };
+        if (!samePilotDataCellValue(item.before, after)) {
+          changes.push({
+            rowId: item.rowId,
+            propertyId: item.propertyId,
+            before: item.before,
+            after,
+          });
+        }
+      }
+      if (changes.length === 1) {
+        this.pilotDataHistory.record(database.id, changes[0]!);
+      } else if (changes.length > 1) {
+        this.pilotDataHistory.record(database.id, { kind: 'batch', changes });
+      }
+    });
+    if (!result.ok) return { ok: false, code: 'read-only', message: result.error };
+    return { ok: true, clearedCount: pendingClears.length, revision: stagedRevision };
   }
 
   execute(command: Command): Result<WorkspaceState> {
@@ -624,6 +793,14 @@ export class WorkspaceSession {
     beforeQueue?: () => void,
   ): Result<WorkspaceState> {
     return this.executeCommand(command, databaseId, beforeQueue);
+  }
+
+  private executePilotDataCommands(
+    commands: Command[],
+    databaseId: PageId,
+    beforeQueue?: () => void,
+  ): Result<WorkspaceState> {
+    return this.executeBatch(commands, databaseId, beforeQueue);
   }
 
   private executeCommand(
@@ -662,6 +839,14 @@ export class WorkspaceSession {
 
   // runs several commands as one unit, nothing is applied if any of them fails
   executeAll(commands: Command[]): Result<WorkspaceState> {
+    return this.executeBatch(commands);
+  }
+
+  private executeBatch(
+    commands: Command[],
+    pilotDataDatabaseId?: PageId,
+    beforeQueue?: () => void,
+  ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     let draft = this.state;
@@ -674,18 +859,22 @@ export class WorkspaceSession {
       for (const id of result.value.changes.docs) all.docs.add(id);
       for (const id of result.value.changes.removed) all.removed.add(id);
     }
+    if (draft === this.state) return ok(draft);
     const refusal = this.validateChanges(all, draft);
     if (refusal) return fail(refusal);
-    const touched = [...all.pages, ...all.docs, ...all.removed];
-    for (const databaseId of pilotDataDatabasesForPages(this.state, touched)) {
-      this.pilotDataHistory.invalidate(databaseId);
-    }
-    for (const databaseId of pilotDataDatabasesForPages(draft, touched)) {
-      this.pilotDataHistory.invalidate(databaseId);
+    if (!pilotDataDatabaseId) {
+      const touched = [...all.pages, ...all.docs, ...all.removed];
+      for (const databaseId of pilotDataDatabasesForPages(this.state, touched)) {
+        this.pilotDataHistory.invalidate(databaseId);
+      }
+      for (const databaseId of pilotDataDatabasesForPages(draft, touched)) {
+        this.pilotDataHistory.invalidate(databaseId);
+      }
     }
     this.state = draft;
     this.refreshPilotDataRevisions(this.state);
-    this.queue.enqueue(all);
+    beforeQueue?.();
+    this.queue.enqueue(all, false, pilotDataDatabaseId ? [pilotDataDatabaseId] : []);
     for (const listener of this.listeners) listener();
     return ok(draft);
   }

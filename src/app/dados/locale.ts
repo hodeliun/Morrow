@@ -224,6 +224,8 @@ export interface ProviderMessages {
   readonly richTooLong: string;
   readonly richUnsupported: string;
   readonly richUploadImage: string;
+  readonly cellsCopied: (count: number) => string;
+  readonly cellsCleared: (count: number) => string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -474,6 +476,10 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     richTooLong: 'O conteúdo rico deve ter no máximo 10.000 caracteres.',
     richUnsupported: 'O conteúdo rico contém um bloco não suportado.',
     richUploadImage: 'Enviar do dispositivo',
+    cellsCopied: (count) =>
+      count === 1 ? '1 célula copiada.' : `${count} células copiadas.`,
+    cellsCleared: (count) =>
+      count === 1 ? '1 célula limpa.' : `${count} células limpas.`,
   },
   en: {
     region: 'Polaris Data',
@@ -718,6 +724,8 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     richTooLong: 'Rich content must be at most 10,000 characters.',
     richUnsupported: 'Rich content contains an unsupported block.',
     richUploadImage: 'Upload from device',
+    cellsCopied: (count) => (count === 1 ? '1 cell copied.' : `${count} cells copied.`),
+    cellsCleared: (count) => (count === 1 ? '1 cell cleared.' : `${count} cells cleared.`),
   },
   es: {
     region: 'Polaris Datos',
@@ -968,6 +976,10 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     richTooLong: 'El contenido enriquecido debe tener como máximo 10.000 caracteres.',
     richUnsupported: 'El contenido enriquecido contiene un bloque no compatible.',
     richUploadImage: 'Subir desde el dispositivo',
+    cellsCopied: (count) =>
+      count === 1 ? '1 celda copiada.' : `${count} celdas copiadas.`,
+    cellsCleared: (count) =>
+      count === 1 ? '1 celda limpiada.' : `${count} celdas limpiadas.`,
   },
 };
 

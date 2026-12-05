@@ -1254,6 +1254,26 @@ textarea.text-input.small {
 .prose .inline-database .db-table tr.is-selected .is-frozen {
   background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg);
 }
+.db-table td.is-cell-selected,
+.polaris-dados-grid td.is-cell-selected {
+  background: var(--accent-soft);
+}
+.db-table td.is-cell-selected.is-frozen,
+.prose .inline-database .db-table td.is-cell-selected.is-frozen,
+.polaris-dados-grid td.is-cell-selected.is-frozen {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg);
+}
+.db-table td.is-cell-focus,
+.db-table td.is-cell-anchor,
+.polaris-dados-grid td.is-cell-focus,
+.polaris-dados-grid td.is-cell-anchor {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.db-table.is-cell-dragging,
+.polaris-dados-grid.is-cell-dragging {
+  user-select: none;
+}
 .db-bulk-bar {
   display: flex;
   flex-wrap: wrap;
