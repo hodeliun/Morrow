@@ -63,3 +63,12 @@ Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public
 1. **Ambiente sintético (`happy-dom`):** os fluxos de seleção por ponteiro/teclado, conservação de foco, clipboard (`navigator.clipboard.writeText`, evento `copy` e fallback) e persistência foram verificados com `happy-dom` e `MemoryVault`, sem execução interativa em janela real WebView2/WebKitGTK com clipboard do sistema operacional.
 2. **Escopo de `Paste` (`Ctrl+V`):** conforme escopo do `#380` (`PAR-023`), esta entrega cobre seleção retangular, cópia TSV com valores calculados e limpeza atômica com undo único; colagem matricial (`Ctrl+V`) não faz parte deste ticket.
 3. **Toolchain Rust (`rustc` / `cargo`):** não executada pois não houve alterações em `src-tauri/`.
+
+---
+
+## 5. Adendo Pós-Revisão (E003-G64 `#377` + `#380`)
+
+- **`DatabaseView.tsx`:** `focusTableCell` prioriza o controle disparador não-texto em navegação sem `Shift`, pós-`Escape` e restauração pós-`Clear`/`Undo` quando não há seleção multi-célula, mantendo foco no `<td>` em `text`/`title` para preservar `!inText` nas setas; `Escape` de intervalo multi-célula limpa `cellRange` e chama `focusTableCell` para devolver foco ao controle da célula foco; no `onKeyDown` da `<table>`, quando `target === cell`, teclas de início de edição colapsam o intervalo multi-célula e iniciam edição em `number` e `text`/`title`.
+- **`mount.ts` (`openCellEditor`):** ao abrir editor com seleção multi-célula ativa, `cellRange` é colapsado para a célula em edição antes de `render` (e antes de `openRichCellModal` em `richText`), removendo `data-cell-selected="true"` das demais células do intervalo.
+- **Regressões adicionadas (`cellRangeSelection.e003.test.ts` — 5 testes):** primeira tecla após setas simples e `Shift+Setas` + `Escape` em `DatabaseView` (`number` `7`, `-5` e `text`/`title` `A`) preservando navegação subsequente por setas sem `Shift`, e primeira tecla com intervalo 2×2 em `PolarisDadosView` abrindo editor e colapsando a seleção de 4 células.
+- **`npm run check` pós-adendo:** `typecheck` **PASS**, `lint` **PASS**, `vitest run` **68 arquivos / 502 testes PASS** (0 falhos, 0 pulados), `build:web` (`4630` módulos) + `build:mcp` (`470` módulos) **PASS** (exit `0`).

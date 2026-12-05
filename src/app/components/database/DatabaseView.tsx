@@ -98,7 +98,12 @@ import { eventsToIcs, parseIcs } from '../../../core/ics';
 import { toast } from '../../ui';
 import { openPage } from '../../router';
 import { getSession, getState, run, runAll, stepProperties, useWorkspace } from '../../workspace';
-import { isImeComposingEvent } from '../../dados/cellEditing';
+import {
+  CELL_EDIT_START_EVENT,
+  cellEditStartKey,
+  isImeComposingEvent,
+  numberEditStartKey,
+} from '../../dados/cellEditing';
 import { ownsUndo } from '../../editor/commits';
 import { usePreferences } from '../../platform/preferences';
 import { Menu } from '../Menu';
@@ -1799,16 +1804,22 @@ function TableView({
   );
   const isMultiCellSelected = resolvedRange ? cellRangeSize(resolvedRange.bounds) > 1 : false;
 
-  const focusTableCell = (coord: IdCellCoord) => {
+  const focusTableCell = (coord: IdCellCoord, focusControl = true) => {
     const table = tableRef.current;
     if (!table) return;
     const cell = table.querySelector<HTMLTableCellElement>(
       `tbody tr[data-row-id="${CSS.escape(coord.rowId)}"] td[data-col-id="${CSS.escape(coord.colId)}"]`,
     );
     if (!cell) return;
+    const trigger = focusControl
+      ? cell.querySelector<HTMLElement>(
+          'button.prop-number-display:not(:disabled), button.date-field:not(:disabled), button.prop-select:not(:disabled), button[data-action="file-edit"]:not(:disabled), input.prop-checkbox:not(:disabled)',
+        )
+      : null;
+    const target = trigger ?? cell;
     updatingRangeFocusRef.current = true;
     try {
-      cell.focus({ preventScroll: true });
+      target.focus({ preventScroll: true });
     } finally {
       updatingRangeFocusRef.current = false;
     }
@@ -1821,7 +1832,7 @@ function TableView({
     const table = tableRef.current;
     if (!table) return;
     if (document.activeElement && table.contains(document.activeElement)) return;
-    focusTableCell(pending);
+    focusTableCell(pending, !isMultiCellSelected);
   });
 
   useEffect(() => {
@@ -1848,7 +1859,7 @@ function TableView({
       window.getSelection()?.removeAllRanges();
       const focusCoord: IdCellCoord = { rowId, colId };
       setCellRange({ anchor, focus: focusCoord });
-      focusTableCell(focusCoord);
+      focusTableCell(focusCoord, false);
     };
     const finishDrag = () => {
       if (!dragAnchorRef.current && !isDraggingRef.current) return;
@@ -1962,7 +1973,7 @@ function TableView({
       colId: colIds[expanded.focus.colIndex]!,
     };
     setCellRange({ anchor: nextAnchor, focus: nextFocus });
-    focusTableCell(nextFocus);
+    focusTableCell(nextFocus, !shiftKey);
     return true;
   };
   const moveColumn = (key: string, before: string) =>
@@ -2053,7 +2064,7 @@ function TableView({
                 ? { rowId: activeCell.dataset.rowId, colId: activeCell.dataset.colId }
                 : coord;
             setCellRange((current) => ({ anchor: current?.anchor ?? fallbackCoord, focus: coord }));
-            focusTableCell(coord);
+            focusTableCell(coord, false);
             return;
           }
           handledShiftPointerRef.current = false;
@@ -2087,7 +2098,7 @@ function TableView({
               if (rowId && colId) {
                 const coord: IdCellCoord = { rowId, colId };
                 setCellRange((current) => ({ anchor: current?.anchor ?? coord, focus: coord }));
-                focusTableCell(coord);
+                focusTableCell(coord, false);
               }
             }
             handledShiftPointerRef.current = false;
@@ -2129,11 +2140,72 @@ function TableView({
           }
         }}
         onKeyDown={(event) => {
-          if (event.defaultPrevented || isImeComposingEvent(event.nativeEvent)) return;
+          if (event.defaultPrevented) return;
           const target = event.target as HTMLElement;
           if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
           const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
           if (!cell || cell.closest('table') !== tableRef.current) return;
+
+          if (editable && target === cell) {
+            const isNumberCell = cell.dataset.propType === 'number';
+            const isTextOrTitleCell =
+              cell.dataset.propType === 'text' || cell.dataset.colId === TITLE_PROP;
+            if (isNumberCell || isTextOrTitleCell) {
+              const startKeyEvent = {
+                key: event.key,
+                ctrlKey: event.ctrlKey,
+                metaKey: event.metaKey,
+                altKey: event.altKey,
+                altGraph: event.getModifierState('AltGraph'),
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.nativeEvent.keyCode,
+              };
+              const rowId = cell.dataset.rowId;
+              const colId = cell.dataset.colId;
+              if (isNumberCell) {
+                const startKey = numberEditStartKey(startKeyEvent);
+                if (startKey.kind === 'text') {
+                  const trigger = cell.querySelector<HTMLButtonElement>(
+                    'button.prop-number-display:not(:disabled)',
+                  );
+                  if (trigger) {
+                    if (isMultiCellSelected && rowId && colId) {
+                      setCellRange({ anchor: { rowId, colId }, focus: { rowId, colId } });
+                    }
+                    event.preventDefault();
+                    event.stopPropagation();
+                    trigger.dispatchEvent(
+                      new CustomEvent(CELL_EDIT_START_EVENT, { detail: { text: startKey.text } }),
+                    );
+                    return;
+                  }
+                }
+              } else {
+                const startKey = cellEditStartKey(startKeyEvent);
+                if (startKey.kind === 'text' || startKey.kind === 'composition') {
+                  const control = cell.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+                    'input.db-title-input:not([readonly]):not(:disabled), input.prop-input:not([readonly]):not(:disabled), textarea.prop-input:not([readonly]):not(:disabled)',
+                  );
+                  if (control) {
+                    if (isMultiCellSelected && rowId && colId) {
+                      setCellRange({ anchor: { rowId, colId }, focus: { rowId, colId } });
+                    }
+                    control.focus({ preventScroll: true });
+                    if (startKey.kind === 'text') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      control.dispatchEvent(
+                        new CustomEvent(CELL_EDIT_START_EVENT, { detail: { text: startKey.text } }),
+                      );
+                    }
+                    return;
+                  }
+                }
+              }
+            }
+          }
+
+          if (isImeComposingEvent(event.nativeEvent)) return;
 
           const inText = isOriginTextControl(target);
           if (
@@ -2193,7 +2265,14 @@ function TableView({
 
           if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key === 'Escape') {
             if (cellRange && (isMultiCellSelected || !inText)) {
+              const focusCoord = resolvedRange
+                ? {
+                    rowId: rowIds[resolvedRange.focus.rowIndex]!,
+                    colId: colIds[resolvedRange.focus.colIndex]!,
+                  }
+                : cellRange.focus;
               setCellRange(null);
+              focusTableCell(focusCoord, true);
               event.preventDefault();
               event.stopPropagation();
             }

@@ -48,8 +48,22 @@ export function cellEditStartKey(event: CellStartKeyEvent): CellEditStartKey {
   return { kind: 'text', text: event.key };
 }
 
+export const CELL_EDIT_START_EVENT = 'morrow:cell-edit-start';
+
+const DECIMAL_NUMBER_RE = /^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$/;
+
 export function numberEditStartKey(event: CellStartKeyEvent): CellEditStartKey {
   const start = cellEditStartKey(event);
   if (start.kind !== 'text') return start;
   return /^[0-9+\-.,]$/.test(start.text) ? start : { kind: 'none' };
+}
+
+export function parseDecimalNumberInput(
+  rawValue: string,
+): { readonly ok: true; readonly value: number } | { readonly ok: false } {
+  const trimmed = rawValue.trim();
+  if (!trimmed || !DECIMAL_NUMBER_RE.test(trimmed)) return { ok: false };
+  const value = Number(trimmed.replace(',', '.'));
+  if (!Number.isFinite(value)) return { ok: false };
+  return { ok: true, value: Object.is(value, -0) ? 0 : value };
 }

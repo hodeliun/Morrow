@@ -1073,4 +1073,226 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     await flushTicks(2);
     expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Alpha note');
   });
+
+  it('supports first-key editing in DatabaseView after plain arrows and Shift+Arrows + Escape while preserving subsequent arrow navigation, and collapses 2x2 range on first-key in PolarisDadosView', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId, rowBetaId, hostId } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const originHost = document.createElement('div');
+    const noteHost = document.createElement('div');
+    document.body.append(originHost, noteHost);
+    const originRoot = createRoot(originHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => {
+        originRoot.unmount();
+        noteRoot.unmount();
+      });
+      originHost.remove();
+      noteHost.remove();
+    });
+
+    await act(async () => {
+      originRoot.render(createElement(LiveDatabaseView, { id: dbId, editable: true }));
+      noteRoot.render(
+        createElement(PageEditor, {
+          pageId: hostId,
+          doc: session.getState().docs[hostId]!,
+          editable: true,
+          find: null,
+          onExitTop: () => {},
+          onDirty: () => {},
+        }),
+      );
+    });
+
+    const originTable = await waitForSelector<HTMLTableElement>(originHost, 'table.db-table');
+    const lvRoot = await waitForSelector<HTMLElement>(noteHost, '.polaris-dados-linked-provider-root');
+    await waitForSelector<HTMLTableElement>(lvRoot, 'table.polaris-dados-grid');
+    const getLvTable = () => lvRoot.querySelector<HTMLTableElement>('table.polaris-dados-grid')!;
+
+    const originCellAt = (rowId: string, colId: string) =>
+      originTable.querySelector<HTMLTableCellElement>(
+        `tbody tr[data-row-id="${rowId}"] td[data-col-id="${colId}"]`,
+      )!;
+
+    // 1. Plain arrow navigation on Origin DatabaseView:
+    // Start on Score of Alpha button -> ArrowLeft -> Notes <td> -> ArrowRight -> Score of Alpha button -> '7'
+    const alphaScoreBtn = originTable.querySelector<HTMLButtonElement>('button[aria-label="Score of Alpha"]')!;
+    await act(async () => {
+      alphaScoreBtn.focus();
+      dispatchKey(alphaScoreBtn, { key: 'ArrowLeft' });
+    });
+    await flushTicks(2);
+    expect(document.activeElement).toBe(originCellAt(rowAlphaId, 'notes'));
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowRight' });
+    });
+    await flushTicks(2);
+    expect(document.activeElement).toBe(
+      originTable.querySelector<HTMLButtonElement>('button[aria-label="Score of Alpha"]'),
+    );
+
+    // First-key '7' on Score button, commit, then subsequent ArrowRight without Shift continues navigating
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: '7' });
+    });
+    await flushTicks(2);
+    const alphaScoreInput = await waitForSelector<HTMLInputElement>(
+      originTable,
+      'input[aria-label="Score of Alpha"]',
+    );
+    expect(alphaScoreInput.value).toBe('7');
+    await act(async () => {
+      dispatchKey(alphaScoreInput, { key: 'Enter' });
+    });
+    await flushTicks(3);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(7);
+
+    // ArrowRight -> Done of Alpha, then Shift+ArrowLeft + Shift+ArrowDown -> 2x2 range ending on Score of Beta -> Escape
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowRight' });
+    });
+    await flushTicks(1);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowLeft', shiftKey: true });
+    });
+    await flushTicks(1);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowDown', shiftKey: true });
+    });
+    await flushTicks(2);
+    expect(originTable.querySelectorAll('td[data-cell-selected="true"]').length).toBe(4);
+    expect(originCellAt(rowBetaId, 'score').dataset.cellFocus).toBe('true');
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Escape' });
+    });
+    await flushTicks(2);
+    expect(originTable.querySelectorAll('td[data-cell-selected="true"]').length).toBe(0);
+    // Focus returned to button on number cell after Escape
+    expect(document.activeElement).toBe(
+      originTable.querySelector<HTMLButtonElement>('button[aria-label="Score of Beta"]'),
+    );
+
+    // First-key '-' -> '-5' on Score of Beta, Enter, then plain ArrowUp navigates to Alpha Score
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: '-' });
+    });
+    await flushTicks(2);
+    const betaScoreInput = await waitForSelector<HTMLInputElement>(
+      originTable,
+      'input[aria-label="Score of Beta"]',
+    );
+    expect(betaScoreInput.value).toBe('-');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(betaScoreInput, '-5');
+      betaScoreInput.dispatchEvent(new Event('input', { bubbles: true }));
+      dispatchKey(betaScoreInput, { key: 'Enter' });
+    });
+    await flushTicks(3);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(-5);
+
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowUp' });
+    });
+    await flushTicks(2);
+    expect(document.activeElement).toBe(
+      originTable.querySelector<HTMLButtonElement>('button[aria-label="Score of Alpha"]'),
+    );
+
+    // Shift+Arrows + Escape ending on text ('notes') and title ('title') cells, then 'A' first-key
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowLeft' }); // -> Notes of Alpha <td>
+    });
+    await flushTicks(1);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowLeft', shiftKey: true }); // Title..Notes
+    });
+    await flushTicks(1);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'Escape' });
+    });
+    await flushTicks(2);
+    expect(document.activeElement).toBe(originCellAt(rowAlphaId, 'title'));
+
+    // Plain arrow navigation still works from Title <td>
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowRight' });
+    });
+    await flushTicks(1);
+    expect(document.activeElement).toBe(originCellAt(rowAlphaId, 'notes'));
+
+    // First-key 'A' on Notes <td> focuses input, replaces displayed value with 'A' and places caret at end
+    await act(async () => {
+      const keyEvent = dispatchKey(document.activeElement!, { key: 'A' });
+      expect(keyEvent.defaultPrevented).toBe(true);
+    });
+    await flushTicks(2);
+    const notesInput = originTable.querySelector<HTMLInputElement>('input[aria-label="Notes of Alpha"]')!;
+    expect(document.activeElement).toBe(notesInput);
+    expect(notesInput.value).toBe('A');
+    expect(notesInput.selectionStart).toBe(1);
+    await act(async () => {
+      dispatchKey(notesInput, { key: 'Enter' });
+    });
+    await flushTicks(3);
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('A');
+
+    // First-key 'A' on Title <td> focuses title input, seeds 'A' and commits on Enter
+    await act(async () => {
+      originCellAt(rowBetaId, 'title').focus();
+    });
+    await flushTicks(1);
+    await act(async () => {
+      const keyEvent = dispatchKey(document.activeElement!, { key: 'A' });
+      expect(keyEvent.defaultPrevented).toBe(true);
+    });
+    await flushTicks(2);
+    const betaTitleInput = originCellAt(rowBetaId, 'title').querySelector<HTMLInputElement>('input.db-title-input')!;
+    expect(document.activeElement).toBe(betaTitleInput);
+    expect(betaTitleInput.value).toBe('A');
+    expect(betaTitleInput.selectionStart).toBe(1);
+    await act(async () => {
+      dispatchKey(betaTitleInput, { key: 'Escape' });
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowBetaId]!.title).toBe('Beta');
+
+    // 2. PolarisDadosView: first-key with 2x2 multi-cell range selected opens editor and collapses 4-cell highlight
+    const lvNotesBtn = getLvTable().querySelector<HTMLButtonElement>(
+      `button[data-action="edit"][data-row-id="${rowAlphaId}"][data-field="notes"]`,
+    )!;
+    await act(async () => {
+      lvNotesBtn.focus();
+      dispatchKey(lvNotesBtn, { key: 'ArrowRight', shiftKey: true });
+    });
+    await flushTicks(1);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'ArrowDown', shiftKey: true });
+    });
+    await flushTicks(2);
+    expect(getLvTable().querySelectorAll('td[data-cell-selected="true"]').length).toBe(4);
+
+    await act(async () => {
+      const firstKey = dispatchKey(document.activeElement!, { key: '7' });
+      expect(firstKey.defaultPrevented).toBe(true);
+    });
+    await flushTicks(2);
+    const lvBetaScoreInput = await waitForSelector<HTMLInputElement>(
+      lvRoot,
+      `input[data-row-id="${rowBetaId}"][data-field="score"]`,
+    );
+    expect(lvBetaScoreInput.value).toBe('7');
+    expect(document.activeElement).toBe(lvBetaScoreInput);
+    expect(getLvTable().querySelectorAll('td[data-cell-selected="true"]').length).toBe(1);
+  });
 });

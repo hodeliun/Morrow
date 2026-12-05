@@ -5,7 +5,12 @@ import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../co
 import { Check, ExternalLink, FileText, Image as ImageIcon, Mail, Paperclip, Pencil, Phone, Plus, Upload, X } from 'lucide-react';
 import type { CompositionEvent as ReactCompositionEvent } from 'react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { isImeComposingEvent, numberEditStartKey } from '../../dados/cellEditing';
+import {
+  CELL_EDIT_START_EVENT,
+  isImeComposingEvent,
+  numberEditStartKey,
+  parseDecimalNumberInput,
+} from '../../dados/cellEditing';
 import { formatValue, formulaResult } from '../../../core/database';
 import {
   formatCivilDate,
@@ -536,6 +541,8 @@ function NumberCell({
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const settled = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const caretAtEndRef = useRef(false);
   const { buttonRef, requestFocusReturn, cancelFocusReturn } = useCellButtonFocus(editing);
   const { isComposing, compositionHandlers } = useImeComposition((next) => {
     setDraft(next);
@@ -546,11 +553,39 @@ function NumberCell({
   const startEditing = (seedText?: string) => {
     if (!editable) return;
     settled.current = false;
+    caretAtEndRef.current = seedText !== undefined;
     cancelFocusReturn();
     setDraft(seedText ?? initialRaw);
     setError(null);
     setEditing(true);
   };
+  const startEditingRef = useRef(startEditing);
+  useEffect(() => {
+    startEditingRef.current = startEditing;
+  });
+  useEffect(() => {
+    if (editing) return;
+    const button = buttonRef.current;
+    if (!button) return;
+    const onStartEdit = (event: Event) => {
+      const text = (event as CustomEvent<{ text?: string }>).detail?.text;
+      if (typeof text === 'string') startEditingRef.current(text);
+    };
+    button.addEventListener(CELL_EDIT_START_EVENT, onStartEdit);
+    return () => button.removeEventListener(CELL_EDIT_START_EVENT, onStartEdit);
+  }, [editing, buttonRef]);
+  useLayoutEffect(() => {
+    if (!editing || !caretAtEndRef.current) return;
+    caretAtEndRef.current = false;
+    const inputEl = inputRef.current;
+    if (!inputEl) return;
+    const caret = inputEl.value.length;
+    try {
+      inputEl.setSelectionRange(caret, caret);
+    } catch {
+      // Ignore when host input cannot expose selection range.
+    }
+  }, [editing]);
 
   const commit = (keepOpenOnError: boolean) => {
     const trimmed = draft.trim();
@@ -560,15 +595,18 @@ function NumberCell({
       setEditing(false);
       return true;
     }
-    const parsed = Number(trimmed);
-    const err = validateNumericConstraint(prop, Number.isFinite(parsed) ? parsed : NaN);
-    if (err) {
-      const message = localizedNumericError(prop.name, err);
+    const parsedResult = parseDecimalNumberInput(trimmed);
+    const err = validateNumericConstraint(prop, parsedResult.ok ? parsedResult.value : NaN);
+    if (!parsedResult.ok || err) {
+      const message = err
+        ? localizedNumericError(prop.name, err)
+        : t('database.invalidNumberValue', { name: prop.name });
       setError(message);
       toast(message, { tone: 'error' });
       if (!keepOpenOnError) setEditing(false);
       return false;
     }
+    const parsed = parsedResult.value;
     if (parsed !== value) {
       setValue(rowId, prop.id, parsed);
     }
@@ -622,8 +660,9 @@ function NumberCell({
 
   const input = (
     <input
-      type="number"
-      step="any"
+      ref={inputRef}
+      type="text"
+      inputMode="decimal"
       autoFocus
       className="prop-input"
       aria-label={label}
@@ -1694,21 +1733,52 @@ function WrappedText({
   editable: boolean;
   onCommit: (text: string) => void;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraftState] = useState<string | null>(null);
+  const draftRef = useRef<string | null>(null);
+  const updateDraft = (next: string | null) => {
+    draftRef.current = next;
+    setDraftState(next);
+  };
   const box = useRef<HTMLTextAreaElement>(null);
+  const pendingSeedCaretRef = useRef<number | null>(null);
+  const [seedSeq, setSeedSeq] = useState(0);
   const { isComposing, compositionHandlers } = useImeComposition((current) => {
-    if (draft !== null || current !== value) setDraft(current);
+    if (draftRef.current !== null || current !== value) updateDraft(current);
   });
   const shown = draft ?? value;
+  useEffect(() => {
+    const element = box.current;
+    if (!element) return;
+    const onStartEdit = (event: Event) => {
+      if (!editable) return;
+      const text = (event as CustomEvent<{ text?: string }>).detail?.text;
+      if (typeof text !== 'string') return;
+      pendingSeedCaretRef.current = text.length;
+      updateDraft(text);
+      setSeedSeq((seq) => seq + 1);
+    };
+    element.addEventListener(CELL_EDIT_START_EVENT, onStartEdit);
+    return () => element.removeEventListener(CELL_EDIT_START_EVENT, onStartEdit);
+  }, [editable]);
   useLayoutEffect(() => {
     const element = box.current;
     if (!element) return;
     element.style.height = 'auto';
     element.style.height = `${element.scrollHeight}px`;
-  }, [shown]);
+    if (pendingSeedCaretRef.current !== null) {
+      const caret = pendingSeedCaretRef.current;
+      pendingSeedCaretRef.current = null;
+      try {
+        element.setSelectionRange(caret, caret);
+      } catch {
+        // Ignore when host textarea cannot expose selection range.
+      }
+    }
+  }, [shown, seedSeq]);
   const commit = () => {
-    if (draft !== null && draft !== value) onCommit(draft);
-    setDraft(null);
+    const currentDraft = draftRef.current;
+    if (currentDraft !== null && currentDraft !== value) onCommit(currentDraft);
+    updateDraft(null);
   };
   return (
     <textarea
@@ -1719,7 +1789,7 @@ function WrappedText({
       value={shown}
       readOnly={!editable}
       {...compositionHandlers}
-      onChange={(event) => setDraft(event.target.value)}
+      onChange={(event) => updateDraft(event.target.value)}
       onBlur={() => {
         if (isComposing()) return;
         commit();
@@ -1731,7 +1801,7 @@ function WrappedText({
           commit();
         } else if (event.key === 'Escape') {
           event.preventDefault();
-          setDraft(null);
+          updateDraft(null);
         }
       }}
     />
@@ -1763,10 +1833,17 @@ export function DraftInput({
   // called when the input loses focus, changed or not
   onDone?: () => void;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraftState] = useState<string | null>(null);
+  const draftRef = useRef<string | null>(null);
+  const updateDraft = (next: string | null) => {
+    draftRef.current = next;
+    setDraftState(next);
+  };
   const input = useRef<HTMLInputElement>(null);
+  const pendingSeedCaretRef = useRef<number | null>(null);
+  const [seedSeq, setSeedSeq] = useState(0);
   const { isComposing, compositionHandlers } = useImeComposition((current) => {
-    if (draft !== null || current !== value) setDraft(current);
+    if (draftRef.current !== null || current !== value) updateDraft(current);
   });
   // the values this field saved, so undo inside it steps back through them. the browser's own undo knows
   // nothing of values set from outside the field and can empty it instead
@@ -1775,37 +1852,66 @@ export function DraftInput({
   // enter and escape already dealt with the draft, the blur they cause still sees the old one
   const settled = useRef(false);
   const commit = () => {
-    if (draft !== null && draft !== value) {
+    const currentDraft = draftRef.current;
+    if (currentDraft !== null && currentDraft !== value) {
       const count = propertyChangeCount();
-      onCommit(draft);
+      onCommit(currentDraft);
       // property changes join the shared history, anything else, such as a row's title, is kept here
       if (propertyChangeCount() === count) {
-        undone.current.push({ before: value, after: draft });
+        undone.current.push({ before: value, after: currentDraft });
         redone.current = [];
       }
     }
-    setDraft(null);
+    updateDraft(null);
     onDone?.();
   };
   const step = (direction: 'undo' | 'redo') => {
     // typing that is not saved yet goes first
-    if (direction === 'undo' && draft !== null && draft !== value) return setDraft(null);
+    if (direction === 'undo' && draftRef.current !== null && draftRef.current !== value) {
+      updateDraft(null);
+      return;
+    }
     if (!editable) return;
     const [from, to] = direction === 'undo' ? [undone, redone] : [redone, undone];
     const change = from.current.pop();
     if (!change) {
-      setDraft(null);
+      updateDraft(null);
       stepProperties(direction);
       return;
     }
     to.current.push(change);
-    setDraft(null);
+    updateDraft(null);
     onCommit(direction === 'undo' ? change.before : change.after);
   };
   const stepRef = useRef(step);
   useEffect(() => {
     stepRef.current = step;
   });
+  useEffect(() => {
+    const element = input.current;
+    if (!element) return;
+    const onStartEdit = (event: Event) => {
+      if (!editable) return;
+      const text = (event as CustomEvent<{ text?: string }>).detail?.text;
+      if (typeof text !== 'string') return;
+      pendingSeedCaretRef.current = text.length;
+      updateDraft(text);
+      setSeedSeq((seq) => seq + 1);
+    };
+    element.addEventListener(CELL_EDIT_START_EVENT, onStartEdit);
+    return () => element.removeEventListener(CELL_EDIT_START_EVENT, onStartEdit);
+  }, [editable]);
+  useLayoutEffect(() => {
+    const element = input.current;
+    if (!element || pendingSeedCaretRef.current === null) return;
+    const caret = pendingSeedCaretRef.current;
+    pendingSeedCaretRef.current = null;
+    try {
+      element.setSelectionRange(caret, caret);
+    } catch {
+      // Ignore when host input cannot expose selection range.
+    }
+  }, [draft, value, seedSeq]);
   // undo and redo from the edit menu arrive as input events rather than keys
   useEffect(() => {
     const element = input.current;
@@ -1830,7 +1936,7 @@ export function DraftInput({
       value={draft ?? value}
       readOnly={!editable}
       {...compositionHandlers}
-      onChange={(event) => setDraft(event.target.value)}
+      onChange={(event) => updateDraft(event.target.value)}
       onBlur={() => {
         if (settled.current) {
           settled.current = false;
@@ -1852,7 +1958,7 @@ export function DraftInput({
         }
         if (event.key === 'Escape') {
           event.preventDefault();
-          setDraft(null);
+          updateDraft(null);
           onDone?.();
           if (onDone) {
             settled.current = true;

@@ -3,7 +3,7 @@
 
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encodePolarisDadosViewMarker } from '../../core/polarisDadosView';
 import type { PolarisDadosViewData } from '../../core/polarisDadosView';
 import { splitFrontmatter } from '../../core/vault/frontmatter';
@@ -17,6 +17,7 @@ import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import { DatabaseView } from '../components/database/DatabaseView';
+import { DraftInput, PropertyInput } from '../components/database/PropertyValue';
 import { PageEditor } from '../editor/PageEditor';
 import { setPreferences } from '../platform/preferences';
 import { createDataApi } from '../plugins/dataApi';
@@ -845,5 +846,376 @@ describe('first-key editing, IME composition, keyboard shortcuts, and safe blur 
     expect(document.activeElement).toBe(outsideButton);
     expect(vault.text(E003_FUTURE_DATABASE_PATH)).toBe(E003_FUTURE_DATABASE);
     expect(vault.text(E003_FUTURE_ROW_PATH)).toBe(E003_FUTURE_ROW);
+  });
+
+  it('prevents Escape+blur same-cycle race in DraftInput and WrappedText (onDone={undefined}) while preserving later blur commits', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const host = document.createElement('div');
+    const outsideBtn = document.createElement('button');
+    outsideBtn.type = 'button';
+    outsideBtn.textContent = 'Outside Blur Target';
+    document.body.append(host, outsideBtn);
+    const root = createRoot(host);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      host.remove();
+      outsideBtn.remove();
+    });
+
+    const draftCommits: string[] = [];
+    const onDraftCommit = vi.fn((text: string) => {
+      draftCommits.push(text);
+    });
+    const detailsProp = session.getState().pages[dbId]!.database!.properties.find((p) => p.id === 'details')!;
+
+    await act(async () => {
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(DraftInput, {
+            type: 'text',
+            label: 'Standalone DraftInput',
+            value: 'Initial Draft',
+            editable: true,
+            onCommit: onDraftCommit,
+          }),
+          createElement(PropertyInput, {
+            dbId,
+            prop: detailsProp,
+            row: session.getState().pages[rowAlphaId]!,
+            editable: true,
+          }),
+        ),
+      );
+    });
+
+    const draftInput = host.querySelector<HTMLInputElement>('input[aria-label="Standalone DraftInput"]')!;
+    const wrappedArea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Details of Alpha"]')!;
+
+    // 1. DraftInput: Escape + blur in the SAME synchronous act() cycle must NOT commit discarded text
+    await act(async () => {
+      draftInput.focus();
+      setTextControlValue(draftInput, 'Discarded Draft');
+      dispatchKey(draftInput, { key: 'Escape' });
+      outsideBtn.focus();
+    });
+    await flushTicks(2);
+    expect(onDraftCommit).not.toHaveBeenCalled();
+    expect(draftInput.value).toBe('Initial Draft');
+
+    // Editing again in the same DraftInput after Escape (without leaving) and then blurring MUST commit
+    await act(async () => {
+      draftInput.focus();
+      setTextControlValue(draftInput, 'Transient');
+      dispatchKey(draftInput, { key: 'Escape' });
+    });
+    await flushTicks(1);
+    expect(onDraftCommit).not.toHaveBeenCalled();
+    await act(async () => {
+      setTextControlValue(draftInput, 'Kept After Escape');
+      outsideBtn.focus();
+    });
+    await flushTicks(2);
+    expect(draftCommits).toEqual(['Kept After Escape']);
+
+    // 2. WrappedText: Escape + blur in the SAME synchronous act() cycle must NOT commit discarded text
+    await act(async () => {
+      wrappedArea.focus();
+      setTextControlValue(wrappedArea, 'Discarded Multiline');
+      dispatchKey(wrappedArea, { key: 'Escape' });
+      outsideBtn.focus();
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowAlphaId]!.properties.details).toBe('Initial multiline');
+    expect(wrappedArea.value).toBe('Initial multiline');
+
+    // Continuing to edit WrappedText after Escape without leaving, then blurring, MUST commit
+    await act(async () => {
+      wrappedArea.focus();
+      setTextControlValue(wrappedArea, 'Aborted edit');
+      dispatchKey(wrappedArea, { key: 'Escape' });
+    });
+    await flushTicks(1);
+    expect(session.getState().pages[rowAlphaId]!.properties.details).toBe('Initial multiline');
+    await act(async () => {
+      setTextControlValue(wrappedArea, 'Committed After Escape');
+      outsideBtn.focus();
+    });
+    await flushTicks(3);
+    expect(session.getState().pages[rowAlphaId]!.properties.details).toBe('Committed After Escape');
+  });
+
+  it('commits and closes PolarisDadosView text and number editors on blur to another <td> in the same table', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId, rowBetaId } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const dataApi = createDataApi({
+      session,
+      ownerIsActive: () => !session.isClosed,
+      isProviderActive: () => !session.isClosed,
+      isHostReadonly: () => false,
+      registerCleanup: (fn) => cleanups.push(fn),
+    });
+    const controller = new AbortController();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const unmount = mountPolarisDados({
+      element: host,
+      databaseId: dbId,
+      data: dataApi,
+      locale: 'en',
+      editable: true,
+      signal: controller.signal,
+    });
+    cleanups.push(() => {
+      controller.abort();
+      unmount();
+      host.remove();
+    });
+
+    const table = await waitForSelector<HTMLTableElement>(host, 'table.polaris-dados-grid');
+    const getOtherTd = () =>
+      host.querySelector<HTMLTableCellElement>(
+        `table.polaris-dados-grid tbody tr[data-row-id="${rowBetaId}"] td[data-col-id="details"]`,
+      )!;
+
+    // Text editor blur -> another <td>
+    const alphaNotesBtn = table.querySelector<HTMLButtonElement>(
+      `button[data-action="edit"][data-row-id="${rowAlphaId}"][data-field="notes"]`,
+    )!;
+    await act(async () => {
+      alphaNotesBtn.click();
+    });
+    await flushTicks(2);
+    const notesTextarea = await waitForSelector<HTMLTextAreaElement>(
+      host,
+      `textarea[data-row-id="${rowAlphaId}"][data-field="notes"]`,
+    );
+    await act(async () => {
+      setTextControlValue(notesTextarea, 'Committed on td blur');
+      // Blurring onto the editor's own parent <td> must NOT close or commit prematurely
+      notesTextarea.closest('td')!.focus();
+    });
+    await flushTicks(3);
+    expect(host.querySelector(`textarea[data-row-id="${rowAlphaId}"][data-field="notes"]`)).not.toBeNull();
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Initial Alpha');
+
+    await act(async () => {
+      notesTextarea.focus();
+      getOtherTd().focus();
+    });
+    await flushTicks(6);
+    expect(host.querySelector(`textarea[data-row-id="${rowAlphaId}"][data-field="notes"]`)).toBeNull();
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Committed on td blur');
+    expect(getOtherTd().contains(document.activeElement)).toBe(true);
+
+    // Number editor blur -> another <td>
+    const alphaScoreBtn = host.querySelector<HTMLButtonElement>(
+      `button[data-action="edit"][data-row-id="${rowAlphaId}"][data-field="score"]`,
+    )!;
+    await act(async () => {
+      alphaScoreBtn.click();
+    });
+    await flushTicks(2);
+    const scoreInput = await waitForSelector<HTMLInputElement>(
+      host,
+      `input[data-row-id="${rowAlphaId}"][data-field="score"]`,
+    );
+    await act(async () => {
+      setTextControlValue(scoreInput, '88');
+      getOtherTd().focus();
+    });
+    await flushTicks(6);
+    expect(host.querySelector(`input[data-row-id="${rowAlphaId}"][data-field="score"]`)).toBeNull();
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(88);
+    expect(getOtherTd().contains(document.activeElement)).toBe(true);
+  });
+
+  it('supports numeric prefixes (+, -, ., ,) and decimal comma in both grids while rejecting invalid input', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId, rowBetaId } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const originHost = document.createElement('div');
+    const sourceHost = document.createElement('div');
+    document.body.append(originHost, sourceHost);
+    const originRoot = createRoot(originHost);
+
+    const dataApi = createDataApi({
+      session,
+      ownerIsActive: () => !session.isClosed,
+      isProviderActive: () => !session.isClosed,
+      isHostReadonly: () => false,
+      registerCleanup: (fn) => cleanups.push(fn),
+    });
+    const controller = new AbortController();
+    const unmountSource = mountPolarisDados({
+      element: sourceHost,
+      databaseId: dbId,
+      data: dataApi,
+      locale: 'en',
+      editable: true,
+      signal: controller.signal,
+    });
+    cleanups.push(() => {
+      controller.abort();
+      unmountSource();
+      act(() => originRoot.unmount());
+      originHost.remove();
+      sourceHost.remove();
+    });
+
+    await act(async () => {
+      originRoot.render(createElement(LiveDatabaseView, { id: dbId, editable: true }));
+    });
+    const originTable = await waitForSelector<HTMLTableElement>(originHost, 'table.db-table');
+    await waitForSelector<HTMLTableElement>(sourceHost, 'table.polaris-dados-grid');
+
+    const enterOriginNumber = async (prefix: string, full: string) => {
+      const btn = originTable.querySelector<HTMLButtonElement>('button[aria-label="Score of Alpha"]')!;
+      await act(async () => {
+        btn.focus();
+        dispatchKey(btn, { key: prefix });
+      });
+      await flushTicks(2);
+      const input = await waitForSelector<HTMLInputElement>(
+        originTable,
+        'input[aria-label="Score of Alpha"]',
+      );
+      expect(input.type).toBe('text');
+      expect(input.inputMode).toBe('decimal');
+      expect(input.value).toBe(prefix);
+      expect(input.selectionStart).toBe(prefix.length);
+      await act(async () => {
+        setTextControlValue(input, full);
+        dispatchKey(input, { key: 'Enter' });
+      });
+      await flushTicks(3);
+    };
+
+    await enterOriginNumber('-', '-5');
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(-5);
+
+    await enterOriginNumber(',', ',5');
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(0.5);
+
+    await enterOriginNumber('1', '1,5');
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(1.5);
+
+    await enterOriginNumber('.', '.25');
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(0.25);
+
+    await enterOriginNumber('+', '+12');
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(12);
+
+    // Invalid numbers in Origin must be rejected without mutating stored value
+    for (const invalid of ['1,2,3', 'abc']) {
+      const btn = originTable.querySelector<HTMLButtonElement>('button[aria-label="Score of Alpha"]')!;
+      await act(async () => {
+        btn.focus();
+        dispatchKey(btn, { key: '1' });
+      });
+      await flushTicks(2);
+      const input = await waitForSelector<HTMLInputElement>(
+        originTable,
+        'input[aria-label="Score of Alpha"]',
+      );
+      await act(async () => {
+        setTextControlValue(input, invalid);
+        dispatchKey(input, { key: 'Enter' });
+      });
+      await flushTicks(2);
+      expect(originTable.querySelector('.prop-number-error')?.textContent).toBeTruthy();
+      expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(12);
+      await act(async () => {
+        dispatchKey(input, { key: 'Escape' });
+      });
+      await flushTicks(2);
+    }
+
+    // Same prefixes and rejections in PolarisDadosView
+    const enterPdNumber = async (prefix: string, full: string) => {
+      const btn = sourceHost.querySelector<HTMLButtonElement>(
+        `button[data-action="edit"][data-row-id="${rowBetaId}"][data-field="score"]`,
+      )!;
+      await act(async () => {
+        btn.focus();
+        dispatchKey(btn, { key: prefix });
+      });
+      await flushTicks(2);
+      const input = await waitForSelector<HTMLInputElement>(
+        sourceHost,
+        `input[data-row-id="${rowBetaId}"][data-field="score"]`,
+      );
+      expect(input.type).toBe('text');
+      expect(input.inputMode).toBe('decimal');
+      expect(input.value).toBe(prefix);
+      expect(input.selectionStart).toBe(prefix.length);
+      await act(async () => {
+        setTextControlValue(input, full);
+        dispatchKey(input, { key: 'Enter' });
+      });
+      await flushTicks(5);
+    };
+
+    await enterPdNumber('-', '-5');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(-5);
+
+    await enterPdNumber(',', ',5');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(0.5);
+
+    await enterPdNumber('1', '1,5');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(1.5);
+
+    await enterPdNumber('.', '.25');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(0.25);
+
+    await enterPdNumber('+', '+18');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(18);
+
+    for (const invalid of ['1,2,3', 'abc']) {
+      const btn = sourceHost.querySelector<HTMLButtonElement>(
+        `button[data-action="edit"][data-row-id="${rowBetaId}"][data-field="score"]`,
+      )!;
+      await act(async () => {
+        btn.focus();
+        dispatchKey(btn, { key: '1' });
+      });
+      await flushTicks(2);
+      const input = await waitForSelector<HTMLInputElement>(
+        sourceHost,
+        `input[data-row-id="${rowBetaId}"][data-field="score"]`,
+      );
+      await act(async () => {
+        setTextControlValue(input, invalid);
+        dispatchKey(input, { key: 'Enter' });
+      });
+      await flushTicks(3);
+      expect(session.getState().pages[rowBetaId]!.properties.score).toBe(18);
+      await act(async () => {
+        dispatchKey(input, { key: 'Escape' });
+      });
+      await flushTicks(2);
+    }
   });
 });

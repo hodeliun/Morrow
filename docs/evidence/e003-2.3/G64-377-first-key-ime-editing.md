@@ -66,5 +66,16 @@ Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public
 ## 4. Limitações e Lacunas Honestas
 
 1. **Ambiente sintético (`happy-dom`):** os fluxos de primeira tecla, eventos IME (`CompositionEvent`, `isComposing`, `keyCode === 229`), foco (`focus`/`focusout`) e atalhos foram verificados com `happy-dom`, `MemoryVault`, `VaultRepository` e `WorkspaceSession`, sem execução em janela real Electron/Tauri WebView2/WebKitGTK com IME real do sistema operacional.
-2. **Input `type="number"` para sinal negativo/ponto isolado em alguns navegadores:** em motores Chromium/WebKit reais, atribuir `'-'` ou `'.'` isolado via `.value` em `<input type="number">` pode ser sanitizado pelo navegador antes de digitar os dígitos seguintes, embora `numberEditStartKey` aceite `[0-9+\-.,]` e funcione integralmente para dígitos e no ambiente `happy-dom`.
+2. **Input `type="number"` para sinal negativo/ponto isolado em alguns navegadores:** substituído nesta correção pós-revisão por `<input type="text" inputMode="decimal">` com parse estrito aceitando vírgula decimal única e caret posicionado ao fim na abertura por primeira tecla.
 3. **Toolchain Rust (`rustc` / `cargo`):** não executada nesta entrega pois não houve alterações em `src-tauri/`.
+
+---
+
+## 5. Adendo Pós-Revisão (E003-G64 `#377` + `#380`)
+
+- **`DatabaseView.tsx`:** `focusTableCell` passa a priorizar o controle disparador não-texto (`button.prop-number-display:not(:disabled)`, `button.date-field:not(:disabled)`, `button.prop-select:not(:disabled)`, `button[data-action="file-edit"]:not(:disabled)`, `input.prop-checkbox:not(:disabled)`) quando não há intervalo multi-célula ativo, mantendo foco no `<td>` para células `text`/`title`; no `onKeyDown` da `<table>`, quando `target === cell` recebe tecla de início de edição (`numberEditStartKey` / `cellEditStartKey`), o intervalo multi-célula é colapsado e o editor/controle da célula é acionado ou semeado (sem `preventDefault` em composição IME).
+- **`PropertyValue.tsx` (`WrappedText` e `DraftInput`):** introduzido `draftRef` síncrono atualizado em toda mudança de rascunho e lido em `commit()`/`onBlur()`, eliminando a corrida `Escape` + `blur` no mesmo ciclo sem marcar `settled.current = true` quando `onDone` é `undefined`.
+- **`mount.ts` (`attachExternalBlurCommit`):** restringida a guarda de `relatedTarget` para controles não-`<td>` (`!(next instanceof focusWindow.HTMLTableCellElement)`) ou para o próprio `<td>` pai (`next.contains(editor)`), permitindo commit e fechamento ao focar outro `<td>` da grade.
+- **`cellEditing.ts`, `PropertyValue.tsx` e `mount.ts` (entrada numérica decimal):** `NumberCell` e `renderEditor` passam a usar `<input type="text" inputMode="decimal">` (caret ao fim na primeira tecla) e `parseDecimalNumberInput` / `parseFiniteNumber` aceitam vírgula decimal única (`+`, `-`, `.`, `,`), rejeitando múltiplos separadores ou texto inválido (`1,2,3`, `abc`).
+- **Regressões adicionadas (`firstKeyImeEditing.e003.test.ts` — 6 testes):** corrida `Escape` + `blur` em `DraftInput`/`WrappedText` (`onDone={undefined}`), commit/fechamento em `blur` para outro `<td>` em `PolarisDadosView`, e prefixos `+`, `-`, `.`, `,` + vírgula decimal + rejeição de entradas inválidas em ambas as grades.
+- **`npm run check` pós-adendo:** `typecheck` **PASS**, `lint` **PASS**, `vitest run` **68 arquivos / 502 testes PASS** (0 falhos, 0 pulados), `build:web` (`4630` módulos) + `build:mcp` (`470` módulos) **PASS** (exit `0`).

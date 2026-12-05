@@ -96,7 +96,12 @@ import {
   filterOperatorsForType,
   isUnaryFilterOperator,
 } from './linkedViewFilters';
-import { cellEditStartKey, isImeComposingEvent, numberEditStartKey } from './cellEditing';
+import {
+  cellEditStartKey,
+  isImeComposingEvent,
+  numberEditStartKey,
+  parseDecimalNumberInput,
+} from './cellEditing';
 import {
   cellRangeSize,
   copyPlainTextToClipboard,
@@ -5100,6 +5105,25 @@ export function mountPolarisDados(
       errorCode: null,
       errorDetail: null,
     } as const;
+    const collapseMultiCellRangeForEdit = () => {
+      if (!cellRange) return;
+      const isDifferentAnchorFocus =
+        cellRange.anchor.rowId !== cellRange.focus.rowId || cellRange.anchor.colId !== cellRange.focus.colId;
+      const model = getActiveGridTableModel();
+      const resolved = model
+        ? resolveIdCellRange(
+            cellRange,
+            model.rows.map((candidate) => candidate.id),
+            model.columns.map((candidate) => candidate.colId),
+          )
+        : null;
+      if ((resolved && cellRangeSize(resolved.bounds) > 1) || isDifferentAnchorFocus) {
+        cellRange = {
+          anchor: { rowId: row.id, colId: property.id },
+          focus: { rowId: row.id, colId: property.id },
+        };
+      }
+    };
     if (property.type === 'text') {
       if (typeof data.patchTextCell !== 'function') return false;
       const originalRawValue = typeof latestValue === 'string' ? latestValue : '';
@@ -5200,6 +5224,8 @@ export function mountPolarisDados(
         initialRawValue,
         rawValue: initialRawValue,
       };
+      collapseMultiCellRangeForEdit();
+      syncGridRangeAttributes(container.querySelector<HTMLTableElement>('table.polaris-dados-grid'));
       notice = null;
       closeActiveRichModal();
       const triggerButton = container.querySelector<HTMLElement>(
@@ -5259,6 +5285,7 @@ export function mountPolarisDados(
         composing: false,
       };
     } else return false;
+    collapseMultiCellRangeForEdit();
     notice = null;
     render(false, focusKey('input', row.id, property.id));
     if (seedText !== null && draft?.kind === 'text') {
@@ -5275,6 +5302,18 @@ export function mountPolarisDados(
         draft.selectionStart = caret;
         draft.selectionEnd = caret;
         checkpointDraft();
+      }
+    } else if (seedText !== null && draft?.kind === 'number') {
+      const numberInput = [...container.querySelectorAll<HTMLInputElement>('input[data-field]')].find(
+        (candidate) => candidate.dataset.rowId === row.id && candidate.dataset.field === property.id,
+      );
+      if (numberInput) {
+        const caret = numberInput.value.length;
+        try {
+          numberInput.setSelectionRange(caret, caret);
+        } catch {
+          // Keep the seeded draft usable when a host input cannot expose its selection.
+        }
       }
     }
     return true;
@@ -5447,7 +5486,10 @@ export function mountPolarisDados(
         next === document.body ||
         next === document.documentElement ||
         editor.contains(next) ||
-        (next.hasAttribute('data-row-id') && next.hasAttribute('data-field')) ||
+        (!(next instanceof focusWindow.HTMLTableCellElement) &&
+          next.hasAttribute('data-row-id') &&
+          next.hasAttribute('data-field')) ||
+        (next instanceof focusWindow.HTMLTableCellElement && next.contains(editor)) ||
         next.closest('[role="tab"], .brand, .history-buttons, a[href]')
       )
         return;
@@ -5510,13 +5552,8 @@ export function mountPolarisDados(
     const isTemporalOrDuration =
       draft?.kind === 'date' || draft?.kind === 'datetime' || draft?.kind === 'duration';
     const input = document.createElement('input');
-    input.type =
-      draft?.kind === 'date'
-        ? 'date'
-        : draft?.kind === 'datetime' || draft?.kind === 'duration'
-          ? 'text'
-          : 'number';
-    if (input.type === 'number') input.step = 'any';
+    input.type = draft?.kind === 'date' ? 'date' : 'text';
+    if (draft?.kind === 'number') input.inputMode = 'decimal';
     if (draft?.kind === 'duration') input.placeholder = messages.durationPlaceholder;
     if (draft?.kind === 'datetime') input.placeholder = 'YYYY-MM-DD HH:mm';
     input.autocomplete = 'off';
@@ -8260,9 +8297,7 @@ export function mountPolarisDados(
 export function parseFiniteNumber(
   rawValue: string,
 ): { readonly ok: true; readonly value: number } | { readonly ok: false } {
-  if (rawValue.trim() === '') return { ok: false };
-  const value = Number(rawValue);
-  return Number.isFinite(value) ? { ok: true, value } : { ok: false };
+  return parseDecimalNumberInput(rawValue);
 }
 
 function propFormatSignature(property: ProviderProperty): string {
