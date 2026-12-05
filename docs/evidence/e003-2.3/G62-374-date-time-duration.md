@@ -59,3 +59,14 @@ Execução completa de `npm run check` em `C:\Users\clove\Projetos\Morrow Public
 
 1. **Ambiente sintético (`happy-dom`):** os testes de UI e persistência foram executados em `happy-dom` com `MemoryVault` + `VaultRepository` + `WorkspaceSession`, sem abertura do aplicativo empacotado nem de cofres reais do usuário.
 2. **Entrada de data/hora na célula:** o editor inline de `datetime` utiliza `<input type="text">` (`YYYY-MM-DD HH:mm` / `YYYY-MM-DDTHH:mm` ou offset ISO explícito) em vez de `<input type="datetime-local">` nativo para preservar entradas parciais/inválidas até a validação explícita sem que o controle do navegador zere o rascunho silenciosamente.
+
+---
+
+## 5. Adendo Pós-Revisão — Bug A (`TimelineView.tsx`)
+
+- **`src/app/components/database/TimelineView.tsx`:**
+  - Adicionado o helper puro exportado `timelineValueForDay(day, prop, existingValue?)`, que mantém `YYYY-MM-DD` (`dateKey`) para `date` e converte para timestamp ISO UTC (`...Z`) no fuso da propriedade (`prop.timezone`) para `datetime`, preservando o horário local (`HH:mm` ou `HH:mm:ss` via `formatDateTimeForInput`) quando há timestamp ISO válido existente ou usando `09:00` como padrão quando ausente (`unplaced` / `endProp` vazio).
+  - Atualizado `saveSpan` para receber `row`, `startProp` e `endProp`, formatando início e fim individualmente via `timelineValueForDay`.
+  - Atualizado o handler de itens `unplaced` para despachar `{ [startProp.id]: timelineValueForDay(new Date(), startProp) }`.
+- **`src/app/dados/dateTimeDuration.e003.test.ts` (5º teste):**
+  - Cobertura de regressão para `timelineValueForDay`, drag (`move`, `start`, `end`) em timeline `datetime` com fusos explícitos (`America/Sao_Paulo` / `Asia/Tokyo`), posicionamento de linha `unplaced` e combinações mistas (`date` + `datetime` e `datetime` + `date`), validando os valores resultantes contra `applyCommand` (`page.setProperties`).

@@ -1,9 +1,14 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { dateKey, parseDateKey } from '../../../core/daily';
-import { dateTimeCalendarDay } from '../../../core/dateTimeDuration';
+import {
+  dateTimeCalendarDay,
+  formatDateTimeForInput,
+  isValidIsoDateTime,
+  parseDateTimeInput,
+} from '../../../core/dateTimeDuration';
 import { databaseRowLabel } from '../../../core/database';
-import type { DatabaseDef, PageId, PageMeta, ViewDef } from '../../../core/model';
+import type { DatabaseDef, PageId, PageMeta, PropDef, ViewDef } from '../../../core/model';
 import { dateLocale, t } from '../../i18n';
 import { openPage } from '../../router';
 import { run, useWorkspace } from '../../workspace';
@@ -56,11 +61,32 @@ export function shiftSpan(
   return { start: span.start, end: end < span.start ? span.start : end };
 }
 
+export function timelineValueForDay(day: Date, prop: PropDef, existingValue?: unknown): string {
+  const key = dateKey(day);
+  if (prop.type !== 'datetime') return key;
+  const formatted =
+    typeof existingValue === 'string' && isValidIsoDateTime(existingValue)
+      ? formatDateTimeForInput(existingValue, prop.timezone)
+      : '';
+  const timePart = formatted.includes('T') ? formatted.slice(formatted.indexOf('T') + 1) : '09:00';
+  const parsed = parseDateTimeInput(`${key}T${timePart}`, prop.timezone);
+  return parsed.ok && parsed.value ? parsed.value : key;
+}
+
 // a row's new dates, written into its properties
-function saveSpan(id: PageId, startId: string, endId: string | null, span: { start: Date; end: Date }): void {
-  const values: Record<string, string> = { [startId]: dateKey(span.start) };
-  if (endId) values[endId] = dateKey(span.end);
-  run({ type: 'page.setProperties', id, values, now: Date.now() });
+function saveSpan(
+  row: PageMeta,
+  startProp: PropDef,
+  endProp: PropDef | undefined,
+  span: { start: Date; end: Date },
+): void {
+  const values: Record<string, string> = {
+    [startProp.id]: timelineValueForDay(span.start, startProp, row.properties[startProp.id]),
+  };
+  if (endProp) {
+    values[endProp.id] = timelineValueForDay(span.end, endProp, row.properties[endProp.id]);
+  }
+  run({ type: 'page.setProperties', id: row.id, values, now: Date.now() });
 }
 
 // rows as bars across time, from a date to another, moved or stretched by dragging them
@@ -118,7 +144,7 @@ export function TimelineView({
   const unplaced = rows.filter((row) => !placed.some((item) => item.row.id === row.id));
 
   const save = (row: PageMeta, span: { start: Date; end: Date }) =>
-    saveSpan(row.id, startProp.id, endProp?.id ?? null, span);
+    saveSpan(row, startProp, endProp, span);
 
   const begin = (row: PageMeta, part: 'move' | 'start' | 'end') => (event: React.PointerEvent) => {
     if (!editable || event.button !== 0) return;
@@ -280,7 +306,7 @@ export function TimelineView({
                       run({
                         type: 'page.setProperties',
                         id: row.id,
-                        values: { [startProp.id]: dateKey(new Date()) },
+                        values: { [startProp.id]: timelineValueForDay(new Date(), startProp) },
                         now: Date.now(),
                       });
                     } else openPage(row.id);

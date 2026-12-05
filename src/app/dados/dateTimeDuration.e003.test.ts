@@ -5,7 +5,10 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { applyCommand } from '../../core/commands';
+import { dateKey } from '../../core/daily';
+import { rowsOf } from '../../core/database';
 import {
+  dateTimeCalendarDay,
   formatCivilDate,
   formatDateTimeForInput,
   formatDuration,
@@ -15,6 +18,7 @@ import {
   parseDateTimeInput,
   parseDurationInput,
 } from '../../core/dateTimeDuration';
+import type { PropDef } from '../../core/model';
 import { encodePolarisDadosViewMarker } from '../../core/polarisDadosView';
 import type { PolarisDadosViewData } from '../../core/polarisDadosView';
 import { planPropertyConversion } from '../../core/propertyConversion';
@@ -26,6 +30,7 @@ import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import { resolveBulkValue } from '../components/database/BulkEdit';
 import { DatabaseView } from '../components/database/DatabaseView';
+import { TimelineView, timelineValueForDay } from '../components/database/TimelineView';
 import { formFields, formValues } from '../components/database/FormView';
 import { propertyTypeOptions } from '../components/database/formatCatalogs';
 import { PageEditor } from '../editor/PageEditor';
@@ -43,6 +48,20 @@ function LiveDatabaseView({ id, editable }: { id: string; editable: boolean }) {
   const page = state.pages[id];
   if (!page) return null;
   return createElement(DatabaseView, { page, editable });
+}
+
+function LiveTimelineView({ dbId, viewId, editable }: { dbId: string; viewId: string; editable: boolean }) {
+  const state = useWorkspace();
+  const page = state.pages[dbId];
+  const database = page?.database;
+  const view = database?.views.find((candidate) => candidate.id === viewId);
+  if (!page || !database || !view) return null;
+  return createElement(TimelineView, {
+    database,
+    view,
+    rows: rowsOf(state, dbId),
+    editable,
+  });
 }
 
 async function flushTicks(rounds = 8): Promise<void> {
@@ -1059,5 +1078,311 @@ database:
     expect(propLabel('duration')).toBe('Duración');
     expect(propLabel('createdTime')).toBe('Fecha de creación');
     expect(propLabel('updatedTime')).toBe('Última edición');
+  });
+
+  it('converts TimelineView drag (move/start/end), unplaced placement, and mixed date/datetime spans into valid values accepted by commands.ts', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+
+    const startDtProp: PropDef = {
+      id: 'start_dt',
+      name: 'Start At',
+      type: 'datetime',
+      options: [],
+      timezone: 'America/Sao_Paulo',
+    };
+    const endDtProp: PropDef = {
+      id: 'end_dt',
+      name: 'End At',
+      type: 'datetime',
+      options: [],
+      timezone: 'Asia/Tokyo',
+    };
+    const civilDateProp: PropDef = {
+      id: 'due_date',
+      name: 'Due Date',
+      type: 'date',
+      options: [],
+    };
+
+    // Pure helper unit assertions: civil date, existing datetime (preserving HH:mm and HH:mm:ss), and empty fallback (09:00)
+    const sampleDay = new Date(2026, 5, 17);
+    expect(timelineValueForDay(sampleDay, civilDateProp, '2026-06-15')).toBe('2026-06-17');
+    expect(timelineValueForDay(sampleDay, startDtProp, '2026-06-16T02:30:00.000Z')).toBe(
+      '2026-06-18T02:30:00.000Z',
+    );
+    expect(timelineValueForDay(sampleDay, endDtProp, '2026-06-15T10:15:45.000Z')).toBe(
+      '2026-06-17T10:15:45.000Z',
+    );
+    expect(timelineValueForDay(sampleDay, startDtProp, undefined)).toBe('2026-06-17T12:00:00.000Z');
+
+    const dbId = 'db-timeline';
+    const placedId = 'row-tl-placed';
+    const unplacedId = 'row-tl-unplaced';
+    const mixedId = 'row-tl-mixed';
+    const mixedRevId = 'row-tl-mixed-rev';
+    const createdAt = Date.UTC(2026, 5, 1, 10, 0, 0);
+
+    const vault = new MemoryVault({
+      'Timeline.md': `---
+kind: database
+database:
+  properties:
+    - id: start_dt
+      name: Start At
+      type: datetime
+      timezone: America/Sao_Paulo
+    - id: end_dt
+      name: End At
+      type: datetime
+      timezone: Asia/Tokyo
+    - id: due_date
+      name: Due Date
+      type: date
+  views:
+    - id: tl-dt
+      name: Datetime Timeline
+      type: timeline
+      dateProp: start_dt
+      endProp: end_dt
+    - id: tl-mixed
+      name: Mixed Date Start
+      type: timeline
+      dateProp: due_date
+      endProp: end_dt
+    - id: tl-mixed-rev
+      name: Mixed Datetime Start
+      type: timeline
+      dateProp: start_dt
+      endProp: due_date
+---
+# Timeline DB
+`,
+      'Timeline/Placed.md': `---
+Start At: 2026-06-15T23:30:00-03:00
+End At: 2026-06-18T14:45:00+09:00
+---
+Placed row.
+`,
+      'Timeline/Unplaced.md': `---
+---
+Unplaced row.
+`,
+      'Timeline/Mixed.md': `---
+Due Date: 2026-06-10
+End At: 2026-06-12T16:15:30Z
+---
+Mixed row.
+`,
+      'Timeline/MixedRev.md': `---
+Start At: 2026-06-10T10:20:00-03:00
+Due Date: 2026-06-14
+---
+Mixed reverse row.
+`,
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: {
+          'Timeline.md': { id: dbId, created: createdAt, order: 0 },
+          'Timeline/Placed.md': { id: placedId, parent: dbId, created: createdAt, order: 0 },
+          'Timeline/Unplaced.md': { id: unplacedId, parent: dbId, created: createdAt, order: 1 },
+          'Timeline/Mixed.md': { id: mixedId, parent: dbId, created: createdAt, order: 2 },
+          'Timeline/MixedRev.md': { id: mixedRevId, parent: dbId, created: createdAt, order: 3 },
+        },
+      }),
+    });
+
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    cleanups.push(() => {
+      act(() => root.unmount());
+    });
+
+    const renderView = async (viewId: string) => {
+      await act(async () => {
+        root.render(createElement(LiveTimelineView, { dbId, viewId, editable: true }));
+      });
+      await flushTicks(8);
+    };
+
+    const dragElement = async (el: Element, deltaDays: number) => {
+      // Default timeline scale is 'month' (DAY_WIDTH = 18px)
+      const deltaX = deltaDays * 18;
+      await act(async () => {
+        el.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 100, bubbles: true }));
+      });
+      await act(async () => {
+        window.dispatchEvent(new PointerEvent('pointermove', { clientX: 100 + deltaX, bubbles: true }));
+      });
+      await act(async () => {
+        window.dispatchEvent(new PointerEvent('pointerup', { clientX: 100 + deltaX, bubbles: true }));
+      });
+      await flushTicks(8);
+    };
+
+    await renderView('tl-dt');
+
+    const findRowBar = (title: string): HTMLElement => {
+      const rows = Array.from(host.querySelectorAll<HTMLElement>('.db-timeline-row'));
+      const target = rows.find((row) => row.querySelector('.db-timeline-title')?.textContent?.trim() === title);
+      if (!target) throw new Error(`Timeline row not found: ${title}`);
+      const bar = target.querySelector<HTMLElement>('.db-timeline-item');
+      if (!bar) throw new Error(`Timeline bar not found: ${title}`);
+      return bar;
+    };
+
+    // 1. Drag 'move' by +2 days on Placed row (datetime + datetime across two timezones)
+    const stateBeforeMove = session.getState();
+    await dragElement(findRowBar('Placed'), 2);
+    const afterMove = session.getState().pages[placedId]!;
+    expect(afterMove.properties['start_dt']).toBe('2026-06-18T02:30:00.000Z');
+    expect(afterMove.properties['end_dt']).toBe('2026-06-20T05:45:00.000Z');
+    expect(isValidIsoDateTime(String(afterMove.properties['start_dt']))).toBe(true);
+    expect(isValidIsoDateTime(String(afterMove.properties['end_dt']))).toBe(true);
+    expect(dateTimeCalendarDay(String(afterMove.properties['start_dt']), 'America/Sao_Paulo')).toBe('2026-06-17');
+    expect(dateTimeCalendarDay(String(afterMove.properties['end_dt']), 'Asia/Tokyo')).toBe('2026-06-20');
+    expect(formatDateTimeForInput(String(afterMove.properties['start_dt']), 'America/Sao_Paulo')).toBe(
+      '2026-06-17T23:30',
+    );
+    expect(formatDateTimeForInput(String(afterMove.properties['end_dt']), 'Asia/Tokyo')).toBe(
+      '2026-06-20T14:45',
+    );
+    expect(
+      applyCommand(stateBeforeMove, {
+        type: 'page.setProperties',
+        id: placedId,
+        values: {
+          start_dt: String(afterMove.properties['start_dt']),
+          end_dt: String(afterMove.properties['end_dt']),
+        },
+        now: Date.now(),
+      }).ok,
+    ).toBe(true);
+
+    // 2. Drag 'start' handle by +1 day
+    const stateBeforeStart = session.getState();
+    const startHandle = findRowBar('Placed').querySelector('.db-timeline-handle.is-start')!;
+    await dragElement(startHandle, 1);
+    const afterStart = session.getState().pages[placedId]!;
+    expect(afterStart.properties['start_dt']).toBe('2026-06-19T02:30:00.000Z');
+    expect(afterStart.properties['end_dt']).toBe('2026-06-20T05:45:00.000Z');
+    expect(dateTimeCalendarDay(String(afterStart.properties['start_dt']), 'America/Sao_Paulo')).toBe('2026-06-18');
+    expect(formatDateTimeForInput(String(afterStart.properties['start_dt']), 'America/Sao_Paulo')).toBe(
+      '2026-06-18T23:30',
+    );
+    expect(
+      applyCommand(stateBeforeStart, {
+        type: 'page.setProperties',
+        id: placedId,
+        values: {
+          start_dt: String(afterStart.properties['start_dt']),
+          end_dt: String(afterStart.properties['end_dt']),
+        },
+        now: Date.now(),
+      }).ok,
+    ).toBe(true);
+
+    // 3. Drag 'end' handle by -1 day
+    const stateBeforeEnd = session.getState();
+    const endHandle = findRowBar('Placed').querySelector('.db-timeline-handle.is-end')!;
+    await dragElement(endHandle, -1);
+    const afterEnd = session.getState().pages[placedId]!;
+    expect(afterEnd.properties['start_dt']).toBe('2026-06-19T02:30:00.000Z');
+    expect(afterEnd.properties['end_dt']).toBe('2026-06-19T05:45:00.000Z');
+    expect(dateTimeCalendarDay(String(afterEnd.properties['end_dt']), 'Asia/Tokyo')).toBe('2026-06-19');
+    expect(formatDateTimeForInput(String(afterEnd.properties['end_dt']), 'Asia/Tokyo')).toBe('2026-06-19T14:45');
+    expect(
+      applyCommand(stateBeforeEnd, {
+        type: 'page.setProperties',
+        id: placedId,
+        values: {
+          start_dt: String(afterEnd.properties['start_dt']),
+          end_dt: String(afterEnd.properties['end_dt']),
+        },
+        now: Date.now(),
+      }).ok,
+    ).toBe(true);
+
+    // 4. Unplaced row placement in datetime timeline dispatches valid ISO UTC accepted by commands.ts
+    const stateBeforeUnplaced = session.getState();
+    const unplacedButtons = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('.db-timeline-unplaced button.link-button'),
+    );
+    const unplacedBtn = unplacedButtons.find((btn) => btn.textContent?.trim() === 'Unplaced');
+    expect(unplacedBtn).toBeDefined();
+    const expectedTodayKey = dateKey(new Date());
+    await act(async () => {
+      unplacedBtn!.click();
+    });
+    await flushTicks(8);
+    const afterUnplaced = session.getState().pages[unplacedId]!;
+    const unplacedStart = afterUnplaced.properties['start_dt'];
+    expect(typeof unplacedStart).toBe('string');
+    expect(isValidIsoDateTime(String(unplacedStart))).toBe(true);
+    expect(String(unplacedStart).endsWith('Z')).toBe(true);
+    expect(dateTimeCalendarDay(String(unplacedStart), 'America/Sao_Paulo')).toBe(expectedTodayKey);
+    expect(formatDateTimeForInput(String(unplacedStart), 'America/Sao_Paulo')).toBe(`${expectedTodayKey}T09:00`);
+    expect(
+      applyCommand(stateBeforeUnplaced, {
+        type: 'page.setProperties',
+        id: unplacedId,
+        values: { start_dt: String(unplacedStart) },
+        now: Date.now(),
+      }).ok,
+    ).toBe(true);
+    // Unplaced row is now placed on the timeline and removed from the unplaced list
+    expect(() => findRowBar('Unplaced')).not.toThrow();
+    const remainingUnplaced = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('.db-timeline-unplaced button.link-button'),
+    ).map((btn) => btn.textContent?.trim());
+    expect(remainingUnplaced).not.toContain('Unplaced');
+
+    // 5. Mixed combination: date start + datetime end (preserves YYYY-MM-DD and ISO UTC with seconds)
+    await renderView('tl-mixed');
+    const stateBeforeMixed = session.getState();
+    await dragElement(findRowBar('Mixed'), 3);
+    const afterMixed = session.getState().pages[mixedId]!;
+    expect(afterMixed.properties['due_date']).toBe('2026-06-13');
+    expect(isValidCivilDate(String(afterMixed.properties['due_date']))).toBe(true);
+    expect(afterMixed.properties['end_dt']).toBe('2026-06-15T16:15:30.000Z');
+    expect(isValidIsoDateTime(String(afterMixed.properties['end_dt']))).toBe(true);
+    expect(
+      applyCommand(stateBeforeMixed, {
+        type: 'page.setProperties',
+        id: mixedId,
+        values: {
+          due_date: String(afterMixed.properties['due_date']),
+          end_dt: String(afterMixed.properties['end_dt']),
+        },
+        now: Date.now(),
+      }).ok,
+    ).toBe(true);
+
+    // 6. Reverse mixed combination: datetime start + date end
+    await renderView('tl-mixed-rev');
+    const stateBeforeMixedRev = session.getState();
+    await dragElement(findRowBar('MixedRev'), 1);
+    const afterMixedRev = session.getState().pages[mixedRevId]!;
+    expect(afterMixedRev.properties['start_dt']).toBe('2026-06-11T13:20:00.000Z');
+    expect(isValidIsoDateTime(String(afterMixedRev.properties['start_dt']))).toBe(true);
+    expect(afterMixedRev.properties['due_date']).toBe('2026-06-15');
+    expect(isValidCivilDate(String(afterMixedRev.properties['due_date']))).toBe(true);
+    expect(
+      applyCommand(stateBeforeMixedRev, {
+        type: 'page.setProperties',
+        id: mixedRevId,
+        values: {
+          start_dt: String(afterMixedRev.properties['start_dt']),
+          due_date: String(afterMixedRev.properties['due_date']),
+        },
+        now: Date.now(),
+      }).ok,
+    ).toBe(true);
   });
 });
