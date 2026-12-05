@@ -253,7 +253,8 @@ fn set_background_settings<R: Runtime>(app: AppHandle<R>, settings: BackgroundSe
 
 fn is_web_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
         return true;
     }
     if let Some(rest) = lower.strip_prefix("tel:") {
