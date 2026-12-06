@@ -25,6 +25,8 @@ import {
   type LinkedViewHostActions,
 } from './linkedViewHost';
 import { mountPolarisDados } from './mount';
+import { readFormulaDatabaseSnapshot } from './formulaDatabaseSnapshot';
+export { readFormulaDatabaseSnapshot };
 
 export const POLARIS_DADOS_PROVIDER_ID = 'polaris-dados';
 const BUILTIN_OWNER = 'builtin:polaris-dados';
@@ -274,6 +276,7 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
               .map((page) => ({ id: page.id, title: displayTitle(page), kind: page.kind })),
           (pageId) => openPage(pageId),
           createHostActions(context),
+          (targetDatabaseId) => readFormulaDatabaseSnapshot(session, targetDatabaseId),
         ),
     });
     cleanups.push(unregisterProvider);

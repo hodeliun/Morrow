@@ -51,6 +51,7 @@ const PROPERTY_KEYS = new Set([
   'description',
   'options',
   'formula',
+  'formulaBindings',
   'formulaResultType',
   'format',
   'display',
@@ -550,6 +551,58 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (Object.hasOwn(raw, 'formula')) {
     if (raw.type !== 'formula' || typeof raw.formula !== 'string' || raw.formula.length > 2000) {
       return 'A database property formula uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'formulaBindings')) {
+    if (raw.type !== 'formula' || typeof raw.formula !== 'string' || !Array.isArray(raw.formulaBindings) || raw.formulaBindings.length > 500) {
+      return 'A database formula binding list uses a format this version cannot preserve.';
+    }
+    const spans = new Set<string>();
+    for (const binding of raw.formulaBindings) {
+      if (!isRecord(binding)) return 'A database formula binding uses a format this version cannot preserve.';
+      const { start, end, source, kind } = binding;
+      if (
+        typeof start !== 'number' || !Number.isInteger(start) ||
+        typeof end !== 'number' || !Number.isInteger(end) ||
+        start < 0 || end <= start || end > raw.formula.length ||
+        typeof source !== 'string' || source.length === 0 || source.length > 256 ||
+        raw.formula.slice(start, end) !== source
+      ) return 'A database formula binding span uses a format this version cannot preserve.';
+      const span = `${start}:${end}`;
+      if (spans.has(span)) return 'A database formula binding list contains duplicate spans.';
+      spans.add(span);
+      const bindingFields = new Set(['start', 'end', 'source', 'kind']);
+      if (kind === 'database' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId)) {
+        bindingFields.add('databaseId');
+      } else if (
+        kind === 'property' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId) &&
+        typeof binding.propertyId === 'string' && ID.test(binding.propertyId)
+      ) {
+        bindingFields.add('databaseId');
+        bindingFields.add('propertyId');
+      } else if (
+        kind === 'control' && typeof binding.pageId === 'string' && ID.test(binding.pageId) &&
+        typeof binding.controlId === 'string' && ID.test(binding.controlId)
+      ) {
+        bindingFields.add('pageId');
+        bindingFields.add('controlId');
+      } else if (
+        kind === 'result' && typeof binding.pageId === 'string' && ID.test(binding.pageId) &&
+        typeof binding.resultId === 'string' && ID.test(binding.resultId)
+      ) {
+        bindingFields.add('pageId');
+        bindingFields.add('resultId');
+      } else if (kind === 'ambiguous' && typeof binding.pageId === 'string' && ID.test(binding.pageId)) {
+        bindingFields.add('pageId');
+      } else {
+        return 'A database formula binding target uses a format this version cannot preserve.';
+      }
+      if (kind === 'control' || kind === 'result' || kind === 'ambiguous') {
+        return 'A database formula binding targets a control, result, or ambiguous reference this version cannot safely edit.';
+      }
+      if (unknownKey(binding, bindingFields)) {
+        return 'A database formula binding contains fields this version cannot preserve.';
+      }
     }
   }
   if (Object.hasOwn(raw, 'formulaResultType')) {

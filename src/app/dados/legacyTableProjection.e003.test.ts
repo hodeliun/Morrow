@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { DataApiRow } from '../plugins/dataApi';
 import { createFormulaEvaluationScope, evaluateCell, resolveFormulaDatabaseTitle } from './formulas';
 import type { EvaluatedCell, ProviderProperty, ReadySnapshot } from './formulas';
+import type { DatabaseDef, PropDef } from '../../core/model';
+import { bindFormulaReferences } from '../../core/formulaBindings';
+import type { FormulaBindingDatabase } from '../../core/formulaBindings';
+import type { FormulaProjectionSnapshotResult } from './formulaRelationProjection';
 
 const databaseId = 'inventory-database';
 const pages = [
@@ -315,5 +319,271 @@ describe('mounted table projections in legacy formulas (#420)', () => {
     const editedScope = createFormulaEvaluationScope(editedSnapshot, resolveFormulaDatabaseTitle(databaseId, pages));
     expect(value(editedSnapshot, properties, 'total', editedScope)).toEqual({ kind: 'number', value: 10 });
     expect(firstScope.tableProjection).not.toBe(editedScope.tableProjection);
+  });
+});
+
+describe('cross-database formula projections by ID (#421)', () => {
+  it('projects blank, single, and ordered multi-relations plus named-table fields and options', () => {
+    const rawSourceProperties = [
+      {
+        id: 'single-project',
+        name: 'Project',
+        type: 'relation',
+        relation: 'projects-db',
+        relationLimit: 'single',
+        options: [],
+      },
+      { id: 'multi-projects', name: 'Projects', type: 'relation', relation: 'projects-db', options: [] },
+      formula('single-name', 'Project name', 'thisRow.Project.Name'),
+      formula('single-calculated', 'Calculated budget', 'thisRow.Project.`Doubled budget`'),
+      formula('multi-budgets', 'Budgets', 'thisRow.Projects.Budget'),
+      formula('multi-sum', 'Total budget', 'thisRow.Projects.Budget.Sum()'),
+      formula('multi-stages', 'Stages', 'thisRow.Projects.Stage'),
+      formula('raw-projects', 'Raw relation values', 'prop("Projects")'),
+      formula('named-table-filter', 'Done budget', '`Projects`.Filter(CurrentValue.Stage = "Done").Budget.Sum()'),
+    ] satisfies readonly ProviderProperty[];
+    const targetProperties = [
+      numberProperty('budget-id', 'Budget'),
+      selectProperty('stage-id', 'Stage', [
+        { id: 'done-id', name: 'Done', color: 'green' },
+        { id: 'open-id', name: 'Open', color: 'gray' },
+      ]),
+      formula('doubled-id', 'Doubled budget', 'thisRow.Budget * 2'),
+    ] satisfies readonly ProviderProperty[];
+    const bindingPages: FormulaBindingDatabase[] = [
+      {
+        id: 'source-db',
+        title: 'Source',
+        kind: 'database',
+        database: { properties: rawSourceProperties as unknown as PropDef[], views: [] },
+      },
+      {
+        id: 'projects-db',
+        title: 'Projects',
+        kind: 'database',
+        database: { properties: targetProperties as unknown as PropDef[], views: [] },
+      },
+    ];
+    const sourceProperties = rawSourceProperties.map((property) =>
+      property.type === 'formula'
+        ? {
+            ...property,
+            formulaBindings: bindFormulaReferences(property.formula ?? '', 'source-db', bindingPages),
+          }
+        : property,
+    ) satisfies readonly ProviderProperty[];
+    const source = readySnapshot(sourceProperties, [
+      row('source-row', {
+        'single-project': 'Project Beta',
+        'multi-projects': ['Project Beta', 'Project Alpha'],
+      }),
+      row('blank-row', { 'single-project': null, 'multi-projects': [] }),
+    ], 'source-db');
+    const target = readySnapshot(targetProperties, [
+      { ...row('project-first', { 'budget-id': 100, 'stage-id': 'open-id' }), title: 'Project Alpha' },
+      { ...row('project-second', { 'budget-id': 200, 'stage-id': 'done-id' }), title: 'Project Beta' },
+    ], 'projects-db');
+    const pages = [
+      { id: 'source-db', title: 'Source', kind: 'database' },
+      { id: 'projects-db', title: 'Projects', kind: 'database' },
+    ] as const;
+    const readDatabaseSnapshot = (): FormulaProjectionSnapshotResult => ({
+      status: 'ready',
+      snapshot: {
+        databaseId: target.databaseId,
+        schema: target.schema as unknown as DatabaseDef,
+        rows: target.rows,
+      },
+    });
+    const scope = createFormulaEvaluationScope(
+      source,
+      resolveFormulaDatabaseTitle(source.databaseId, pages),
+      { databasePages: pages, readDatabaseSnapshot },
+    );
+    const sourceRow = source.rows[0]!;
+    const blankRow = source.rows[1]!;
+    const valueFor = (rowValue: DataApiRow, id: string) => {
+      const property = sourceProperties.find((candidate) => candidate.id === id)!;
+      return evaluateCell(rowValue, sourceProperties, property, scope);
+    };
+
+    expect(valueFor(sourceRow, 'single-name')).toEqual({ kind: 'text', value: 'Project Beta' });
+    expect(valueFor(sourceRow, 'single-calculated')).toEqual({ kind: 'number', value: 400 });
+    expect(valueFor(sourceRow, 'multi-budgets')).toEqual({ kind: 'list', value: [200, 100] });
+    expect(valueFor(sourceRow, 'multi-sum')).toEqual({ kind: 'number', value: 300 });
+    expect(valueFor(sourceRow, 'multi-stages')).toEqual({ kind: 'list', value: ['Done', 'Open'] });
+    expect(valueFor(sourceRow, 'raw-projects')).toEqual({ kind: 'text', value: 'Project Beta, Project Alpha' });
+    expect(valueFor(sourceRow, 'named-table-filter')).toEqual({ kind: 'number', value: 200 });
+    expect(valueFor(blankRow, 'single-name')).toEqual({ kind: 'null' });
+    expect(valueFor(blankRow, 'multi-budgets')).toEqual({ kind: 'list', value: [] });
+
+    const valueInScope = (rowValue: DataApiRow, id: string, evaluationScope: ReturnType<typeof createFormulaEvaluationScope>) => {
+      const property = sourceProperties.find((candidate) => candidate.id === id)!;
+      return evaluateCell(rowValue, sourceProperties, property, evaluationScope);
+    };
+    const scopeForTarget = (
+      targetSnapshot: ReadySnapshot | null,
+      databasePages: readonly { readonly id: string; readonly title: string; readonly kind: string }[],
+    ) => createFormulaEvaluationScope(
+      source,
+      resolveFormulaDatabaseTitle(source.databaseId, databasePages),
+      {
+        databasePages,
+        readDatabaseSnapshot: (requestedId) => {
+          if (!targetSnapshot || targetSnapshot.databaseId !== requestedId) {
+            return { status: 'unavailable', message: `Table “${requestedId}” is unavailable.` };
+          }
+          return {
+            status: 'ready',
+            snapshot: {
+              databaseId: targetSnapshot.databaseId,
+              schema: targetSnapshot.schema as unknown as DatabaseDef,
+              rows: targetSnapshot.rows,
+            },
+          };
+        },
+      },
+    );
+
+    const homonymSchemaTarget = readySnapshot([
+      targetProperties[0]!,
+      { ...numberProperty('other-budget-id', ' Budget ') },
+      targetProperties[1]!,
+      targetProperties[2]!,
+    ], target.rows, 'projects-db');
+    expect(valueInScope(sourceRow, 'multi-sum', scopeForTarget(homonymSchemaTarget, pages))).toEqual({
+      kind: 'number',
+      value: 300,
+    });
+
+    const renamedTargetProperties = [
+      { ...targetProperties[0]!, name: 'Annual Budget' },
+      { ...targetProperties[1]!, name: 'Project Stage' },
+      {
+        ...targetProperties[2]!,
+        formula: 'thisRow.`Annual Budget` * 2',
+        formulaBindings: bindFormulaReferences(
+          'thisRow.`Annual Budget` * 2',
+          'projects-db',
+          [{
+            id: 'projects-db',
+            title: 'Initiatives',
+            kind: 'database',
+            database: {
+              properties: [
+                { ...targetProperties[0]!, name: 'Annual Budget' } as unknown as PropDef,
+                { ...targetProperties[1]!, name: 'Project Stage' } as unknown as PropDef,
+                targetProperties[2] as unknown as PropDef,
+              ],
+              views: [],
+            },
+          }],
+        ),
+      },
+    ] satisfies readonly ProviderProperty[];
+    const renamedTarget = readySnapshot(renamedTargetProperties, [
+      { ...row('project-first', { 'budget-id': 100, 'stage-id': 'open-id' }), title: 'Project Alpha' },
+      { ...row('project-second', { 'budget-id': 200, 'stage-id': 'done-id' }), title: 'Project Beta' },
+    ], 'projects-db');
+    const renamedPages = [
+      { id: 'source-db', title: 'Source', kind: 'database' },
+      { id: 'projects-db', title: 'Initiatives', kind: 'database' },
+    ] as const;
+    const renamedScope = scopeForTarget(renamedTarget, renamedPages);
+    expect(valueInScope(sourceRow, 'multi-sum', renamedScope)).toEqual({ kind: 'number', value: 300 });
+    expect(valueInScope(sourceRow, 'single-calculated', renamedScope)).toEqual({ kind: 'number', value: 400 });
+    expect(valueInScope(sourceRow, 'named-table-filter', renamedScope)).toEqual({ kind: 'number', value: 200 });
+
+    const removedPropertyTarget = readySnapshot(
+      [numberProperty('renamed-budget-id', 'Budget')],
+      target.rows,
+      'projects-db',
+    );
+    expect(valueInScope(sourceRow, 'multi-sum', scopeForTarget(removedPropertyTarget, pages))).toMatchObject({
+      kind: 'error',
+      message: expect.stringContaining('Bound column “Budget” no longer exists'),
+    });
+
+    expect(valueInScope(sourceRow, 'named-table-filter', scopeForTarget(null, [
+      ...pages,
+      { id: 'other-projects-db', title: 'Projects', kind: 'database' },
+    ]))).toMatchObject({
+      kind: 'error',
+      message: expect.stringContaining('is unavailable'),
+    });
+
+    const unboundTable = formula('unbound-table', 'Unbound table', 'Projects.Budget.Sum()');
+    expect(evaluateCell(sourceRow, sourceProperties, unboundTable, scopeForTarget(target, [
+      ...pages,
+      { id: 'other-projects-db', title: 'Projects', kind: 'database' },
+    ]))).toMatchObject({
+      kind: 'error',
+      message: expect.stringContaining('ambiguous'),
+    });
+
+    const ambiguousTarget = readySnapshot(targetProperties, [
+      { ...row('first-duplicate', { 'budget-id': 80, 'stage-id': 'open-id' }), title: 'Project Beta' },
+      { ...row('second-duplicate', { 'budget-id': 120, 'stage-id': 'done-id' }), title: 'Project Beta' },
+    ], 'projects-db');
+    expect(valueInScope(sourceRow, 'multi-sum', scopeForTarget(ambiguousTarget, pages))).toMatchObject({
+      kind: 'error',
+      message: expect.stringContaining('ambiguous row title'),
+    });
+
+    const unavailableRowTarget = readySnapshot(targetProperties, [
+      { ...row('project-second', { 'budget-id': 200, 'stage-id': 'done-id' }), title: 'Renamed without binding' },
+      { ...row('project-first', { 'budget-id': 100, 'stage-id': 'open-id' }), title: 'Project Alpha' },
+    ], 'projects-db');
+    expect(valueInScope(sourceRow, 'multi-sum', scopeForTarget(unavailableRowTarget, pages))).toMatchObject({
+      kind: 'error',
+      message: expect.stringContaining('unavailable row'),
+    });
+
+    const cycleTargetProperties = [
+      numberProperty('budget-id', 'Budget'),
+      formula('cycle-id', 'Cycle', 'thisRow.Cycle'),
+    ];
+    const cycleBindingPages: FormulaBindingDatabase[] = [
+      bindingPages[0]!,
+      {
+        id: 'projects-db',
+        title: 'Projects',
+        kind: 'database',
+        database: { properties: cycleTargetProperties as unknown as PropDef[], views: [] },
+      },
+    ];
+    const boundCycleProperties = cycleTargetProperties.map((property) =>
+      property.id === 'cycle-id'
+        ? {
+            ...property,
+            formulaBindings: bindFormulaReferences(property.formula ?? '', 'projects-db', cycleBindingPages),
+          }
+        : property,
+    ) satisfies readonly ProviderProperty[];
+    const cycleTarget = readySnapshot(boundCycleProperties, [
+      { ...row('cycle-row', { 'budget-id': 1 }), title: 'Project Beta' },
+    ], 'projects-db');
+    const crossCycle = formula('cross-cycle', 'Cross cycle', 'thisRow.Project.Cycle');
+    const boundCrossCycle = {
+      ...crossCycle,
+      formulaBindings: bindFormulaReferences(crossCycle.formula ?? '', 'source-db', [
+        {
+          id: 'source-db',
+          title: 'Source',
+          kind: 'database',
+          database: { properties: rawSourceProperties as unknown as PropDef[], views: [] },
+        },
+        {
+          id: 'projects-db',
+          title: 'Projects',
+          kind: 'database',
+          database: { properties: boundCycleProperties as unknown as PropDef[], views: [] },
+        },
+      ]),
+    };
+    expect(evaluateCell(sourceRow, sourceProperties, boundCrossCycle, scopeForTarget(cycleTarget, pages))).toMatchObject({
+      kind: 'error',
+      message: expect.stringContaining('cycle'),
+    });
   });
 });

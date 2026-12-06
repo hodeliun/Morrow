@@ -316,10 +316,17 @@ interface FormulaResultEvaluationState {
 
 const MAX_LEGACY_FORMULA_REFERENCES = 64;
 
+export type FormulaDependencyEvaluator = (
+  page: PageMeta,
+  property: PropDef,
+  database: DatabaseDef,
+) => { value: FormulaOutputValue; error: string | null };
+
 export type LegacyFormulaContextFactory = (
   page: PageMeta,
   property: PropDef,
   database: DatabaseDef,
+  evaluateDependency: FormulaDependencyEvaluator,
 ) => FormulaEvaluationContext | undefined;
 
 let activeLegacyFormulaContextFactory: LegacyFormulaContextFactory | null = null;
@@ -355,10 +362,19 @@ function formulaResultWithState(
     state.evaluatedLegacy.add(key);
   }
   state.visiting.add(key);
+  const evaluateDependency: FormulaDependencyEvaluator = (dependencyPage, dependencyProperty, dependencyDatabase) =>
+    formulaResultWithState(
+      dependencyPage,
+      dependencyProperty,
+      dependencyDatabase,
+      0,
+      state,
+      legacyContextForProperty,
+    );
   let result: { value: FormulaOutputValue; error: string | null };
   try {
     result = legacy
-      ? evaluateLegacyFormula(page, prop, database, depth, state, legacyContextForProperty)
+      ? evaluateLegacyFormula(page, prop, database, depth, state, legacyContextForProperty, evaluateDependency)
       : evaluateNativeFormula(page, prop, database, depth, state, legacyContextForProperty);
   } finally {
     state.visiting.delete(key);
@@ -493,7 +509,8 @@ function evaluateLegacyFormula(
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
-  legacyContextForProperty?: LegacyFormulaContextFactory,
+  legacyContextForProperty: LegacyFormulaContextFactory | undefined,
+  evaluateDependency: FormulaDependencyEvaluator,
 ): { value: FormulaOutputValue; error: string | null } {
   const currentRow: FormulaRowRef = {
     formulaKind: 'row',
@@ -529,7 +546,7 @@ function evaluateLegacyFormula(
     return toFormulaRuntimeValue(page.properties[referenced.id] ?? null);
   };
 
-  const extensions = legacyContextForProperty?.(page, property, database);
+  const extensions = legacyContextForProperty?.(page, property, database, evaluateDependency);
   const result = computeRuntimeFormula(property.formula ?? '', {
     resolveIdentifier(name, span) {
       if (name.trim().toLowerCase() === 'thisrow') return currentRow;

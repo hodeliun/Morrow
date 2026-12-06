@@ -537,6 +537,9 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(description ? { description } : {}),
         ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),
         ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
+        ...(prop.type === 'formula' && prop.formulaBindings?.length
+          ? { formulaBindings: prop.formulaBindings.map((binding) => ({ ...binding })) }
+          : {}),
         ...(prop.type === 'formula' && prop.formulaResultType
           ? { formulaResultType: prop.formulaResultType }
           : {}),

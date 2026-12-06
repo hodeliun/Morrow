@@ -25,6 +25,7 @@ import type {
   DocNode,
   DurationUnit,
   FormulaResultFormat,
+  FormulaReferenceBinding,
   FormulaResultType,
   FilterOp,
   PageId,
@@ -149,6 +150,55 @@ function normalizeValue(value: unknown): PropValue | undefined {
   return undefined;
 }
 
+function normalizeFormulaBindings(source: string, raw: unknown): FormulaReferenceBinding[] {
+  if (!Array.isArray(raw)) return [];
+  const bindings: FormulaReferenceBinding[] = [];
+  const spans = new Set<string>();
+  for (const candidate of raw.slice(0, 500)) {
+    if (!isRecord(candidate)) continue;
+    const { start, end, kind, source: boundSource } = candidate;
+    if (
+      typeof start !== 'number' ||
+      !Number.isInteger(start) ||
+      typeof end !== 'number' ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end <= start ||
+      end > source.length ||
+      typeof boundSource !== 'string' ||
+      boundSource.length === 0 ||
+      boundSource.length > 256 ||
+      source.slice(start, end) !== boundSource
+    ) continue;
+    const span = `${start}:${end}`;
+    if (spans.has(span)) continue;
+    spans.add(span);
+    if (kind === 'database' && validId(candidate.databaseId)) {
+      bindings.push({ start, end, source: boundSource, kind, databaseId: candidate.databaseId });
+    } else if (
+      kind === 'property' &&
+      validId(candidate.databaseId) &&
+      validId(candidate.propertyId)
+    ) {
+      bindings.push({
+        start,
+        end,
+        source: boundSource,
+        kind,
+        databaseId: candidate.databaseId,
+        propertyId: candidate.propertyId,
+      });
+    } else if (kind === 'control' && validId(candidate.pageId) && validId(candidate.controlId)) {
+      bindings.push({ start, end, source: boundSource, kind, pageId: candidate.pageId, controlId: candidate.controlId });
+    } else if (kind === 'result' && validId(candidate.pageId) && validId(candidate.resultId)) {
+      bindings.push({ start, end, source: boundSource, kind, pageId: candidate.pageId, resultId: candidate.resultId });
+    } else if (kind === 'ambiguous' && validId(candidate.pageId)) {
+      bindings.push({ start, end, source: boundSource, kind, pageId: candidate.pageId });
+    }
+  }
+  return bindings;
+}
+
 function normalizeProperties(raw: unknown): Record<string, PropValue> {
   if (!isRecord(raw)) return {};
   const result: Record<string, PropValue> = {};
@@ -176,6 +226,10 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     raw.type === 'formula' && FORMULA_RESULT_TYPES.includes(raw.formulaResultType as FormulaResultType)
       ? (raw.formulaResultType as FormulaResultType)
       : undefined;
+  const formulaBindings =
+    raw.type === 'formula' && typeof raw.formula === 'string'
+      ? normalizeFormulaBindings(raw.formula.slice(0, 2000), raw.formulaBindings)
+      : [];
   const rawFormulaFormat = raw.type === 'formula' && isRecord(raw.format) ? raw.format : null;
   const formulaFormat: FormulaResultFormat | undefined = rawFormulaFormat
     ? {
@@ -290,6 +344,7 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(raw.type === 'formula' && typeof raw.formula === 'string'
       ? { formula: raw.formula.slice(0, 2000) }
       : {}),
+    ...(formulaBindings.length ? { formulaBindings } : {}),
     ...(formulaResultType ? { formulaResultType } : {}),
     ...(formulaFormat && Object.keys(formulaFormat).length ? { format: formulaFormat } : {}),
     ...(display ? { display } : {}),

@@ -369,8 +369,8 @@ export interface FormulaEvaluationContext {
     span: FormulaSpan,
     resolveDefault?: () => FormulaRuntimeValue,
   ) => FormulaRuntimeValue | undefined;
-  /** Optional resolver used only by the built-in prop() call; omitted contexts keep the identifier fallback. */
-  resolveProperty?: (name: string, span: FormulaSpan) => FormulaRuntimeValue;
+  /** Return undefined to use the normal property resolver for the built-in prop() call. */
+  resolveProperty?: (name: string, span: FormulaSpan) => FormulaRuntimeValue | undefined;
   /** Return undefined to let the caller continue with its normal member resolver. */
   resolveMember?: (
     receiver: FormulaRuntimeValue,
@@ -629,18 +629,37 @@ export function evaluateRuntimeFormula(
           if (node.args.length !== 2) throw new Error('A list or row access needs one index or field name');
           const receiver = run(node.args[0]!, scope);
           const key = run(node.args[1]!, scope);
-          if (Array.isArray(receiver)) {
+          const receiverExpression = node.args[0]!;
+          const keyExpression = node.args[1]!;
+          const hasNumericTextIndex =
+            typeof key === 'string' && key.trim() !== '' && Number.isFinite(Number(key));
+          const receiverIsRowList =
+            typeof receiver === 'object' && receiver !== null && !Array.isArray(receiver) && receiver.formulaKind === 'rows';
+          if (Array.isArray(receiver) || receiverIsRowList) {
+            if (typeof key === 'string' && !hasNumericTextIndex) {
+              const resolved = context.resolveMember?.(
+                receiver,
+                key,
+                { start: keyExpression.start, end: keyExpression.end },
+                receiverExpression,
+              );
+              if (resolved !== undefined) return resolved;
+            }
             const index = Math.trunc(toNumber(key));
-            return receiver[index < 0 ? receiver.length + index : index] ?? null;
+            const values = Array.isArray(receiver) ? receiver : receiver.rows;
+            return values[index < 0 ? values.length + index : index] ?? null;
           }
-          if (typeof receiver === 'object' && receiver !== null && receiver.formulaKind === 'rows') {
-            const index = Math.trunc(toNumber(key));
-            return receiver.rows[index < 0 ? receiver.rows.length + index : index] ?? null;
-          }
-          if (typeof key === 'string' && receiver !== null && typeof receiver === 'object' && !Array.isArray(receiver)) {
-            const resolved = context.resolveMember?.(receiver, key, node.args[1]!);
+          if (typeof key === 'string') {
+            const resolved = context.resolveMember?.(
+              receiver,
+              key,
+              { start: keyExpression.start, end: keyExpression.end },
+              receiverExpression,
+            );
             if (resolved !== undefined) return resolved;
-            throw new Error(`Cannot read “${key}” from ${describeType(receiver)}`);
+            if (typeof receiver === 'object' && receiver !== null && !Array.isArray(receiver)) {
+              throw new Error(`Cannot read “${key}” from ${describeType(receiver)}`);
+            }
           }
           throw new Error('Use a number to access a list item or a text name to access a row field');
         }

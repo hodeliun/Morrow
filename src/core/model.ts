@@ -151,6 +151,8 @@ export interface PropDef {
   description?: string;
   // the expression a formula property computes, see core/formula
   formula?: string;
+  // formula references stay attached to the referenced database/property IDs across renames
+  formulaBindings?: FormulaReferenceBinding[];
   // optional legacy scalar result declaration, enabled by the Polaris Dados v1 marker
   formulaResultType?: FormulaResultType;
   // display formatting for legacy formula results; never changes the calculated value
@@ -182,6 +184,19 @@ export interface PropDef {
   notify?: boolean;
   notifyWhen?: string;
 }
+
+export interface FormulaBindingSpan {
+  start: number;
+  end: number;
+  source: string;
+}
+
+export type FormulaReferenceBinding =
+  | (FormulaBindingSpan & { kind: 'database'; databaseId: PageId })
+  | (FormulaBindingSpan & { kind: 'property'; databaseId: PageId; propertyId: string })
+  | (FormulaBindingSpan & { kind: 'control'; pageId: PageId; controlId: string })
+  | (FormulaBindingSpan & { kind: 'result'; pageId: PageId; resultId: string })
+  | (FormulaBindingSpan & { kind: 'ambiguous'; pageId: PageId });
 
 export type FilterOp =
   'contains' | 'notContains' | 'is' | 'isNot' | 'empty' | 'notEmpty' | 'gt' | 'lt' | 'checked' | 'unchecked';

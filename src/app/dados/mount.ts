@@ -76,6 +76,9 @@ import type {
 } from '../plugins/linkedViewApi';
 import type { DatabaseProviderContext } from '../plugins/providerApi';
 import type {
+  FormulaProjectionSnapshotResult,
+} from './formulaRelationProjection';
+import type {
   EvaluatedCell,
   FormulaDatabasePage,
   FormulaEvaluationScope,
@@ -491,6 +494,7 @@ export function mountPolarisDados(
   readDatabasePages?: () => readonly FormulaDatabasePage[],
   openPage?: (pageId: string) => void,
   hostActions?: LinkedViewHostActions,
+  readFormulaDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult,
 ): () => void {
   const { element, databaseId, data, locale, editable, signal } = context;
   const transientState = context.transientState;
@@ -749,17 +753,25 @@ export function mountPolarisDados(
 
   const formulaScopeForRender = (snapshot: ReadySnapshot): FormulaEvaluationScope => {
     let databaseTitle: FormulaDatabaseTitleResolution = { status: 'unavailable' };
+    let databasePages: readonly FormulaDatabasePage[] = [];
     if (readDatabasePages) {
       try {
-        databaseTitle = resolveFormulaDatabaseTitle(snapshot.databaseId, readDatabasePages());
+        databasePages = readDatabasePages();
+        databaseTitle = resolveFormulaDatabaseTitle(snapshot.databaseId, databasePages);
       } catch {
         databaseTitle = { status: 'unavailable' };
       }
     }
-    const signature = JSON.stringify(databaseTitle);
+    if (databasePages.length === 0) {
+      databasePages = [{ id: snapshot.databaseId, title: '', kind: 'database' }];
+    }
+    const signature = JSON.stringify([databaseTitle, databasePages]);
     const cached = formulaScopes.get(snapshot);
     if (cached?.signature === signature) return cached.scope;
-    const scope = createFormulaEvaluationScope(snapshot, databaseTitle);
+    const scope = createFormulaEvaluationScope(snapshot, databaseTitle, {
+      databasePages,
+      readDatabaseSnapshot: readFormulaDatabaseSnapshot,
+    });
     formulaScopes.set(snapshot, { signature, scope });
     return scope;
   };

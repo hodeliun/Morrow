@@ -200,6 +200,81 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         databaseNote(scalarDatabase, { polarisDados: { version: 1, provider: 'polaris-dados' } }),
       ),
     ).toBeNull();
+    const boundFormula = {
+      id: 'bound-formula',
+      name: 'Bound total',
+      type: 'formula',
+      formula: 'Projects.Budget.Sum()',
+      formulaBindings: [
+        { start: 0, end: 8, source: 'Projects', kind: 'database', databaseId: 'project-db' },
+        {
+          start: 9,
+          end: 15,
+          source: 'Budget',
+          kind: 'property',
+          databaseId: 'project-db',
+          propertyId: 'project-budget',
+        },
+      ],
+    };
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(
+          { properties: [boundFormula], views: [] },
+          { polarisDados: { version: 1, provider: 'polaris-dados' } },
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(
+          {
+            properties: [
+              {
+                ...boundFormula,
+                formulaBindings: [
+                  { ...boundFormula.formulaBindings[0]!, futureTargetHint: 'keep me' },
+                ],
+              },
+            ],
+            views: [],
+          },
+          { polarisDados: { version: 1, provider: 'polaris-dados' } },
+        ),
+      ),
+    ).toMatch(/formula binding contains fields/i);
+    const protectedBindings = [
+      {
+        start: 0,
+        end: 8,
+        source: 'Forecast',
+        kind: 'result',
+        pageId: 'Inputs',
+        resultId: 'forecast',
+      },
+      {
+        start: 0,
+        end: 8,
+        source: 'Forecast',
+        kind: 'control',
+        pageId: 'Inputs',
+        controlId: 'forecast',
+      },
+      { start: 0, end: 8, source: 'Forecast', kind: 'ambiguous', pageId: 'Inputs' },
+    ];
+    for (const binding of protectedBindings) {
+      const protectedSchema = databaseNote(
+        {
+          properties: [
+            { id: 'forecast-total', name: 'Forecast total', type: 'formula', formula: 'Forecast', formulaBindings: [binding] },
+          ],
+          views: [],
+        },
+        { polarisDados: { version: 1, provider: 'polaris-dados' } },
+      );
+      expect(findUnrepresentablePageContent(protectedSchema)).toMatch(/control, result, or ambiguous/i);
+      expect(hasUnrepresentableDatabaseSchema(protectedSchema)).toBe(true);
+    }
     expect(
       findUnrepresentablePageContent(
         databaseNote(scalarDatabase, { polarisDados: { version: 2, provider: 'polaris-dados' } }),
