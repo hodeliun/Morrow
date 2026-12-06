@@ -1,7 +1,11 @@
 // tabs remember a place each, like a browser: the open tab follows wherever you go.
 // a tab can be split in two, each side with its own back and forward history
 import { createContext, useContext, useSyncExternalStore } from 'react';
-import { allocateSideInstanceId, isSideInstanceIdFor, visiblePaneLeaves } from './paneLayout';
+import {
+  allocateSideInstanceId,
+  isSideInstanceIdFor,
+  visiblePaneLeaves,
+} from './paneLayout';
 import type { PaneLayout, PaneLeaf, PaneNode, PaneTabInstance } from './paneLayout';
 import {
   isLosslessPaneTabsSource,
@@ -11,7 +15,7 @@ import {
 } from './paneLayoutStorage';
 import type { CurrentTabsSnapshot, LegacyTabsSnapshot, PaneTabsWriteResult } from './paneLayoutStorage';
 
-export type PaneId = 'main' | 'side';
+export type PaneId = string;
 
 export interface PaneHistory {
   hash: string;
@@ -38,6 +42,8 @@ interface TabState {
   persistenceIssue: string | null;
   observedRaw: string | null;
   layoutTemplate: PaneLayout<PaneTabInstance<string>> | null;
+  layoutMode: boolean;
+  runtimePaneTargets: Record<string, Tab>;
   instanceIds: Record<string, { main: string; side?: string }>;
   restoredFromStorage: boolean;
   restoreMainHashOnStart: boolean;
@@ -63,6 +69,8 @@ function stateMetadata(
       TabState,
       | 'persistenceIssue'
       | 'layoutTemplate'
+      | 'layoutMode'
+      | 'runtimePaneTargets'
       | 'instanceIds'
       | 'restoredFromStorage'
       | 'restoreMainHashOnStart'
@@ -76,6 +84,8 @@ function stateMetadata(
   | 'persistenceIssue'
   | 'observedRaw'
   | 'layoutTemplate'
+  | 'layoutMode'
+  | 'runtimePaneTargets'
   | 'instanceIds'
   | 'restoredFromStorage'
   | 'restoreMainHashOnStart'
@@ -87,6 +97,8 @@ function stateMetadata(
     persistenceIssue: extras.persistenceIssue ?? null,
     observedRaw,
     layoutTemplate: extras.layoutTemplate ?? null,
+    layoutMode: extras.layoutMode ?? false,
+    runtimePaneTargets: extras.runtimePaneTargets ?? {},
     instanceIds: extras.instanceIds ?? {},
     restoredFromStorage: extras.restoredFromStorage ?? false,
     restoreMainHashOnStart: extras.restoreMainHashOnStart ?? false,
@@ -338,6 +350,62 @@ function legacyRuntimeFromCurrent(snapshot: CurrentTabsSnapshot, raw: string): T
   };
 }
 
+/** Runtime adapter for already saved v2 trees wider than the legacy main/side pair. */
+function paneLayoutRuntimeFromCurrent(snapshot: CurrentTabsSnapshot, raw: string): TabState | null {
+  const { layout } = snapshot;
+  const leaves = visiblePaneLeaves(layout);
+  if (leaves.length < 3 || leaves.length > 4) return null;
+  const focused = leaves.find((leaf) => leaf.id === layout.focusedPaneId);
+  const focusedInstance = focused?.tabId
+    ? layout.tabs.find((instance) => instance.id === focused.tabId)
+    : layout.tabs[0];
+  if (!focusedInstance) return null;
+
+  const primary = leaves[0]!;
+  const launch = launchHash();
+  const tabs = layout.tabs.map((instance): Tab => ({
+    id: instance.id,
+    hash: primary.tabId === instance.id && launch ? launch : instance.target,
+    back: [...instance.back],
+    forward: [...instance.forward],
+    side: null,
+    ...(instance.pinned ? { pinned: true } : {}),
+  }));
+  const unassignedPrimaryLaunch = primary.tabId === null && launch !== null;
+  const usedTabIds = new Set(layout.tabs.map((instance) => instance.id));
+  let launchInstanceId = `${layout.id}:launch`;
+  let launchSuffix = 2;
+  while (usedTabIds.has(launchInstanceId)) launchInstanceId = `${layout.id}:launch:${launchSuffix++}`;
+  const runtimePaneTargets: Record<string, Tab> = unassignedPrimaryLaunch
+    ? {
+        [primary.id]: {
+          id: launchInstanceId,
+          hash: launch,
+          back: [],
+          forward: [],
+          side: null,
+        },
+      }
+    : {};
+  if (unassignedPrimaryLaunch) tabs.push(...Object.values(runtimePaneTargets));
+  return {
+    tabs,
+    active: focusedInstance.id,
+    pane: layout.focusedPaneId,
+    closed: [...snapshot.closed],
+    ...stateMetadata(unassignedPrimaryLaunch ? 'temporary' : 'current', raw, {
+      persistenceIssue: unassignedPrimaryLaunch ? 'unassigned-primary-launch' : null,
+      layoutTemplate: layout,
+      layoutMode: true,
+      runtimePaneTargets,
+      restoredFromStorage: true,
+      restoreMainHashOnStart:
+        !launch && window.location.hash !== (primary.tabId ? tabs.find((tab) => tab.id === primary.tabId)?.hash : '#/'),
+      hasExplicitLaunchRoute: Boolean(launch),
+    }),
+  };
+}
+
 function load(): TabState {
   const here = isLocalRouteHash(window.location.hash) ? window.location.hash : '#/';
   let raw: string | null;
@@ -356,6 +424,8 @@ function load(): TabState {
   }
   if (parsed.kind === 'current') {
     if (!validCurrentTargets(parsed.snapshot)) return freshState(here, 'unsupported-route', 'temporary', raw);
+    const paneLayout = paneLayoutRuntimeFromCurrent(parsed.snapshot, raw);
+    if (paneLayout) return paneLayout;
     const restored = legacyRuntimeFromCurrent(parsed.snapshot, raw);
     return restored ?? freshState(here, 'unsupported-layout', 'temporary', raw);
   }
@@ -366,7 +436,11 @@ let state: TabState | null = null;
 const current = (): TabState => {
   if (state) return state;
   state = load();
-  startupPositionOverlay = startupPositionOverlayFor(window.location.hash, state.active);
+  const primaryPane = layoutPrimaryPane(state);
+  const launchOwner = state.layoutMode && primaryPane
+    ? layoutTabForPane(primaryPane, state)?.id ?? state.active
+    : state.active;
+  startupPositionOverlay = startupPositionOverlayFor(window.location.hash, launchOwner);
   return state;
 };
 
@@ -375,12 +449,13 @@ function set(next: TabState): void {
   if (overlay) {
     const owner = next.tabs.find((tab) => tab.id === overlay.tabId);
     const previousOwner = state?.tabs.find((tab) => tab.id === overlay.tabId);
+    const ownerStillPresent = next.layoutMode ? Boolean(owner) : next.active === overlay.tabId;
     const legitimateCleanup =
       startupNavigationSuppressionDepth > 0 &&
       previousOwner?.hash === overlay.sourceHash &&
       owner?.hash === overlay.cleanHash;
     if (
-      next.active !== overlay.tabId ||
+      !ownerStillPresent ||
       !owner ||
       (owner.hash !== overlay.sourceHash && owner.hash !== overlay.cleanHash) ||
       (previousOwner?.hash !== owner.hash && !legitimateCleanup)
@@ -430,7 +505,7 @@ function legacySnapshot(value: TabState): LegacyTabsSnapshot {
       ...(tab.pinned ? { pinned: true } : {}),
     })),
     active: value.active,
-    pane: value.pane,
+    pane: value.pane === 'side' ? 'side' : 'main',
     closed: [...value.closed],
   };
 }
@@ -438,6 +513,22 @@ function legacySnapshot(value: TabState): LegacyTabsSnapshot {
 function currentSnapshot(value: TabState): PaneLayout<PaneTabInstance<string>> {
   const template = value.layoutTemplate;
   if (!template) throw new Error('A v2 session needs its saved layout template.');
+  if (value.layoutMode) {
+    const byId = new Map(value.tabs.map((tab) => [tab.id, tab]));
+    const tabs = template.tabs.map((instance) => {
+      const tab = byId.get(instance.id);
+      return tab
+        ? {
+            ...instance,
+            target: tab.hash,
+            back: [...tab.back],
+            forward: [...tab.forward],
+            ...(tab.pinned ? { pinned: true } : { pinned: undefined }),
+          }
+        : instance;
+    });
+    return { ...template, focusedPaneId: value.pane, tabs };
+  }
   const mainIds = value.tabs.map((tab) => value.instanceIds[tab.id]?.main ?? tab.id);
   const usedIds = new Set(mainIds);
   if (usedIds.size !== mainIds.length) throw new Error('Duplicate main pane instance id.');
@@ -507,6 +598,85 @@ function currentSnapshot(value: TabState): PaneLayout<PaneTabInstance<string>> {
 
 const activeTab = (now = current()): Tab => now.tabs.find((tab) => tab.id === now.active) ?? now.tabs[0]!;
 
+function paneIdInLayout(pane: PaneId, layout: PaneLayout<PaneTabInstance<string>>): string | null {
+  const leaves = visiblePaneLeaves(layout);
+  if (leaves.some((leaf) => leaf.id === pane)) return pane;
+  const index = pane === 'main' ? 0 : pane === 'side' ? 1 : pane === 'third' ? 2 : pane === 'fourth' ? 3 : -1;
+  return index >= 0 ? leaves[index]?.id ?? null : null;
+}
+
+function layoutTabForPane(pane: PaneId, now = current()): Tab | null {
+  const layout = now.layoutTemplate;
+  if (!now.layoutMode || !layout) return null;
+  const paneId = paneIdInLayout(pane, layout);
+  const leaf = paneId ? visiblePaneLeaves(layout).find((item) => item.id === paneId) : null;
+  if (!paneId || !leaf) return null;
+  return leaf.tabId
+    ? now.tabs.find((tab) => tab.id === leaf.tabId) ?? null
+    : now.runtimePaneTargets[paneId] ?? null;
+}
+
+function layoutPrimaryPane(now = current()): string | null {
+  return now.layoutMode && now.layoutTemplate ? visiblePaneLeaves(now.layoutTemplate)[0]?.id ?? null : null;
+}
+
+function updateLayoutPane(
+  pane: PaneId,
+  change: (tab: Tab) => Tab,
+  focus = true,
+): { readonly tab: Tab; readonly paneId: string } | null {
+  const now = current();
+  if (!now.layoutMode || !now.layoutTemplate) return null;
+  const paneId = paneIdInLayout(pane, now.layoutTemplate);
+  const leaf = paneId ? visiblePaneLeaves(now.layoutTemplate).find((item) => item.id === paneId) : null;
+  const assigned = leaf?.tabId
+    ? now.tabs.find((tab) => tab.id === leaf.tabId)
+    : paneId
+      ? now.runtimePaneTargets[paneId]
+      : null;
+  if (!paneId || !leaf || !assigned) return null;
+  const updated = change(assigned);
+  const tabs = updated === assigned ? now.tabs : now.tabs.map((tab) => (tab.id === assigned.id ? updated : tab));
+  const nextLayout = focus ? { ...now.layoutTemplate, focusedPaneId: paneId } : now.layoutTemplate;
+  const paneChanged = focus && now.pane !== paneId;
+  if (tabs !== now.tabs || paneChanged) {
+    set({
+      ...now,
+      tabs,
+      runtimePaneTargets: now.runtimePaneTargets[paneId] === assigned
+        ? { ...now.runtimePaneTargets, [paneId]: updated }
+        : now.runtimePaneTargets,
+      active: focus ? assigned.id : now.active,
+      pane: focus ? paneId : now.pane,
+      layoutTemplate: nextLayout,
+    });
+  }
+  return { tab: updated, paneId };
+}
+
+/** Returns the saved/runtime target currently assigned to a visible pane. */
+export function routeHashForPane(pane: PaneId): string {
+  const now = current();
+  if (now.layoutMode) return layoutTabForPane(pane, now)?.hash ?? '#/';
+  if (pane === 'side') return activeTab(now).side?.hash ?? '#/';
+  return activeTab(now).hash;
+}
+
+/** Indicates whether a pane owns the window hash and primary-window controls. */
+export function isPrimaryPane(pane: PaneId): boolean {
+  const now = current();
+  return now.layoutMode && now.layoutTemplate
+    ? paneIdInLayout(pane, now.layoutTemplate) === layoutPrimaryPane(now)
+    : pane === 'main';
+}
+
+/** Returns the stable runtime tab identity assigned to a visible pane, when it has one. */
+export function tabIdForPane(pane: PaneId): string | null {
+  const now = current();
+  if (now.layoutMode) return layoutTabForPane(pane, now)?.id ?? null;
+  return now.active;
+}
+
 function updateActive(change: (tab: Tab) => Tab, extra: Partial<TabState> = {}): void {
   const now = current();
   set({ ...now, ...extra, tabs: now.tabs.map((tab) => (tab.id === now.active ? change(tab) : tab)) });
@@ -548,8 +718,19 @@ export function startTabs(options: StartTabsOptions = {}): () => void {
     const tab = activeTab();
     const expected = arriving === hash;
     arriving = null;
-    if (tab.hash === hash) return;
     if (!isLocalRouteHash(hash)) return;
+    if (current().layoutMode) {
+      const primaryPane = layoutPrimaryPane();
+      const primaryTab = primaryPane ? layoutTabForPane(primaryPane) : null;
+      if (!primaryPane || !primaryTab || primaryTab.hash === hash) return;
+      startupWorkCancelled = true;
+      updateLayoutPane(primaryPane, (item) =>
+        expected ? { ...item, hash } : { ...item, ...visit(item, hash, false) },
+        false,
+      );
+      return;
+    }
+    if (tab.hash === hash) return;
     startupWorkCancelled = true;
     updateActive((item) => (expected ? { ...item, hash } : { ...item, ...visit(item, hash, false) }));
   };
@@ -602,7 +783,9 @@ export function startTabs(options: StartTabsOptions = {}): () => void {
   const shouldRestoreMainHash = initial.restoreMainHashOnStart;
   initial.restoreMainHashOnStart = false;
   if (shouldRestoreMainHash && options.restoreMainHash !== false) {
-    const hash = activeTab(initial).hash;
+    const hash = initial.layoutMode
+      ? routeHashForPane(layoutPrimaryPane(initial) ?? 'main')
+      : activeTab(initial).hash;
     if (isLocalRouteHash(hash) && hash !== window.location.hash) {
       arriving = hash;
       history.replaceState(null, '', hash);
@@ -643,10 +826,19 @@ export function consumeStartupLaunchPosition(
 ): boolean {
   if (!isStartupLaunchPosition(pane, pageId, parameter)) return false;
   const overlay = startupPositionOverlay!;
-  const tab = activeTab();
   overlay.remaining.delete(parameter);
 
-  if (tab.hash !== overlay.cleanHash) {
+  if (current().layoutMode) {
+    const primary = layoutPrimaryPane();
+    if (primary && routeHashForPane(primary) !== overlay.cleanHash) {
+      startupNavigationSuppressionDepth += 1;
+      try {
+        updateLayoutPane(primary, (item) => ({ ...item, hash: overlay.cleanHash }), false);
+      } finally {
+        startupNavigationSuppressionDepth -= 1;
+      }
+    }
+  } else if (activeTab().hash !== overlay.cleanHash) {
     startupNavigationSuppressionDepth += 1;
     try {
       updateActive((item) => ({ ...item, hash: overlay.cleanHash }));
@@ -668,12 +860,15 @@ function isStartupLaunchPosition(
   parameter: StartupPositionParameter,
 ): boolean {
   const overlay = startupPositionOverlay;
-  if (!overlay || pane !== 'main' || overlay.pageId !== pageId || !overlay.remaining.has(parameter)) return false;
+  const isPrimary = current().layoutMode ? pane === layoutPrimaryPane() : pane === 'main';
+  if (!overlay || !isPrimary || overlay.pageId !== pageId || !overlay.remaining.has(parameter)) return false;
   const now = current();
-  const active = activeTab(now);
+  const active = now.layoutMode
+    ? now.tabs.find((tab) => tab.id === overlay.tabId) ?? activeTab(now)
+    : activeTab(now);
   const currentHash = window.location.hash || '#/';
   if (
-    now.active !== overlay.tabId ||
+    (!now.layoutMode && now.active !== overlay.tabId) ||
     active.hash !== overlay.sourceHash && active.hash !== overlay.cleanHash ||
     currentHash !== overlay.sourceHash && currentHash !== overlay.cleanHash
   ) {
@@ -689,24 +884,46 @@ export function startupReadingFocusAllowed(): boolean {
 
 function paneAt(target: EventTarget | null): PaneId {
   const element = target instanceof Element ? target.closest<HTMLElement>('[data-pane]') : null;
-  return element?.dataset.pane === 'side' ? 'side' : element ? 'main' : current().pane;
+  return element?.dataset.pane ?? current().pane;
 }
 
 // where navigation goes: the side of a split tab when that side was used last
 export function targetPane(): PaneId {
   const now = current();
+  if (now.layoutMode) return now.pane;
   return now.pane === 'side' && activeTab(now).side ? 'side' : 'main';
 }
 
 // the hash shown in the pane navigation goes to
 export function activeHash(): string {
   const tab = activeTab();
+  if (current().layoutMode) {
+    const pane = targetPane();
+    return pane === layoutPrimaryPane() && isLocalRouteHash(window.location.hash)
+      ? window.location.hash
+      : routeHashForPane(pane);
+  }
   const focused = targetPane() === 'side' ? tab.side!.hash : window.location.hash || '#/';
   return isLocalRouteHash(focused) ? focused : tab.hash;
 }
 
 export function setActivePane(pane: PaneId): void {
   const now = current();
+  if (now.layoutMode && now.layoutTemplate) {
+    const paneId = paneIdInLayout(pane, now.layoutTemplate);
+    if (!paneId || now.pane === paneId) return;
+    const focused = visiblePaneLeaves(now.layoutTemplate).find((leaf) => leaf.id === paneId);
+    const tab = focused?.tabId
+      ? now.tabs.find((item) => item.id === focused.tabId)
+      : now.runtimePaneTargets[paneId] ?? null;
+    set({
+      ...now,
+      active: tab?.id ?? now.active,
+      pane: paneId,
+      layoutTemplate: { ...now.layoutTemplate, focusedPaneId: paneId },
+    });
+    return;
+  }
   const next = pane === 'side' && activeTab(now).side ? 'side' : 'main';
   if (now.pane !== next) set({ ...now, pane: next });
 }
@@ -732,6 +949,10 @@ export function setRestoredSplitShare(ratio: number): void {
 // place, anywhere else it goes opens in a new tab beside it
 export function showInMain(hash: string, replace = false): void {
   if (!isLocalRouteHash(hash)) return;
+  if (current().layoutMode) {
+    showInPane(hash, layoutPrimaryPane() ?? 'main', replace);
+    return;
+  }
   if (window.location.hash === hash) {
     if (replace && activeTab().hash !== hash) updateActive((item) => ({ ...item, hash }));
     return;
@@ -754,14 +975,47 @@ export function showInMain(hash: string, replace = false): void {
 // shows a place in the side of the split, used by navigation while that side is active
 export function showInSide(hash: string, replace = false): void {
   if (!isLocalRouteHash(hash)) return;
+  if (current().layoutMode) {
+    showInPane(hash, 'side', replace);
+    return;
+  }
   const tab = activeTab();
   if (!tab.side) return;
   updateActive((item) => ({ ...item, side: visit(item.side!, hash, replace) }));
 }
 
+/** Navigates one already assigned pane while keeping the window URL anchored to the first pane. */
+export function showInPane(hash: string, pane: PaneId = targetPane(), replace = false): void {
+  if (!isLocalRouteHash(hash)) return;
+  const now = current();
+  if (!now.layoutMode) {
+    if (pane === 'side') showInSide(hash, replace);
+    else showInMain(hash, replace);
+    return;
+  }
+  const shouldFocus = startupNavigationSuppressionDepth === 0;
+  if (shouldFocus && routeHashForPane(pane) !== hash) startupWorkCancelled = true;
+  const updated = updateLayoutPane(
+    pane,
+    (item) => ({ ...item, ...visit(item, hash, replace) }),
+    shouldFocus,
+  );
+  if (!updated) return;
+  if (updated.paneId !== layoutPrimaryPane()) return;
+  if (replace) {
+    if (window.location.hash !== hash) {
+      history.replaceState(null, '', hash);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }
+  } else {
+    go(hash);
+  }
+}
+
 // splits the tab, the new side shows the given place and becomes where navigation goes
 export function openSide(hash = activeHash()): void {
   if (!isLocalRouteHash(hash)) return;
+  if (current().layoutMode) return;
   updateActive((item) => ({ ...item, side: { hash, back: [], forward: [] } }), { pane: 'side' });
 }
 
@@ -780,6 +1034,7 @@ export function swapSides(): void {
 }
 
 function paneOf(tab: Tab, pane: PaneId): PaneHistory | null {
+  if (current().layoutMode) return layoutTabForPane(pane);
   return pane === 'side' ? tab.side : tab;
 }
 
@@ -788,6 +1043,19 @@ export function canGo(tab: Tab, pane: PaneId, direction: 'back' | 'forward'): bo
 }
 
 function step(pane: PaneId, direction: 'back' | 'forward'): void {
+  if (current().layoutMode) {
+    const moved = updateLayoutPane(pane, (item) => {
+      if (item[direction].length === 0) return item;
+      const list = [...item[direction]];
+      const hash = list.pop()!;
+      const left = [...(direction === 'back' ? item.forward : item.back), item.hash].slice(-MAX_HISTORY);
+      return direction === 'back'
+        ? { ...item, hash, back: list, forward: left }
+        : { ...item, hash, back: left, forward: list };
+    });
+    if (moved && moved.paneId === layoutPrimaryPane()) go(moved.tab.hash);
+    return;
+  }
   const tab = activeTab();
   const history = paneOf(tab, pane);
   if (!history || history[direction].length === 0) return;
@@ -818,6 +1086,7 @@ let backgroundRun: { from: string; last: string } | null = null;
 export function openTab(hash = '#/', options: { background?: boolean } = {}): void {
   if (!isLocalRouteHash(hash)) return;
   const now = current();
+  if (now.layoutMode) return;
   if (now.tabs.length >= MAX_TABS) {
     if (!options.background) go(hash);
     return;
@@ -843,7 +1112,21 @@ export function openTab(hash = '#/', options: { background?: boolean } = {}): vo
 export function activateTab(id: string): void {
   const now = current();
   const tab = now.tabs.find((item) => item.id === id);
-  if (!tab || id === now.active) return;
+  if (!tab) return;
+  if (now.layoutMode && now.layoutTemplate) {
+    const leaf = visiblePaneLeaves(now.layoutTemplate).find((item) => item.tabId === id);
+    const runtimePane = Object.entries(now.runtimePaneTargets).find(([, target]) => target.id === id)?.[0];
+    const paneId = leaf?.id ?? runtimePane;
+    if (!paneId || (id === now.active && paneId === now.pane)) return;
+    set({
+      ...now,
+      active: id,
+      pane: paneId,
+      layoutTemplate: { ...now.layoutTemplate, focusedPaneId: paneId },
+    });
+    return;
+  }
+  if (id === now.active) return;
   set({ ...now, active: id, pane: 'main' });
   go(tab.hash);
 }
@@ -871,6 +1154,7 @@ export function setTabPinned(id: string, pinned: boolean): void {
 
 export function closeTab(id = current().active): void {
   const now = current();
+  if (now.layoutMode) return;
   if (now.tabs.length <= 1) return;
   const index = now.tabs.findIndex((tab) => tab.id === id);
   if (index === -1 || now.tabs[index]!.pinned) return;
@@ -887,6 +1171,7 @@ export function closeTab(id = current().active): void {
 
 export function closeOtherTabs(id = current().active): void {
   const now = current();
+  if (now.layoutMode) return;
   const keep = now.tabs.find((tab) => tab.id === id);
   if (!keep) return;
   // pinned tabs stay open
@@ -899,6 +1184,7 @@ export function closeOtherTabs(id = current().active): void {
 
 export function closeTabsToRight(id = current().active): void {
   const now = current();
+  if (now.layoutMode) return;
   const index = now.tabs.findIndex((tab) => tab.id === id);
   if (index === -1) return;
   const gone = now.tabs.slice(index + 1).filter((tab) => !tab.pinned);
@@ -912,6 +1198,7 @@ export function closeTabsToRight(id = current().active): void {
 
 export function reopenClosedTab(): void {
   const now = current();
+  if (now.layoutMode) return;
   const hash = now.closed[now.closed.length - 1];
   if (!hash) return;
   set({ ...now, closed: now.closed.slice(0, -1) });
@@ -934,6 +1221,7 @@ export function activateTabAt(position: number): void {
 
 export function moveTab(id: string, to: number): void {
   const now = current();
+  if (now.layoutMode) return;
   const tab = now.tabs.find((item) => item.id === id);
   if (!tab) return;
   const tabs = now.tabs.filter((item) => item.id !== id);

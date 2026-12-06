@@ -30,8 +30,9 @@ import {
   usePreferences,
 } from './platform/preferences';
 import type { Palette } from './platform/preferences';
-import { navigate, openPage, parseRoute, routeHash, useRoute } from './router';
+import { openPage, parseRoute, routeHash, useRoute } from './router';
 import type { Route } from './router';
+import type { PaneNode } from './paneLayout';
 import { getUi, openDialog, setUi, toast, useUi } from './ui';
 import { loadCustomCss } from './customCss';
 import { loadTagColors } from './tagColors';
@@ -40,9 +41,11 @@ import {
   claimNavigation,
   getTabs,
   PaneContext,
+  routeHashForPane,
   runStartupNavigation,
   setActivePane,
   setRestoredSplitShare,
+  showInMain,
   startTabs,
   useTabs,
 } from './tabs';
@@ -381,6 +384,35 @@ function Pane({
   );
 }
 
+/** Displays an already restored pane tree. Tree editing and resize handles belong to later work. */
+function RestoredPaneTree({ node, focusedPaneId }: { node: PaneNode; focusedPaneId: string }) {
+  if (node.kind === 'leaf') {
+    const hash = routeHashForPane(node.id);
+    return (
+      <Pane
+        pane={node.id}
+        route={parseRoute(hash)}
+        active={node.id === focusedPaneId}
+      />
+    );
+  }
+  const direction = node.axis === 'columns' ? 'row' : 'column';
+  return (
+    <div
+      className="restored-pane-split"
+      data-axis={node.axis}
+      style={{ display: 'flex', flexDirection: direction, flex: '1 1 0', minWidth: 0, minHeight: 0 }}
+    >
+      <div style={{ display: 'flex', flex: `${node.ratio} 1 0`, minWidth: 0, minHeight: 0 }}>
+        <RestoredPaneTree node={node.first} focusedPaneId={focusedPaneId} />
+      </div>
+      <div style={{ display: 'flex', flex: `${1 - node.ratio} 1 0`, minWidth: 0, minHeight: 0 }}>
+        <RestoredPaneTree node={node.second} focusedPaneId={focusedPaneId} />
+      </div>
+    </div>
+  );
+}
+
 // dragging the line between the two sides of a split, the share is remembered
 function SplitResizer() {
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -506,12 +538,13 @@ function useStartPage() {
     const { startPage: start, hiddenModules, autoDaily } = getPreferences();
     if (start === 'last') return;
     if (start === 'home') {
-      runStartupNavigation(() => navigate({ name: 'home' }, { replace: true, pane: 'main' }));
+      runStartupNavigation(() => showInMain(routeHash({ name: 'home' }), true));
     } else if (start === 'today' && !hiddenModules.includes('daily')) {
       runStartupNavigation(() => {
         // with notes made by hand only, a day without one opens on home rather than making an empty note
         const id = autoDaily ? ensureToday() : (findDailyNote(getState(), dateKey(new Date()))?.id ?? null);
-        navigate(id ? { name: 'page', id, find: null } : { name: 'home' }, { replace: true, pane: 'main' });
+        const route = id ? { name: 'page' as const, id, find: null } : { name: 'home' as const };
+        showInMain(routeHash(route), true);
       });
     }
   }, []);
@@ -569,6 +602,7 @@ export function App() {
   const side = tabs.tabs.find((tab) => tab.id === tabs.active)?.side ?? null;
   const splitShare = tabs.splitShare ?? prefs.splitShare;
   const sideRoute = useMemo(() => (side ? parseRoute(side.hash) : null), [side]);
+  const restoredLayout = tabs.layoutMode ? tabs.layoutTemplate : null;
 
   return (
     <div
@@ -585,22 +619,28 @@ export function App() {
       <div className="scrim" aria-hidden="true" onClick={() => setUi({ mobileSidebar: false })} />
       <main className="main">
         <TabBar />
-        <div className={`panes${sideRoute ? ' is-split' : ''}`}>
-          <Pane
-            pane="main"
-            route={route}
-            active={!sideRoute || tabs.pane === 'main'}
-            style={sideRoute ? { flexGrow: splitShare } : undefined}
-          />
-          {sideRoute && (
+        <div className={`panes${restoredLayout || sideRoute ? ' is-split' : ''}`}>
+          {restoredLayout ? (
+            <RestoredPaneTree node={restoredLayout.root} focusedPaneId={tabs.pane} />
+          ) : (
             <>
-              <SplitResizer />
               <Pane
-                pane="side"
-                route={sideRoute}
-                active={tabs.pane === 'side'}
-                style={{ flexGrow: 1 - splitShare }}
+                pane="main"
+                route={route}
+                active={!sideRoute || tabs.pane === 'main'}
+                style={sideRoute ? { flexGrow: splitShare } : undefined}
               />
+              {sideRoute && (
+                <>
+                  <SplitResizer />
+                  <Pane
+                    pane="side"
+                    route={sideRoute}
+                    active={tabs.pane === 'side'}
+                    style={{ flexGrow: 1 - splitShare }}
+                  />
+                </>
+              )}
             </>
           )}
         </div>

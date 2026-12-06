@@ -161,6 +161,37 @@ function fourPaneFixture(): string {
   });
 }
 
+function emptyPrimaryFourPaneFixture(): string {
+  const snapshot = JSON.parse(fourPaneFixture()) as {
+    paneLayout: { root: { first: { first: { tabId: string | null } } } };
+  };
+  snapshot.paneLayout.root.first.first.tabId = null;
+  return JSON.stringify(snapshot);
+}
+
+function mainAliasCollisionFixture(): string {
+  const snapshot = JSON.parse(fourPaneFixture()) as {
+    paneLayout: { root: unknown; focusedPaneId: string };
+  };
+  snapshot.paneLayout.root = {
+    kind: 'split',
+    id: 'alias-root',
+    axis: 'columns',
+    ratio: 0.5,
+    first: { kind: 'leaf', id: 'main-primary', tabId: 'group-one' },
+    second: {
+      kind: 'split',
+      id: 'alias-right',
+      axis: 'rows',
+      ratio: 0.5,
+      first: { kind: 'leaf', id: 'main', tabId: 'group-two' },
+      second: { kind: 'leaf', id: 'last', tabId: 'group-two:side' },
+    },
+  };
+  snapshot.paneLayout.focusedPaneId = 'main';
+  return JSON.stringify(snapshot);
+}
+
 function ambiguousTwoPaneFixture(): string {
   const snapshot = JSON.parse(currentFixture()) as {
     paneLayout: { root: { second: { tabId: string } } };
@@ -320,6 +351,221 @@ describe('saved two-pane session restore', () => {
       target: '#/page/beta-next',
       back: ['#/page/beta-before', '#/page/pane-test-beta'],
     });
+  });
+
+  it('restores, navigates and round trips an existing v2 four-pane tree with its stable pane IDs', async () => {
+    const raw = fourPaneFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+
+    expect(tabs.getTabs()).toMatchObject({
+      layoutMode: true,
+      active: 'group-two:side',
+      pane: 'four',
+      persistenceMode: 'current',
+    });
+    expect(tabs.routeHashForPane('one')).toBe('#/page/group-one');
+    expect(tabs.routeHashForPane('two')).toBe('#/page/group-one:side');
+    expect(tabs.routeHashForPane('three')).toBe('#/page/group-two');
+    expect(tabs.routeHashForPane('four')).toBe('#/page/group-two:side');
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    tabs.setActivePane('three');
+    tabs.showInPane('#/page/third-next', 'three');
+    expect(window.location.hash).toBe('#/page/group-one');
+    expect(tabs.getTabs().pane).toBe('three');
+    expect(tabs.getTabs().tabs.find((tab) => tab.id === 'group-two')?.back).toEqual(['#/page/group-two']);
+
+    const { readPaneTabsSnapshot } = await import('./paneLayoutStorage');
+    const written = readPaneTabsSnapshot(storage.values.get(KEY)!);
+    expect(written.kind).toBe('current');
+    if (written.kind !== 'current') throw new Error('Expected a v2 snapshot');
+    expect(written.snapshot.layout).toMatchObject({
+      id: 'four-layout',
+      focusedPaneId: 'three',
+      root: JSON.parse(raw).paneLayout.root,
+    });
+    expect(written.snapshot.layout.tabs.find((tab) => tab.id === 'group-two')).toMatchObject({
+      target: '#/page/third-next',
+      back: ['#/page/group-two'],
+    });
+
+    const writesBeforeReopen = storage.setItem.mock.calls.length;
+    vi.resetModules();
+    const reopened = await import('./tabs');
+    expect(reopened.getTabs()).toMatchObject({ layoutMode: true, pane: 'three' });
+    expect(reopened.routeHashForPane('one')).toBe('#/page/group-one');
+    expect(reopened.routeHashForPane('three')).toBe('#/page/third-next');
+    expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
+  });
+
+  it('restores a neutral URL from the primary pane even when another pane held focus', async () => {
+    const raw = fourPaneFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/');
+    const tabs = await loadTabs();
+    tabs.startTabs({ restoreMainHash: true });
+
+    expect(window.location.hash).toBe('#/page/group-one');
+    expect(tabs.getTabs().pane).toBe('four');
+    expect(storage.values.get(KEY)).toBe(raw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['home', '#/', { name: 'home' }],
+    ['today', '#/page/today', { name: 'page', id: 'today', find: null }],
+  ] as const)('applies the startup %s route to primary without stealing saved pane focus or writing', async (_name, hash, route) => {
+    const raw = fourPaneFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/');
+    const tabs = await loadTabs();
+    const router = await import('./router');
+    tabs.startTabs({ restoreMainHash: false });
+
+    expect(tabs.runStartupNavigation(() => tabs.showInMain(router.routeHash(route), true))).toBe(true);
+
+    expect(window.location.hash).toBe(hash);
+    expect(tabs.routeHashForPane('one')).toBe(hash);
+    expect(tabs.getTabs()).toMatchObject({ active: 'group-two:side', pane: 'four' });
+    expect(storage.values.get(KEY)).toBe(raw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('keeps an explicit pane ID main local while startup routing uses the primary helper', async () => {
+    const raw = mainAliasCollisionFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+    const router = await import('./router');
+    tabs.startTabs({ restoreMainHash: false });
+
+    router.navigate({ name: 'search', query: 'needle' }, { replace: true, pane: 'main' });
+
+    expect(tabs.routeHashForPane('main-primary')).toBe('#/page/group-one');
+    expect(tabs.routeHashForPane('main')).toBe('#/search?q=needle');
+    expect(window.location.hash).toBe('#/page/group-one');
+    expect(tabs.getTabs()).toMatchObject({ active: 'group-two', pane: 'main' });
+    const persisted = JSON.parse(storage.values.get(KEY)!) as {
+      tabs: Array<{ id: string; target: string }>;
+    };
+    expect(persisted.tabs.find((tab) => tab.id === 'group-two')?.target).toBe('#/search?q=needle');
+    expect(persisted.tabs.find((tab) => tab.id === 'group-one')?.target).toBe('#/page/group-one');
+  });
+
+  it('shows an explicit deep link in a saved empty primary pane as a warned temporary overlay', async () => {
+    const raw = emptyPrimaryFourPaneFixture();
+    const launch = '#/page/test-database';
+    storage.values.set(KEY, raw);
+    setHash(launch);
+    const tabs = await loadTabs();
+
+    expect(tabs.getTabs()).toMatchObject({
+      layoutMode: true,
+      persistenceMode: 'temporary',
+      persistenceIssue: 'unassigned-primary-launch',
+      pane: 'four',
+    });
+    expect(tabs.routeHashForPane('one')).toBe(launch);
+    expect(window.location.hash).toBe(launch);
+    tabs.startTabs({ restoreMainHash: false });
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    tabs.showInPane('#/page/next-database', 'one');
+    expect(tabs.routeHashForPane('one')).toBe('#/page/next-database');
+    expect(window.location.hash).toBe('#/page/next-database');
+    expect(storage.values.get(KEY)).toBe(raw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('does not cancel a launch reading lease for a synthetic equal hashchange', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as { tabs: Array<{ target: string }> };
+    const source = '#/page/group-one?find=Block+10';
+    snapshot.tabs[0]!.target = source;
+    storage.values.set(KEY, JSON.stringify(snapshot));
+    setHash(source);
+    const tabs = await loadTabs();
+    tabs.startTabs({ restoreMainHash: false });
+
+    window.dispatchEvent(new Event('hashchange'));
+
+    expect(tabs.startupReadingFocusAllowed()).toBe(true);
+    expect(tabs.consumeStartupLaunchPosition('one', 'group-one', 'find')).toBe(true);
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    tabs.showInPane('#/page/secondary-next', 'four');
+    expect(tabs.startupReadingFocusAllowed()).toBe(false);
+  });
+
+  it('updates the window hash and independent history when the primary pane navigates', async () => {
+    storage.values.set(KEY, fourPaneFixture());
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+    tabs.startTabs({ restoreMainHash: false });
+
+    tabs.showInPane('#/page/primary-next', 'one');
+    expect(window.location.hash).toBe('#/page/primary-next');
+    expect(tabs.routeHashForPane('one')).toBe('#/page/primary-next');
+    expect(tabs.canGo(tabs.getTabs().tabs.find((tab) => tab.id === 'group-one')!, 'one', 'back')).toBe(true);
+
+    tabs.goBack('one');
+    expect(window.location.hash).toBe('#/page/group-one');
+    expect(tabs.routeHashForPane('one')).toBe('#/page/group-one');
+    expect(tabs.routeHashForPane('four')).toBe('#/page/group-two:side');
+  });
+
+  it('maps an existing tab selection to its assigned pane without changing the main route', async () => {
+    storage.values.set(KEY, fourPaneFixture());
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+
+    tabs.activateTab('group-one:side');
+
+    expect(tabs.getTabs()).toMatchObject({ active: 'group-one:side', pane: 'two' });
+    expect(window.location.hash).toBe('#/page/group-one');
+    const written = JSON.parse(storage.values.get(KEY)!) as { paneLayout: { focusedPaneId: string } };
+    expect(written.paneLayout.focusedPaneId).toBe('two');
+  });
+
+  it('keeps primary deep links in the window URL while navigating a restored non-primary pane', async () => {
+    const raw = fourPaneFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/agent/boot%20session');
+    const tabs = await loadTabs();
+    tabs.startTabs({ restoreMainHash: false });
+
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(tabs.routeHashForPane('one')).toBe('#/agent/boot%20session');
+    expect(tabs.routeHashForPane('four')).toBe('#/page/group-two:side');
+    tabs.showInPane('#/agent/session%20id', 'four');
+    expect(window.location.hash).toBe('#/agent/boot%20session');
+    expect(tabs.routeHashForPane('four')).toBe('#/agent/session%20id');
+
+    const persisted = JSON.parse(storage.values.get(KEY)!) as {
+      paneLayout: { focusedPaneId: string };
+      tabs: Array<{ id: string; target: string }>;
+    };
+    expect(persisted.paneLayout.focusedPaneId).toBe('four');
+    expect(persisted.tabs.find((tab) => tab.id === 'group-two:side')?.target).toBe('#/agent/session%20id');
+  });
+
+  it('does not overwrite a v2 four-pane snapshot after its storage baseline changes', async () => {
+    const raw = fourPaneFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: true, pane: 'four', persistenceMode: 'current' });
+    const externalRaw = `${raw} `;
+    storage.values.set(KEY, externalRaw);
+
+    tabs.setActivePane('three');
+
+    expect(tabs.getTabs().pane).toBe('three');
+    expect(tabs.getTabs()).toMatchObject({ persistenceMode: 'temporary', persistenceIssue: 'storage-conflict' });
+    expect(tabs.getTabs().pane).toBe('three');
+    expect(storage.values.get(KEY)).toBe(externalRaw);
+    expect(storage.setItem).not.toHaveBeenCalled();
   });
 
   it('keeps a v2 side focus while an explicit deep link replaces only the main route in memory', async () => {
@@ -526,7 +772,6 @@ describe('saved two-pane session restore', () => {
   });
 
   it.each([
-    ['four panes', fourPaneFixture()],
     ['ambiguous panes', ambiguousTwoPaneFixture()],
     ['future schema', '{"schemaVersion":3,"tabs":[]}'],
     ['invalid schema', '{"schemaVersion":2,"paneLayout":{"version":1},"tabs":[],"closed":[]}'],

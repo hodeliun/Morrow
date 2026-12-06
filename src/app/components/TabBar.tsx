@@ -106,7 +106,7 @@ function describe(hash: string, state: WorkspaceState): { title: string; icon: R
 
 // every open tab, in the row the window's own buttons sit in
 export function TabBar() {
-  const { tabs, active, closed } = useTabs();
+  const { tabs, active, closed, layoutMode } = useTabs();
   // titles and icons catch up just after typing
   const state = useDeferredValue(useWorkspace());
   const [menu, setMenu] = useState<{ tab: Tab; at: DOMRect } | null>(null);
@@ -174,19 +174,21 @@ export function TabBar() {
               aria-selected={tab.id === active}
               className={`tab${tab.id === active ? ' is-active' : ''}${tab.pinned ? ' is-pinned' : ''}`}
               title={title}
-              draggable
+              draggable={!layoutMode}
               onDragStart={(event) => event.dataTransfer.setData('text/x-morrow-tab', tab.id)}
               onDragOver={(event) =>
-                event.dataTransfer.types.includes('text/x-morrow-tab') && event.preventDefault()
+                !layoutMode && event.dataTransfer.types.includes('text/x-morrow-tab') && event.preventDefault()
               }
               onDrop={(event) => {
+                if (layoutMode) return;
                 const id = event.dataTransfer.getData('text/x-morrow-tab');
                 if (id) moveTab(id, index);
               }}
               onClick={() => activateTab(tab.id)}
-              onAuxClick={(event) => event.button === 1 && !tab.pinned && closeTab(tab.id)}
+              onAuxClick={(event) => !layoutMode && event.button === 1 && !tab.pinned && closeTab(tab.id)}
               onContextMenu={(event) => {
                 event.preventDefault();
+                if (layoutMode) return;
                 setMenu({ tab, at: new DOMRect(event.clientX, event.clientY, 0, 0) });
               }}
               onKeyDown={(event) => (event.key === 'Enter' || event.key === ' ') && activateTab(tab.id)}
@@ -198,7 +200,7 @@ export function TabBar() {
                   <Columns2 size={12} />
                 </span>
               )}
-              {tabs.length > 1 && !tab.pinned && (
+              {!layoutMode && tabs.length > 1 && !tab.pinned && (
                 <button
                   type="button"
                   className="tab-close"
@@ -215,7 +217,7 @@ export function TabBar() {
           );
         })}
       </div>
-      <button
+      {!layoutMode && <button
         type="button"
         className="icon-button tab-new"
         title={t('tabs.newTabTitle', { shortcut: formatShortcut('Mod+T') })}
@@ -227,8 +229,8 @@ export function TabBar() {
         }}
       >
         <Plus size={14} />
-      </button>
-      {menu && (
+      </button>}
+      {menu && !layoutMode && (
         <Menu
           anchor={menu.at}
           entries={entries(menu.tab)}

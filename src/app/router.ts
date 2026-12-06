@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
-import { activeHash, getTabs, showInMain, showInSide, subscribeTabs, targetPane } from './tabs';
+import { activeHash, getTabs, showInMain, showInPane, showInSide, subscribeTabs, targetPane } from './tabs';
 import type { PaneId } from './tabs';
 
 export type Route =
@@ -89,6 +89,10 @@ export function routeHash(route: Route): string {
 export function navigate(route: Route, options: { replace?: boolean; pane?: PaneId } = {}): void {
   const hash = routeHash(route);
   const pane = options.pane ?? targetPane();
+  if (getTabs().layoutMode) {
+    showInPane(hash, pane, options.replace);
+    return;
+  }
   if (pane === 'side' && getTabs().tabs.find((tab) => tab.id === getTabs().active)?.side) {
     showInSide(hash, options.replace);
     return;

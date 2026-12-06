@@ -47,9 +47,10 @@ import type { FooterSection } from '../platform/preferences';
 import { readingPlace, rememberPlace } from '../readingPlace';
 import { navigate, openPage, parseRoute, routeHash } from '../router';
 import {
-  getTabs,
   openSide,
+  routeHashForPane,
   startupReadingFocusAllowed,
+  tabIdForPane,
   targetPane,
   usePane,
 } from '../tabs';
@@ -428,14 +429,12 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                       return;
                     }
 
-                    const tabsAtReady = getTabs();
-                    const tabAtReady = tabsAtReady.tabs.find((tab) => tab.id === tabsAtReady.active);
-                    const routeHashAtReady = pane === 'side' ? (tabAtReady?.side?.hash ?? null) : (tabAtReady?.hash ?? null);
+                    const routeHashAtReady = routeHashForPane(pane);
                     const routeTarget = { id, find, anchor: anchor ?? null };
                     const routeMatchesAtReady =
                       routeHashAtReady !== null &&
                       matchesReadingPageRoute(parseRoute(routeHashAtReady), routeTarget);
-                    const assignedTabId = routeHashAtReady === null ? null : tabsAtReady.active;
+                    const assignedTabId = routeHashAtReady === null ? null : tabIdForPane(pane);
                     const startupFocusTarget =
                       !find &&
                       !anchor &&
@@ -444,7 +443,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                       isStartupReadingFocusTarget(
                         firstPage,
                         pane,
-                        tabsAtReady.active,
+                        assignedTabId,
                         targetPane(),
                         assignedTabId,
                       );
@@ -453,7 +452,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                     const focusLease: ReadingFocusLease = {
                       pageId: id,
                       paneId: pane,
-                      tabId: tabsAtReady.active,
+                      tabId: assignedTabId,
                       routeHash: routeHashAtReady,
                       sessionGeneration: getWorkspaceSessionGeneration(),
                       editor,
@@ -463,21 +462,19 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                     requestAnimationFrame(() => {
                       const locallyInteracted = restoreInteraction.didInteract();
                       restoreInteraction.dispose();
-                      const tabsNow = getTabs();
-                      const tabNow = tabsNow.tabs.find((tab) => tab.id === tabsNow.active);
-                      const currentRouteHash =
-                        pane === 'side' ? (tabNow?.side?.hash ?? null) : (tabNow?.hash ?? null);
+                      const currentRouteHash = routeHashForPane(pane);
+                      const currentTabId = tabIdForPane(pane);
                       const restoreState: ReadingFocusState = {
                         ...focusLease,
                         pageId: id,
                         paneId: pane,
-                        tabId: tabsNow.active,
+                        tabId: currentTabId,
                         routeHash: currentRouteHash,
                         sessionGeneration: getWorkspaceSessionGeneration(),
                         editor: editorRef.current ?? editor,
                         activeElement: document.activeElement,
                         focusedPaneId: targetPane(),
-                        assignedTabId: currentRouteHash === null ? null : tabsNow.active,
+                        assignedTabId: currentRouteHash === null ? null : currentTabId,
                         startupAllowed: startupReadingFocusAllowed() && !locallyInteracted,
                         editorDestroyed: editor.isDestroyed,
                         editorConnected: editor.view.dom.isConnected,

@@ -9,9 +9,9 @@ import type {
   PluginEditorInsertionTargetV1,
 } from '../plugins/editorApi';
 import { getPreferences, subscribePreferences } from '../platform/preferences';
-import { activeHash, getTabs, subscribeTabs, targetPane } from '../tabs';
+import { activeHash, getTabs, isPrimaryPane as isPrimaryRuntimePane, subscribeTabs, targetPane } from '../tabs';
 
-const isPrimaryPane = (pane: string) => pane === 'main';
+const isPrimaryPane = (pane: string) => isPrimaryRuntimePane(pane);
 const isSidePane = (pane: string) => pane === 'side';
 import { parseRoute } from '../router';
 import {
