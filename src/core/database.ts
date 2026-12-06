@@ -41,7 +41,9 @@ import { computeFormula } from './formula';
 import type { FormulaValue } from './formula';
 import {
   computeRuntimeFormula,
+  formulaOutputValidationError,
   shouldUseLegacyFormula,
+  type FormulaOutputValue,
   type FormulaRuntimeValue,
   type FormulaRowRef,
 } from './legacyFormula';
@@ -227,7 +229,10 @@ export function valueOf(page: PageMeta, propId: string, database?: DatabaseDef):
   if (propId === CREATED_PROP) return page.createdAt;
   if (propId === UPDATED_PROP) return page.updatedAt;
   const prop = database?.properties.find((candidate) => candidate.id === propId);
-  if (prop?.type === 'formula') return formulaResult(page, prop, database!).value;
+  if (prop?.type === 'formula') {
+    const value = formulaResult(page, prop, database!).value;
+    return Array.isArray(value) ? value.map((item) => String(item)) : value;
+  }
   if (prop?.type === 'createdTime') return page.createdAt;
   if (prop?.type === 'updatedTime') return page.updatedAt;
   return page.properties[propId] ?? null;
@@ -289,7 +294,7 @@ export function formulaResult(
   page: PageMeta,
   prop: PropDef,
   database: DatabaseDef,
-): { value: FormulaValue; error: string | null } {
+): { value: FormulaOutputValue; error: string | null } {
   return formulaResultWithState(
     page,
     prop,
@@ -300,7 +305,7 @@ export function formulaResult(
 }
 
 interface FormulaResultEvaluationState {
-  readonly cache: Map<string, { value: FormulaValue; error: string | null }>;
+  readonly cache: Map<string, { value: FormulaOutputValue; error: string | null }>;
   readonly visiting: Set<string>;
   readonly evaluatedLegacy: Set<string>;
 }
@@ -313,7 +318,7 @@ function formulaResultWithState(
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
-): { value: FormulaValue; error: string | null } {
+): { value: FormulaOutputValue; error: string | null } {
   if (depth > 8) return { value: null, error: 'Formulas refer to each other in a loop' };
   const source = prop.formula ?? '';
   const legacy = shouldUseLegacyFormula(source, {
@@ -332,7 +337,7 @@ function formulaResultWithState(
     state.evaluatedLegacy.add(key);
   }
   state.visiting.add(key);
-  let result: { value: FormulaValue; error: string | null };
+  let result: { value: FormulaOutputValue; error: string | null };
   try {
     result = legacy
       ? evaluateLegacyFormula(page, prop, database, depth, state)
@@ -350,7 +355,7 @@ function evaluateNativeFormula(
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
-): { value: FormulaValue; error: string | null } {
+): { value: FormulaOutputValue; error: string | null } {
   const rollup = (relationName: string, targetName: string, how: string): FormulaValue => {
     const relation = database.properties.find(
       (candidate) =>
@@ -372,7 +377,7 @@ function evaluateNativeFormula(
           isLegacyOrTypedFormulaProperty(target, otherDatabase!)
         )
           throw new Error(result.error);
-        return result.value;
+        return requireScalarFormulaResult(result.value, 'rollup()');
       }
       if (target.type === 'createdTime') return other.createdAt;
       if (target.type === 'updatedTime') return other.updatedAt;
@@ -405,7 +410,7 @@ function evaluateNativeFormula(
         const result = formulaResultWithState(page, other, database, depth + 1, state);
         if (result.error && isLegacyOrTypedFormulaProperty(other, database))
           throw new Error(result.error);
-        return result.value;
+        return requireScalarFormulaResult(result.value, 'prop()');
       }
       if (other.type === 'createdTime') return page.createdAt;
       if (other.type === 'updatedTime') return page.updatedAt;
@@ -435,13 +440,21 @@ function isLegacyOrTypedFormulaProperty(property: PropDef, database: DatabaseDef
   });
 }
 
+function requireScalarFormulaResult(
+  value: FormulaOutputValue,
+  functionName: 'prop()' | 'rollup()',
+): FormulaValue {
+  if (Array.isArray(value)) throw new Error(`${functionName} does not support list-valued formula results.`);
+  return value;
+}
+
 function evaluateLegacyFormula(
   page: PageMeta,
   property: PropDef,
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
-): { value: FormulaValue; error: string | null } {
+): { value: FormulaOutputValue; error: string | null } {
   const currentRow: FormulaRowRef = {
     formulaKind: 'row',
     id: page.id,
@@ -488,7 +501,7 @@ function validateFormulaResult(
   property: PropDef,
   value: unknown,
   error: string | null,
-): { value: FormulaValue; error: string | null } {
+): { value: FormulaOutputValue; error: string | null } {
   if (error) return { value: null, error };
   const resultType = property.formulaResultType;
   if (resultType === 'number' || resultType === 'percent' || resultType === 'currency') {
@@ -529,6 +542,21 @@ function validateFormulaResult(
   }
   if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     if (typeof value === 'number' && !Number.isFinite(value)) return { value: null, error: 'Invalid number.' };
+    return { value, error: null };
+  }
+  if (Array.isArray(value)) {
+    const validationError = formulaOutputValidationError(value);
+    if (validationError) {
+      const message =
+        validationError === 'too-many-values'
+          ? 'Formula lists are limited to 10000 expanded values.'
+          : validationError === 'too-deep'
+            ? 'Formula lists are nested too deeply.'
+            : validationError === 'non-finite-number'
+              ? 'Formula lists can contain only finite numbers.'
+              : 'Formula results cannot contain row or table references.';
+      return { value: null, error: message };
+    }
     return { value, error: null };
   }
   return { value: null, error: 'Formula dependencies must return a scalar value.' };
@@ -588,16 +616,23 @@ export function formatValue(prop: PropDef | undefined, value: PropValue): string
     case 'relation':
       return (Array.isArray(value) ? value : [value]).join(', ');
     case 'formula':
-      return typeof value === 'number'
-        ? String(Math.round(value * 1e6) / 1e6)
-        : typeof value === 'boolean'
-          ? value
-            ? 'Yes'
-            : 'No'
-          : String(value);
+      if (Array.isArray(value)) return value.map((item) => String(item)).join(', ');
+      if (typeof value === 'number') return String(Math.round(value * 1e6) / 1e6);
+      if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+      return String(value);
     default:
       return String(value);
   }
+}
+
+/** Formats a derived formula value without widening the persisted PropValue model. */
+export function formatFormulaResultValue(
+  prop: PropDef | undefined,
+  value: FormulaOutputValue,
+): string {
+  return Array.isArray(value)
+    ? value.map((item) => String(item)).join(', ')
+    : formatValue(prop, value);
 }
 
 function isEmpty(value: PropValue): boolean {

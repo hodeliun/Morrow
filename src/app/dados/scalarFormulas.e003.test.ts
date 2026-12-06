@@ -90,11 +90,23 @@ database:
       formulaResultType: number
       format:
         precision: 2
+    - id: mixed
+      name: Mixed
+      type: formula
+      formula: 'List(0, false, null, 1.5)'
+    - id: mapped
+      name: Mapped
+      type: formula
+      formula: 'FormulaMap(Sequence(thisRow.Amount), CurrentValue * 2)'
+    - id: mapped-total
+      name: Mapped total
+      type: formula
+      formula: 'thisRow.Mapped.Sum()'
   views:
     - id: table
       name: Table
       type: table
-      columns: [amount, thirds, dependent, native]
+      columns: [amount, thirds, dependent, native, mixed, mapped, mapped-total]
 ---
 # Calculations
 `;
@@ -236,7 +248,14 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     await renderBoth(session);
 
     const originText = (name: string) => {
-      const field = { Thirds: 'thirds', Dependent: 'dependent', Native: 'native' }[name as 'Thirds' | 'Dependent' | 'Native'];
+      const field = {
+        Thirds: 'thirds',
+        Dependent: 'dependent',
+        Native: 'native',
+        Mixed: 'mixed',
+        Mapped: 'mapped',
+        'Mapped total': 'mapped-total',
+      }[name as 'Thirds' | 'Dependent' | 'Native' | 'Mixed' | 'Mapped' | 'Mapped total'];
       return originHost
         .querySelector<HTMLElement>(`tbody tr[data-row-id="row-alpha"] td[data-col-id="${field}"]`)
         ?.textContent?.trim();
@@ -250,6 +269,12 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     expect(embedText('dependent')).toBe('1.00');
     expect(originText('Native')).toBe('2.00');
     expect(embedText('native')).toBe('2.00');
+    expect(originText('Mixed')).toBe('0, false, null, 1.5');
+    expect(embedText('mixed')).toBe('0, false, null, 1.5');
+    expect(originText('Mapped')).toBe('2');
+    expect(embedText('mapped')).toBe('2');
+    expect(originText('Mapped total')).toBe('2');
+    expect(embedText('mapped-total')).toBe('2');
 
     await act(async () => {
       originHost.querySelector<HTMLButtonElement>('button[aria-label="Amount of Alpha"]')!.click();
@@ -268,10 +293,16 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     // The dependent sees 0.666…, not the displayed 0.67.
     expect(originText('Dependent')).toBe('2.00');
     expect(embedText('dependent')).toBe('2.00');
+    expect(originText('Mapped')).toBe('2, 4');
+    expect(embedText('mapped')).toBe('2, 4');
+    expect(originText('Mapped total')).toBe('6');
+    expect(embedText('mapped-total')).toBe('6');
 
     await session.flush();
     expect(vault.text('Calculations/Alpha.md')).toContain('Amount: 2');
-    expect(vault.text('Calculations/Alpha.md')).not.toMatch(/^(Thirds|Dependent|Native):/m);
+    expect(vault.text('Calculations/Alpha.md')).not.toMatch(
+      /^(Thirds|Dependent|Native|Mixed|Mapped|Mapped total):/m,
+    );
     expect(vault.text('Calculations.md')).toContain("formula: 'thisRow.Amount / 3'");
     expect(vault.text('Calculations.md')).toContain('precision: 2');
     await act(async () => {
@@ -297,6 +328,12 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     expect(embedText('thirds')).toBe('0.67');
     expect(originText('Dependent')).toBe('2.00');
     expect(embedText('dependent')).toBe('2.00');
+    expect(originText('Mixed')).toBe('0, false, null, 1.5');
+    expect(embedText('mixed')).toBe('0, false, null, 1.5');
+    expect(originText('Mapped')).toBe('2, 4');
+    expect(embedText('mapped')).toBe('2, 4');
+    expect(originText('Mapped total')).toBe('6');
+    expect(embedText('mapped-total')).toBe('6');
   }, 15_000);
 
   it('evaluates native rollups in the linked-view evaluator without a 64-row cutoff', async () => {

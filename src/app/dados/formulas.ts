@@ -1,5 +1,9 @@
 import { formulaResult, formatValue } from '../../core/database';
-import { usesLegacyFormulaSyntax } from '../../core/legacyFormula';
+import {
+  isFormulaOutputValue,
+  usesLegacyFormulaSyntax,
+  type FormulaOutputValue,
+} from '../../core/legacyFormula';
 import type { DatabaseDef, PageMeta, PropDef, PropValue } from '../../core/model';
 import type { DataApiRow, DataApiSnapshot } from '../plugins/dataApi';
 
@@ -12,7 +16,7 @@ export type EvaluatedCell =
   | { readonly kind: 'number'; readonly value: number }
   | { readonly kind: 'boolean'; readonly value: boolean }
   | { readonly kind: 'text'; readonly value: string }
-  | { readonly kind: 'list'; readonly value: readonly (string | number | boolean)[] }
+  | { readonly kind: 'list'; readonly value: readonly FormulaOutputValue[] }
   | { readonly kind: 'error'; readonly message: string };
 
 export interface FormulaDatabasePage {
@@ -164,13 +168,9 @@ function toEvaluatedScalar(value: unknown): EvaluatedCell {
   if (typeof value === 'boolean') return { kind: 'boolean', value };
   if (typeof value === 'string') return { kind: 'text', value };
   if (Array.isArray(value)) {
-    return {
-      kind: 'list',
-      value: value.filter(
-        (item): item is string | number | boolean =>
-          typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean',
-      ),
-    };
+    return isFormulaOutputValue(value)
+      ? { kind: 'list', value }
+      : { kind: 'error', message: 'Formula lists can contain only finite scalar values.' };
   }
   return { kind: 'error', message: 'Unsupported cell value.' };
 }

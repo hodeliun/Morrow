@@ -11,6 +11,8 @@ import { isNativeFormulaFunction } from './formula';
 // A bounded, pure expression language for database formulas. It deliberately has no eval, I/O,
 // mutation, or access to the host environment.
 export type FormulaValue = number | string | boolean | null;
+/** A derived formula result. Lists exist only while evaluating/rendering and are never persisted. */
+export type FormulaOutputValue = FormulaValue | FormulaOutputValue[];
 
 export interface FormulaRowRef {
   readonly formulaKind: 'row';
@@ -50,7 +52,37 @@ type Token = { kind: 'number' | 'string' | 'name' | 'op'; value: string; start: 
 const MAX_LENGTH = 2000;
 const MAX_DEPTH = 64;
 const MAX_STEPS = 10_000;
+const MAX_FORMULA_OUTPUT_NODES = 10_000;
 const OPERATORS = ['==', '!=', '<=', '>=', '&&', '||', '+', '-', '*', '/', '%', '^', '<', '>', '=', '!', '(', ')', ',', '.', '[', ']'];
+
+export type FormulaOutputValidationError =
+  | 'too-many-values'
+  | 'too-deep'
+  | 'non-finite-number'
+  | 'non-scalar-value';
+
+/** Bounds expanded output size, including repeated references to the same nested list. */
+export function formulaOutputValidationError(value: unknown): FormulaOutputValidationError | null {
+  let remaining = MAX_FORMULA_OUTPUT_NODES;
+  const visit = (current: unknown, depth: number): FormulaOutputValidationError | null => {
+    if (depth > MAX_DEPTH) return 'too-deep';
+    if (remaining <= 0) return 'too-many-values';
+    remaining--;
+    if (current === null || typeof current === 'string' || typeof current === 'boolean') return null;
+    if (typeof current === 'number') return Number.isFinite(current) ? null : 'non-finite-number';
+    if (!Array.isArray(current)) return 'non-scalar-value';
+    for (let index = 0; index < current.length; index++) {
+      const error = visit(current[index], depth + 1);
+      if (error) return error;
+    }
+    return null;
+  };
+  return visit(value, 0);
+}
+
+export function isFormulaOutputValue(value: unknown): value is FormulaOutputValue {
+  return formulaOutputValidationError(value) === null;
+}
 
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
@@ -349,8 +381,23 @@ const toNumber = (value: FormulaRuntimeValue): number => {
   if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
   throw new Error(`Expected a number, received ${describeType(value)}`);
 };
-const toText = (value: FormulaRuntimeValue): string =>
-  value === null ? '' : typeof value === 'number' ? String(Math.round(value * 1e10) / 1e10) : typeof value === 'string' || typeof value === 'boolean' ? String(value) : Array.isArray(value) ? value.map(toText).join(', ') : value.formulaKind === 'row' ? value.id : value.databaseId;
+const toText = (value: FormulaRuntimeValue): string => {
+  let remaining = MAX_FORMULA_OUTPUT_NODES;
+  const render = (current: FormulaRuntimeValue, depth = 0): string => {
+    if (Array.isArray(current)) {
+      if (depth >= MAX_DEPTH || current.length > remaining) {
+        throw new Error('This formula expands to too many list values.');
+      }
+      remaining -= current.length;
+      return current.map((item) => render(item, depth + 1)).join(', ');
+    }
+    if (current === null) return '';
+    if (typeof current === 'number') return String(Math.round(current * 1e10) / 1e10);
+    if (typeof current === 'string' || typeof current === 'boolean') return String(current);
+    throw new Error('Row and table references cannot be converted to text.');
+  };
+  return render(value);
+};
 const truthy = (value: FormulaRuntimeValue): boolean =>
   value !== null && value !== false && value !== 0 && value !== '';
 const describeType = (value: FormulaRuntimeValue): string =>
@@ -456,6 +503,50 @@ function scalarFunctions(name: string, args: FormulaRuntimeValue[], now: Date): 
   }
 }
 
+const LOCAL_LIST_METHODS = new Set([
+  'sum',
+  'average',
+  'avg',
+  'min',
+  'max',
+  'count',
+  'first',
+  'last',
+]);
+
+function invokeLocalListMethod(
+  receiver: FormulaRuntimeValue,
+  name: string,
+  argumentCount: number,
+): FormulaRuntimeValue {
+  const method = name.toLowerCase();
+  if (!Array.isArray(receiver)) throw new Error(`${name}() needs a local list of values.`);
+  if (!LOCAL_LIST_METHODS.has(method)) throw new Error(`There is no list method called “${name}”.`);
+  if (argumentCount !== 0) throw new Error(`${name}() takes no arguments.`);
+  if (receiver.length > 2000) throw new Error(`${name}() is limited to 2000 values.`);
+
+  if (method === 'count') return receiver.filter((value) => value !== null).length;
+  if (method === 'first') return receiver[0] ?? null;
+  if (method === 'last') return receiver[receiver.length - 1] ?? null;
+  if (receiver.length === 0) return method === 'sum' ? 0 : null;
+
+  const numbers = receiver.map((value) => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error(`${name}() only accepts finite numbers.`);
+    }
+    return value;
+  });
+  if (method === 'min') return Math.min(...numbers);
+  if (method === 'max') return Math.max(...numbers);
+
+  const total = numbers.reduce((sum, value) => {
+    const next = sum + value;
+    if (!Number.isFinite(next)) throw new Error(`${name}() produced a non-finite number.`);
+    return next;
+  }, 0);
+  return method === 'sum' ? total : total / numbers.length;
+}
+
 interface Scope { currentValue?: FormulaRuntimeValue; locals: Map<string, FormulaRuntimeValue>; }
 
 export function evaluateRuntimeFormula(
@@ -508,7 +599,9 @@ export function evaluateRuntimeFormula(
       case 'call': {
         if (node.callee.kind === 'member') {
           const receiver = run(node.callee.object, scope);
-          if (!context.invokeMethod) throw new Error(`Unknown function ${node.callee.name}()`);
+          if (!context.invokeMethod) {
+            return invokeLocalListMethod(receiver, node.callee.name, node.args.length);
+          }
           return context.invokeMethod(receiver, node.callee.name, node.args, (arg, currentValue) =>
             run(arg, currentValue === undefined ? scope : { ...scope, currentValue }), node.callee);
         }

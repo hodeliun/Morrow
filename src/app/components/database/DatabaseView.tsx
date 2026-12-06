@@ -45,6 +45,7 @@ import type { DatabaseDependencyMap } from '../../../core/databaseDependencies';
 import {
   databaseRowLabel,
   filterOpsFor,
+  formatFormulaResultValue,
   formatValue,
   formulaResult,
   arrangeGroups,
@@ -1694,9 +1695,12 @@ function formatOriginCellText(
     const result = formulaResult(row, column, database);
     if (result.error) return t('database.error');
     if (typeof result.value === 'number') {
-      return formatFormulaPropNumber(result.value, column, locale) ?? formatValue(column, result.value);
+      return (
+        formatFormulaPropNumber(result.value, column, locale) ??
+        formatFormulaResultValue(column, result.value)
+      );
     }
-    return formatValue(column, result.value);
+    return formatFormulaResultValue(column, result.value);
   }
   if (column.type === 'createdTime') {
     return formatTimestampDisplay(row.createdAt, locale, column.timezone);

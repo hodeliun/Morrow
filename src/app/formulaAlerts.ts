@@ -1,9 +1,9 @@
 // a formula property can notify, the way a reminder does, when a row's value comes to say something, such as
 // Overdue or Due today. each row tells once a day, so a value that stays the same doesn't keep notifying
 import { dateKey } from '../core/daily';
-import { formatValue, formulaResult, rowsOf } from '../core/database';
+import { formatFormulaResultValue, formulaResult, rowsOf } from '../core/database';
 import { displayTitle } from '../core/model';
-import type { FormulaValue } from '../core/formula';
+import type { FormulaOutputValue } from '../core/legacyFormula';
 import type { PropDef, WorkspaceState } from '../core/model';
 import { desktop } from './platform/desktop';
 import { getState } from './workspace';
@@ -13,8 +13,9 @@ const CHECK_EVERY_MS = 5 * 60 * 1000;
 
 // a value matches what the property watches for: the same words, any case, or a true one when it watches
 // for nothing in particular
-export function alertMatches(prop: PropDef, value: FormulaValue): boolean {
+export function alertMatches(prop: PropDef, value: FormulaOutputValue): boolean {
   if (!prop.notify) return false;
+  if (Array.isArray(value)) return false;
   const wanted = (prop.notifyWhen ?? '').trim().toLowerCase();
   if (!wanted) return value === true || (typeof value === 'number' && value !== 0);
   const text = typeof value === 'boolean' ? (value ? 'yes' : 'no') : String(value ?? '').toLowerCase();
@@ -41,7 +42,7 @@ export function dueAlerts(
           key: `${row.id}:${prop.id}:${day}`,
           pageId: row.id,
           title: displayTitle(row),
-          body: `${prop.name}: ${formatValue(prop, value)}`,
+          body: `${prop.name}: ${formatFormulaResultValue(prop, value)}`,
         });
       }
     }

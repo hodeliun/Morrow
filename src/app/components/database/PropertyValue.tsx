@@ -11,7 +11,7 @@ import {
   numberEditStartKey,
   parseDecimalNumberInput,
 } from '../../dados/cellEditing';
-import { formatValue, formulaResult } from '../../../core/database';
+import { formatFormulaResultValue, formatValue, formulaResult } from '../../../core/database';
 import {
   formatCivilDate,
   formatDateTimeForInput,
@@ -2467,12 +2467,13 @@ function FormulaCell({ dbId, prop, row }: { dbId: PageId; prop: PropDef; row: Pa
     ) {
       return (
         <span className="prop-text formula-value" data-value-kind="number">
-          {formatFormulaPropNumber(result.value, prop, dateLocale()) ?? formatValue(prop, result.value)}
+          {formatFormulaPropNumber(result.value, prop, dateLocale()) ??
+            formatFormulaResultValue(prop, result.value)}
         </span>
       );
     }
   }
-  return <span className="prop-text formula-value">{formatValue(prop, result.value)}</span>;
+  return <span className="prop-text formula-value">{formatFormulaResultValue(prop, result.value)}</span>;
 }
 
 // pick pages to relate a row to, searching every page by title

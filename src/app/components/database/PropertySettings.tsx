@@ -4,7 +4,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import {
   filterOpsFor,
-  formatValue,
+  formatFormulaResultValue,
   formulaResult,
   rowsOf,
 } from '../../../core/database';
@@ -1401,7 +1401,9 @@ function FormulaField({ dbId, prop, database }: { dbId: PageId; prop: PropDef; d
       ) : preview && draft.trim() ? (
         <span className="muted small">
           {tr('database.firstRow', {
-            value: <strong>{formatValue(prop, preview.value) || t('database.emptyValue')}</strong>,
+            value: (
+              <strong>{formatFormulaResultValue(prop, preview.value) || t('database.emptyValue')}</strong>
+            ),
           })}
         </span>
       ) : null}

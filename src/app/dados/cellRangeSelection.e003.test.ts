@@ -188,11 +188,15 @@ database:
       name: Created
       type: createdTime
       timezone: UTC
+    - id: mixed
+      name: Mixed
+      type: formula
+      formula: 'List(0, false, null, 1.5)'
   views:
     - id: tbl
       name: Table
       type: table
-      columns: [title, notes, score, done, status, labels, due, meeting, estimate, contact, link, attachment, summary, project, total, created]
+      columns: [title, notes, score, done, status, labels, due, meeting, estimate, contact, link, attachment, summary, project, total, created, mixed]
 ---
 # Tasks
 `;
@@ -267,6 +271,7 @@ Gamma body.
       'summary',
       'total',
       'created',
+      'mixed',
     ],
     filter: null,
   };
@@ -527,6 +532,26 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     });
     expect(nativeCopy.defaultPrevented).toBe(true);
     expect(copyData.get('text/plain')).toBe(clipboard.writes[0]);
+
+    // List-valued formula output uses the same formatted text in the grid clipboard path.
+    await act(async () => {
+      cellAt(rowAlphaId, 'mixed').dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, bubbles: true }),
+      );
+      cellAt(rowAlphaId, 'mixed').focus();
+      cellAt(rowBetaId, 'mixed').dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }),
+      );
+      cellAt(rowBetaId, 'mixed').dispatchEvent(
+        new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await flushTicks(2);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'c', ctrlKey: true });
+    });
+    await flushTicks(2);
+    expect(clipboard.writes.at(-1)).toBe('0, false, null, 1.5\n0, false, null, 1.5');
 
     // 3. Mouse drag selection (pointerdown + pointermove + pointerup) on Notes..Summary of Alpha..Beta
     await act(async () => {
@@ -816,6 +841,25 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     expect(lvRow2[0]).toBe('Beta');
     expect(lvRow2[13]).toBe('200');
     expect(lvRow2[14]).toBe(formatTimestampDisplay(betaCreated, 'en', 'UTC'));
+
+    await act(async () => {
+      lvCellAt(rowAlphaId, 'mixed').dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, bubbles: true }),
+      );
+      lvCellAt(rowAlphaId, 'mixed').focus();
+      lvCellAt(rowBetaId, 'mixed').dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }),
+      );
+      lvCellAt(rowBetaId, 'mixed').dispatchEvent(
+        new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await flushTicks(2);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'c', ctrlKey: true });
+    });
+    await flushTicks(2);
+    expect(clipboard.writes.at(-1)).toBe('0, false, null, 1.5\n0, false, null, 1.5');
 
     // 3. Mouse drag over Alpha..Beta and atomic Delete clear (preserving row-title, formula, createdTime, and Gamma)
     await act(async () => {

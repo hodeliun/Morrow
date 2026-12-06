@@ -86,6 +86,66 @@ const ROWS: readonly DataApiRow[] = [
 ];
 
 describe('linkedViewFilters typed AND/OR evaluator and column helpers (#367)', () => {
+  it('filters derived lists by their typed items without treating blank-looking lists as empty', () => {
+    const properties: readonly ProviderProperty[] = [
+      {
+        id: 'mixed',
+        name: 'Mixed',
+        type: 'formula',
+        options: [],
+        formula: 'List(0, false, null, 1.5)',
+      },
+      {
+        id: 'empty-text',
+        name: 'Empty text item',
+        type: 'formula',
+        options: [],
+        formula: 'List("")',
+      },
+      {
+        id: 'nested-empty',
+        name: 'Nested empty item',
+        type: 'formula',
+        options: [],
+        formula: 'List([])',
+      },
+    ];
+    const rows: readonly DataApiRow[] = [
+      { id: 'mixed-row', title: 'Mixed', properties: {} },
+      { id: 'empty-text-row', title: 'Empty text', properties: {} },
+      { id: 'nested-empty-row', title: 'Nested empty', properties: {} },
+    ];
+    const run = (
+      inputRows: readonly DataApiRow[],
+      propertyId: string,
+      op: 'contains' | 'is_empty' | 'is_not_empty',
+      value?: string,
+    ) =>
+      evaluateSavedFilterGroups(
+        inputRows,
+        {
+          filter: null,
+          filterGroups: {
+            combinator: 'and',
+            groups: [
+              {
+                id: 'list-filter',
+                combinator: 'and',
+                rules: [{ propertyId, op, value }],
+              },
+            ],
+          },
+        },
+        properties,
+      ).rows.map((row) => row.id);
+
+    expect(run([rows[0]!], 'mixed', 'contains', 'null')).toEqual(['mixed-row']);
+    expect(run([rows[1]!], 'empty-text', 'is_empty')).toEqual([]);
+    expect(run([rows[2]!], 'nested-empty', 'is_empty')).toEqual([]);
+    expect(run([rows[1]!], 'empty-text', 'is_not_empty')).toEqual(['empty-text-row']);
+    expect(run([rows[2]!], 'nested-empty', 'is_not_empty')).toEqual(['nested-empty-row']);
+  });
+
   it('exposes typed operators per column type', () => {
     expect(filterOperatorsForType('text')).toEqual([
       'contains',
