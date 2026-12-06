@@ -277,6 +277,7 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
           (pageId) => openPage(pageId),
           createHostActions(context),
           (targetDatabaseId) => readFormulaDatabaseSnapshot(session, targetDatabaseId),
+          (listener) => session.subscribe(listener),
         ),
     });
     cleanups.push(unregisterProvider);

@@ -4,7 +4,12 @@ import { newPageMeta } from '../../core/model';
 import type { DatabaseDef, FormulaReferenceBinding, PageMeta, WorkspaceState } from '../../core/model';
 import type { WorkspaceSession } from '../../storage/session';
 import type { DataApiRow } from '../plugins/dataApi';
-import { createFormulaEvaluationScope, evaluateCell } from './formulas';
+import {
+  createFormulaEvaluationScope,
+  evaluateCell,
+  formulaDatabaseSnapshotSignature,
+  formulaDatabaseTitleCandidatesSignature,
+} from './formulas';
 import { readFormulaDatabaseSnapshot } from './builtinDados';
 import { createFormulaRelationProjectionContext } from './formulaRelationProjection';
 import type { FormulaProjectionDatabaseSnapshot } from './formulaRelationProjection';
@@ -616,5 +621,82 @@ describe('cross-database formula evaluation limits (#421)', () => {
       kind: 'error',
       message: expect.stringContaining('too many calculated properties'),
     });
+  });
+
+  it('tracks unavailable database IDs and title searches so later recovery can invalidate the scope (#422)', () => {
+    const sourceSchema: DatabaseDef = {
+      legacyFormulaDialect: 'polaris-dados-v1',
+      properties: [
+        {
+          id: 'link',
+          name: 'Link',
+          type: 'relation',
+          relation: 'late-db',
+          relationLimit: 'single',
+          options: [],
+        },
+        {
+          id: 'by-id',
+          name: 'By ID',
+          type: 'formula',
+          formula: 'thisRow.Link.Value',
+          formulaResultType: 'number',
+          options: [],
+        },
+        {
+          id: 'by-title',
+          name: 'By title',
+          type: 'formula',
+          formula: 'Later.Value.Sum()',
+          formulaResultType: 'number',
+          options: [],
+        },
+      ],
+      views: [],
+    };
+    const sourceRow: DataApiRow = { id: 'source-row', title: 'Source', properties: { link: 'Ghost' } };
+    const sourceSnapshot = {
+      version: 1 as const,
+      status: 'ready' as const,
+      databaseId: 'source-db',
+      revision: '0',
+      schema: sourceSchema,
+      rows: [sourceRow],
+      history: { canUndo: false, canRedo: false },
+      readonly: true,
+      diagnostic: null,
+    };
+    let targetSnapshot: FormulaProjectionDatabaseSnapshot | null = null;
+    const databasePages = [{ id: 'source-db', title: 'Source', kind: 'database' }];
+    const scope = createFormulaEvaluationScope(sourceSnapshot, undefined, {
+      databasePages,
+      readDatabaseSnapshot: () =>
+        targetSnapshot
+          ? { status: 'ready', snapshot: targetSnapshot }
+          : { status: 'unavailable', message: 'missing database' },
+    });
+
+    expect(evaluateCell(sourceRow, sourceSchema.properties, sourceSchema.properties[1]!, scope).kind).toBe('error');
+    expect(evaluateCell(sourceRow, sourceSchema.properties, sourceSchema.properties[2]!, scope).kind).toBe('error');
+    expect(scope.databaseSnapshotDependencies.has('late-db')).toBe(true);
+    expect(scope.databaseTitleDependencies.get('later')).toBe('[]');
+
+    const unavailableSignature = scope.databaseSnapshotDependencies.get('late-db');
+    const missingTitleSignature = scope.databaseTitleDependencies.get('later');
+    const recoveredPages = [...databasePages, { id: 'late-db', title: 'Later', kind: 'database' }];
+    targetSnapshot = {
+      databaseId: 'late-db',
+      schema: {
+        legacyFormulaDialect: 'polaris-dados-v1',
+        properties: [{ id: 'value', name: 'Value', type: 'number', options: [] }],
+        views: [],
+      },
+      rows: [{ id: 'ghost-row', title: 'Ghost', properties: { value: 9 } }],
+    };
+
+    expect(formulaDatabaseSnapshotSignature({ status: 'ready', snapshot: targetSnapshot })).not.toBe(
+      unavailableSignature,
+    );
+    expect(formulaDatabaseTitleCandidatesSignature('Later', recoveredPages)).not.toBe(missingTitleSignature);
   });
 });

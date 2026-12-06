@@ -47,6 +47,10 @@ export interface FormulaEvaluationScope {
   readonly databaseTitle: FormulaDatabaseTitleResolution;
   readonly tableProjection: LegacyTableProjectionScope;
   readonly databasePages: readonly FormulaDatabasePage[];
+  /** Cross-database snapshots that this scope read, including unavailable results. */
+  readonly databaseSnapshotDependencies: Map<string, string>;
+  /** Candidate IDs captured for each title-based table lookup, including empty matches. */
+  readonly databaseTitleDependencies: Map<string, string>;
   snapshotFor(databaseId: string): FormulaProjectionDatabaseSnapshot;
   tableProjectionFor(databaseId: string): LegacyTableProjectionScope;
   readonly evaluatingFormulaCells: Set<string>;
@@ -55,6 +59,27 @@ export interface FormulaEvaluationScope {
 export interface FormulaEvaluationScopeOptions {
   readonly databasePages?: readonly FormulaDatabasePage[];
   readonly readDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult;
+}
+
+export function formulaDatabaseSnapshotSignature(result: FormulaProjectionSnapshotResult | undefined): string {
+  if (!result) return JSON.stringify({ status: 'unavailable', message: 'No snapshot reader is available.' });
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return JSON.stringify({ status: result.status, message: 'The database snapshot could not be compared.' });
+  }
+}
+
+export function formulaDatabaseTitleCandidatesSignature(
+  name: string,
+  pages: readonly FormulaDatabasePage[],
+): string {
+  const folded = name.trim().toLocaleLowerCase();
+  const candidates = pages
+    .filter((page) => page.kind === 'database' && page.title.trim().toLocaleLowerCase() === folded)
+    .map((page) => page.id)
+    .sort((left, right) => left.localeCompare(right));
+  return JSON.stringify(candidates);
 }
 
 // Keep this in sync with the current upstream formula function catalog. Calls outside this
@@ -83,6 +108,8 @@ export function createFormulaEvaluationScope(
     [snapshot.databaseId, currentSnapshot],
   ]);
   const tableScopes = new Map<string, LegacyTableProjectionScope>();
+  const databaseSnapshotDependencies = new Map<string, string>();
+  const databaseTitleDependencies = new Map<string, string>();
   const localScope = createLegacyTableProjectionScope(snapshot, databaseTitle);
   tableScopes.set(snapshot.databaseId, localScope);
   return {
@@ -90,11 +117,22 @@ export function createFormulaEvaluationScope(
     databaseTitle,
     tableProjection: localScope,
     databasePages,
+    databaseSnapshotDependencies,
+    databaseTitleDependencies,
     evaluatingFormulaCells: new Set(),
     snapshotFor(databaseId) {
       const cached = snapshots.get(databaseId);
       if (cached) return cached;
-      const result = options.readDatabaseSnapshot?.(databaseId);
+      let result: FormulaProjectionSnapshotResult | undefined;
+      try {
+        result = options.readDatabaseSnapshot?.(databaseId);
+      } catch (error) {
+        result = {
+          status: 'unavailable',
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      databaseSnapshotDependencies.set(databaseId, formulaDatabaseSnapshotSignature(result));
       if (!result) throw new Error(`Database “${databaseId}” is unavailable.`);
       if (result.status !== 'ready') throw new Error(result.message);
       if (result.snapshot.databaseId !== databaseId) {
@@ -244,6 +282,13 @@ function createLegacyFormulaContext(
     currentDatabase: database,
     currentSnapshot: snapshot,
     databasePages: scope.databasePages,
+    trackDatabaseTitleLookup: (name) => {
+      const folded = name.trim().toLocaleLowerCase();
+      scope.databaseTitleDependencies.set(
+        folded,
+        formulaDatabaseTitleCandidatesSignature(name, scope.databasePages),
+      );
+    },
     snapshotFor: (targetId) => scope.snapshotFor(targetId),
     readFormulaCell: (targetSnapshot, row, targetProperty) =>
       readFormulaProjectionCell(scope, targetSnapshot, row, targetProperty, evaluateDependency),

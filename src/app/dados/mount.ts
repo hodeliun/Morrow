@@ -86,7 +86,13 @@ import type {
   ProviderProperty,
   ReadySnapshot,
 } from './formulas';
-import { createFormulaEvaluationScope, evaluateCell, resolveFormulaDatabaseTitle } from './formulas';
+import {
+  createFormulaEvaluationScope,
+  evaluateCell,
+  formulaDatabaseSnapshotSignature,
+  formulaDatabaseTitleCandidatesSignature,
+  resolveFormulaDatabaseTitle,
+} from './formulas';
 import {
   mergePrioritizedColumnOrder,
   moveColumnByStep,
@@ -495,6 +501,7 @@ export function mountPolarisDados(
   openPage?: (pageId: string) => void,
   hostActions?: LinkedViewHostActions,
   readFormulaDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult,
+  subscribeFormulaDatabaseChanges?: (listener: () => void) => () => void,
 ): () => void {
   const { element, databaseId, data, locale, editable, signal } = context;
   const transientState = context.transientState;
@@ -537,6 +544,7 @@ export function mountPolarisDados(
     ReadySnapshot,
     { readonly signature: string; readonly scope: FormulaEvaluationScope }
   >();
+  let formulaDependencyEpoch = 0;
   let draft: Draft | null = null;
   let viewDraft: LinkedViewDraft | null = null;
   let viewPanelOpen = false;
@@ -577,6 +585,7 @@ export function mountPolarisDados(
   let unsubscribeData = () => {};
   let unsubscribeView = () => {};
   let unsubscribeFiles = () => {};
+  let unsubscribeFormulaDatabaseChanges = () => {};
   const vaultFiles = hostActions?.vaultFiles ?? {
     listVaultFiles: () => {
       try {
@@ -765,7 +774,7 @@ export function mountPolarisDados(
     if (databasePages.length === 0) {
       databasePages = [{ id: snapshot.databaseId, title: '', kind: 'database' }];
     }
-    const signature = JSON.stringify([databaseTitle, databasePages]);
+    const signature = JSON.stringify([databaseTitle, databasePages, formulaDependencyEpoch]);
     const cached = formulaScopes.get(snapshot);
     if (cached?.signature === signature) return cached.scope;
     const scope = createFormulaEvaluationScope(snapshot, databaseTitle, {
@@ -5048,6 +5057,81 @@ export function mountPolarisDados(
     return true;
   };
 
+  const updateLinkedFormulaCellsInPlace = (snapshot: ReadySnapshot): boolean => {
+    if (currentViewSnapshot?.status !== 'ready') return false;
+    const body = container.querySelector<HTMLElement>('[data-linked-body]');
+    if (!body) return false;
+    const projection = linkedProjection(snapshot, currentViewSnapshot.config);
+    const formulaScope = formulaScopeForRender(snapshot);
+    const rowsById = new Map(snapshot.rows.map((row) => [row.id, row]));
+    const formulaColumns = new Map(
+      projection.allProperties
+        .filter(
+          (column): column is Extract<PresentedProperty, { readonly kind: 'property' }> =>
+            column.kind === 'property' && column.property.type === 'formula',
+        )
+        .map((column) => [column.columnId, column]),
+    );
+    const displayProperty = snapshot.schema.properties.find(
+      (property) => property.id === snapshot.schema.displayPropertyId,
+    );
+    let updated = false;
+
+    if (body.dataset.linkedLayout !== 'table') {
+      for (const item of body.querySelectorAll<HTMLElement>('[data-row-id]')) {
+        const rowId = item.dataset.rowId;
+        const row = rowId ? rowsById.get(rowId) : undefined;
+        if (!row) continue;
+        const title = item.querySelector<HTMLElement>('.polaris-dados-record-title');
+        if (title && displayProperty?.type === 'formula') {
+          title.textContent = linkedRowDisplayLabel(snapshot, row, formulaScope);
+          updated = true;
+        }
+        for (const value of item.querySelectorAll<HTMLElement>('.polaris-dados-record-value[data-field]')) {
+          const propertyId = value.dataset.field;
+          const column = propertyId ? formulaColumns.get(propertyId) : undefined;
+          if (!column) continue;
+          value.replaceChildren(
+            renderCellValue(
+              column.property,
+              displayCell(row, snapshot.schema.properties, column.property, formulaScope),
+            ),
+          );
+          updated = true;
+        }
+      }
+      return updated;
+    }
+
+    const table = body.querySelector<HTMLTableElement>('table.polaris-dados-grid');
+    if (!table) return false;
+
+    for (const renderedRow of table.querySelectorAll<HTMLTableRowElement>('tbody tr[data-row-id]')) {
+      const rowId = renderedRow.dataset.rowId;
+      const row = rowId ? rowsById.get(rowId) : undefined;
+      if (!row) continue;
+      const rowExpanded = renderedRow.dataset.expanded === 'true';
+      for (const cell of renderedRow.querySelectorAll<HTMLTableCellElement>('td[data-col-id]')) {
+        const propertyId = cell.dataset.colId;
+        const column = propertyId ? formulaColumns.get(propertyId) : undefined;
+        if (!column) continue;
+        const replacement = renderLinkedCell(
+          snapshot,
+          row,
+          column,
+          formulaScope,
+          null,
+          cell.classList.contains('is-frozen-last'),
+          projection.rowHeight,
+          rowExpanded,
+        );
+        cell.replaceChildren(...replacement.childNodes);
+        updated = true;
+      }
+    }
+    return updated;
+  };
+
   const refreshLinkedTable = () => {
     if (!view || currentViewSnapshot?.status !== 'ready' || currentSnapshot?.status !== 'ready') return;
     if (effectiveCollapsed()) {
@@ -7096,6 +7180,61 @@ export function mountPolarisDados(
     render();
   }
 
+  const formulaDependenciesChanged = (scope: FormulaEvaluationScope): boolean => {
+    for (const [databaseId, previousSignature] of scope.databaseSnapshotDependencies) {
+      let result: FormulaProjectionSnapshotResult | undefined;
+      try {
+        result = readFormulaDatabaseSnapshot?.(databaseId);
+      } catch (error) {
+        result = {
+          status: 'unavailable',
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (formulaDatabaseSnapshotSignature(result) !== previousSignature) return true;
+    }
+
+    if (scope.databaseTitleDependencies.size > 0) {
+      let pages = scope.databasePages;
+      try {
+        pages = readDatabasePages?.() ?? pages;
+      } catch {
+        // Keep the last known page list; the lookup will be retried on the next session change.
+      }
+      for (const [title, previousSignature] of scope.databaseTitleDependencies) {
+        if (formulaDatabaseTitleCandidatesSignature(title, pages) !== previousSignature) return true;
+      }
+    }
+    return false;
+  };
+
+  const onFormulaDatabaseChange = (): void => {
+    if (disposed || signal.aborted || currentSnapshot?.status !== 'ready') return;
+    const snapshot = currentSnapshot;
+    const scope = formulaScopes.get(snapshot)?.scope;
+    if (!scope) return;
+    try {
+      if (!formulaDependenciesChanged(scope)) return;
+      formulaDependencyEpoch += 1;
+
+      if (view && (draft || viewDraft)) {
+        updateLinkedFormulaCellsInPlace(snapshot);
+        if (draft) refreshCellDraftControls();
+        refreshNotices(snapshot);
+        refreshCurrentNotice();
+        if (viewDraft) refreshViewFormState();
+        return;
+      }
+      if (view) {
+        if (!updateLinkedGridInPlace(snapshot)) refreshLinkedTable();
+      } else if (!updateGridInPlace(snapshot)) {
+        render(false);
+      }
+    } catch {
+      // A derived refresh must not interrupt the workspace session's other listeners.
+    }
+  };
+
   function viewSnapshotUpdated(snapshot: LinkedViewSnapshot): void {
     if (disposed) return;
     currentViewSnapshot = snapshot;
@@ -8229,6 +8368,7 @@ export function mountPolarisDados(
     unsubscribeData();
     unsubscribeView();
     unsubscribeFiles();
+    unsubscribeFormulaDatabaseChanges();
     element.removeEventListener('keydown', onRootKeyDown);
     element.removeEventListener('copy', onRootCopy);
     element.removeEventListener('pointerdown', onUserInteraction, true);
@@ -8298,6 +8438,15 @@ export function mountPolarisDados(
         else unsubscribeFiles = unsubscribe;
       } catch {
         // Ignore file-subscription errors in detached test mounts.
+      }
+    }
+    if (subscribeFormulaDatabaseChanges) {
+      try {
+        const unsubscribe = subscribeFormulaDatabaseChanges(onFormulaDatabaseChange);
+        if (disposed || signal.aborted) unsubscribe();
+        else unsubscribeFormulaDatabaseChanges = unsubscribe;
+      } catch {
+        // A first-party dependency listener cannot take down the mounted database surface.
       }
     }
   }

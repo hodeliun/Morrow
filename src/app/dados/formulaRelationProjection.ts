@@ -37,6 +37,8 @@ export interface FormulaRelationProjectionOptions {
   readonly currentDatabase: DatabaseDef;
   readonly currentSnapshot: FormulaProjectionDatabaseSnapshot;
   readonly databasePages: readonly FormulaProjectionDatabasePage[];
+  /** Records title searches, including searches with no matching database. */
+  readonly trackDatabaseTitleLookup?: (name: string) => void;
   readonly snapshotFor: (databaseId: string) => FormulaProjectionDatabaseSnapshot;
   readonly readFormulaCell: (
     snapshot: FormulaProjectionDatabaseSnapshot,
@@ -101,6 +103,7 @@ export function createFormulaRelationProjectionContext(
   };
 
   const databaseByName = (name: string): FormulaProjectionDatabasePage[] => {
+    options.trackDatabaseTitleLookup?.(name);
     const folded = name.trim().toLocaleLowerCase();
     return options.databasePages.filter(
       (page) => page.kind === 'database' && page.title.trim().toLocaleLowerCase() === folded,
