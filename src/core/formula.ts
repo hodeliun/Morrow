@@ -245,6 +245,12 @@ const FUNCTIONS: Record<string, (args: FormulaValue[], now: Date) => FormulaValu
   day: ([date = null]) => toDate(date)?.getDate() ?? null,
 };
 
+/** The named functions handled by the official database formula evaluator. */
+export function isNativeFormulaFunction(name: string): boolean {
+  const normalized = name.toLowerCase();
+  return normalized === 'prop' || normalized === 'rollup' || Object.hasOwn(FUNCTIONS, normalized);
+}
+
 // what rollup("Relation", "Property", "sum") works out from the rows a relation points at
 export type Rollup = (relation: string, prop: string, how: string) => FormulaValue;
 

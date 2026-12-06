@@ -88,6 +88,16 @@ export function readPageText(text: string): ReadPage {
   const kind = FILE_KINDS.has(data.kind as PageKind) ? (data.kind as PageKind) : null;
   const extra: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) if (!MANAGED_KEYS.has(key)) extra[key] = value;
+  const database = kind === 'database' ? normalizeDatabase(data.database) : null;
+  if (
+    database &&
+    isRecord(data.polarisDados) &&
+    data.polarisDados.version === 1 &&
+    data.polarisDados.provider === 'polaris-dados' &&
+    Object.keys(data.polarisDados).length === 2
+  ) {
+    database.legacyFormulaDialect = 'polaris-dados-v1';
+  }
   const aliases = (
     Array.isArray(data.aliases) ? data.aliases : typeof data.aliases === 'string' ? [data.aliases] : []
   )
@@ -99,7 +109,7 @@ export function readPageText(text: string): ReadPage {
     cover: validCover(data.cover),
     kind,
     tags: readTags(data.tags ?? data.tag),
-    database: kind === 'database' ? normalizeDatabase(data.database) : null,
+    database,
     data,
     extra,
     source: {
@@ -191,7 +201,7 @@ function preserveEquivalentManagedValues(
     },
     {
       keys: ['database'],
-      same: sameValue(
+      same: samePersistedDatabase(
         original.database,
         managed.has('database') ? normalizeDatabase(managed.get('database')) : null,
       ),
@@ -204,6 +214,14 @@ function preserveEquivalentManagedValues(
     for (const key of group.keys) managed.delete(key);
     for (const key of originalKeys) managed.set(key, source.rawData![key]);
   }
+}
+
+function samePersistedDatabase(left: DatabaseDef | null, right: DatabaseDef | null): boolean {
+  const leftPersisted = left ? { ...left } : null;
+  const rightPersisted = right ? { ...right } : null;
+  if (leftPersisted) delete leftPersisted.legacyFormulaDialect;
+  if (rightPersisted) delete rightPersisted.legacyFormulaDialect;
+  return sameValue(leftPersisted, rightPersisted);
 }
 
 export class UnsafeFrontmatterUpdateError extends Error {
@@ -519,6 +537,10 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(description ? { description } : {}),
         ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),
         ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
+        ...(prop.type === 'formula' && prop.formulaResultType
+          ? { formulaResultType: prop.formulaResultType }
+          : {}),
+        ...(prop.type === 'formula' && prop.format ? { format: { ...prop.format } } : {}),
         ...(display ? { display } : {}),
         ...(currency ? { currency } : {}),
         ...(precision !== undefined ? { precision } : {}),

@@ -5,6 +5,7 @@ import { normalizeExtra } from './vault/frontmatter';
 import {
   COLORS,
   DURATION_UNITS,
+  FORMULA_RESULT_TYPES,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
@@ -23,6 +24,8 @@ import type {
   DatabaseDef,
   DocNode,
   DurationUnit,
+  FormulaResultFormat,
+  FormulaResultType,
   FilterOp,
   PageId,
   PageKind,
@@ -169,6 +172,46 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     typeof raw.description === 'string' && raw.description.trim()
       ? raw.description.trim().slice(0, MAX_PROP_DESCRIPTION_LENGTH)
       : undefined;
+  const formulaResultType =
+    raw.type === 'formula' && FORMULA_RESULT_TYPES.includes(raw.formulaResultType as FormulaResultType)
+      ? (raw.formulaResultType as FormulaResultType)
+      : undefined;
+  const rawFormulaFormat = raw.type === 'formula' && isRecord(raw.format) ? raw.format : null;
+  const formulaFormat: FormulaResultFormat | undefined = rawFormulaFormat
+    ? {
+        ...(typeof rawFormulaFormat.currency === 'string' &&
+        isValidCurrencyCode(rawFormulaFormat.currency) &&
+        (formulaResultType === undefined || formulaResultType === 'currency')
+          ? { currency: rawFormulaFormat.currency.trim().toUpperCase() }
+          : {}),
+        ...(typeof rawFormulaFormat.locale === 'string' && isValidLocaleTag(rawFormulaFormat.locale)
+          ? {
+              locale:
+                Intl.getCanonicalLocales(rawFormulaFormat.locale.trim())[0] ?? rawFormulaFormat.locale.trim(),
+            }
+          : {}),
+        ...(typeof rawFormulaFormat.precision === 'number' &&
+        Number.isFinite(rawFormulaFormat.precision) &&
+        rawFormulaFormat.precision >= 0 &&
+        rawFormulaFormat.precision <= 8
+          ? { precision: rawFormulaFormat.precision }
+          : {}),
+        ...(rawFormulaFormat.negativeFormat === 'minus' || rawFormulaFormat.negativeFormat === 'parentheses'
+          ? { negativeFormat: rawFormulaFormat.negativeFormat }
+          : {}),
+        ...(typeof rawFormulaFormat.min === 'number' && Number.isFinite(rawFormulaFormat.min)
+          ? { min: rawFormulaFormat.min }
+          : {}),
+        ...(typeof rawFormulaFormat.max === 'number' && Number.isFinite(rawFormulaFormat.max)
+          ? { max: rawFormulaFormat.max }
+          : {}),
+        ...(typeof rawFormulaFormat.step === 'number' &&
+        Number.isFinite(rawFormulaFormat.step) &&
+        rawFormulaFormat.step > 0
+          ? { step: rawFormulaFormat.step }
+          : {}),
+      }
+    : undefined;
   const numericEligible = raw.type === 'number' || raw.type === 'formula';
   const currency =
     numericEligible &&
@@ -247,6 +290,8 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(raw.type === 'formula' && typeof raw.formula === 'string'
       ? { formula: raw.formula.slice(0, 2000) }
       : {}),
+    ...(formulaResultType ? { formulaResultType } : {}),
+    ...(formulaFormat && Object.keys(formulaFormat).length ? { format: formulaFormat } : {}),
     ...(display ? { display } : {}),
     ...(currency ? { currency } : {}),
     ...(precision !== undefined ? { precision } : {}),
@@ -372,6 +417,9 @@ export function normalizeDatabase(raw: unknown): DatabaseDef | null {
   return {
     properties,
     views,
+    ...(raw.legacyFormulaDialect === 'polaris-dados-v1'
+      ? { legacyFormulaDialect: 'polaris-dados-v1' as const }
+      : {}),
     ...(titleLabel ? { titleLabel } : {}),
     ...(displayPropertyId ? { displayPropertyId } : {}),
     ...(Array.isArray(raw.automations) && raw.automations.length

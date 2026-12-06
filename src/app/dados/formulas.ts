@@ -1,4 +1,5 @@
 import { formulaResult, formatValue } from '../../core/database';
+import { usesLegacyFormulaSyntax } from '../../core/legacyFormula';
 import type { DatabaseDef, PageMeta, PropDef, PropValue } from '../../core/model';
 import type { DataApiRow, DataApiSnapshot } from '../plugins/dataApi';
 
@@ -30,6 +31,10 @@ export interface FormulaEvaluationScope {
   readonly snapshot: ReadySnapshot;
   readonly databaseTitle: FormulaDatabaseTitleResolution;
 }
+
+// Keep this in sync with the current upstream formula function catalog. Calls outside this
+// catalog, free identifiers and member access are syntax owned by the published legacy engine.
+export { usesLegacyFormulaSyntax };
 
 export function resolveFormulaDatabaseTitle(
   databaseId: string,
@@ -68,37 +73,7 @@ export function evaluateCell(
   scope?: FormulaEvaluationScope,
 ): EvaluatedCell {
   if (property.type === 'formula') {
-    if (typeof property.formula !== 'string' || !property.formula.trim()) {
-      return { kind: 'error', message: `Formula “${property.name}” has no expression.` };
-    }
-    const pageMeta: PageMeta = {
-      id: row.id,
-      title: row.title,
-      parentId: scope?.snapshot.databaseId ?? null,
-      kind: 'page',
-      icon: null,
-      cover: null,
-      tags: [],
-      createdAt: row.createdAt ?? 0,
-      updatedAt: row.updatedAt ?? 0,
-      order: 0,
-      favorite: false,
-      archivedAt: null,
-      trashedAt: null,
-      hideTasks: false,
-      dailyDate: null,
-      lastOpenedAt: null,
-      encrypted: false,
-      properties: row.properties as Record<string, PropValue>,
-      extra: {},
-      database: null,
-    };
-    const database: DatabaseDef = scope
-      ? (scope.snapshot.schema as unknown as DatabaseDef)
-      : { properties: properties as unknown as PropDef[], views: [] };
-    const result = formulaResult(pageMeta, property as unknown as PropDef, database);
-    if (result.error) return { kind: 'error', message: result.error };
-    return toEvaluatedScalar(result.value);
+    return evaluateFormulaProperty(row, properties, property, scope);
   }
 
   if (property.type === 'createdTime') {
@@ -131,6 +106,54 @@ export function evaluateCell(
     return { kind: 'list', value: list.map((item) => String(item)) };
   }
   return toEvaluatedScalar(raw);
+}
+
+function evaluateFormulaProperty(
+  row: DataApiRow,
+  properties: readonly ProviderProperty[],
+  property: ProviderProperty,
+  scope: FormulaEvaluationScope | undefined,
+): EvaluatedCell {
+  if (typeof property.formula !== 'string' || !property.formula.trim()) {
+    return { kind: 'error', message: `Formula “${property.name}” has no expression.` };
+  }
+
+  try {
+    const pageMeta: PageMeta = {
+      id: row.id,
+      title: row.title,
+      parentId: scope?.snapshot.databaseId ?? null,
+      kind: 'page',
+      icon: null,
+      cover: null,
+      tags: [],
+      createdAt: row.createdAt ?? 0,
+      updatedAt: row.updatedAt ?? 0,
+      order: 0,
+      favorite: false,
+      archivedAt: null,
+      trashedAt: null,
+      hideTasks: false,
+      dailyDate: null,
+      lastOpenedAt: null,
+      encrypted: false,
+      properties: row.properties as Record<string, PropValue>,
+      extra: {},
+      database: null,
+    };
+    const database: DatabaseDef = scope
+      ? (scope.snapshot.schema as unknown as DatabaseDef)
+      : { properties: properties as unknown as PropDef[], views: [] };
+    const result = formulaResult(pageMeta, property as unknown as PropDef, database);
+    return formulaResultCell(result.value, result.error);
+  } catch (caught) {
+    return { kind: 'error', message: caught instanceof Error ? caught.message : String(caught) };
+  }
+}
+
+function formulaResultCell(rawValue: unknown, error: string | null): EvaluatedCell {
+  if (error) return { kind: 'error', message: error };
+  return toEvaluatedScalar(rawValue);
 }
 
 function toEvaluatedScalar(value: unknown): EvaluatedCell {

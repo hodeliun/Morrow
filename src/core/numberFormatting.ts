@@ -105,6 +105,27 @@ export function formatFormulaNumber(
   });
 }
 
+/** Formats a numeric formula result without changing the raw value used by dependencies. */
+export function formatFormulaPropNumber(
+  value: number,
+  prop: Pick<PropDef, 'type' | 'formulaResultType' | 'format' | 'display' | 'currency' | 'precision' | 'locale' | 'negativeStyle'>,
+  fallbackLocale: string,
+): string | undefined {
+  const resultType = prop.formulaResultType;
+  if (resultType === 'number' || resultType === 'percent' || resultType === 'currency') {
+    const style = resultType === 'percent' ? 'percent' : resultType === 'currency' ? 'currency' : 'decimal';
+    return formatFormulaNumber(value, prop.format ?? {}, style, fallbackLocale, 2);
+  }
+  if (prop.format && (prop.format.currency !== undefined || Object.hasOwn(prop.format, 'precision'))) {
+    const style = prop.format.currency !== undefined ? 'currency' : 'decimal';
+    return formatFormulaNumber(value, prop.format, style, fallbackLocale, 2);
+  }
+  if (prop.display || prop.currency || prop.precision !== undefined || prop.locale || prop.negativeStyle) {
+    return formatPropNumber(value, prop, fallbackLocale);
+  }
+  return undefined;
+}
+
 function formatWithIntl(
   value: number,
   options: {

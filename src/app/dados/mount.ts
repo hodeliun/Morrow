@@ -118,7 +118,7 @@ import {
 } from '../../core/cellRange';
 import { providerMessages } from './locale';
 import {
-  formatFormulaNumber,
+  formatFormulaPropNumber,
   formatNumberCell as formatSharedNumberCell,
   formatPropNumber,
   progressBarMetrics,
@@ -6589,22 +6589,9 @@ export function mountPolarisDados(
       readonly formulaResultType?: string;
       readonly format?: NumberDisplayFormat;
     };
-    if (typedProp.type === 'formula' && typedProp.formulaResultType === 'number') {
-      return formatFormulaNumber(value, typedProp.format ?? {}, 'decimal', displayLocale, 2);
-    }
-    if (typedProp.type === 'formula' && typedProp.formulaResultType === 'percent') {
-      return formatFormulaNumber(value, typedProp.format ?? {}, 'percent', displayLocale, 2);
-    }
-    if (typedProp.type === 'formula' && typedProp.formulaResultType === 'currency') {
-      return formatFormulaNumber(value, typedProp.format ?? {}, 'currency', displayLocale, 2);
-    }
-    if (
-      typedProp.type === 'formula' &&
-      typedProp.format &&
-      (typedProp.format.currency !== undefined || Object.hasOwn(typedProp.format, 'precision'))
-    ) {
-      const style = typedProp.format.currency !== undefined ? 'currency' : 'decimal';
-      return formatFormulaNumber(value, typedProp.format, style, displayLocale, 2);
+    if (typedProp.type === 'formula') {
+      return formatFormulaPropNumber(value, typedProp, displayLocale) ??
+        formatSharedNumberCell(value, undefined, displayLocale);
     }
     if (
       typedProp.type === 'number' ||

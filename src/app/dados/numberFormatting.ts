@@ -1,5 +1,6 @@
 export {
   formatFormulaNumber,
+  formatFormulaPropNumber,
   formatNumberCell,
   formatPropNumber,
   progressBarMetrics,

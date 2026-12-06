@@ -39,7 +39,18 @@ import type {
 } from './model';
 import { computeFormula } from './formula';
 import type { FormulaValue } from './formula';
-import { formatPropNumber, resolveDisplayLocale } from './numberFormatting';
+import {
+  computeRuntimeFormula,
+  shouldUseLegacyFormula,
+  type FormulaRuntimeValue,
+  type FormulaRowRef,
+} from './legacyFormula';
+import {
+  formatFormulaPropNumber,
+  formatPropNumber,
+  resolveDisplayLocale,
+  validateNumericConstraint,
+} from './numberFormatting';
 import { childrenOf } from './tree';
 import {
   isVaultFilePropType,
@@ -278,9 +289,68 @@ export function formulaResult(
   page: PageMeta,
   prop: PropDef,
   database: DatabaseDef,
-  depth = 0,
+): { value: FormulaValue; error: string | null } {
+  return formulaResultWithState(
+    page,
+    prop,
+    database,
+    0,
+    { cache: new Map(), visiting: new Set(), evaluatedLegacy: new Set() },
+  );
+}
+
+interface FormulaResultEvaluationState {
+  readonly cache: Map<string, { value: FormulaValue; error: string | null }>;
+  readonly visiting: Set<string>;
+  readonly evaluatedLegacy: Set<string>;
+}
+
+const MAX_LEGACY_FORMULA_REFERENCES = 64;
+
+function formulaResultWithState(
+  page: PageMeta,
+  prop: PropDef,
+  database: DatabaseDef,
+  depth: number,
+  state: FormulaResultEvaluationState,
 ): { value: FormulaValue; error: string | null } {
   if (depth > 8) return { value: null, error: 'Formulas refer to each other in a loop' };
+  const source = prop.formula ?? '';
+  const legacy = shouldUseLegacyFormula(source, {
+    hasResultMetadata: prop.formulaResultType !== undefined || prop.format !== undefined,
+    optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
+  });
+  const key = `${page.id}\u0000${prop.id}`;
+  const cacheKey = `${key}\u0000${depth}`;
+  const cached = state.cache.get(cacheKey);
+  if (cached) return cached;
+  if (state.visiting.has(key)) return { value: null, error: `Formula cycle at “${prop.name}”.` };
+  if (legacy && !state.evaluatedLegacy.has(key)) {
+    if (state.evaluatedLegacy.size >= MAX_LEGACY_FORMULA_REFERENCES) {
+      return { value: null, error: 'This formula references too many calculated properties.' };
+    }
+    state.evaluatedLegacy.add(key);
+  }
+  state.visiting.add(key);
+  let result: { value: FormulaValue; error: string | null };
+  try {
+    result = legacy
+      ? evaluateLegacyFormula(page, prop, database, depth, state)
+      : evaluateNativeFormula(page, prop, database, depth, state);
+  } finally {
+    state.visiting.delete(key);
+  }
+  state.cache.set(cacheKey, result);
+  return result;
+}
+
+function evaluateNativeFormula(
+  page: PageMeta,
+  prop: PropDef,
+  database: DatabaseDef,
+  depth: number,
+  state: FormulaResultEvaluationState,
+): { value: FormulaValue; error: string | null } {
   const rollup = (relationName: string, targetName: string, how: string): FormulaValue => {
     const relation = database.properties.find(
       (candidate) =>
@@ -295,7 +365,15 @@ export function formulaResult(
       if (!wanted || ['title', 'name'].includes(wanted)) return displayTitle(other);
       const target = otherDatabase?.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!target) return null;
-      if (target.type === 'formula') return formulaResult(other, target, otherDatabase!, depth + 1).value;
+      if (target.type === 'formula') {
+        const result = formulaResultWithState(other, target, otherDatabase!, depth + 1, state);
+        if (
+          result.error &&
+          isLegacyOrTypedFormulaProperty(target, otherDatabase!)
+        )
+          throw new Error(result.error);
+        return result.value;
+      }
       if (target.type === 'createdTime') return other.createdAt;
       if (target.type === 'updatedTime') return other.updatedAt;
       const value = other.properties[target.id] ?? null;
@@ -312,7 +390,7 @@ export function formulaResult(
     });
     return rollupOf(values, how);
   };
-  return computeFormula(
+  const result = computeFormula(
     prop.formula ?? '',
     (name) => {
       const wanted = name.trim().toLowerCase();
@@ -323,7 +401,12 @@ export function formulaResult(
         if (wanted === 'updated' || wanted === 'edited') return page.updatedAt;
         return null;
       }
-      if (other.type === 'formula') return formulaResult(page, other, database, depth + 1).value;
+      if (other.type === 'formula') {
+        const result = formulaResultWithState(page, other, database, depth + 1, state);
+        if (result.error && isLegacyOrTypedFormulaProperty(other, database))
+          throw new Error(result.error);
+        return result.value;
+      }
       if (other.type === 'createdTime') return page.createdAt;
       if (other.type === 'updatedTime') return page.updatedAt;
       const value = page.properties[other.id] ?? null;
@@ -341,6 +424,127 @@ export function formulaResult(
     new Date(),
     rollup,
   );
+  return validateFormulaResult(prop, result.value, result.error);
+}
+
+function isLegacyOrTypedFormulaProperty(property: PropDef, database: DatabaseDef): boolean {
+  if (property.formulaResultType !== undefined || property.format !== undefined) return true;
+  return shouldUseLegacyFormula(property.formula ?? '', {
+    hasResultMetadata: property.formulaResultType !== undefined || property.format !== undefined,
+    optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
+  });
+}
+
+function evaluateLegacyFormula(
+  page: PageMeta,
+  property: PropDef,
+  database: DatabaseDef,
+  depth: number,
+  state: FormulaResultEvaluationState,
+): { value: FormulaValue; error: string | null } {
+  const currentRow: FormulaRowRef = {
+    formulaKind: 'row',
+    id: page.id,
+    databaseId: page.parentId ?? '',
+  };
+  const resolveProperty = (name: string): FormulaRuntimeValue => {
+    const wanted = name.trim().toLowerCase();
+    const referenced = database.properties.find(
+      (candidate) => candidate.name.trim().toLowerCase() === wanted,
+    );
+    if (!referenced) {
+      if (['title', 'name'].includes(wanted)) return displayTitle(page);
+      if (wanted === 'created') return page.createdAt;
+      if (['updated', 'edited'].includes(wanted)) return page.updatedAt;
+      throw new Error(`There is no property called “${name}”.`);
+    }
+    if (referenced.type === 'formula') {
+      const result = formulaResultWithState(page, referenced, database, depth + 1, state);
+      if (result.error) throw new Error(result.error);
+      return result.value;
+    }
+    if (referenced.type === 'createdTime') return page.createdAt;
+    if (referenced.type === 'updatedTime') return page.updatedAt;
+    if (!Object.hasOwn(page.properties, referenced.id)) return null;
+    return toFormulaRuntimeValue(page.properties[referenced.id] ?? null);
+  };
+
+  const result = computeRuntimeFormula(property.formula ?? '', {
+    resolveIdentifier(name) {
+      return name.trim().toLowerCase() === 'thisrow' ? currentRow : resolveProperty(name);
+    },
+    resolveProperty,
+    resolveMember(receiver, name) {
+      if (receiver !== currentRow) {
+        throw new Error('Only the current row supports property access in a database formula.');
+      }
+      return resolveProperty(name);
+    },
+  });
+  return validateFormulaResult(property, result.value, result.error);
+}
+
+function validateFormulaResult(
+  property: PropDef,
+  value: unknown,
+  error: string | null,
+): { value: FormulaValue; error: string | null } {
+  if (error) return { value: null, error };
+  const resultType = property.formulaResultType;
+  if (resultType === 'number' || resultType === 'percent' || resultType === 'currency') {
+    if (value === null) return { value: null, error: null };
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return {
+        value: null,
+        error: `Formula “${property.name}” declared as ${resultType} must return a finite number or null.`,
+      };
+    }
+    const constraint = validateNumericConstraint(
+      {
+        name: property.name,
+        min: property.format?.min ?? property.min,
+        max: property.format?.max ?? property.max,
+        step: property.format?.step ?? property.step,
+      },
+      value,
+    );
+    return constraint ? { value: null, error: constraint.message } : { value, error: null };
+  }
+  if (resultType === 'text') {
+    if (value === null) return { value: null, error: null };
+    if (typeof value !== 'string' || value.length > 10_000) {
+      return {
+        value: null,
+        error: `Formula “${property.name}” declared as text must return a string of at most 10000 UTF-16 code units or null.`,
+      };
+    }
+    return { value, error: null };
+  }
+  if (resultType === 'checkbox') {
+    if (value === null || typeof value === 'boolean') return { value, error: null };
+    return {
+      value: null,
+      error: `Formula “${property.name}” declared as checkbox must return true, false, or null.`,
+    };
+  }
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    if (typeof value === 'number' && !Number.isFinite(value)) return { value: null, error: 'Invalid number.' };
+    return { value, error: null };
+  }
+  return { value: null, error: 'Formula dependencies must return a scalar value.' };
+}
+
+function toFormulaRuntimeValue(value: PropValue): FormulaRuntimeValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('Invalid number.');
+    return value;
+  }
+  return value.map((item) => {
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') return item;
+    if (typeof item === 'number' && Number.isFinite(item)) return item;
+    throw new Error('Unsupported cell value.');
+  });
 }
 
 export function propType(database: DatabaseDef, propId: string): PropType | 'title' | null {
@@ -618,8 +822,11 @@ export function matchesSearch(page: PageMeta, query: string, database: DatabaseD
     const formatted = formatValue(prop, raw).toLowerCase();
     if (formatted.includes(needle)) return true;
     if (typeof raw === 'number' && (prop.type === 'number' || prop.type === 'formula')) {
-      const displayText = formatPropNumber(raw, prop, resolveDisplayLocale('en')).toLowerCase();
-      if (displayText.includes(needle)) return true;
+      const displayText =
+        (prop.type === 'formula'
+          ? formatFormulaPropNumber(raw, prop, resolveDisplayLocale('en'))
+          : undefined) ?? formatPropNumber(raw, prop, resolveDisplayLocale('en'));
+      if (displayText.toLowerCase().includes(needle)) return true;
     }
     if (prop.type === 'date' && typeof raw === 'string') {
       if (formatCivilDate(raw, 'en').toLowerCase().includes(needle)) return true;

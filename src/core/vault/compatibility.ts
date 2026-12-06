@@ -1,5 +1,6 @@
 // Detect Markdown data the 2.3.0 model cannot represent before pageFile normalizes it.
 import MarkdownIt from 'markdown-it';
+import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
 import { markdownToDoc } from '../markdown/parse';
@@ -7,6 +8,7 @@ import { toggleLevel } from '../markdown/serialize';
 import {
   COLORS,
   DURATION_UNITS,
+  FORMULA_RESULT_TYPES,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
@@ -22,6 +24,7 @@ import {
 import type { DocNode, DurationUnit, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
 import { isUnambiguousFrontmatter, MANAGED_KEYS, normalizeExtra, readTags, splitFrontmatter } from './frontmatter';
+import { reservedPropertyName } from './pageFile';
 
 const markerMarkdown = new MarkdownIt('commonmark', { html: true }).enable(['table', 'strikethrough']);
 
@@ -48,6 +51,8 @@ const PROPERTY_KEYS = new Set([
   'description',
   'options',
   'formula',
+  'formulaResultType',
+  'format',
   'display',
   'min',
   'max',
@@ -278,9 +283,19 @@ function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): str
   const hasDatabase = Object.hasOwn(data, 'database');
   const hasMarker = Object.hasOwn(data, 'polarisDados');
   const kind = data.kind;
+  const formulaMetadata = hasPolarisFormulaMetadata(data.database);
+  const hasFormulaProperty = hasFormulaPropertySchema(data.database);
+  const markerValid =
+    isRecord(data.polarisDados) &&
+    !unknownKey(data.polarisDados, new Set(['version', 'provider'])) &&
+    data.polarisDados.version === 1 &&
+    data.polarisDados.provider === 'polaris-dados';
 
-  if (hasMarker) {
+  if (hasMarker && (!hasDatabase || kind !== 'database' || !markerValid)) {
     return 'The Polaris Dados database metadata is not supported by this version.';
+  }
+  if (formulaMetadata && !markerValid) {
+    return 'Typed formula metadata requires the unambiguous Polaris Dados version 1 database marker.';
   }
   if (hasDatabase && kind !== 'database') {
     return 'Database metadata is attached to a page that is not a database.';
@@ -289,10 +304,77 @@ function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): str
     if (!isUnambiguousFrontmatter(yaml, data)) {
       return 'The database schema has ambiguous YAML frontmatter.';
     }
-    const reason = databaseIssue(data.database);
+    if ((formulaMetadata || hasMarker) && hasUnsafePolarisFormulaYaml(yaml)) {
+      return 'Typed formula metadata uses aliases, anchors, or merges, or YAML tags this version cannot safely preserve.';
+    }
+    if (hasMarker && markerValid && !hasFormulaProperty) {
+      return 'The Polaris Dados database metadata is not supported by this version.';
+    }
+    const reason = databaseIssue(data.database, markerValid);
     if (reason) return reason;
   }
   return null;
+}
+
+function hasPolarisFormulaMetadata(raw: unknown): boolean {
+  if (!isRecord(raw) || !Array.isArray(raw.properties)) return false;
+  return raw.properties.some(
+    (property) =>
+      isRecord(property) &&
+      (Object.hasOwn(property, 'formulaResultType') || Object.hasOwn(property, 'format')),
+  );
+}
+
+function hasFormulaPropertySchema(raw: unknown): boolean {
+  return (
+    isRecord(raw) &&
+    Array.isArray(raw.properties) &&
+    raw.properties.some((property) => isRecord(property) && property.type === 'formula')
+  );
+}
+
+function hasUnsafePolarisFormulaYaml(yaml: string): boolean {
+  try {
+    const document = parseDocument(yaml, { uniqueKeys: false });
+    if (
+      document.errors.length ||
+      document.warnings.length ||
+      document.directives.yaml.explicit ||
+      Object.keys(document.directives.tags).some((handle) => handle !== '!!') ||
+      !isMap(document.contents)
+    ) {
+      return true;
+    }
+    const relevant = document.contents.items
+      .filter(isPair)
+      .filter(
+        (pair) =>
+          isScalar(pair.key) &&
+          (pair.key.value === 'database' || pair.key.value === 'polarisDados'),
+      )
+      .map((pair) => pair.value);
+    return relevant.some(containsYamlFeatureNotPreserved);
+  } catch {
+    return true;
+  }
+}
+
+function containsYamlFeatureNotPreserved(node: unknown): boolean {
+  if (isAlias(node)) return true;
+  if (!node || typeof node !== 'object') return false;
+  if ('anchor' in node && typeof node.anchor === 'string' && node.anchor.length > 0) return true;
+  if ('tag' in node && typeof node.tag === 'string' && node.tag.length > 0) return true;
+  if (isMap(node)) {
+    return node.items.some(
+      (pair) =>
+        isPair(pair) &&
+        ((isScalar(pair.key) && pair.key.value === '<<') ||
+          containsYamlFeatureNotPreserved(pair.key) ||
+          containsYamlFeatureNotPreserved(pair.value)),
+    );
+  }
+  if (isSeq(node)) return node.items.some(containsYamlFeatureNotPreserved);
+  return false;
 }
 
 function representableTags(raw: unknown): boolean {
@@ -322,7 +404,7 @@ function unknownFrontmatterIssue(data: Record<string, unknown>): string | null {
   return null;
 }
 
-function databaseIssue(raw: unknown): string | null {
+function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): string | null {
   if (!isRecord(raw)) return 'The database schema is not a supported object.';
   if (unknownKey(raw, DATABASE_KEYS)) return 'The database schema has unsupported fields.';
   if (raw.properties !== undefined && !Array.isArray(raw.properties)) {
@@ -336,8 +418,29 @@ function databaseIssue(raw: unknown): string | null {
   }
 
   for (const property of raw.properties ?? []) {
-    const reason = propertyIssue(property);
+    const reason = propertyIssue(property, polarisDadosFormulaMetadata);
     if (reason) return reason;
+  }
+  if (polarisDadosFormulaMetadata) {
+    const propertyIds = new Set<string>();
+    const propertyNames = new Set<string>();
+    for (const property of raw.properties ?? []) {
+      if (!isRecord(property) || typeof property.id !== 'string' || typeof property.name !== 'string') {
+        continue;
+      }
+      const name = property.name.trim().toLowerCase();
+      if (
+        !name ||
+        reservedPropertyName(name) ||
+        name === 'polarisdados' ||
+        propertyIds.has(property.id) ||
+        propertyNames.has(name)
+      ) {
+        return 'The Polaris Dados database schema has ambiguous property names or identifiers.';
+      }
+      propertyIds.add(property.id);
+      propertyNames.add(name);
+    }
   }
   if (Object.hasOwn(raw, 'titleLabel')) {
     if (
@@ -397,7 +500,7 @@ function automationIssue(raw: unknown): string | null {
   return null;
 }
 
-function propertyIssue(raw: unknown): string | null {
+function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): string | null {
   if (!isRecord(raw)) return 'A database property is not a supported object.';
   if (unknownKey(raw, PROPERTY_KEYS)) return 'A database property has fields this version cannot preserve.';
   if (typeof raw.id !== 'string' || !ID.test(raw.id) || typeof raw.name !== 'string') {
@@ -447,6 +550,82 @@ function propertyIssue(raw: unknown): string | null {
   if (Object.hasOwn(raw, 'formula')) {
     if (raw.type !== 'formula' || typeof raw.formula !== 'string' || raw.formula.length > 2000) {
       return 'A database property formula uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'formulaResultType')) {
+    if (
+      !polarisDadosFormulaMetadata ||
+      raw.type !== 'formula' ||
+      !FORMULA_RESULT_TYPES.includes(raw.formulaResultType as never)
+    ) {
+      return 'A formula result type is not supported without a valid Polaris Dados version 1 declaration.';
+    }
+  }
+  if (Object.hasOwn(raw, 'format')) {
+    if (!polarisDadosFormulaMetadata || raw.type !== 'formula' || !isRecord(raw.format)) {
+      return 'A formula result format is not supported without a valid Polaris Dados version 1 declaration.';
+    }
+    if (unknownKey(raw.format, new Set(['currency', 'locale', 'precision', 'negativeFormat', 'min', 'max', 'step']))) {
+      return 'A formula result format contains fields this version cannot preserve.';
+    }
+    const resultType = raw.formulaResultType;
+    const format = raw.format;
+    if (
+      (resultType === 'text' || resultType === 'checkbox') &&
+      Object.keys(format).length > 0
+    ) {
+      return 'Text and checkbox formula results do not support a numeric format.';
+    }
+    if (Object.hasOwn(format, 'currency')) {
+      if (
+        (resultType !== undefined && resultType !== 'currency') ||
+        typeof format.currency !== 'string' ||
+        !isValidCurrencyCode(format.currency)
+      ) {
+        return 'A formula result currency uses a format this version cannot preserve.';
+      }
+    }
+    if (
+      Object.hasOwn(format, 'locale') &&
+      (typeof format.locale !== 'string' || !isValidLocaleTag(format.locale))
+    ) {
+      return 'A formula result locale uses a format this version cannot preserve.';
+    }
+    if (
+      Object.hasOwn(format, 'precision') &&
+      (typeof format.precision !== 'number' ||
+        !Number.isFinite(format.precision) ||
+        format.precision < 0 ||
+        format.precision > 8)
+    ) {
+      return 'A formula result precision uses a format this version cannot preserve.';
+    }
+    if (
+      Object.hasOwn(format, 'negativeFormat') &&
+      format.negativeFormat !== 'minus' &&
+      format.negativeFormat !== 'parentheses'
+    ) {
+      return 'A formula result negative format uses a format this version cannot preserve.';
+    }
+    if (
+      (Object.hasOwn(format, 'min') || Object.hasOwn(format, 'max') || Object.hasOwn(format, 'step')) &&
+      !['number', 'percent', 'currency'].includes(String(resultType))
+    ) {
+      return 'Formula result limits require an explicitly numeric formula result type.';
+    }
+    const formatMin = format.min;
+    const formatMax = format.max;
+    const formatStep = format.step;
+    if (
+      (Object.hasOwn(format, 'min') && (typeof formatMin !== 'number' || !Number.isFinite(formatMin))) ||
+      (Object.hasOwn(format, 'max') && (typeof formatMax !== 'number' || !Number.isFinite(formatMax))) ||
+      (Object.hasOwn(format, 'step') &&
+        (typeof formatStep !== 'number' || !Number.isFinite(formatStep) || formatStep <= 0)) ||
+      (typeof formatMin === 'number' &&
+        typeof formatMax === 'number' &&
+        formatMin > formatMax)
+    ) {
+      return 'A formula result limit or step uses a format this version cannot preserve.';
     }
   }
   const numericEligible = raw.type === 'number' || raw.type === 'formula';

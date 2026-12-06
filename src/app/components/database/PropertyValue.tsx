@@ -24,6 +24,7 @@ import {
 } from '../../../core/dateTimeDuration';
 import { displayTitle, DURATION_UNITS } from '../../../core/model';
 import {
+  formatFormulaPropNumber,
   formatPropNumber,
   progressBarMetrics,
   scaleMetrics,
@@ -2455,10 +2456,18 @@ function FormulaCell({ dbId, prop, row }: { dbId: PageId; prop: PropDef; row: Pa
   if (typeof result.value === 'number') {
     if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
     if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;
-    if (prop.display || prop.currency || prop.precision !== undefined || prop.locale || prop.negativeStyle) {
+    if (
+      prop.formulaResultType ||
+      prop.format ||
+      prop.display ||
+      prop.currency ||
+      prop.precision !== undefined ||
+      prop.locale ||
+      prop.negativeStyle
+    ) {
       return (
         <span className="prop-text formula-value" data-value-kind="number">
-          {formatPropNumber(result.value, prop, dateLocale())}
+          {formatFormulaPropNumber(result.value, prop, dateLocale()) ?? formatValue(prop, result.value)}
         </span>
       );
     }

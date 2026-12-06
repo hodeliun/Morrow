@@ -76,7 +76,7 @@ import {
 } from '../../../core/cellRange';
 import { getSession, getState, run, stepProperties, useWorkspace } from '../../workspace';
 import { displayTitle, VIEW_TYPES } from '../../../core/model';
-import { formatPropNumber } from '../../../core/numberFormatting';
+import { formatFormulaPropNumber, formatPropNumber } from '../../../core/numberFormatting';
 import { unclaimedKeys } from '../../../core/properties';
 import { resolveLinkTarget } from '../../../core/search';
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from '../../../core/migrations';
@@ -1694,18 +1694,7 @@ function formatOriginCellText(
     const result = formulaResult(row, column, database);
     if (result.error) return t('database.error');
     if (typeof result.value === 'number') {
-      if (column.display === 'bar' || column.display === 'scale') {
-        return formatPropNumber(result.value, { ...column, display: undefined }, locale);
-      }
-      if (
-        column.display ||
-        column.currency ||
-        column.precision !== undefined ||
-        column.locale ||
-        column.negativeStyle
-      ) {
-        return formatPropNumber(result.value, column, locale);
-      }
+      return formatFormulaPropNumber(result.value, column, locale) ?? formatValue(column, result.value);
     }
     return formatValue(column, result.value);
   }

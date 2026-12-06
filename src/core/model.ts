@@ -119,6 +119,23 @@ export interface SelectOption {
 
 export type NumberDisplayMode = 'bar' | 'currency' | 'percent' | 'scale';
 export type NumberNegativeStyle = 'minus' | 'parentheses';
+export type FormulaResultType = 'number' | 'percent' | 'currency' | 'text' | 'checkbox';
+export const FORMULA_RESULT_TYPES: readonly FormulaResultType[] = [
+  'number',
+  'percent',
+  'currency',
+  'text',
+  'checkbox',
+];
+export interface FormulaResultFormat {
+  currency?: string;
+  locale?: string;
+  precision?: number;
+  negativeFormat?: NumberNegativeStyle;
+  min?: number;
+  max?: number;
+  step?: number;
+}
 export type DurationUnit = 'seconds' | 'minutes' | 'hours' | 'days';
 export type RelationLimit = 'multiple' | 'single';
 export const DURATION_UNITS: readonly DurationUnit[] = ['seconds', 'minutes', 'hours', 'days'];
@@ -134,6 +151,10 @@ export interface PropDef {
   description?: string;
   // the expression a formula property computes, see core/formula
   formula?: string;
+  // optional legacy scalar result declaration, enabled by the Polaris Dados v1 marker
+  formulaResultType?: FormulaResultType;
+  // display formatting for legacy formula results; never changes the calculated value
+  format?: FormulaResultFormat;
   // a number or formula shown as a progress bar, currency, percent, or scale; omitted for plain numbers
   display?: NumberDisplayMode;
   min?: number;
@@ -253,6 +274,8 @@ export interface ViewDef {
 export interface DatabaseDef {
   properties: PropDef[];
   views: ViewDef[];
+  // Inferred from the top-level Polaris Dados v1 opt-in marker; never emitted inside database YAML.
+  legacyFormulaDialect?: 'polaris-dados-v1';
   // optional custom header label for the virtual title column, omitted when default
   titleLabel?: string;
   // optional property id used as row display label in references, chips, cards and views; omitted when default

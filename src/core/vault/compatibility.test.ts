@@ -169,7 +169,7 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     ).toMatch(/column/i);
   });
 
-  it('rejects legacy fork markers, pilot markers, future fields, and unsafe frontmatter metadata', () => {
+  it('rejects unsupported fork markers and future fields while accepting bounded scalar metadata', () => {
     expect(
       findUnrepresentablePageContent('<span data-morrow-control="year">Year</span>\n'),
     ).toMatch(/attribute/i);
@@ -182,14 +182,100 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     expect(
       findUnrepresentablePageContent('<p data-block-id="b1">Block</p>\n'),
     ).toMatch(/attribute/i);
+    const scalarDatabase = {
+      properties: [
+        {
+          id: 'formula',
+          name: 'Formula',
+          type: 'formula',
+          formula: 'thisRow.Amount / 3',
+          formulaResultType: 'number',
+          format: { precision: 1.5, min: 0, max: 4, step: 0.25 },
+        },
+      ],
+      views: [],
+    };
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(scalarDatabase, { polarisDados: { version: 1, provider: 'polaris-dados' } }),
+      ),
+    ).toBeNull();
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(scalarDatabase, { polarisDados: { version: 2, provider: 'polaris-dados' } }),
+      ),
+    ).toMatch(/Polaris Dados/i);
     expect(
       findUnrepresentablePageContent(
         databaseNote(
-          { properties: [{ id: 'name', name: 'Name', type: 'text' }], views: [] },
+          {
+            properties: [
+              {
+                ...scalarDatabase.properties[0],
+                format: { grouping: true },
+              },
+            ],
+            views: [],
+          },
           { polarisDados: { version: 1, provider: 'polaris-dados' } },
         ),
       ),
-    ).toMatch(/Polaris Dados/i);
+    ).toMatch(/format contains fields/i);
+    expect(
+      findUnrepresentablePageContent(
+        `---\nkind: database\npolarisDados: &marker { version: 1, provider: polaris-dados }\ndatabase:\n  properties: []\n  views: []\n---\nBody\n`,
+      ),
+    ).toMatch(/aliases, anchors, or merges/i);
+    expect(
+      findUnrepresentablePageContent(
+        `---\nkind: database\npolarisDados: { version: 1, provider: polaris-dados }\ndatabase:\n  properties: &props []\n  views: []\n  saved: *props\n---\nBody\n`,
+      ),
+    ).toMatch(/aliases, anchors, or merges/i);
+    expect(
+      findUnrepresentablePageContent(
+        `---\nkind: database\npolarisDados: { version: 1, provider: polaris-dados }\ndatabase:\n  <<: { properties: [], views: [] }\n---\nBody\n`,
+      ),
+    ).toMatch(/aliases, anchors, or merges/i);
+    expect(
+      findUnrepresentablePageContent(
+        `---\nkind: database\npolarisDados: { version: 1, provider: polaris-dados }\ndatabase:\n  properties:\n    - id: formula\n      name: Formula\n      type: formula\n      formula: !future thisRow.Amount\n  views: []\n---\nBody\n`,
+      ),
+    ).toMatch(/YAML tags/i);
+    expect(
+      findUnrepresentablePageContent(
+        `---\nkind: database\npolarisDados: { version: 1, provider: polaris-dados }\ndatabase:\n  properties:\n    - id: formula\n      name: Formula\n      type: formula\n      formula: !!str thisRow.Amount\n  views: []\n---\nBody\n`,
+      ),
+    ).toMatch(/YAML tags/i);
+    const duplicateProperty = {
+      id: 'formula',
+      name: 'Formula',
+      type: 'formula',
+      formula: 'thisRow.Amount',
+    };
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(
+          { properties: [duplicateProperty, { ...duplicateProperty, id: 'formula-2', name: 'formula' }], views: [] },
+          { polarisDados: { version: 1, provider: 'polaris-dados' } },
+        ),
+      ),
+    ).toMatch(/ambiguous property names or identifiers/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(
+          { properties: [duplicateProperty, { ...duplicateProperty, name: 'Formula 2' }], views: [] },
+          { polarisDados: { version: 1, provider: 'polaris-dados' } },
+        ),
+      ),
+    ).toMatch(/ambiguous property names or identifiers/i);
+    expect(
+      findUnrepresentablePageContent(
+        databaseNote(
+          { properties: [{ ...duplicateProperty, name: 'polarisDados' }], views: [] },
+          { polarisDados: { version: 1, provider: 'polaris-dados' } },
+        ),
+      ),
+    ).toMatch(/ambiguous property names or identifiers/i);
     expect(
       findUnrepresentablePageContent(
         databaseNote({
