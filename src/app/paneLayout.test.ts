@@ -4,6 +4,8 @@ import {
   beginPaneResize,
   cancelPaneResize,
   findPaneSplit,
+  paneSplitRatioForKey,
+  paneSplitRatioAfterPointerDelta,
   panePresetOf,
   previewPaneResize,
   resetPaneSplit,
@@ -144,5 +146,44 @@ describe('pane layout presets', () => {
       ['#/note-d-before'],
     ]);
     expect(first?.tabId).toBe('note-a');
+  });
+});
+
+describe('pane split keyboard resizing', () => {
+  it.each([
+    ['columns', 0.5, 'ArrowLeft', false, 0.49],
+    ['columns', 0.5, 'ArrowRight', true, 0.55],
+    ['rows', 0.5, 'ArrowUp', false, 0.49],
+    ['rows', 0.5, 'ArrowDown', true, 0.55],
+    ['columns', 0.2, 'ArrowLeft', false, 0.2],
+    ['rows', 0.8, 'ArrowDown', false, 0.8],
+    ['columns', 0.5, 'Home', false, 0.2],
+    ['rows', 0.5, 'End', false, 0.8],
+  ] as const)('maps %s %s to %s', (axis, ratio, key, shiftKey, expected) => {
+    expect(paneSplitRatioForKey(axis, ratio, key, shiftKey)).toBeCloseTo(expected);
+  });
+
+  it('ignores keys that do not adjust the current axis', () => {
+    expect(paneSplitRatioForKey('columns', 0.5, 'ArrowUp')).toBeNull();
+    expect(paneSplitRatioForKey('rows', 0.5, 'ArrowRight')).toBeNull();
+    expect(paneSplitRatioForKey('columns', 0.5, 'Escape')).toBeNull();
+  });
+});
+
+describe('pane split pointer resizing', () => {
+  it.each([
+    [0.63, 403, 403, 800, 0.63],
+    [0.63, 403, 406, 800, 0.63375],
+    [0.25, 210, 206, 400, 0.24],
+    [0.79, 100, 200, 100, 0.8],
+  ])('uses movement from the press point instead of the hitbox position', (ratio, start, current, extent, expected) => {
+    expect(paneSplitRatioAfterPointerDelta(ratio, start, current, extent)).toBeCloseTo(expected);
+  });
+
+  it('does not move for a stationary click, including one off the divider center', () => {
+    for (const offset of [-4, -3, 0, 3, 4]) {
+      const start = 402 + offset;
+      expect(paneSplitRatioAfterPointerDelta(0.5, start, start, 800)).toBe(0.5);
+    }
   });
 });

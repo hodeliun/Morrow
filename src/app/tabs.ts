@@ -4,11 +4,20 @@ import { createContext, useContext, useSyncExternalStore } from 'react';
 import {
   applyPanePresetPreservingAssignments,
   allocateSideInstanceId,
+  beginPaneResize,
   isSideInstanceIdFor,
   migrateLegacySplit,
+  updatePaneSplitRatio,
   visiblePaneLeaves,
 } from './paneLayout';
-import type { PaneLayout, PaneLeaf, PaneNode, PanePreset, PaneTabInstance } from './paneLayout';
+import type {
+  PaneLayout,
+  PaneLeaf,
+  PaneNode,
+  PanePreset,
+  PaneResizeSession,
+  PaneTabInstance,
+} from './paneLayout';
 import {
   isLosslessPaneTabsSource,
   persistLegacyTabsSnapshot,
@@ -456,7 +465,13 @@ const current = (): TabState => {
   return state;
 };
 
-function set(next: TabState): void {
+function set(
+  next: TabState,
+  persistOptions: {
+    readonly paneLayoutSnapshot?: PaneLayout<PaneTabInstance<string>>;
+    readonly closed?: readonly string[];
+  } = {},
+): void {
   if (next.layoutMode && next.layoutTemplate && Object.keys(next.runtimePaneTargets).length > 0) {
     const leaves = visiblePaneLeaves(next.layoutTemplate);
     const runtimePaneTargets = Object.fromEntries(
@@ -515,7 +530,12 @@ function set(next: TabState): void {
                 state.observedRaw,
                 state.legacyBaseline ?? legacySnapshot(state),
               )
-            : persistPaneTabsSnapshot(localStorage, currentSnapshot(next), next.closed, next.observedRaw)
+            : persistPaneTabsSnapshot(
+                localStorage,
+                persistOptions.paneLayoutSnapshot ?? currentSnapshot(next),
+                persistOptions.closed ?? next.closed,
+                next.observedRaw,
+              )
           : persistLegacyTabsSnapshot(localStorage, legacySnapshot(next), next.observedRaw);
     } catch {
       result = { kind: 'storage-error', operation: 'write' };
@@ -1162,6 +1182,42 @@ export function setRestoredSplitShare(ratio: number): void {
         ? { ...layoutTemplate, root: { ...root, ratio: nextRatio } }
         : layoutTemplate,
   });
+}
+
+/** Starts a resize against the tree the v2 adapter currently displays, including a generated side split. */
+export function beginCurrentSplitResize(): PaneResizeSession | null {
+  const now = current();
+  if (now.persistenceMode !== 'current' || !now.layoutTemplate) return null;
+  const layout = currentSnapshot(now);
+  return layout.root.kind === 'split' ? beginPaneResize(layout, layout.root.id) : null;
+}
+
+/** Commits one current-layout resize after its pointer or keyboard gesture is confirmed. */
+export function commitPaneResize(session: PaneResizeSession, ratio: number): boolean {
+  const now = current();
+  if (now.persistenceMode !== 'current' || !now.layoutTemplate || !Number.isFinite(ratio)) return false;
+  const layout = currentSnapshot(now);
+  if (
+    layout.id !== session.layoutId ||
+    layout.topologyRevision !== session.topologyRevision
+  )
+    return false;
+
+  const resized = updatePaneSplitRatio(layout, session.splitId, ratio);
+  if (!resized || resized === layout) return false;
+  const baseline = now.observedRaw ? readPaneTabsSnapshot(now.observedRaw) : null;
+  if (baseline?.kind !== 'current' || baseline.snapshot.layout.id !== session.layoutId) return false;
+  const persistedLayout = updatePaneSplitRatio(baseline.snapshot.layout, session.splitId, ratio);
+  if (!persistedLayout || persistedLayout === baseline.snapshot.layout) return false;
+  set({
+    ...now,
+    layoutTemplate: resized,
+    splitShare: resized.root.kind === 'split' ? resized.root.ratio : now.splitShare,
+  }, {
+    paneLayoutSnapshot: persistedLayout,
+    closed: baseline.snapshot.closed,
+  });
+  return true;
 }
 
 // shows a place in the main side, replacing keeps back and forward as they are. a pinned tab keeps its

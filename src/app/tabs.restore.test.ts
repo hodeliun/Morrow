@@ -118,6 +118,28 @@ function currentFixture(): string {
   });
 }
 
+function singlePaneV2Fixture(): string {
+  return JSON.stringify({
+    schemaVersion: 2,
+    paneLayout: {
+      version: 1,
+      id: 'saved-layout',
+      root: { kind: 'leaf', id: 'first', tabId: 'legacy-one' },
+      focusedPaneId: 'first',
+    },
+    tabs: [
+      {
+        id: 'legacy-one',
+        groupId: 'legacy-one',
+        target: '#/page/pane-test-alpha',
+        back: ['#/page/alpha-before'],
+        forward: [],
+      },
+    ],
+    closed: [],
+  });
+}
+
 function fourPaneFixture(): string {
   return JSON.stringify({
     schemaVersion: 2,
@@ -619,6 +641,113 @@ describe('saved two-pane session restore', () => {
     expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'current' });
     expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!)).toHaveLength(4);
     expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
+  });
+
+  it('commits a v2 divider ratio once and rejects a resize session after the tree changes', async () => {
+    storage.values.set(KEY, fourPaneFixture());
+    const tabs = await loadTabs();
+    const { beginPaneResize, findPaneSplit, visiblePaneLeaves } = await import('./paneLayout');
+    const original = tabs.getTabs().layoutTemplate!;
+    const originalLeafIds = visiblePaneLeaves(original).map((leaf) => leaf.id);
+    const session = beginPaneResize(original, 'left')!;
+
+    const stationaryClickRatio = (await import('./paneLayout')).paneSplitRatioAfterPointerDelta(
+      session.initialRatio,
+      403,
+      403,
+      800,
+    );
+    expect(tabs.commitPaneResize(session, stationaryClickRatio)).toBe(false);
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    expect(tabs.commitPaneResize(session, 0.73)).toBe(true);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    expect(findPaneSplit(tabs.getTabs().layoutTemplate!.root, 'left')?.ratio).toBe(0.73);
+    expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map((leaf) => leaf.id)).toEqual(originalLeafIds);
+
+    const obsolete = beginPaneResize(tabs.getTabs().layoutTemplate!, 'left')!;
+    tabs.setPanePreset('two-columns');
+    storage.setItem.mockClear();
+
+    expect(tabs.commitPaneResize(obsolete, 0.61)).toBe(false);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('restores an exact resized ratio and split id for the v2 two-pane legacy adapter', async () => {
+    storage.values.set(KEY, currentFixture());
+    const tabs = await loadTabs();
+    const { beginPaneResize, findPaneSplit } = await import('./paneLayout');
+    const initial = tabs.getTabs().layoutTemplate!;
+    const session = beginPaneResize(initial, 'saved-split')!;
+
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: false, persistenceMode: 'current' });
+    expect(tabs.commitPaneResize(session, 0.68)).toBe(true);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+
+    const writes = storage.setItem.mock.calls.length;
+    vi.resetModules();
+    const reopened = await import('./tabs');
+    const restored = reopened.getTabs().layoutTemplate!;
+    expect(findPaneSplit(restored.root, 'saved-split')?.ratio).toBe(0.68);
+    expect(storage.setItem).toHaveBeenCalledTimes(writes);
+  });
+
+  it('resizes a side opened from a v2 root leaf before reloading', async () => {
+    storage.values.set(KEY, singlePaneV2Fixture());
+    const tabs = await loadTabs();
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: false, persistenceMode: 'current' });
+    expect(tabs.getTabs().layoutTemplate?.root.kind).toBe('leaf');
+
+    tabs.openSide('#/page/new-side');
+    expect(tabs.getTabs().layoutTemplate?.root.kind).toBe('leaf');
+    const session = tabs.beginCurrentSplitResize();
+
+    expect(session).toMatchObject({ layoutId: 'saved-layout', splitId: 'saved-layout:split:root' });
+    expect(tabs.commitPaneResize(session!, 0.67)).toBe(true);
+    expect(tabs.getTabs().layoutTemplate?.root).toMatchObject({
+      kind: 'split',
+      id: 'saved-layout:split:root',
+      ratio: 0.67,
+    });
+
+    const { readPaneTabsSnapshot } = await import('./paneLayoutStorage');
+    const stored = readPaneTabsSnapshot(storage.values.get(KEY)!);
+    expect(stored.kind).toBe('current');
+    if (stored.kind !== 'current') throw new Error('Expected a v2 snapshot');
+    expect(stored.snapshot.layout.root).toMatchObject({ id: 'saved-layout:split:root', ratio: 0.67 });
+  });
+
+  it('persists only the ratio through a startup deep-link overlay and keeps later navigation', async () => {
+    const raw = currentFixture();
+    storage.values.set(KEY, raw);
+    const launch = '#/page/deep-link?anchor=opening';
+    setHash(launch);
+    const tabs = await loadTabs();
+    const session = tabs.beginCurrentSplitResize();
+
+    expect(tabs.getTabs().tabs[0]?.hash).toBe(launch);
+    expect(session).not.toBeNull();
+    expect(tabs.commitPaneResize(session!, 0.64)).toBe(true);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    const { readPaneTabsSnapshot } = await import('./paneLayoutStorage');
+    const resized = readPaneTabsSnapshot(storage.values.get(KEY)!);
+    expect(resized.kind).toBe('current');
+    if (resized.kind !== 'current') throw new Error('Expected a v2 snapshot');
+    expect(resized.snapshot.layout.root).toMatchObject({ id: 'saved-split', ratio: 0.64 });
+    expect(resized.snapshot.layout.tabs.find((tab) => tab.id === 'legacy-one')?.target).toBe(
+      '#/page/pane-test-alpha',
+    );
+    expect(tabs.getTabs().tabs[0]?.hash).toBe(launch);
+
+    const stop = tabs.startTabs({ restoreMainHash: false });
+    tabs.showInMain('#/page/legitimate-navigation');
+    stop();
+    const navigated = readPaneTabsSnapshot(storage.values.get(KEY)!);
+    expect(navigated.kind).toBe('current');
+    if (navigated.kind !== 'current') throw new Error('Expected a v2 snapshot');
+    expect(navigated.snapshot.layout.tabs.find((tab) => tab.id === 'legacy-one')?.target).toBe(
+      '#/page/legitimate-navigation',
+    );
   });
 
   it.each([

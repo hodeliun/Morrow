@@ -617,7 +617,8 @@
 /* a pdf of a split tab shows only the side with the page */
 html[data-print-pane='main'] .pane[data-pane='side'],
 html[data-print-pane='side'] .pane[data-pane='main'],
-html.is-printing .split-resizer {
+html.is-printing .split-resizer,
+html.is-printing .pane-tree-resizer {
   display: none !important;
 }
 /* the pointer lets go of whatever it was hovering, so no hover highlight is printed */

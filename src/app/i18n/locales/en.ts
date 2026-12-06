@@ -641,7 +641,7 @@ export const en = {
   },
   tabs: {
     secondPage: 'Second page',
-    resizeSplit: 'Drag to resize the two sides',
+    resizeSplit: 'Resize the panes',
     tabOptions: 'Tab options',
     openTabsAria: 'Open tabs',
     newTab: 'New tab',

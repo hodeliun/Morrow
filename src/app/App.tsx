@@ -32,19 +32,27 @@ import {
 import type { Palette } from './platform/preferences';
 import { openPage, parseRoute, routeHash, useRoute } from './router';
 import type { Route } from './router';
-import type { PaneNode } from './paneLayout';
+import {
+  beginPaneResize,
+  paneSplitRatioAfterPointerDelta,
+  paneSplitRatioForKey,
+  previewPaneResize,
+} from './paneLayout';
+import type { PaneLayout, PaneNode, PaneResizeSession, PaneSplit, PaneTabInstance } from './paneLayout';
+import { paneLayoutGeometry } from './paneGeometry';
 import { getUi, openDialog, setUi, toast, useUi } from './ui';
 import { loadCustomCss } from './customCss';
 import { loadTagColors } from './tagColors';
 import {
   activateTabAt,
+  beginCurrentSplitResize,
   claimNavigation,
+  commitPaneResize,
   getTabs,
   PaneContext,
   routeHashForPane,
   runStartupNavigation,
   setActivePane,
-  setRestoredSplitShare,
   showInMain,
   startTabs,
   useTabs,
@@ -384,8 +392,19 @@ function Pane({
   );
 }
 
-/** Displays an already restored pane tree. Tree editing and resize handles belong to later work. */
-function RestoredPaneTree({ node, focusedPaneId }: { node: PaneNode; focusedPaneId: string }) {
+type RestoredLayout = PaneLayout<PaneTabInstance<string>>;
+
+function RestoredPaneTree({
+  layout,
+  node,
+  focusedPaneId,
+  geometry,
+}: {
+  layout: RestoredLayout;
+  node: PaneNode;
+  focusedPaneId: string;
+  geometry: ReturnType<typeof paneLayoutGeometry>;
+}) {
   if (node.kind === 'leaf') {
     const hash = routeHashForPane(node.id);
     return (
@@ -396,56 +415,343 @@ function RestoredPaneTree({ node, focusedPaneId }: { node: PaneNode; focusedPane
       />
     );
   }
-  const direction = node.axis === 'columns' ? 'row' : 'column';
+  return (
+    <PaneTreeSplit
+      key={`${layout.id}:${layout.topologyRevision}:${node.id}`}
+      layout={layout}
+      split={node}
+      focusedPaneId={focusedPaneId}
+      geometry={geometry}
+    />
+  );
+}
+
+interface PaneTreeResizeDrag {
+  readonly session: PaneResizeSession;
+  readonly pointerId: number;
+  readonly rect: DOMRect;
+  readonly initialRatio: number;
+  readonly startCoordinate: number;
+  readonly handle: HTMLDivElement;
+  readonly onWindowKeyDown: (event: KeyboardEvent) => void;
+}
+
+function PaneTreeSplit({
+  layout,
+  split,
+  focusedPaneId,
+  geometry,
+}: {
+  layout: RestoredLayout;
+  split: PaneSplit;
+  focusedPaneId: string;
+  geometry: ReturnType<typeof paneLayoutGeometry>;
+}) {
+  const [preview, setPreview] = useState<{ session: PaneResizeSession; ratio: number } | null>(null);
+  const drag = useRef<PaneTreeResizeDrag | null>(null);
+  const ratio = preview?.ratio ?? split.ratio;
+  const previewLayout = preview ? previewPaneResize(layout, preview.session, preview.ratio) : layout;
+  const visibleGeometry =
+    previewLayout === layout ? geometry : paneLayoutGeometry(previewLayout.root);
+  const bounds = visibleGeometry.splits.find((item) => item.split.id === split.id)?.rect;
+  const clearDrag = (nextRatio: number | null, releaseCapture = true) => {
+    const active = drag.current;
+    if (!active) return;
+    drag.current = null;
+    window.removeEventListener('keydown', active.onWindowKeyDown, true);
+    setPreview(null);
+    if (releaseCapture && active.handle.hasPointerCapture(active.pointerId)) {
+      active.handle.releasePointerCapture(active.pointerId);
+    }
+    const extent = split.axis === 'columns' ? active.rect.width : active.rect.height;
+    if (nextRatio !== null && Math.abs(nextRatio - active.initialRatio) * extent > 1) {
+      commitPaneResize(active.session, nextRatio);
+    }
+  };
+  useEffect(
+    () => () => {
+      const active = drag.current;
+      if (!active) return;
+      drag.current = null;
+      window.removeEventListener('keydown', active.onWindowKeyDown, true);
+      if (active.handle.hasPointerCapture(active.pointerId)) {
+        active.handle.releasePointerCapture(active.pointerId);
+      }
+    },
+    [],
+  );
+  const pointerCoordinate = (event: React.PointerEvent<HTMLDivElement> | PointerEvent) =>
+    split.axis === 'columns' ? event.clientX : event.clientY;
+  const ratioAt = (event: React.PointerEvent<HTMLDivElement> | PointerEvent, active: PaneTreeResizeDrag) => {
+    const extent = split.axis === 'columns' ? active.rect.width : active.rect.height;
+    return paneSplitRatioAfterPointerDelta(
+      active.initialRatio,
+      active.startCoordinate,
+      pointerCoordinate(event),
+      extent,
+    );
+  };
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || drag.current) return;
+    const rect = event.currentTarget.parentElement?.getBoundingClientRect();
+    const extent = split.axis === 'columns' ? rect?.width : rect?.height;
+    const session = beginPaneResize(layout, split.id);
+    if (!rect || !extent || extent <= 0 || !session) return;
+
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      clearDrag(null, false);
+    };
+    drag.current = {
+      session,
+      pointerId: event.pointerId,
+      rect,
+      initialRatio: split.ratio,
+      startCoordinate: pointerCoordinate(event),
+      handle,
+      onWindowKeyDown,
+    };
+    handle.setPointerCapture(event.pointerId);
+    window.addEventListener('keydown', onWindowKeyDown, true);
+  };
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const active = drag.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    if (active.session.layoutId !== layout.id || active.session.topologyRevision !== layout.topologyRevision) {
+      clearDrag(null, false);
+      return;
+    }
+    setPreview({ session: active.session, ratio: ratioAt(event, active) });
+  };
+  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const active = drag.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    clearDrag(ratioAt(event, active), false);
+  };
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (drag.current) return;
+    const nextRatio = paneSplitRatioForKey(split.axis, split.ratio, event.key, event.shiftKey);
+    if (nextRatio === null) return;
+    event.preventDefault();
+    const session = beginPaneResize(layout, split.id);
+    if (session) commitPaneResize(session, nextRatio);
+  };
+  const rectLabel = bounds
+    ? [bounds.left, bounds.top, bounds.width, bounds.height].map((part) => part.toFixed(2)).join(',')
+    : undefined;
   return (
     <div
-      className="restored-pane-split"
-      data-axis={node.axis}
-      style={{ display: 'flex', flexDirection: direction, flex: '1 1 0', minWidth: 0, minHeight: 0 }}
+      className="pane-tree-split"
+      data-axis={split.axis}
+      data-split-id={split.id}
+      data-split-ratio={ratio.toFixed(4)}
+      data-split-bounds={rectLabel}
     >
-      <div style={{ display: 'flex', flex: `${node.ratio} 1 0`, minWidth: 0, minHeight: 0 }}>
-        <RestoredPaneTree node={node.first} focusedPaneId={focusedPaneId} />
+      <div className="pane-tree-part" style={{ flex: `${ratio} 1 0` }}>
+        <RestoredPaneTree
+          layout={layout}
+          node={split.first}
+          focusedPaneId={focusedPaneId}
+          geometry={visibleGeometry}
+        />
       </div>
-      <div style={{ display: 'flex', flex: `${1 - node.ratio} 1 0`, minWidth: 0, minHeight: 0 }}>
-        <RestoredPaneTree node={node.second} focusedPaneId={focusedPaneId} />
+      <div
+        className="pane-tree-resizer"
+        role="separator"
+        aria-orientation={split.axis === 'columns' ? 'vertical' : 'horizontal'}
+        aria-label={t('tabs.resizeSplit')}
+        aria-valuemin={20}
+        aria-valuemax={80}
+        aria-valuenow={Math.round(ratio * 100)}
+        aria-valuetext={`${Math.round(ratio * 100)}%`}
+        tabIndex={0}
+        data-split-id={split.id}
+        data-split-ratio={ratio.toFixed(4)}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={(event) => {
+          if (drag.current?.pointerId === event.pointerId) clearDrag(null, false);
+        }}
+        onLostPointerCapture={(event) => {
+          if (drag.current?.pointerId === event.pointerId) clearDrag(null, false);
+        }}
+        onKeyDown={onKeyDown}
+      />
+      <div className="pane-tree-part" style={{ flex: `${1 - ratio} 1 0` }}>
+        <RestoredPaneTree
+          layout={layout}
+          node={split.second}
+          focusedPaneId={focusedPaneId}
+          geometry={visibleGeometry}
+        />
       </div>
     </div>
   );
 }
 
-// dragging the line between the two sides of a split, the share is remembered
-function SplitResizer() {
+interface SplitResizeGesture {
+  readonly session: PaneResizeSession | null;
+  readonly activeTabId: string;
+  readonly sideHash: string;
+  readonly initialRatio: number;
+  readonly startCoordinate: number;
+  readonly handle: HTMLDivElement;
+  readonly pointerId: number;
+  readonly rect: DOMRect;
+  readonly onWindowKeyDown: (event: KeyboardEvent) => void;
+}
+
+// The official v0 split and the compatible v2 two-pane adapter both use this divider.
+function SplitResizer({
+  ratio,
+  splitId,
+  onPreview,
+}: {
+  ratio: number;
+  splitId: string;
+  onPreview: (ratio: number | null) => void;
+}) {
+  const drag = useRef<SplitResizeGesture | null>(null);
+  const finish = (nextRatio: number | null, releaseCapture = true) => {
+    const active = drag.current;
+    if (!active) return;
+    drag.current = null;
+    window.removeEventListener('keydown', active.onWindowKeyDown, true);
+    onPreview(null);
+    if (releaseCapture && active.pointerId >= 0 && active.handle.hasPointerCapture(active.pointerId)) {
+      active.handle.releasePointerCapture(active.pointerId);
+    }
+    if (nextRatio === null || Math.abs(nextRatio - active.initialRatio) * active.rect.width <= 1) return;
+    if (active.session) {
+      commitPaneResize(active.session, nextRatio);
+      return;
+    }
+    const latest = getTabs();
+    const currentTab = latest.tabs.find((tab) => tab.id === active.activeTabId);
+    if (
+      latest.persistenceMode === 'current' ||
+      latest.active !== active.activeTabId ||
+      currentTab?.side?.hash !== active.sideHash
+    )
+      return;
+    setPreferences({ splitShare: nextRatio });
+  };
+  useEffect(
+    () => () => {
+      const active = drag.current;
+      if (!active) return;
+      drag.current = null;
+      window.removeEventListener('keydown', active.onWindowKeyDown, true);
+      onPreview(null);
+      if (active.pointerId >= 0 && active.handle.hasPointerCapture(active.pointerId)) {
+        active.handle.releasePointerCapture(active.pointerId);
+      }
+    },
+    [onPreview],
+  );
+  const begin = (
+    handle: HTMLDivElement,
+    pointerId: number,
+    rect: DOMRect,
+    startCoordinate = rect.left + ratio * rect.width,
+  ) => {
+    const latest = getTabs();
+    const tab = latest.tabs.find((item) => item.id === latest.active);
+    if (!tab?.side) return null;
+    let session: PaneResizeSession | null = null;
+    if (latest.persistenceMode === 'current') {
+      session = beginCurrentSplitResize();
+      if (!session || session.splitId !== splitId) return null;
+    }
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      finish(null, false);
+    };
+    drag.current = {
+      session,
+      activeTabId: latest.active,
+      sideHash: tab.side.hash,
+      initialRatio: ratio,
+      startCoordinate,
+      handle,
+      pointerId,
+      rect,
+      onWindowKeyDown,
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return drag.current;
+  };
+  const ratioAt = (event: React.PointerEvent<HTMLDivElement> | PointerEvent, active: SplitResizeGesture) =>
+    paneSplitRatioAfterPointerDelta(
+      active.initialRatio,
+      active.startCoordinate,
+      event.clientX,
+      active.rect.width,
+    );
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || drag.current) return;
+    const handle = event.currentTarget;
+    const rect = handle.parentElement?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    event.preventDefault();
+    const active = begin(handle, event.pointerId, rect, event.clientX);
+    if (active) handle.setPointerCapture(event.pointerId);
+  };
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const active = drag.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    onPreview(ratioAt(event, active));
+  };
+  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const active = drag.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    finish(ratioAt(event, active), false);
+  };
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (drag.current) return;
+    const nextRatio = paneSplitRatioForKey('columns', ratio, event.key, event.shiftKey);
+    if (nextRatio === null) return;
     event.preventDefault();
     const handle = event.currentTarget;
-    const panes = handle.parentElement!.getBoundingClientRect();
-    handle.setPointerCapture(event.pointerId);
-    const move = (moved: PointerEvent) => {
-      const share = (moved.clientX - panes.left) / panes.width;
-      const splitShare = Math.min(0.8, Math.max(0.2, share));
-      setPreferences({ splitShare });
-      setRestoredSplitShare(splitShare);
-    };
-    const up = () => {
-      handle.removeEventListener('pointermove', move);
-      handle.removeEventListener('pointerup', up);
-      handle.removeEventListener('pointercancel', up);
-    };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', up);
-    handle.addEventListener('pointercancel', up);
+    const rect = handle.parentElement?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    if (begin(handle, -1, rect)) finish(nextRatio);
   };
   return (
     <div
       className="split-resizer"
       role="separator"
       aria-orientation="vertical"
+      aria-valuemin={20}
+      aria-valuemax={80}
+      aria-valuenow={Math.round(ratio * 100)}
+      aria-valuetext={`${Math.round(ratio * 100)}%`}
       aria-label={t('tabs.resizeSplit')}
+      tabIndex={0}
+      data-split-id={splitId}
+      data-split-ratio={ratio.toFixed(4)}
       onPointerDown={onPointerDown}
-      onDoubleClick={() => {
-        setPreferences({ splitShare: 0.5 });
-        setRestoredSplitShare(0.5);
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={(event) => {
+        if (drag.current?.pointerId === event.pointerId) finish(null, false);
+      }}
+      onLostPointerCapture={(event) => {
+        if (drag.current?.pointerId === event.pointerId) finish(null, false);
+      }}
+      onKeyDown={onKeyDown}
+      onDoubleClick={(event) => {
+        const handle = event.currentTarget;
+        const rect = handle.parentElement?.getBoundingClientRect();
+        if (!rect || rect.width <= 0) return;
+        if (begin(handle, -1, rect)) finish(0.5);
       }}
     />
   );
@@ -555,6 +861,7 @@ export function App() {
   const ui = useUi();
   const prefs = usePreferences();
   const tabs = useTabs();
+  const [legacySplitPreview, setLegacySplitPreview] = useState<number | null>(null);
   useTheme(prefs.theme, prefs.palette);
   useEffect(() => {
     const root = document.documentElement;
@@ -600,9 +907,19 @@ export function App() {
   const sliding = useSidebarSlide(prefs.sidebarOpen);
 
   const side = tabs.tabs.find((tab) => tab.id === tabs.active)?.side ?? null;
-  const splitShare = tabs.splitShare ?? prefs.splitShare;
+  const splitShare = legacySplitPreview ?? tabs.splitShare ?? prefs.splitShare;
   const sideRoute = useMemo(() => (side ? parseRoute(side.hash) : null), [side]);
   const restoredLayout = tabs.layoutMode ? tabs.layoutTemplate : null;
+  const restoredGeometry = useMemo(
+    () => (restoredLayout ? paneLayoutGeometry(restoredLayout.root) : null),
+    [restoredLayout],
+  );
+  const legacySplitId =
+    tabs.layoutTemplate?.root.kind === 'split'
+      ? tabs.layoutTemplate.root.id
+      : tabs.layoutTemplate
+        ? `${tabs.layoutTemplate.id}:split:root`
+        : `legacy:${tabs.active}:root`;
 
   return (
     <div
@@ -620,8 +937,14 @@ export function App() {
       <main className="main">
         <TabBar />
         <div className={`panes${restoredLayout || sideRoute ? ' is-split' : ''}`}>
-          {restoredLayout ? (
-            <RestoredPaneTree node={restoredLayout.root} focusedPaneId={tabs.pane} />
+          {restoredLayout && restoredGeometry ? (
+            <RestoredPaneTree
+              key={`${restoredLayout.id}:${restoredLayout.topologyRevision}`}
+              layout={restoredLayout}
+              node={restoredLayout.root}
+              focusedPaneId={tabs.pane}
+              geometry={restoredGeometry}
+            />
           ) : (
             <>
               <Pane
@@ -632,7 +955,12 @@ export function App() {
               />
               {sideRoute && (
                 <>
-                  <SplitResizer />
+                  <SplitResizer
+                    key={`${tabs.active}:${side?.hash ?? ''}`}
+                    ratio={splitShare}
+                    splitId={legacySplitId}
+                    onPreview={setLegacySplitPreview}
+                  />
                   <Pane
                     pane="side"
                     route={sideRoute}

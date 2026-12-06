@@ -648,7 +648,7 @@ export const es: TranslationSchema = {
   },
   tabs: {
     secondPage: 'Segunda página',
-    resizeSplit: 'Arrastra para cambiar el tamaño de los dos lados',
+    resizeSplit: 'Cambiar tamaño de los paneles',
     tabOptions: 'Opciones de pestaña',
     openTabsAria: 'Pestañas abiertas',
     newTab: 'Nueva pestaña',

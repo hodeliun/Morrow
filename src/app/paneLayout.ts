@@ -145,6 +145,38 @@ export function clampSplitRatio(ratio: number): number {
     : DEFAULT_SPLIT_RATIO;
 }
 
+export function paneSplitRatioForKey(
+  axis: PaneSplit['axis'],
+  ratio: number,
+  key: string,
+  shiftKey = false,
+): number | null {
+  if (key === 'Home') return MIN_SPLIT_RATIO;
+  if (key === 'End') return MAX_SPLIT_RATIO;
+  const decrement = axis === 'columns' ? key === 'ArrowLeft' : key === 'ArrowUp';
+  const increment = axis === 'columns' ? key === 'ArrowRight' : key === 'ArrowDown';
+  if (!decrement && !increment) return null;
+  const step = shiftKey ? 0.05 : 0.01;
+  return clampSplitRatio(ratio + (increment ? step : -step));
+}
+
+export function paneSplitRatioAfterPointerDelta(
+  initialRatio: number,
+  startCoordinate: number,
+  currentCoordinate: number,
+  extent: number,
+): number {
+  if (
+    !Number.isFinite(initialRatio) ||
+    !Number.isFinite(startCoordinate) ||
+    !Number.isFinite(currentCoordinate) ||
+    !Number.isFinite(extent) ||
+    extent <= 0
+  )
+    return clampSplitRatio(initialRatio);
+  return clampSplitRatio(initialRatio + (currentCoordinate - startCoordinate) / extent);
+}
+
 export function findPaneSplit(node: PaneNode, splitId: string): PaneSplit | null {
   if (node.kind === 'leaf') return null;
   if (node.id === splitId) return node;
