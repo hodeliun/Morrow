@@ -2,12 +2,7 @@ import { computePosition, flip, offset, shift } from '@floating-ui/dom';
 import { ArrowDownAZ, ArrowUpAZ, Copy, Eye, EyeOff, Filter, Info, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import {
-  filterOpsFor,
-  formatFormulaResultValue,
-  formulaResult,
-  rowsOf,
-} from '../../../core/database';
+import { filterOpsFor, rowsOf } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
 import { isTimeZoneEligiblePropType } from '../../../core/dateTimeDuration';
 import { COLORS, displayTitle, DURATION_UNITS, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
@@ -55,8 +50,8 @@ import {
 } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
 import { DraftInput } from './PropertyValue';
+import { FormulaEditor } from './FormulaEditor';
 import { dateLocale, t } from '../../i18n';
-import { tr } from '../../i18n/rich';
 import { colorLabel, filterLabel, propLabel } from '../../i18n/labels';
 
 /** Keyboard-accessible info icon button that toggles a property's description tooltip/popover. */
@@ -901,7 +896,7 @@ export function PropertySettings({
           />
         </label>
       )}
-      {prop.type === 'formula' && <FormulaField dbId={dbId} prop={prop} database={database} />}
+      {prop.type === 'formula' && <FormulaEditor dbId={dbId} prop={prop} database={database} />}
       {prop.type === 'formula' && (
         <>
           <label className="field-inline">
@@ -1156,10 +1151,6 @@ export function PropertySettings({
   );
 }
 
-// the formula language's functions, by their names in formulas, which stay the same in every language
-const FORMULA_FUNCTIONS =
-  'if, empty, round, floor, ceil, abs, min, max, sum, length, concat, join, upper, lower, contains, replace, slice, today, now, dateAdd, dateBetween, year, month, day, rollup';
-
 // target, cardinality and reciprocal settings all use the atomic relation planners
 function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
   const state = useWorkspace();
@@ -1356,80 +1347,6 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
       {inverse.status === 'valid' && (
         <p className="muted small">{t('database.inverseTargetChangeNote')}</p>
       )}
-    </div>
-  );
-}
-
-const FORMULA_EXAMPLES = [
-  'prop("Price") * prop("Count")',
-  'rollup("Tasks", "Done", "percentChecked")',
-  'if(prop("Done"), "✅", "⏳")',
-  'dateBetween(prop("Due"), today(), "days")',
-  'concat(prop("Name"), " · ", prop("Status"))',
-];
-
-// the expression a formula property runs, checked against the first row as you type
-function FormulaField({ dbId, prop, database }: { dbId: PageId; prop: PropDef; database: DatabaseDef }) {
-  const [draft, setDraft] = useState(prop.formula ?? '');
-  const state = useWorkspace();
-  const sample = rowsOf(state, dbId)[0];
-  const preview = sample ? formulaResult(sample, { ...prop, formula: draft }, database) : null;
-  const save = () => {
-    if (draft !== (prop.formula ?? ''))
-      updateProp(dbId, prop.id, (current) => ({ ...current, formula: draft }));
-  };
-  return (
-    <div className="field formula-field">
-      <span>{t('slash.items.math.title')}</span>
-      <textarea
-        className="text-input small formula-input"
-        spellCheck={false}
-        value={draft}
-        placeholder='prop("Price") * prop("Count")'
-        aria-label={t('slash.items.math.title')}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={save}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault();
-            save();
-          }
-        }}
-      />
-      {preview?.error ? (
-        <span className="formula-error">{preview.error}</span>
-      ) : preview && draft.trim() ? (
-        <span className="muted small">
-          {tr('database.firstRow', {
-            value: (
-              <strong>{formatFormulaResultValue(prop, preview.value) || t('database.emptyValue')}</strong>
-            ),
-          })}
-        </span>
-      ) : null}
-      <details className="formula-help">
-        <summary>{t('database.howFormulasWork')}</summary>
-        <p className="muted small">
-          {tr('database.formulaHelp', {
-            prop: <code>prop("Name")</code>,
-            maths: <code>+ - * / ^</code>,
-            compare: <code>&gt; == !=</code>,
-            and: <code>and</code>,
-            or: <code>or</code>,
-            not: <code>not</code>,
-            functions: FORMULA_FUNCTIONS,
-          })}
-        </p>
-        <ul className="formula-examples">
-          {FORMULA_EXAMPLES.map((example) => (
-            <li key={example}>
-              <button type="button" className="link-button" onClick={() => setDraft(example)}>
-                <code>{example}</code>
-              </button>
-            </li>
-          ))}
-        </ul>
-      </details>
     </div>
   );
 }

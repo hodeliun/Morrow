@@ -13,6 +13,7 @@ import {
 import { docToMarkdown, retargetMarkdownHref } from '../core/markdown/serialize';
 import { displayTitle, emptyDoc, newPageMeta } from '../core/model';
 import type {
+  DatabaseDef,
   DocNode,
   FileId,
   FileMeta,
@@ -101,6 +102,53 @@ interface PendingLinkRetarget {
 interface PendingLinkTargets {
   markdown: Map<string, PageId>;
   wiki: Map<string, PageId>;
+}
+
+function onlyFormulaMetadataChanged(
+  before: PageMeta | undefined,
+  after: PageMeta | undefined,
+  persistedDatabase: DatabaseDef | null,
+): boolean {
+  if (!before || !after || before.kind !== 'database' || after.kind !== 'database' || !persistedDatabase || !after.database)
+    return false;
+
+  const beforePageFields: Partial<PageMeta> = { ...before };
+  const afterPageFields: Partial<PageMeta> = { ...after };
+  delete beforePageFields.database;
+  delete afterPageFields.database;
+  delete beforePageFields.updatedAt;
+  delete afterPageFields.updatedAt;
+  if (!sameValue(beforePageFields, afterPageFields)) return false;
+
+  const { properties: beforeProperties, ...beforeSettings } = persistedDatabase;
+  const { properties: afterProperties, ...afterSettings } = after.database;
+  if (!sameValue(beforeSettings, afterSettings) || beforeProperties.length !== afterProperties.length) return false;
+
+  let formulaMetadataChanged = false;
+  for (let index = 0; index < beforeProperties.length; index++) {
+    const beforeProperty = beforeProperties[index]!;
+    const afterProperty = afterProperties[index]!;
+    const beforeFields = { ...beforeProperty };
+    const afterFields = { ...afterProperty };
+    delete beforeFields.formula;
+    delete beforeFields.formulaBindings;
+    delete beforeFields.formulaResultType;
+    delete afterFields.formula;
+    delete afterFields.formulaBindings;
+    delete afterFields.formulaResultType;
+    if (!sameValue(beforeFields, afterFields)) return false;
+
+    if (
+      !sameValue(
+        [beforeProperty.formula, beforeProperty.formulaBindings, beforeProperty.formulaResultType],
+        [afterProperty.formula, afterProperty.formulaBindings, afterProperty.formulaResultType],
+      )
+    ) {
+      if (beforeProperty.type !== 'formula' || afterProperty.type !== 'formula') return false;
+      formulaMetadataChanged = true;
+    }
+  }
+  return formulaMetadataChanged;
 }
 
 function retargetKey(kind: PendingLinkRetarget['kind'], destination: string, targetId: PageId): string {
@@ -245,6 +293,7 @@ export class VaultRepository implements WorkspaceRepository {
   private stopWatching: (() => void) | null = null;
   private currentState: () => WorkspaceState | null = () => null;
   private lastState: WorkspaceState | null = null;
+  private readonly pendingDatabaseChildren = new Set<PageId>();
 
   constructor(
     private readonly bridge: VaultBridge,
@@ -506,11 +555,21 @@ export class VaultRepository implements WorkspaceRepository {
       linkReferrers.add(id);
     }
     for (const id of nonQuietMetaChanged) {
-      if (state.pages[id]?.kind === 'database')
+      if (state.pages[id]?.kind !== 'database') continue;
+      // lastState may include unsaved local metadata after an external merge. The loaded file text is the
+      // persisted schema baseline, so a pending structural edit still forces its rows to be written.
+      const persistedDatabaseText = this.texts.get(id);
+      const persistedDatabase = persistedDatabaseText ? readPageText(persistedDatabaseText).database : null;
+      const formulaOnly =
+        !this.pendingDatabaseChildren.has(id) &&
+        onlyFormulaMetadataChanged(this.lastState?.pages[id], state.pages[id], persistedDatabase);
+      if (!formulaOnly) {
+        this.pendingDatabaseChildren.add(id);
         for (const child of childrenOf(state.pages, id, true)) {
           candidates.add(child.id);
           structuralCandidates.add(child.id);
         }
+      }
     }
     // pages anywhere that show a file which moves in this save are written again with its new place
     if (planned !== this.fileMoves)
@@ -731,6 +790,8 @@ export class VaultRepository implements WorkspaceRepository {
       replacedPendingRetargets,
       plannedFileRetargets,
     );
+    for (const id of nonQuietMetaChanged) this.pendingDatabaseChildren.delete(id);
+    for (const id of removed) this.pendingDatabaseChildren.delete(id);
     for (const id of noOpPendingRetargets) this.pendingLinkRetargets.delete(id);
     for (const id of noOpPendingFileRetargets) this.pendingFileRetargets.delete(id);
     this.lastState = state;

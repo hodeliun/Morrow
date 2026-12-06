@@ -335,6 +335,97 @@ describe('page history', () => {
 });
 
 describe('databases and journals in files', () => {
+  it('preserves scalar relation frontmatter and retries children after a partial schema write', async () => {
+    const originalRow = '---\nPerson: Robin\n---\nTask\n';
+    const vault = new MemoryVault({
+      'Tasks.md':
+        '---\nkind: database\ndatabase:\n  properties:\n    - id: person\n      name: Person\n      type: relation\n      relation: people-db\n    - id: result\n      name: Result\n      type: formula\n      formula: 1 + 1\n  views: []\n---\n# Tasks\n',
+      'Tasks/Task.md': originalRow,
+      'People.md': '---\nkind: database\ndatabase:\n  properties: []\n  views: []\n---\n# People\n',
+      'People/Robin.md': 'Robin\n',
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: {
+          'Tasks.md': { id: 'tasks-db', created: 1 },
+          'Tasks/Task.md': { id: 'task-row', parent: 'tasks-db', created: 2 },
+          'People.md': { id: 'people-db', created: 3 },
+          'People/Robin.md': { id: 'robin-row', parent: 'people-db', created: 4 },
+        },
+      }),
+    });
+    const session = await open(vault);
+    await session.flush();
+    expect(vault.text('Tasks/Task.md')).toBe(originalRow);
+
+    const database = session.getState().pages['tasks-db']!.database!;
+    const formulaOnly = {
+      ...database,
+      properties: database.properties.map((property) =>
+        property.id === 'result' ? { ...property, formula: '2 + 2' } : property,
+      ),
+    };
+    const formulaSave = session.execute({ type: 'database.set', id: 'tasks-db', database: formulaOnly, now: 10 });
+    expect(formulaSave.ok).toBe(true);
+    await session.flush();
+    expect(vault.text('Tasks/Task.md')).toBe(originalRow);
+
+    const manualRename = {
+      ...formulaOnly,
+      properties: formulaOnly.properties.map((property) =>
+        property.id === 'person' ? { ...property, name: 'Contact' } : property,
+      ),
+    };
+    expect(session.execute({ type: 'database.set', id: 'tasks-db', database: manualRename, now: 11 }).ok).toBe(true);
+    vault.external({ 'Elsewhere.md': 'An unrelated external note.\n' });
+    expect(Object.values(session.getState().pages).some((page) => page.title === 'Elsewhere')).toBe(true);
+    const afterExternalChange = session.getState().pages['tasks-db']!.database!;
+    const formulaAndRename = {
+      ...afterExternalChange,
+      properties: afterExternalChange.properties.map((property) =>
+        property.id === 'result' ? { ...property, formula: '3 + 3' } : property,
+      ),
+    };
+    let interrupted = false;
+    const originalApply = vault.apply.bind(vault);
+    vault.apply = async (ops) => {
+      const databaseWriteIndex = ops.findIndex((op) => op.op === 'write' && op.path === 'Tasks.md');
+      const rowWriteIndex = ops.findIndex((op) => op.op === 'write' && op.path === 'Tasks/Task.md');
+      if (!interrupted && databaseWriteIndex >= 0 && rowWriteIndex > databaseWriteIndex) {
+        interrupted = true;
+        const completed = await originalApply(ops.slice(0, rowWriteIndex));
+        return [
+          ...completed,
+          { ok: false as const, code: 'error' as const, message: 'simulated child write failure' },
+        ];
+      }
+      return originalApply(ops);
+    };
+    expect(
+      session.execute({ type: 'database.set', id: 'tasks-db', database: formulaAndRename, now: 12 }).ok,
+    ).toBe(true);
+    expect(await session.flush()).toBe(false);
+    expect(vault.text('Tasks.md')).toContain('formula: 3 + 3');
+    expect(vault.text('Tasks/Task.md')).toBe(originalRow);
+
+    const afterPartialWrite = session.getState().pages['tasks-db']!.database!;
+    const retriedFormula = {
+      ...afterPartialWrite,
+      properties: afterPartialWrite.properties.map((property) =>
+        property.id === 'result' ? { ...property, formula: '4 + 4' } : property,
+      ),
+    };
+    expect(
+      session.execute({ type: 'database.set', id: 'tasks-db', database: retriedFormula, now: 13 }).ok,
+    ).toBe(true);
+    await session.flush();
+    const rewrittenRow = vault.text('Tasks/Task.md');
+    expect(rewrittenRow).not.toBe(originalRow);
+    expect(rewrittenRow).toContain('Contact:');
+    expect(rewrittenRow).not.toContain('Person:');
+    expect(rewrittenRow).toContain('[[Robin]]');
+    await session.close();
+  });
+
   it('writes row properties as readable frontmatter and reads them back', async () => {
     const vault = new MemoryVault();
     const session = await open(vault);
