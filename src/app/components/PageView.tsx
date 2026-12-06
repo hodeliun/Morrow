@@ -45,10 +45,24 @@ import { applyTemplateTo, deleteForever, restorePage, setArchived, trashPage } f
 import { outlineShown, usePreferences } from '../platform/preferences';
 import type { FooterSection } from '../platform/preferences';
 import { readingPlace, rememberPlace } from '../readingPlace';
-import { navigate, openPage, routeHash } from '../router';
-import { openSide, usePane } from '../tabs';
+import { navigate, openPage, parseRoute, routeHash } from '../router';
+import {
+  getTabs,
+  openSide,
+  startupReadingFocusAllowed,
+  targetPane,
+  usePane,
+} from '../tabs';
 import { getUi, openDialog, setUi, useUi } from '../ui';
-import { getSession, run, useWorkspace } from '../workspace';
+import { getSession, getWorkspaceSessionGeneration, run, useWorkspace } from '../workspace';
+import {
+  canFocusRestoredReadingPlace,
+  isCurrentReadingRestore,
+  isStartupReadingFocusTarget,
+  matchesReadingPageRoute,
+  watchReadingRestoreInteraction,
+} from '../readingFocus';
+import type { ReadingFocusLease, ReadingFocusState } from '../readingFocus';
 import { Menu } from './Menu';
 import type { MenuEntry } from './Menu';
 import { getLocale, t } from '../i18n';
@@ -406,19 +420,86 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                       const { from, to } = current.state.selection;
                       rememberPlace(placeKey, { from, to });
                     });
-                    const startup = firstPage;
-                    firstPage = false;
-                    if (!focusWhenReady.current) {
-                      requestAnimationFrame(() => {
-                        if (!find && !anchor && !opensAtPlace(editor))
-                          restorePlace(editor, scrollRef.current, placeKey, startup);
-                        placed.current = true;
-                      });
+                    if (focusWhenReady.current) {
+                      firstPage = false;
+                      placed.current = true;
+                      focusWhenReady.current = false;
+                      requestAnimationFrame(() => focusStart(editor));
                       return;
                     }
-                    placed.current = true;
-                    focusWhenReady.current = false;
-                    requestAnimationFrame(() => focusStart(editor));
+
+                    const tabsAtReady = getTabs();
+                    const tabAtReady = tabsAtReady.tabs.find((tab) => tab.id === tabsAtReady.active);
+                    const routeHashAtReady = pane === 'side' ? (tabAtReady?.side?.hash ?? null) : (tabAtReady?.hash ?? null);
+                    const routeTarget = { id, find, anchor: anchor ?? null };
+                    const routeMatchesAtReady =
+                      routeHashAtReady !== null &&
+                      matchesReadingPageRoute(parseRoute(routeHashAtReady), routeTarget);
+                    const assignedTabId = routeHashAtReady === null ? null : tabsAtReady.active;
+                    const startupFocusTarget =
+                      !find &&
+                      !anchor &&
+                      !opensAtPlace(editor) &&
+                      routeMatchesAtReady &&
+                      isStartupReadingFocusTarget(
+                        firstPage,
+                        pane,
+                        tabsAtReady.active,
+                        targetPane(),
+                        assignedTabId,
+                      );
+                    if (startupFocusTarget) firstPage = false;
+
+                    const focusLease: ReadingFocusLease = {
+                      pageId: id,
+                      paneId: pane,
+                      tabId: tabsAtReady.active,
+                      routeHash: routeHashAtReady,
+                      sessionGeneration: getWorkspaceSessionGeneration(),
+                      editor,
+                      activeElement: document.activeElement,
+                    };
+                    const restoreInteraction = watchReadingRestoreInteraction(document.body);
+                    requestAnimationFrame(() => {
+                      const locallyInteracted = restoreInteraction.didInteract();
+                      restoreInteraction.dispose();
+                      const tabsNow = getTabs();
+                      const tabNow = tabsNow.tabs.find((tab) => tab.id === tabsNow.active);
+                      const currentRouteHash =
+                        pane === 'side' ? (tabNow?.side?.hash ?? null) : (tabNow?.hash ?? null);
+                      const restoreState: ReadingFocusState = {
+                        ...focusLease,
+                        pageId: id,
+                        paneId: pane,
+                        tabId: tabsNow.active,
+                        routeHash: currentRouteHash,
+                        sessionGeneration: getWorkspaceSessionGeneration(),
+                        editor: editorRef.current ?? editor,
+                        activeElement: document.activeElement,
+                        focusedPaneId: targetPane(),
+                        assignedTabId: currentRouteHash === null ? null : tabsNow.active,
+                        startupAllowed: startupReadingFocusAllowed() && !locallyInteracted,
+                        editorDestroyed: editor.isDestroyed,
+                        editorConnected: editor.view.dom.isConnected,
+                      };
+                      const stillShowsPage =
+                        currentRouteHash !== null &&
+                        matchesReadingPageRoute(parseRoute(currentRouteHash), routeTarget);
+                      if (
+                        isCurrentReadingRestore(focusLease, restoreState) &&
+                        !locallyInteracted &&
+                        stillShowsPage &&
+                        !find &&
+                        !anchor &&
+                        !opensAtPlace(editor)
+                      ) {
+                        const shouldFocus =
+                          startupFocusTarget &&
+                          canFocusRestoredReadingPlace(focusLease, restoreState);
+                        restorePlace(editor, scrollRef.current, placeKey, shouldFocus);
+                      }
+                      placed.current = true;
+                    });
                   }}
                 />
               </>

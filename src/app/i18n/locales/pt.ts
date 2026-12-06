@@ -664,6 +664,7 @@ export const pt: TranslationSchema = {
     reopenClosedTab: 'Reabrir aba fechada',
     splitWith: 'Dividir com {title}',
     missingPage: 'Página não encontrada',
+    restoreTemporary: 'Este layout de abas salvo não é compatível. As alterações ficarão temporárias.',
   },
   vaultChooser: {
     title: 'Onde suas notas devem ficar?',

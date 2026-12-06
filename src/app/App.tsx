@@ -38,9 +38,11 @@ import { loadTagColors } from './tagColors';
 import {
   activateTabAt,
   claimNavigation,
-  goBack,
+  getTabs,
   PaneContext,
+  runStartupNavigation,
   setActivePane,
+  setRestoredSplitShare,
   startTabs,
   useTabs,
 } from './tabs';
@@ -389,7 +391,9 @@ function SplitResizer() {
     handle.setPointerCapture(event.pointerId);
     const move = (moved: PointerEvent) => {
       const share = (moved.clientX - panes.left) / panes.width;
-      setPreferences({ splitShare: Math.min(0.8, Math.max(0.2, share)) });
+      const splitShare = Math.min(0.8, Math.max(0.2, share));
+      setPreferences({ splitShare });
+      setRestoredSplitShare(splitShare);
     };
     const up = () => {
       handle.removeEventListener('pointermove', move);
@@ -407,7 +411,10 @@ function SplitResizer() {
       aria-orientation="vertical"
       aria-label={t('tabs.resizeSplit')}
       onPointerDown={onPointerDown}
-      onDoubleClick={() => setPreferences({ splitShare: 0.5 })}
+      onDoubleClick={() => {
+        setPreferences({ splitShare: 0.5 });
+        setRestoredSplitShare(0.5);
+      }}
     />
   );
 }
@@ -495,14 +502,17 @@ function useStartPage() {
   useEffect(() => {
     if (started) return;
     started = true;
-    // a window opened at a particular place, or a brand new vault showing its guide, stays as it is
-    if ((window.location.hash && window.location.hash !== '#/') || getSession().firstRun) return;
+    if (getTabs().hasExplicitLaunchRoute || getSession().firstRun) return;
     const { startPage: start, hiddenModules, autoDaily } = getPreferences();
-    if (start === 'last') goBack('main');
-    else if (start === 'today' && !hiddenModules.includes('daily')) {
-      // with notes made by hand only, a day without one opens on home rather than making an empty note
-      const id = autoDaily ? ensureToday() : (findDailyNote(getState(), dateKey(new Date()))?.id ?? null);
-      if (id) navigate({ name: 'page', id, find: null }, { replace: true, pane: 'main' });
+    if (start === 'last') return;
+    if (start === 'home') {
+      runStartupNavigation(() => navigate({ name: 'home' }, { replace: true, pane: 'main' }));
+    } else if (start === 'today' && !hiddenModules.includes('daily')) {
+      runStartupNavigation(() => {
+        // with notes made by hand only, a day without one opens on home rather than making an empty note
+        const id = autoDaily ? ensureToday() : (findDailyNote(getState(), dateKey(new Date()))?.id ?? null);
+        navigate(id ? { name: 'page', id, find: null } : { name: 'home' }, { replace: true, pane: 'main' });
+      });
     }
   }, []);
 }
@@ -525,7 +535,18 @@ export function App() {
   useGlobalShortcuts();
   useCopyToast();
   useEffect(() => applySpellcheck(prefs.spellcheck), [prefs.spellcheck]);
-  useEffect(() => startTabs(), []);
+  useEffect(
+    () => startTabs({ restoreMainHash: getPreferences().startPage === 'last' && !getSession().firstRun }),
+    [],
+  );
+  useEffect(() => {
+    if (!tabs.persistenceIssue) return;
+    console.warn(
+      'The saved tab layout is protected; changes will stay temporary.',
+      tabs.persistenceIssue,
+    );
+    toast(t('tabs.restoreTemporary'), { tone: 'error', durationMs: 12000 });
+  }, [tabs.persistenceIssue]);
   useStartPage();
   useLifecycle();
   useHidePointerWhileTyping();
@@ -546,6 +567,7 @@ export function App() {
   const sliding = useSidebarSlide(prefs.sidebarOpen);
 
   const side = tabs.tabs.find((tab) => tab.id === tabs.active)?.side ?? null;
+  const splitShare = tabs.splitShare ?? prefs.splitShare;
   const sideRoute = useMemo(() => (side ? parseRoute(side.hash) : null), [side]);
 
   return (
@@ -568,7 +590,7 @@ export function App() {
             pane="main"
             route={route}
             active={!sideRoute || tabs.pane === 'main'}
-            style={sideRoute ? { flexGrow: prefs.splitShare } : undefined}
+            style={sideRoute ? { flexGrow: splitShare } : undefined}
           />
           {sideRoute && (
             <>
@@ -577,7 +599,7 @@ export function App() {
                 pane="side"
                 route={sideRoute}
                 active={tabs.pane === 'side'}
-                style={{ flexGrow: 1 - prefs.splitShare }}
+                style={{ flexGrow: 1 - splitShare }}
               />
             </>
           )}

@@ -657,6 +657,7 @@ export const en = {
     reopenClosedTab: 'Reopen closed tab',
     splitWith: 'Split with {title}',
     missingPage: 'Missing page',
+    restoreTemporary: 'The saved tab layout is not supported here. Changes will stay temporary.',
   },
   vaultChooser: {
     title: 'Where should your notes live?',

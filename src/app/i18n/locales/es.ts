@@ -664,6 +664,7 @@ export const es: TranslationSchema = {
     reopenClosedTab: 'Reabrir pestaña cerrada',
     splitWith: 'Dividir con {title}',
     missingPage: 'Página no encontrada',
+    restoreTemporary: 'Este diseño de pestañas guardado no es compatible. Los cambios serán temporales.',
   },
   vaultChooser: {
     title: '¿Dónde deberían guardarse tus notas?',

@@ -1,6 +1,15 @@
 // tabs remember a place each, like a browser: the open tab follows wherever you go.
 // a tab can be split in two, each side with its own back and forward history
 import { createContext, useContext, useSyncExternalStore } from 'react';
+import { allocateSideInstanceId, isSideInstanceIdFor, visiblePaneLeaves } from './paneLayout';
+import type { PaneLayout, PaneLeaf, PaneNode, PaneTabInstance } from './paneLayout';
+import {
+  isLosslessPaneTabsSource,
+  persistLegacyTabsSnapshot,
+  persistPaneTabsSnapshot,
+  readPaneTabsSnapshot,
+} from './paneLayoutStorage';
+import type { CurrentTabsSnapshot, LegacyTabsSnapshot, PaneTabsWriteResult } from './paneLayoutStorage';
 
 export type PaneId = 'main' | 'side';
 
@@ -25,6 +34,15 @@ interface TabState {
   pane: PaneId;
   // recently closed tabs, newest last, so they can be opened again
   closed: string[];
+  persistenceMode: 'legacy' | 'current' | 'temporary';
+  persistenceIssue: string | null;
+  observedRaw: string | null;
+  layoutTemplate: PaneLayout<PaneTabInstance<string>> | null;
+  instanceIds: Record<string, { main: string; side?: string }>;
+  restoredFromStorage: boolean;
+  restoreMainHashOnStart: boolean;
+  hasExplicitLaunchRoute: boolean;
+  splitShare: number | null;
 }
 
 const KEY = 'morrow.tabs';
@@ -32,68 +50,459 @@ const MAX_TABS = 20;
 const MAX_HISTORY = 50;
 const MAX_CLOSED = 10;
 const listeners = new Set<() => void>();
+let startupWorkCancelled = false;
+let startupNavigationSuppressionDepth = 0;
 let counter = 0;
 const newTabId = () => `t${Date.now().toString(36)}${(counter++).toString(36)}`;
 
-const strings = (value: unknown, limit = MAX_HISTORY): string[] =>
-  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(-limit) : [];
-
-function readPane(raw: unknown): PaneHistory | null {
-  const value = raw as Partial<PaneHistory> | null;
-  if (typeof value?.hash !== 'string') return null;
-  return { hash: value.hash, back: strings(value.back), forward: strings(value.forward) };
-}
-
-function load(): TabState {
-  const here = window.location.hash || '#/';
-  try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<TabState> | null;
-    const tabs = Array.isArray(raw?.tabs)
-      ? raw.tabs
-          .filter((tab): tab is Tab => typeof tab?.id === 'string' && typeof tab.hash === 'string')
-          .slice(0, MAX_TABS)
-          .map((tab) => ({
-            ...readPane(tab)!,
-            id: tab.id,
-            side: readPane(tab.side),
-            ...(tab.pinned === true ? { pinned: true } : {}),
-          }))
-      : [];
-    const active = tabs.find((tab) => tab.id === raw?.active) ?? tabs[0];
-    if (active) {
-      // the window opens where it was, so the open tab starts there too
-      if (active.hash !== here) active.back = [...active.back, active.hash].slice(-MAX_HISTORY);
-      active.hash = here;
-      return {
-        tabs,
-        active: active.id,
-        pane: raw?.pane === 'side' && active.side ? 'side' : 'main',
-        closed: strings(raw?.closed, MAX_CLOSED),
-      };
-    }
-  } catch {
-    // tabs are a convenience, a fresh start is fine
-  }
-  const id = newTabId();
+function stateMetadata(
+  persistenceMode: TabState['persistenceMode'],
+  observedRaw: string | null,
+  extras: Partial<
+    Pick<
+      TabState,
+      | 'persistenceIssue'
+      | 'layoutTemplate'
+      | 'instanceIds'
+      | 'restoredFromStorage'
+      | 'restoreMainHashOnStart'
+      | 'hasExplicitLaunchRoute'
+      | 'splitShare'
+    >
+  > = {},
+): Pick<
+  TabState,
+  | 'persistenceMode'
+  | 'persistenceIssue'
+  | 'observedRaw'
+  | 'layoutTemplate'
+  | 'instanceIds'
+  | 'restoredFromStorage'
+  | 'restoreMainHashOnStart'
+  | 'hasExplicitLaunchRoute'
+  | 'splitShare'
+> {
   return {
-    tabs: [{ id, hash: here, back: [], forward: [], side: null }],
-    active: id,
-    pane: 'main',
-    closed: [],
+    persistenceMode,
+    persistenceIssue: extras.persistenceIssue ?? null,
+    observedRaw,
+    layoutTemplate: extras.layoutTemplate ?? null,
+    instanceIds: extras.instanceIds ?? {},
+    restoredFromStorage: extras.restoredFromStorage ?? false,
+    restoreMainHashOnStart: extras.restoreMainHashOnStart ?? false,
+    hasExplicitLaunchRoute: extras.hasExplicitLaunchRoute ?? false,
+    splitShare: extras.splitShare ?? null,
   };
 }
 
+function isLocalRouteHash(hash: string): boolean {
+  if (!hash.startsWith('#/') || hash.includes('#', 1)) return false;
+  try {
+    decodeURIComponent(hash);
+  } catch {
+    return false;
+  }
+
+  const queryAt = hash.indexOf('?');
+  const path = queryAt < 0 ? hash.slice(2) : hash.slice(2, queryAt);
+  const query = queryAt < 0 ? '' : hash.slice(queryAt + 1);
+  const rawSegments = path ? path.split('/') : [];
+  if (rawSegments.some((segment) => !segment)) return false;
+  const segments = rawSegments.map((segment) => decodeURIComponent(segment));
+  const name = segments[0];
+  const params = new URLSearchParams(query);
+  const keys = [...params.keys()];
+  if (new Set(keys).size !== keys.length) return false;
+  const onlyQueryKeys = (allowed: readonly string[]) => keys.every((key) => allowed.includes(key));
+
+  if (!name) return segments.length === 0 && !query;
+  if (name === 'page') return segments.length === 2 && Boolean(segments[1]) && onlyQueryKeys(['find', 'anchor']);
+  if (name === 'tags') return segments.length >= 1 && onlyQueryKeys([]);
+  if (name === 'review') return segments.length <= 2 && onlyQueryKeys([]);
+  if (name === 'search') return segments.length === 1 && onlyQueryKeys(['q']);
+  if (name === 'graph' || name === 'agent') return segments.length <= 2 && onlyQueryKeys([]);
+  return ['tasks', 'templates', 'journal', 'trash', 'archive', 'files'].includes(name) &&
+    segments.length === 1 &&
+    onlyQueryKeys([]);
+}
+
+function validHistoryTargets(history: {
+  readonly hash: string;
+  readonly back: readonly string[];
+  readonly forward: readonly string[];
+}): boolean {
+  return (
+    isLocalRouteHash(history.hash) &&
+    history.back.every(isLocalRouteHash) &&
+    history.forward.every(isLocalRouteHash)
+  );
+}
+
+function validLegacyTargets(snapshot: LegacyTabsSnapshot): boolean {
+  return (
+    snapshot.tabs.every(
+      (tab) =>
+        validHistoryTargets(tab) &&
+        (!tab.side || validHistoryTargets({ ...tab.side, hash: tab.side.hash })),
+    ) &&
+    snapshot.closed.every(isLocalRouteHash)
+  );
+}
+
+function validCurrentTargets(snapshot: CurrentTabsSnapshot): boolean {
+  return (
+    snapshot.layout.tabs.every((tab) =>
+      validHistoryTargets({ hash: tab.target, back: [...tab.back], forward: [...tab.forward] }),
+    ) && snapshot.closed.every(isLocalRouteHash)
+  );
+}
+
+function freshState(
+  hash: string,
+  persistenceIssue: string | null,
+  persistenceMode: 'legacy' | 'temporary',
+  observedRaw: string | null,
+): TabState {
+  const id = newTabId();
+  return {
+    tabs: [{ id, hash, back: [], forward: [], side: null }],
+    active: id,
+    pane: 'main',
+    closed: [],
+    ...stateMetadata(persistenceMode, observedRaw, {
+      persistenceIssue,
+      hasExplicitLaunchRoute: Boolean(launchHash()),
+    }),
+  };
+}
+
+function launchHash(): string | null {
+  const hash = window.location.hash;
+  return hash && hash !== '#/' && isLocalRouteHash(hash) ? hash : null;
+}
+
+type StartupPositionParameter = 'find' | 'anchor';
+
+interface StartupPositionOverlay {
+  readonly tabId: string;
+  readonly sourceHash: string;
+  readonly pageId: string;
+  readonly cleanHash: string;
+  readonly remaining: Set<StartupPositionParameter>;
+}
+
+let startupPositionOverlay: StartupPositionOverlay | null = null;
+
+function startupPositionOverlayFor(hash: string, tabId: string): StartupPositionOverlay | null {
+  if (!launchHash() || hash !== window.location.hash) return null;
+  const queryAt = hash.indexOf('?');
+  if (queryAt < 0) return null;
+  const path = hash.slice(2, queryAt).split('/');
+  if (path.length !== 2 || path[0] !== 'page' || !path[1]) return null;
+  const pageId = decodeURIComponent(path[1]);
+  const params = new URLSearchParams(hash.slice(queryAt + 1));
+  const remaining = new Set<StartupPositionParameter>();
+  if (params.get('find')) remaining.add('find');
+  if (params.get('anchor')) remaining.add('anchor');
+  if (remaining.size === 0) return null;
+  return {
+    tabId,
+    sourceHash: hash,
+    pageId,
+    cleanHash: `#/page/${encodeURIComponent(pageId)}`,
+    remaining,
+  };
+}
+
+function overlayLaunchHash(tabs: Tab[], active: string): Tab[] {
+  const target = launchHash();
+  if (!target) return tabs;
+  return tabs.map((tab) =>
+    tab.id !== active || tab.hash === target
+      ? tab
+      : { ...tab, hash: target },
+  );
+}
+
+function legacyRuntime(snapshot: LegacyTabsSnapshot, raw: string): TabState {
+  const tabs = snapshot.tabs.map((tab): Tab => ({
+    id: tab.id,
+    hash: tab.hash,
+    back: [...tab.back],
+    forward: [...tab.forward],
+    side: tab.side ? { hash: tab.side.hash, back: [...tab.side.back], forward: [...tab.side.forward] } : null,
+    ...(tab.pinned ? { pinned: true } : {}),
+  }));
+  const active = snapshot.active;
+  const activeTab = tabs.find((tab) => tab.id === active)!;
+  const restoredTabs = overlayLaunchHash(tabs, active);
+  return {
+    tabs: restoredTabs,
+    active,
+    pane: snapshot.pane === 'side' && activeTab.side ? 'side' : 'main',
+    closed: [...snapshot.closed],
+    ...stateMetadata('legacy', raw, {
+      restoredFromStorage: true,
+      restoreMainHashOnStart: !launchHash() && window.location.hash !== activeTab.hash,
+      hasExplicitLaunchRoute: Boolean(launchHash()),
+    }),
+  };
+}
+
+function instanceHistory(instance: PaneTabInstance<string>): PaneHistory {
+  return { hash: instance.target, back: [...instance.back], forward: [...instance.forward] };
+}
+
+function legacyRuntimeFromCurrent(snapshot: CurrentTabsSnapshot, raw: string): TabState | null {
+  const { layout } = snapshot;
+  const leaves = visiblePaneLeaves(layout);
+  if (leaves.length < 1 || leaves.length > 2 || leaves.some((leaf) => leaf.tabId === null)) return null;
+
+  const instancesById = new Map(layout.tabs.map((instance) => [instance.id, instance]));
+  const groups = new Map<string, PaneTabInstance<string>[]>();
+  for (const instance of layout.tabs) {
+    const group = groups.get(instance.groupId) ?? [];
+    group.push(instance);
+    groups.set(instance.groupId, group);
+  }
+
+  const instanceIds: Record<string, { main: string; side?: string }> = {};
+  const tabs: Tab[] = [];
+  for (const [groupId, group] of groups) {
+    if (group.length < 1 || group.length > 2) return null;
+    let main: PaneTabInstance<string> | undefined;
+    let side: PaneTabInstance<string> | undefined;
+    if (group.length === 1) main = group[0];
+    else {
+      main = group.find((item) => item.id === groupId);
+      side = group.find((item) => isSideInstanceIdFor(groupId, item.id));
+      if (!main || !side || main.id === side.id) return null;
+      if (Boolean(main.pinned) !== Boolean(side.pinned)) return null;
+    }
+    if (!main) return null;
+    instanceIds[groupId] = side ? { main: main.id, side: side.id } : { main: main.id };
+    tabs.push({
+      id: groupId,
+      ...instanceHistory(main),
+      side: side ? instanceHistory(side) : null,
+      ...(main.pinned ? { pinned: true } : {}),
+    });
+  }
+
+  const root = layout.root;
+  let firstLeaf: PaneLeaf;
+  if (root.kind === 'leaf') firstLeaf = root;
+  else {
+    if (root.first.kind !== 'leaf' || root.second.kind !== 'leaf') return null;
+    firstLeaf = root.first;
+  }
+  const activeInstanceId = firstLeaf.tabId;
+  const activeInstance = activeInstanceId ? instancesById.get(activeInstanceId) : undefined;
+  if (!activeInstance) return null;
+  const active = activeInstance.groupId;
+  const activeTab = tabs.find((tab) => tab.id === active);
+  const activeIds = instanceIds[active];
+  if (!activeTab || !activeIds || activeIds.main !== activeInstance.id) return null;
+
+  let pane: PaneId = 'main';
+  if (layout.root.kind === 'split') {
+    if (
+      layout.root.axis !== 'columns' ||
+      layout.root.first.kind !== 'leaf' ||
+      layout.root.second.kind !== 'leaf' ||
+      layout.root.first.tabId !== activeIds.main ||
+      !activeIds.side ||
+      layout.root.second.tabId !== activeIds.side
+    )
+      return null;
+    if (layout.focusedPaneId === layout.root.second.id) pane = 'side';
+    else if (layout.focusedPaneId !== layout.root.first.id) return null;
+  } else if (layout.root.tabId !== activeIds.main || activeTab.side) return null;
+
+  if (!tabs.every((tab) => tab.id !== active || Boolean(tab.side) === (leaves.length === 2))) return null;
+  const restoredTabs = overlayLaunchHash(tabs, active);
+  const splitShare = layout.root.kind === 'split' ? layout.root.ratio : null;
+  return {
+    tabs: restoredTabs,
+    active,
+    pane,
+    closed: [...snapshot.closed],
+    ...stateMetadata('current', raw, {
+      layoutTemplate: layout,
+      instanceIds,
+      restoredFromStorage: true,
+      restoreMainHashOnStart: !launchHash() && window.location.hash !== activeTab.hash,
+      hasExplicitLaunchRoute: Boolean(launchHash()),
+      splitShare,
+    }),
+  };
+}
+
+function load(): TabState {
+  const here = isLocalRouteHash(window.location.hash) ? window.location.hash : '#/';
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(KEY);
+  } catch {
+    return freshState(here, 'storage-unavailable', 'temporary', null);
+  }
+  if (raw === null) return freshState(here, null, 'legacy', null);
+
+  const parsed = readPaneTabsSnapshot(raw);
+  if (!isLosslessPaneTabsSource(raw)) return freshState(here, 'unsupported-snapshot', 'temporary', raw);
+  if (parsed.kind === 'legacy') {
+    if (!validLegacyTargets(parsed.snapshot)) return freshState(here, 'unsupported-route', 'temporary', raw);
+    return legacyRuntime(parsed.snapshot, raw);
+  }
+  if (parsed.kind === 'current') {
+    if (!validCurrentTargets(parsed.snapshot)) return freshState(here, 'unsupported-route', 'temporary', raw);
+    const restored = legacyRuntimeFromCurrent(parsed.snapshot, raw);
+    return restored ?? freshState(here, 'unsupported-layout', 'temporary', raw);
+  }
+  return freshState(here, 'unsupported-snapshot', 'temporary', raw);
+}
+
 let state: TabState | null = null;
-const current = (): TabState => (state ??= load());
+const current = (): TabState => {
+  if (state) return state;
+  state = load();
+  startupPositionOverlay = startupPositionOverlayFor(window.location.hash, state.active);
+  return state;
+};
 
 function set(next: TabState): void {
-  state = next;
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next));
-  } catch {
-    // not remembering tabs is harmless
+  const overlay = startupPositionOverlay;
+  if (overlay) {
+    const owner = next.tabs.find((tab) => tab.id === overlay.tabId);
+    const previousOwner = state?.tabs.find((tab) => tab.id === overlay.tabId);
+    const legitimateCleanup =
+      startupNavigationSuppressionDepth > 0 &&
+      previousOwner?.hash === overlay.sourceHash &&
+      owner?.hash === overlay.cleanHash;
+    if (
+      next.active !== overlay.tabId ||
+      !owner ||
+      (owner.hash !== overlay.sourceHash && owner.hash !== overlay.cleanHash) ||
+      (previousOwner?.hash !== owner.hash && !legitimateCleanup)
+    )
+      startupPositionOverlay = null;
   }
+  if (startupNavigationSuppressionDepth > 0) {
+    state = next;
+    for (const listener of listeners) listener();
+    return;
+  }
+  let persisted = next;
+  if (next.persistenceMode !== 'temporary') {
+    let result: PaneTabsWriteResult;
+    try {
+      result =
+        next.persistenceMode === 'current'
+          ? persistPaneTabsSnapshot(localStorage, currentSnapshot(next), next.closed, next.observedRaw)
+          : persistLegacyTabsSnapshot(localStorage, legacySnapshot(next), next.observedRaw);
+    } catch {
+      result = { kind: 'storage-error', operation: 'write' };
+    }
+    if (result.kind === 'written' || result.kind === 'unchanged') {
+      persisted = { ...next, observedRaw: result.raw, persistenceIssue: null };
+    } else {
+      persisted = {
+        ...next,
+        persistenceMode: 'temporary',
+        persistenceIssue: result.kind === 'conflict' ? 'storage-conflict' : 'storage-unavailable',
+      };
+    }
+  }
+  state = persisted;
   for (const listener of listeners) listener();
+}
+
+function legacySnapshot(value: TabState): LegacyTabsSnapshot {
+  return {
+    tabs: value.tabs.map((tab) => ({
+      id: tab.id,
+      hash: tab.hash,
+      back: [...tab.back],
+      forward: [...tab.forward],
+      side: tab.side
+        ? { hash: tab.side.hash, back: [...tab.side.back], forward: [...tab.side.forward] }
+        : null,
+      ...(tab.pinned ? { pinned: true } : {}),
+    })),
+    active: value.active,
+    pane: value.pane,
+    closed: [...value.closed],
+  };
+}
+
+function currentSnapshot(value: TabState): PaneLayout<PaneTabInstance<string>> {
+  const template = value.layoutTemplate;
+  if (!template) throw new Error('A v2 session needs its saved layout template.');
+  const mainIds = value.tabs.map((tab) => value.instanceIds[tab.id]?.main ?? tab.id);
+  const usedIds = new Set(mainIds);
+  if (usedIds.size !== mainIds.length) throw new Error('Duplicate main pane instance id.');
+  const tabs: PaneTabInstance<string>[] = [];
+  for (const tab of value.tabs) {
+    const ids = value.instanceIds[tab.id] ?? { main: tab.id };
+    tabs.push({
+      id: ids.main,
+      groupId: tab.id,
+      target: tab.hash,
+      back: [...tab.back],
+      forward: [...tab.forward],
+      ...(tab.pinned ? { pinned: true } : {}),
+    });
+    if (tab.side) {
+      let sideId = ids.side;
+      if (!sideId) sideId = allocateSideInstanceId(tab.id, usedIds);
+      else {
+        if (usedIds.has(sideId)) throw new Error('Duplicate side pane instance id.');
+        usedIds.add(sideId);
+      }
+      value.instanceIds[tab.id] = { main: ids.main, side: sideId };
+      tabs.push({
+        id: sideId,
+        groupId: tab.id,
+        target: tab.side.hash,
+        back: [...tab.side.back],
+        forward: [...tab.side.forward],
+        ...(tab.pinned ? { pinned: true } : {}),
+      });
+    } else if (ids.side) {
+      value.instanceIds[tab.id] = { main: ids.main };
+    }
+  }
+
+  const active = value.tabs.find((tab) => tab.id === value.active);
+  if (!active) throw new Error('The active tab is missing.');
+  const ids = value.instanceIds[active.id] ?? { main: active.id };
+  const sourceRoot = template.root;
+  const first = sourceRoot.kind === 'split' ? sourceRoot.first : sourceRoot;
+  const second = sourceRoot.kind === 'split' ? sourceRoot.second : null;
+  const firstLeaf: PaneLeaf = { kind: 'leaf', id: first.id, tabId: ids.main };
+  let root: PaneNode = firstLeaf;
+  let focusedPaneId = firstLeaf.id;
+  if (active.side) {
+    let sideId = ids.side;
+    if (!sideId) sideId = allocateSideInstanceId(active.id, usedIds);
+    value.instanceIds[active.id] = { main: ids.main, side: sideId };
+    const secondLeaf: PaneLeaf = {
+      kind: 'leaf',
+      id: second?.kind === 'leaf' ? second.id : `${template.id}:pane:2`,
+      tabId: sideId,
+    };
+    const split = sourceRoot.kind === 'split' ? sourceRoot : null;
+    root = {
+      kind: 'split',
+      id: split?.id ?? `${template.id}:split:root`,
+      axis: 'columns',
+      ratio: value.splitShare ?? split?.ratio ?? 0.5,
+      first: firstLeaf,
+      second: secondLeaf,
+    };
+    if (value.pane === 'side') focusedPaneId = secondLeaf.id;
+  }
+  return { ...template, root, focusedPaneId, tabs };
 }
 
 const activeTab = (now = current()): Tab => now.tabs.find((tab) => tab.id === now.active) ?? now.tabs[0]!;
@@ -107,6 +516,7 @@ function updateActive(change: (tab: Tab) => Tab, extra: Partial<TabState> = {}):
 let arriving: string | null = null;
 
 function go(hash: string): void {
+  if (!isLocalRouteHash(hash)) return;
   if (window.location.hash === hash || (hash === '#/' && !window.location.hash)) return;
   arriving = hash;
   window.location.hash = hash;
@@ -127,15 +537,24 @@ export function claimNavigation(): boolean {
   return true;
 }
 
-export function startTabs(): () => void {
-  current();
+export interface StartTabsOptions {
+  readonly restoreMainHash?: boolean;
+}
+
+export function startTabs(options: StartTabsOptions = {}): () => void {
+  const initial = current();
   const onHash = () => {
     const hash = window.location.hash || '#/';
     const tab = activeTab();
     const expected = arriving === hash;
     arriving = null;
     if (tab.hash === hash) return;
+    if (!isLocalRouteHash(hash)) return;
+    startupWorkCancelled = true;
     updateActive((item) => (expected ? { ...item, hash } : { ...item, ...visit(item, hash, false) }));
+  };
+  const cancelStartupWork = () => {
+    startupWorkCancelled = true;
   };
   // ctrl or cmd click, or a middle click, on anything that points at a page opens it in a new tab behind
   // the one you are on, with shift as well it comes to the front. alt click opens it beside the page
@@ -176,6 +595,20 @@ export function startTabs(): () => void {
   window.addEventListener('mousedown', onMouseButton, true);
   window.addEventListener('mouseup', onMouseButton, true);
   window.addEventListener('keydown', onKey, true);
+  window.addEventListener('pointerdown', cancelStartupWork, true);
+  window.addEventListener('keydown', cancelStartupWork, true);
+  window.addEventListener('wheel', cancelStartupWork, true);
+  window.addEventListener('touchstart', cancelStartupWork, true);
+  const shouldRestoreMainHash = initial.restoreMainHashOnStart;
+  initial.restoreMainHashOnStart = false;
+  if (shouldRestoreMainHash && options.restoreMainHash !== false) {
+    const hash = activeTab(initial).hash;
+    if (isLocalRouteHash(hash) && hash !== window.location.hash) {
+      arriving = hash;
+      history.replaceState(null, '', hash);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }
+  }
   return () => {
     window.removeEventListener('hashchange', onHash);
     window.removeEventListener('click', onClick, true);
@@ -183,7 +616,75 @@ export function startTabs(): () => void {
     window.removeEventListener('mousedown', onMouseButton, true);
     window.removeEventListener('mouseup', onMouseButton, true);
     window.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('pointerdown', cancelStartupWork, true);
+    window.removeEventListener('keydown', cancelStartupWork, true);
+    window.removeEventListener('wheel', cancelStartupWork, true);
+    window.removeEventListener('touchstart', cancelStartupWork, true);
   };
+}
+
+/** Applies the chosen start page without writing a startup-only route overlay to tab storage. */
+export function runStartupNavigation(action: () => void): boolean {
+  if (startupWorkCancelled) return false;
+  startupNavigationSuppressionDepth += 1;
+  try {
+    action();
+  } finally {
+    startupNavigationSuppressionDepth -= 1;
+  }
+  return true;
+}
+
+/** Cleans only a reading position carried by the explicit launch hash, without persisting that startup overlay. */
+export function consumeStartupLaunchPosition(
+  pane: PaneId,
+  pageId: string,
+  parameter: StartupPositionParameter,
+): boolean {
+  if (!isStartupLaunchPosition(pane, pageId, parameter)) return false;
+  const overlay = startupPositionOverlay!;
+  const tab = activeTab();
+  overlay.remaining.delete(parameter);
+
+  if (tab.hash !== overlay.cleanHash) {
+    startupNavigationSuppressionDepth += 1;
+    try {
+      updateActive((item) => ({ ...item, hash: overlay.cleanHash }));
+    } finally {
+      startupNavigationSuppressionDepth -= 1;
+    }
+  }
+  if (window.location.hash !== overlay.cleanHash) {
+    history.replaceState(null, '', overlay.cleanHash);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  }
+  if (overlay.remaining.size === 0) startupPositionOverlay = null;
+  return true;
+}
+
+function isStartupLaunchPosition(
+  pane: PaneId,
+  pageId: string,
+  parameter: StartupPositionParameter,
+): boolean {
+  const overlay = startupPositionOverlay;
+  if (!overlay || pane !== 'main' || overlay.pageId !== pageId || !overlay.remaining.has(parameter)) return false;
+  const now = current();
+  const active = activeTab(now);
+  const currentHash = window.location.hash || '#/';
+  if (
+    now.active !== overlay.tabId ||
+    active.hash !== overlay.sourceHash && active.hash !== overlay.cleanHash ||
+    currentHash !== overlay.sourceHash && currentHash !== overlay.cleanHash
+  ) {
+    startupPositionOverlay = null;
+    return false;
+  }
+  return true;
+}
+
+export function startupReadingFocusAllowed(): boolean {
+  return !startupWorkCancelled;
 }
 
 function paneAt(target: EventTarget | null): PaneId {
@@ -200,7 +701,8 @@ export function targetPane(): PaneId {
 // the hash shown in the pane navigation goes to
 export function activeHash(): string {
   const tab = activeTab();
-  return targetPane() === 'side' ? tab.side!.hash : window.location.hash || '#/';
+  const focused = targetPane() === 'side' ? tab.side!.hash : window.location.hash || '#/';
+  return isLocalRouteHash(focused) ? focused : tab.hash;
 }
 
 export function setActivePane(pane: PaneId): void {
@@ -209,16 +711,38 @@ export function setActivePane(pane: PaneId): void {
   if (now.pane !== next) set({ ...now, pane: next });
 }
 
+export function setRestoredSplitShare(ratio: number): void {
+  const now = current();
+  if (now.persistenceMode !== 'current' || !Number.isFinite(ratio)) return;
+  const nextRatio = Math.min(0.8, Math.max(0.2, ratio));
+  if (now.splitShare === nextRatio) return;
+  const layoutTemplate = now.layoutTemplate;
+  const root = layoutTemplate?.root;
+  set({
+    ...now,
+    splitShare: nextRatio,
+    layoutTemplate:
+      layoutTemplate && root?.kind === 'split'
+        ? { ...layoutTemplate, root: { ...root, ratio: nextRatio } }
+        : layoutTemplate,
+  });
+}
+
 // shows a place in the main side, replacing keeps back and forward as they are. a pinned tab keeps its
 // place, anywhere else it goes opens in a new tab beside it
 export function showInMain(hash: string, replace = false): void {
-  if (window.location.hash === hash) return;
+  if (!isLocalRouteHash(hash)) return;
+  if (window.location.hash === hash) {
+    if (replace && activeTab().hash !== hash) updateActive((item) => ({ ...item, hash }));
+    return;
+  }
   const place = (value: string) => (value || '#/').split('?')[0];
   if (!replace && activeTab().pinned && place(hash) !== place(activeTab().hash)) {
     openTab(hash);
     return;
   }
   if (!replace) {
+    if (startupPositionOverlay && hash !== window.location.hash) startupPositionOverlay = null;
     window.location.hash = hash;
     return;
   }
@@ -229,6 +753,7 @@ export function showInMain(hash: string, replace = false): void {
 
 // shows a place in the side of the split, used by navigation while that side is active
 export function showInSide(hash: string, replace = false): void {
+  if (!isLocalRouteHash(hash)) return;
   const tab = activeTab();
   if (!tab.side) return;
   updateActive((item) => ({ ...item, side: visit(item.side!, hash, replace) }));
@@ -236,6 +761,7 @@ export function showInSide(hash: string, replace = false): void {
 
 // splits the tab, the new side shows the given place and becomes where navigation goes
 export function openSide(hash = activeHash()): void {
+  if (!isLocalRouteHash(hash)) return;
   updateActive((item) => ({ ...item, side: { hash, back: [], forward: [] } }), { pane: 'side' });
 }
 
@@ -290,6 +816,7 @@ export function goForward(pane: PaneId = targetPane()): void {
 // way one after another line up in the order they were opened
 let backgroundRun: { from: string; last: string } | null = null;
 export function openTab(hash = '#/', options: { background?: boolean } = {}): void {
+  if (!isLocalRouteHash(hash)) return;
   const now = current();
   if (now.tabs.length >= MAX_TABS) {
     if (!options.background) go(hash);

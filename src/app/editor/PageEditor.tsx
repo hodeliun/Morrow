@@ -29,7 +29,8 @@ import { toast } from '../ui';
 import { Popover } from '../components/Popover';
 import { createPage, openToday } from '../operations';
 import { navigate, openPage } from '../router';
-import { targetPane, usePane } from '../tabs';
+import { consumeStartupLaunchPosition, startupReadingFocusAllowed, targetPane, usePane } from '../tabs';
+import { canFocusLaunchPosition } from '../readingFocus';
 import { getSession, getState } from '../workspace';
 import type { BlockMenuRequest } from './BlockHandle';
 import { focusedEditor, setFocusedEditor } from './commits';
@@ -665,6 +666,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
   // opens with the search match selected and in view
   useEffect(() => {
     if (!editor || !find) return;
+    const startupOverlay = consumeStartupLaunchPosition(pane, pageId, 'find');
     openedAtPlace.add(editor);
     const term = find.toLowerCase();
     let found: { from: number; to: number } | null = null;
@@ -680,15 +682,19 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     if (match) {
       // a match inside a folded toggle opens the toggle, so it can be seen
       editor.view.dispatch(revealAt(editor.state.tr, match.from));
-      editor.chain().focus().setTextSelection(match).scrollIntoView().run();
+      const selection = editor.chain();
+      if (canFocusLaunchPosition(startupOverlay, startupReadingFocusAllowed(), targetPane() === pane))
+        selection.focus();
+      selection.setTextSelection(match).scrollIntoView().run();
     }
-    navigate({ name: 'page', id: pageId, find: null }, { replace: true, pane });
+    if (!startupOverlay) navigate({ name: 'page', id: pageId, find: null }, { replace: true, pane });
   }, [editor, find, pageId, pane]);
 
   // opens at the heading or block a link pointed at, briefly lit so the eye finds it. file:id opens at the
   // picture or file it names, from the pages listed under a file in Files
   useEffect(() => {
     if (!editor || !anchor) return;
+    const startupOverlay = consumeStartupLaunchPosition(pane, pageId, 'anchor');
     // the page is not put back where it was last left, which would scroll away from the block
     openedAtPlace.add(editor);
     let target: number | null = null;
@@ -715,7 +721,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
         easing: 'ease-out',
       });
     }
-    navigate({ name: 'page', id: pageId, find: null }, { replace: true, pane });
+    if (!startupOverlay) navigate({ name: 'page', id: pageId, find: null }, { replace: true, pane });
   }, [editor, anchor, pageId, pane]);
 
   // a picture's menu asks for it to be cropped
