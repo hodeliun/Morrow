@@ -91,6 +91,35 @@ describe('McpVaultManager', () => {
     expect(readAfterAppend.markdown).toContain('Additional line at the bottom');
   });
 
+  it('applies a row default through the existing direct MCP create path', async () => {
+    await writeFile(
+      path.join(tempDir, 'Records.md'),
+      [
+        '---',
+        'kind: database',
+        'database:',
+        '  properties:',
+        '    - id: state',
+        '      name: State',
+        '      type: text',
+        '      fillMode: default',
+        '      defaultValue: Ready',
+        '  views: []',
+        '---',
+        '# Records',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const manager = await McpVaultManager.open(tempDir);
+
+    const created = await manager.createPage({ title: 'Task', parent: 'Records' });
+
+    expect(created.page.properties.state).toBe('Ready');
+    const onDisk = await readFile(path.join(tempDir, created.path), 'utf8');
+    expect(onDisk).toContain('State: Ready');
+  });
+
   it('lists tags and builds graph topology', async () => {
     const manager = await McpVaultManager.open(tempDir);
     const tags = manager.listTags();

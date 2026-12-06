@@ -95,6 +95,7 @@ import type {
 } from '../../../core/model';
 import { fileUrl } from '../../platform/attachments';
 import { newId, pickFiles, saveFile } from '../../platform/files';
+import { rowCreationUndoAction } from '../../operations';
 import { eventsToIcs, parseIcs } from '../../../core/ics';
 import { toast } from '../../ui';
 import { openPage } from '../../router';
@@ -558,7 +559,11 @@ async function importIcs(dbId: PageId, propId: string): Promise<void> {
 
 function newRowAndOpen(dbId: PageId, values: Record<string, PropValue>): void {
   const id = createRow(dbId, values);
-  if (id) openPage(id);
+  if (id) {
+    const action = rowCreationUndoAction(dbId, id);
+    toast(t('database.rowCreated'), action ? { action } : {});
+    openPage(id);
+  }
 }
 
 function withViewType(current: ViewDef, type: ViewType, database: DatabaseDef): ViewDef {
@@ -2534,7 +2539,11 @@ function TableView({
           className="db-new-row"
           onClick={() => {
             const id = createRow(dbId);
-            if (id) setFocusNew(id);
+            if (id) {
+              const action = rowCreationUndoAction(dbId, id);
+              toast(t('database.rowCreated'), action ? { action } : {});
+              setFocusNew(id);
+            }
           }}
         >
           <Plus size={14} /> {t('database.new')}

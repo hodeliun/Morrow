@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { bindFormulaReferences } from './formulaBindings';
 import { applyCommand } from './commands';
 import type { Command } from './commands';
 import { emptyWorkspace } from './model';
-import type { DocNode, WorkspaceState } from './model';
+import type { DatabaseDef, DocNode, PropDef, WorkspaceState } from './model';
 import { archivedPages, childrenOf, isEffectivelyTrashed, livePages } from './tree';
 
 function run(state: WorkspaceState, ...commands: Command[]): WorkspaceState {
@@ -65,6 +66,327 @@ describe('page creation and hierarchy', () => {
     });
     expect(state.pages.a!.title).toBe('Line one');
     expect(state.pages.a!.updatedAt).toBe(2);
+  });
+});
+
+describe('database row defaults', () => {
+  const numberProperty = (id: string, name: string, extras: Partial<PropDef> = {}): PropDef => ({
+    id,
+    name,
+    type: 'number',
+    options: [],
+    ...extras,
+  });
+
+  const bindLocalFormulaColumns = (properties: PropDef[], databaseId = 'db'): DatabaseDef => {
+    const draft: DatabaseDef = { properties, views: [] };
+    const pages = [{ id: databaseId, title: 'Table', kind: 'database', database: draft }];
+    return {
+      ...draft,
+      properties: properties.map((property) => {
+        if (property.type === 'formula' && property.formula !== undefined) {
+          return {
+            ...property,
+            formulaBindings: bindFormulaReferences(
+              property.formula,
+              databaseId,
+              pages,
+              property.formulaBindings ?? [],
+            ),
+          };
+        }
+        if (property.defaultFormula !== undefined) {
+          return {
+            ...property,
+            defaultFormulaBindings: bindFormulaReferences(
+              property.defaultFormula,
+              databaseId,
+              pages,
+              property.defaultFormulaBindings ?? [],
+            ),
+          };
+        }
+        return property;
+      }),
+    };
+  };
+
+  it('materializes literal defaults once and lets explicit zero, false, and blank values win', () => {
+    const properties: PropDef[] = [
+      numberProperty('default-number', 'Default number', { fillMode: 'default', defaultValue: 12 }),
+      { id: 'default-false', name: 'Default false', type: 'checkbox', options: [], fillMode: 'default', defaultValue: false },
+      { id: 'default-null', name: 'Default null', type: 'text', options: [], fillMode: 'default', defaultValue: null },
+      { id: 'explicit-number', name: 'Explicit number', type: 'number', options: [], fillMode: 'default', defaultValue: 12 },
+      { id: 'explicit-false', name: 'Explicit false', type: 'checkbox', options: [], fillMode: 'default', defaultValue: true },
+      { id: 'explicit-text', name: 'Explicit text', type: 'text', options: [], fillMode: 'default', defaultValue: 'fallback' },
+      {
+        id: 'explicit-list', name: 'Explicit list', type: 'multiSelect', options: [{ id: 'choice', name: 'Choice', color: 'blue' }],
+        fillMode: 'default', defaultValue: ['choice'],
+      },
+    ];
+    const database: DatabaseDef = { properties, views: [] };
+    const parent = applyCommand(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database } as Partial<Command>),
+    );
+    if (!parent.ok) throw new Error(parent.error);
+
+    const made = applyCommand(
+      parent.value.state,
+      create('row', 'db', {
+        properties: { 'explicit-number': 0, 'explicit-false': false, 'explicit-text': '', 'explicit-list': [] },
+      } as Partial<Command>),
+    );
+    if (!made.ok) throw new Error(made.error);
+    const row = made.value.state.pages.row!;
+
+    expect(row.properties).toMatchObject({
+      'default-number': 12,
+      'default-false': false,
+      'default-null': null,
+      'explicit-number': 0,
+      'explicit-false': false,
+      'explicit-text': '',
+      'explicit-list': [],
+    });
+    for (const id of ['default-null', 'explicit-text', 'explicit-list'])
+      expect(Object.hasOwn(row.properties, id)).toBe(true);
+
+    const restored = run(made.value.state, { type: 'page.trash', id: 'row', now: 2 }, { type: 'page.restore', id: 'row' });
+    expect(restored.pages.row?.properties).toEqual(row.properties);
+    expect(restored.pages.row?.id).toBe('row');
+  });
+
+  it('evaluates local calculated defaults against the creation snapshot and stable property IDs', () => {
+    const oldName = numberProperty('input', 'Old');
+    const firstFormula = 'prop("Old") + 3';
+    const secondFormula = 'thisRow.Old * 3';
+    const original: DatabaseDef = { properties: [oldName], views: [] };
+    const pages = [{ id: 'db', title: 'Table', kind: 'database', database: original }];
+    const firstBindings = bindFormulaReferences(firstFormula, 'db', pages);
+    const secondBindings = bindFormulaReferences(secondFormula, 'db', pages);
+    const renamed: PropDef = { ...oldName, name: 'Renamed' };
+    const database: DatabaseDef = {
+      properties: [
+        renamed,
+        numberProperty('first', 'First', {
+          fillMode: 'default', defaultFormula: firstFormula, defaultFormulaBindings: firstBindings,
+        }),
+        numberProperty('second', 'Second', {
+          fillMode: 'default', defaultFormula: secondFormula, defaultFormulaBindings: secondBindings,
+        }),
+        numberProperty('zero', 'Zero', { fillMode: 'default', defaultFormula: '0' }),
+        { id: 'false', name: 'False', type: 'checkbox', options: [], fillMode: 'default', defaultFormula: 'false' },
+        { id: 'null', name: 'Null', type: 'text', options: [], fillMode: 'default', defaultFormula: 'null' },
+        numberProperty('created-at', 'Created at', { fillMode: 'default', defaultFormula: 'now()' }),
+      ],
+      views: [],
+    };
+    const parent = applyCommand(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database } as Partial<Command>),
+    );
+    if (!parent.ok) throw new Error(parent.error);
+    const made = applyCommand(
+      parent.value.state,
+      create('row', 'db', { now: Date.UTC(2026, 10, 10), properties: { input: 4 } } as Partial<Command>),
+    );
+    if (!made.ok) throw new Error(made.error);
+    expect(made.value.state.pages.row?.properties).toMatchObject({
+      input: 4,
+      first: 7,
+      second: 12,
+      zero: 0,
+      false: false,
+      null: null,
+      'created-at': Date.UTC(2026, 10, 10),
+    });
+    expect(Object.hasOwn(made.value.state.pages.row!.properties, 'null')).toBe(true);
+  });
+
+  it('orders defaults through continuous local formula columns regardless of schema order', () => {
+    const derived = numberProperty('derived', 'Derived', {
+      fillMode: 'default',
+      defaultFormula: 'thisRow.Middle + 1',
+    });
+    const middle: PropDef = {
+      id: 'middle',
+      name: 'Middle',
+      type: 'formula',
+      options: [],
+      formula: 'If(IsBlank(thisRow.Basis), 2, thisRow.Basis * 2)',
+    };
+    const basis = numberProperty('basis', 'Basis', { fillMode: 'default', defaultFormula: '40 + 2' });
+
+    for (const ordered of [[derived, middle, basis], [basis, middle, derived]]) {
+      const database = bindLocalFormulaColumns(ordered);
+      const parent = applyCommand(
+        emptyWorkspace(),
+        create('db', null, { kind: 'database', database } as Partial<Command>),
+      );
+      if (!parent.ok) throw new Error(parent.error);
+      const made = applyCommand(parent.value.state, create('row', 'db'));
+      if (!made.ok) throw new Error(made.error);
+      expect(made.value.state.pages.row?.properties).toMatchObject({ basis: 42, derived: 85 });
+    }
+  });
+
+  it('keeps the official formula dialect for continuous columns reached by a default', () => {
+    const database = bindLocalFormulaColumns([
+      {
+        id: 'derived',
+        name: 'Derived',
+        type: 'text',
+        options: [],
+        fillMode: 'default',
+        defaultFormula: 'thisRow.Joined',
+      },
+      { id: 'joined', name: 'Joined', type: 'formula', options: [], formula: 'join(" ", prop("A"), prop("B"))' },
+      { id: 'a', name: 'A', type: 'text', options: [], fillMode: 'default', defaultValue: 'first' },
+      { id: 'b', name: 'B', type: 'text', options: [], fillMode: 'default', defaultValue: 'second' },
+    ]);
+    const parent = applyCommand(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database } as Partial<Command>),
+    );
+    if (!parent.ok) throw new Error(parent.error);
+
+    const made = applyCommand(parent.value.state, create('row', 'db'));
+
+    if (!made.ok) throw new Error(made.error);
+    expect(made.value.state.pages.row?.properties).toMatchObject({ a: 'first', b: 'second', derived: 'first second' });
+  });
+
+  it('detects a mixed default/formula cycle before creating the row', () => {
+    const database = bindLocalFormulaColumns([
+      numberProperty('derived', 'Derived', {
+        fillMode: 'default',
+        defaultFormula: 'thisRow.Middle + 1',
+      }),
+      {
+        id: 'middle',
+        name: 'Middle',
+        type: 'formula',
+        options: [],
+        formula: 'thisRow.Basis + 1',
+      },
+      numberProperty('basis', 'Basis', {
+        fillMode: 'default',
+        defaultFormula: 'thisRow.Derived + 1',
+      }),
+    ]);
+    const parent = applyCommand(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database } as Partial<Command>),
+    );
+    if (!parent.ok) throw new Error(parent.error);
+
+    const result = applyCommand(parent.value.state, create('row', 'db'));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/cycle/i);
+    expect(parent.value.state.pages.row).toBeUndefined();
+  });
+
+  it('refuses rollups hidden behind continuous formula branches and dynamic local property references', () => {
+    const remoteDatabase: DatabaseDef = {
+      properties: [numberProperty('amount', 'Amount')],
+      views: [],
+    };
+    const remote = applyCommand(
+      emptyWorkspace(),
+      create('remote', null, { kind: 'database', database: remoteDatabase } as Partial<Command>),
+    );
+    if (!remote.ok) throw new Error(remote.error);
+    const withRemoteRow = applyCommand(remote.value.state, create('remote-row', 'remote', { properties: { amount: 10 } } as Partial<Command>));
+    if (!withRemoteRow.ok) throw new Error(withRemoteRow.error);
+    const relation: PropDef = {
+      id: 'linked',
+      name: 'Linked',
+      type: 'relation',
+      options: [],
+      relation: 'remote',
+      relationLimit: 'multiple',
+    };
+    const rolled: PropDef = {
+      id: 'rolled',
+      name: 'Rolled',
+      type: 'formula',
+      options: [],
+      formula: 'rollup("Linked", "Amount", "sum")',
+    };
+    const middle: PropDef = {
+      id: 'middle',
+      name: 'Middle',
+      type: 'formula',
+      options: [],
+      formula: 'If(prop("Rolled"), 20, 2)',
+    };
+    const derived = numberProperty('derived', 'Derived', {
+      fillMode: 'default',
+      defaultFormula: 'thisRow.Middle + 1',
+    });
+    const rollupDatabase = bindLocalFormulaColumns([derived, middle, rolled, relation]);
+    const local = applyCommand(
+      withRemoteRow.value.state,
+      create('db', null, { kind: 'database', database: rollupDatabase } as Partial<Command>),
+    );
+    if (!local.ok) throw new Error(local.error);
+    const rollupAttempt = applyCommand(
+      local.value.state,
+      create('rollup-row', 'db', { properties: { linked: ['remote-row'] } } as Partial<Command>),
+    );
+    expect(rollupAttempt.ok).toBe(false);
+    if (!rollupAttempt.ok) expect(rollupAttempt.error).toMatch(/rollup.*unavailable/i);
+    expect(local.value.state.pages['rollup-row']).toBeUndefined();
+
+    const dynamicDatabase = bindLocalFormulaColumns([
+      derived,
+      {
+        id: 'middle',
+        name: 'Middle',
+        type: 'formula',
+        options: [],
+        formula: 'prop(concat("Ba", "sis")) * 2',
+      },
+      numberProperty('basis', 'Basis', { fillMode: 'default', defaultValue: 42 }),
+    ], 'dynamic-db');
+    const dynamicParent = applyCommand(
+      emptyWorkspace(),
+      create('dynamic-db', null, { kind: 'database', database: dynamicDatabase } as Partial<Command>),
+    );
+    if (!dynamicParent.ok) throw new Error(dynamicParent.error);
+    const dynamicAttempt = applyCommand(dynamicParent.value.state, create('dynamic-row', 'dynamic-db'));
+    expect(dynamicAttempt.ok).toBe(false);
+    if (!dynamicAttempt.ok) expect(dynamicAttempt.error).toMatch(/dynamic property reference/i);
+    expect(dynamicParent.value.state.pages['dynamic-row']).toBeUndefined();
+  });
+
+  it('refuses unsupported defaults atomically, while an explicitly supplied blank bypasses them', () => {
+    const db: DatabaseDef = {
+      properties: [
+        numberProperty('external', 'External', {
+          fillMode: 'default',
+          defaultFormula: 'MissingTable.Amount',
+          defaultFormulaBindings: [{ start: 0, end: 12, source: 'MissingTable', kind: 'database', databaseId: 'missing' }],
+        }),
+      ],
+      views: [],
+    };
+    const parent = applyCommand(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database: db } as Partial<Command>),
+    );
+    if (!parent.ok) throw new Error(parent.error);
+    const before = parent.value.state;
+    const rejected = applyCommand(before, create('row', 'db'));
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.error).toMatch(/outside this table|database/i);
+    expect(before.pages.row).toBeUndefined();
+
+    const explicit = applyCommand(before, create('row', 'db', { properties: { external: null } } as Partial<Command>));
+    expect(explicit.ok).toBe(true);
+    if (explicit.ok) expect(Object.hasOwn(explicit.value.state.pages.row!.properties, 'external')).toBe(true);
   });
 });
 

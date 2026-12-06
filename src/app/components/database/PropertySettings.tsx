@@ -4,7 +4,12 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { filterOpsFor, rowsOf } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
-import { isTimeZoneEligiblePropType } from '../../../core/dateTimeDuration';
+import {
+  formatDateTimeForInput,
+  isTimeZoneEligiblePropType,
+  isValidCivilDate,
+  parseDateTimeInput,
+} from '../../../core/dateTimeDuration';
 import { COLORS, displayTitle, DURATION_UNITS, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
 import type {
   ColorName,
@@ -22,6 +27,7 @@ import type {
   ViewDef,
 } from '../../../core/model';
 import { planPropertyConversion, previewPropertyConversion } from '../../../core/propertyConversion';
+import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { inspectInverseRelation } from '../../../core/relations';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
@@ -50,7 +56,9 @@ import {
 } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
 import { DraftInput } from './PropertyValue';
-import { FormulaEditor } from './FormulaEditor';
+import { FormulaEditor, MAX_FORMULA_LENGTH } from './FormulaEditor';
+import { bindFormulaReferences } from '../../../core/formulaBindings';
+import { adjustFormulaBindings } from './formulaEditorModel';
 import { dateLocale, t } from '../../i18n';
 import { colorLabel, filterLabel, propLabel } from '../../i18n/labels';
 
@@ -562,6 +570,7 @@ export function PropertySettings({
           </div>
         </section>
       )}
+      <RowDefaultSettings dbId={dbId} prop={prop} />
       {(prop.type === 'number' || prop.type === 'formula') && (
         <>
           <div className="field">
@@ -1148,6 +1157,314 @@ export function PropertySettings({
         </button>
       </div>
     </Popover>
+  );
+}
+
+const ROW_DEFAULT_TYPES = new Set<PropType>([
+  'text',
+  'richText',
+  'url',
+  'email',
+  'phone',
+  'number',
+  'checkbox',
+  'date',
+  'datetime',
+  'select',
+  'multiSelect',
+]);
+
+function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
+  if (!ROW_DEFAULT_TYPES.has(prop.type)) return null;
+  const mode = prop.fillMode === 'default' ? 'default' : 'manual';
+  const source = prop.defaultFormula !== undefined ? 'formula' : 'literal';
+  return (
+    <section className="field" data-row-default-settings={prop.id}>
+      <span>{t('database.fillMode')}</span>
+      <div className="segmented" role="radiogroup" aria-label={t('database.fillMode')}>
+        {(['manual', 'default'] as const).map((next) => (
+          <button
+            key={next}
+            type="button"
+            role="radio"
+            data-action={`prop-fill-mode-${next}`}
+            aria-checked={mode === next}
+            className={mode === next ? 'is-active' : ''}
+            onClick={() =>
+              updateProp(dbId, prop.id, (current) => {
+                if (next === 'default') return { ...current, fillMode: 'default' };
+                const {
+                  fillMode: _fillMode,
+                  defaultValue: _defaultValue,
+                  defaultFormula: _defaultFormula,
+                  defaultFormulaBindings: _defaultFormulaBindings,
+                  ...rest
+                } = current;
+                return rest;
+              })
+            }
+          >
+            {t(next === 'default' ? 'database.defaultMode' : 'database.manual')}
+          </button>
+        ))}
+      </div>
+      {mode === 'default' && (
+        <>
+          <span>{t('database.defaultSource')}</span>
+          <div className="segmented" role="radiogroup" aria-label={t('database.defaultSource')}>
+            {(['literal', 'formula'] as const).map((next) => (
+              <button
+                key={next}
+                type="button"
+                role="radio"
+                data-action={`prop-default-source-${next}`}
+                aria-checked={source === next}
+                className={source === next ? 'is-active' : ''}
+                onClick={() =>
+                  updateProp(dbId, prop.id, (current) => {
+                    if (next === 'formula') {
+                      const { defaultValue: _defaultValue, ...rest } = current;
+                      return {
+                        ...rest,
+                        fillMode: 'default',
+                        defaultFormula: current.defaultFormula ?? '',
+                        defaultFormulaBindings: current.defaultFormulaBindings ?? [],
+                      };
+                    }
+                    const {
+                      defaultFormula: _defaultFormula,
+                      defaultFormulaBindings: _defaultFormulaBindings,
+                      ...rest
+                    } = current;
+                    return { ...rest, fillMode: 'default' };
+                  })
+                }
+              >
+                {t(next === 'formula' ? 'database.typeFormula' : 'database.literal')}
+              </button>
+            ))}
+          </div>
+          {source === 'literal' ? (
+            <RowDefaultLiteral dbId={dbId} prop={prop} />
+          ) : (
+            <RowDefaultFormula key={`${prop.id}:${prop.defaultFormula ?? ''}`} dbId={dbId} prop={prop} />
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
+  const value = prop.defaultValue;
+  const setValue = (next: PropValue | undefined) =>
+    updateProp(dbId, prop.id, (current) => {
+      if (next === undefined) {
+        const { defaultValue: _defaultValue, ...rest } = current;
+        return rest;
+      }
+      return { ...current, defaultValue: next };
+    });
+  const label = t('database.defaultValue');
+
+  if (prop.type === 'checkbox') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <select
+          className="text-input small"
+          data-action="prop-default-value"
+          aria-label={label}
+          value={value === true ? 'true' : value === false ? 'false' : ''}
+          onChange={(event) =>
+            setValue(event.target.value === '' ? undefined : event.target.value === 'true')
+          }
+        >
+          <option value="">{t('database.empty')}</option>
+          <option value="true">{t('database.checked')}</option>
+          <option value="false">{t('database.unchecked')}</option>
+        </select>
+      </label>
+    );
+  }
+  if (prop.type === 'select') {
+    const selected = typeof value === 'string'
+      ? prop.options.find((option) => option.id === value || option.name.toLowerCase() === value.toLowerCase())?.id ?? ''
+      : '';
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <select
+          className="text-input small"
+          data-action="prop-default-value"
+          aria-label={label}
+          value={selected}
+          onChange={(event) => setValue(event.target.value || undefined)}
+        >
+          <option value="">{t('database.empty')}</option>
+          {prop.options.map((option) => (
+            <option key={option.id} value={option.id}>{option.name}</option>
+          ))}
+        </select>
+      </label>
+    );
+  }
+  if (prop.type === 'multiSelect') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <select
+          className="text-input small"
+          data-action="prop-default-value"
+          aria-label={label}
+          multiple
+          value={Array.isArray(value) ? value : []}
+          onChange={(event) => {
+            const next = [...event.currentTarget.selectedOptions].map((option) => option.value);
+            setValue(next.length ? next : undefined);
+          }}
+        >
+          {prop.options.map((option) => (
+            <option key={option.id} value={option.id}>{option.name}</option>
+          ))}
+        </select>
+      </label>
+    );
+  }
+  if (prop.type === 'date') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <input
+          className="text-input small"
+          type="date"
+          data-action="prop-default-value"
+          aria-label={label}
+          value={typeof value === 'string' ? value : ''}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (!next) setValue(undefined);
+            else if (isValidCivilDate(next)) setValue(next);
+            else toast(t('database.invalidDate', { name: prop.name }), { tone: 'error' });
+          }}
+        />
+      </label>
+    );
+  }
+  if (prop.type === 'datetime') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <input
+          className="text-input small"
+          type="datetime-local"
+          data-action="prop-default-value"
+          aria-label={label}
+          value={typeof value === 'string' ? formatDateTimeForInput(value, prop.timezone) : ''}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (!next) setValue(undefined);
+            else {
+              const parsed = parseDateTimeInput(next, prop.timezone);
+              if (parsed.ok) setValue(parsed.value);
+              else toast(t('database.invalidDateTime', { name: prop.name }), { tone: 'error' });
+            }
+          }}
+        />
+      </label>
+    );
+  }
+  if (prop.type === 'number') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <DraftInput
+          type="number"
+          label={label}
+          dataAction="prop-default-value"
+          className="text-input small"
+          value={typeof value === 'number' ? String(value) : ''}
+          editable
+          onCommit={(raw) => {
+            const clean = raw.trim();
+            if (!clean) setValue(undefined);
+            else {
+              const parsed = Number(clean);
+              if (!Number.isFinite(parsed)) return;
+              const error = validateNumericConstraint(prop, parsed);
+              if (error) toast(error.message, { tone: 'error' });
+              else setValue(parsed);
+            }
+          }}
+        />
+      </label>
+    );
+  }
+
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <DraftInput
+        type="text"
+        label={label}
+        dataAction="prop-default-value"
+        className="text-input small"
+        value={typeof value === 'string' ? value : ''}
+        editable
+        onCommit={(raw) => setValue(raw === '' ? undefined : raw)}
+      />
+    </label>
+  );
+}
+
+function RowDefaultFormula({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
+  const state = useWorkspace();
+  const formula = prop.defaultFormula ?? '';
+  const [draft, setDraft] = useState(formula);
+  const [bindings, setBindings] = useState(prop.defaultFormulaBindings ?? []);
+  const save = () => {
+    const formulaPages = Object.values(state.pages).map((page) => ({
+      id: page.id,
+      title: displayTitle(page),
+      kind: page.kind,
+      ...(page.database ? { database: page.database } : {}),
+    }));
+    const nextBindings = bindFormulaReferences(draft, dbId, formulaPages, bindings);
+    if (
+      draft === formula &&
+      JSON.stringify(nextBindings) === JSON.stringify(prop.defaultFormulaBindings ?? [])
+    ) return;
+    updateProp(dbId, prop.id, (current) => ({
+      ...current,
+      defaultFormula: draft,
+      defaultFormulaBindings: nextBindings,
+    }));
+  };
+  return (
+    <label className="field formula-field">
+      <span>{t('database.defaultFormula')}</span>
+      <textarea
+        className="text-input small formula-input"
+        data-action="prop-default-formula"
+        maxLength={MAX_FORMULA_LENGTH}
+        spellCheck={false}
+        value={draft}
+        placeholder="thisRow.Score + 1"
+        aria-label={t('database.defaultFormula')}
+        onChange={(event) => {
+          setBindings((current) => adjustFormulaBindings(draft, event.target.value, current));
+          setDraft(event.target.value);
+        }}
+        onBlur={save}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            save();
+          }
+        }}
+      />
+      <small className="muted">{t('database.defaultFormulaHelp')}</small>
+    </label>
   );
 }
 

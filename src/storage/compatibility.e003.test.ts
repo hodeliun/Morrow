@@ -448,6 +448,8 @@ describe('E003 legacy YAML, Pilot 2.2, native 2.3.0 codecs, and safe refusal', (
           '      name: Name',
           '      type: text',
           '      fillMode: default',
+          '      defaultSequence: { start: 1, increment: 1 }',
+          '      sequenceNext: 1',
           '  views: []',
           '---',
           '# Records 12 Unsupported',

@@ -32,6 +32,19 @@ const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
 const MUTATION_FENCE_MESSAGE = 'The workspace is preparing to close; changes are disabled.';
 
+function defaultSourceDatabase(state: WorkspaceState, command: Command): PageId | null {
+  if (command.type !== 'page.create' || !command.parentId) return null;
+  const database = state.pages[command.parentId]?.database;
+  if (!database) return null;
+  return database.properties.some(
+    (property) =>
+      property.fillMode === 'default' &&
+      (Object.hasOwn(property, 'defaultValue') || Boolean(property.defaultFormula)),
+  )
+    ? command.parentId
+    : null;
+}
+
 function randomSessionId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
@@ -896,6 +909,7 @@ export class WorkspaceSession {
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    const defaultSource = defaultSourceDatabase(this.state, command);
     const result = applyCommand(this.state, command);
     if (!result.ok) return result;
     const { state, changes } = result.value;
@@ -917,7 +931,7 @@ export class WorkspaceSession {
     this.queue.enqueue(
       changes,
       command.type === 'page.markOpened',
-      pilotDataDatabaseId ? [pilotDataDatabaseId] : [],
+      [...new Set([...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []), ...(defaultSource ? [defaultSource] : [])])],
     );
     for (const listener of this.listeners) listener();
     return ok(state);
@@ -936,8 +950,11 @@ export class WorkspaceSession {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     let draft = this.state;
+    const defaultSources = new Set<PageId>();
     const all = { pages: new Set<PageId>(), docs: new Set<PageId>(), removed: new Set<PageId>() };
     for (const command of commands) {
+      const defaultSource = defaultSourceDatabase(draft, command);
+      if (defaultSource) defaultSources.add(defaultSource);
       const result = applyCommand(draft, command);
       if (!result.ok) return result;
       draft = result.value.state;
@@ -960,7 +977,11 @@ export class WorkspaceSession {
     this.state = draft;
     this.refreshPilotDataRevisions(this.state);
     beforeQueue?.();
-    this.queue.enqueue(all, false, pilotDataDatabaseId ? [pilotDataDatabaseId] : []);
+    this.queue.enqueue(
+      all,
+      false,
+      [...new Set([...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []), ...defaultSources])],
+    );
     for (const listener of this.listeners) listener();
     return ok(draft);
   }

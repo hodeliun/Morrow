@@ -50,6 +50,10 @@ const PROPERTY_KEYS = new Set([
   'icon',
   'description',
   'options',
+  'fillMode',
+  'defaultValue',
+  'defaultFormula',
+  'defaultFormulaBindings',
   'formula',
   'formulaBindings',
   'formulaResultType',
@@ -510,6 +514,65 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (!PROP_TYPES.includes(raw.type as never))
     return 'A database property type is not supported by this version.';
   if (raw.name.length > 200) return 'A database property name is too long to preserve.';
+
+  if (Object.hasOwn(raw, 'fillMode')) {
+    if (
+      raw.type === 'button' ||
+      (raw.fillMode !== 'manual' && raw.fillMode !== 'default' && raw.fillMode !== 'calculated')
+    ) {
+      return 'A database property fill mode uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'defaultValue')) {
+    if (raw.type === 'button' || !representablePropertyValue(raw.defaultValue)) {
+      return 'A database property default value uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'defaultFormula')) {
+    if (raw.type === 'button' || typeof raw.defaultFormula !== 'string' || raw.defaultFormula.length > 2000) {
+      return 'A database property default formula uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'defaultFormulaBindings')) {
+    if (
+      raw.type === 'button' ||
+      typeof raw.defaultFormula !== 'string' ||
+      !Array.isArray(raw.defaultFormulaBindings) ||
+      raw.defaultFormulaBindings.length > 500
+    ) {
+      return 'A database default formula binding list uses a format this version cannot preserve.';
+    }
+    const spans = new Set<string>();
+    for (const binding of raw.defaultFormulaBindings) {
+      if (!isRecord(binding)) return 'A database default formula binding uses a format this version cannot preserve.';
+      const { start, end, source, kind } = binding;
+      if (
+        typeof start !== 'number' || !Number.isInteger(start) ||
+        typeof end !== 'number' || !Number.isInteger(end) ||
+        start < 0 || end <= start || end > raw.defaultFormula.length ||
+        typeof source !== 'string' || source.length === 0 || source.length > 256 ||
+        raw.defaultFormula.slice(start, end) !== source
+      ) return 'A database default formula binding span uses a format this version cannot preserve.';
+      const span = `${start}:${end}`;
+      if (spans.has(span)) return 'A database default formula binding list contains duplicate spans.';
+      spans.add(span);
+      const bindingFields = new Set(['start', 'end', 'source', 'kind']);
+      if (kind === 'database' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId)) {
+        bindingFields.add('databaseId');
+      } else if (
+        kind === 'property' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId) &&
+        typeof binding.propertyId === 'string' && ID.test(binding.propertyId)
+      ) {
+        bindingFields.add('databaseId');
+        bindingFields.add('propertyId');
+      } else {
+        return 'A database default formula binding target uses a format this version cannot preserve.';
+      }
+      if (unknownKey(binding, bindingFields)) {
+        return 'A database default formula binding contains fields this version cannot preserve.';
+      }
+    }
+  }
 
   if (raw.options !== undefined) {
     if (!Array.isArray(raw.options)) return 'A database property option list is not supported.';

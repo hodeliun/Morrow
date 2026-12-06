@@ -104,7 +104,7 @@ interface PendingLinkTargets {
   wiki: Map<string, PageId>;
 }
 
-function onlyFormulaMetadataChanged(
+function onlyCalculatedMetadataChanged(
   before: PageMeta | undefined,
   after: PageMeta | undefined,
   persistedDatabase: DatabaseDef | null,
@@ -124,31 +124,51 @@ function onlyFormulaMetadataChanged(
   const { properties: afterProperties, ...afterSettings } = after.database;
   if (!sameValue(beforeSettings, afterSettings) || beforeProperties.length !== afterProperties.length) return false;
 
-  let formulaMetadataChanged = false;
+  let calculatedMetadataChanged = false;
   for (let index = 0; index < beforeProperties.length; index++) {
     const beforeProperty = beforeProperties[index]!;
     const afterProperty = afterProperties[index]!;
     const beforeFields = { ...beforeProperty };
     const afterFields = { ...afterProperty };
-    delete beforeFields.formula;
-    delete beforeFields.formulaBindings;
-    delete beforeFields.formulaResultType;
-    delete afterFields.formula;
-    delete afterFields.formulaBindings;
-    delete afterFields.formulaResultType;
+    for (const field of [
+      'formula',
+      'formulaBindings',
+      'formulaResultType',
+      'fillMode',
+      'defaultValue',
+      'defaultFormula',
+      'defaultFormulaBindings',
+    ] as const) {
+      delete beforeFields[field];
+      delete afterFields[field];
+    }
     if (!sameValue(beforeFields, afterFields)) return false;
 
-    if (
-      !sameValue(
-        [beforeProperty.formula, beforeProperty.formulaBindings, beforeProperty.formulaResultType],
-        [afterProperty.formula, afterProperty.formulaBindings, afterProperty.formulaResultType],
-      )
-    ) {
+    const formulaChanged = !sameValue(
+      [beforeProperty.formula, beforeProperty.formulaBindings, beforeProperty.formulaResultType],
+      [afterProperty.formula, afterProperty.formulaBindings, afterProperty.formulaResultType],
+    );
+    const defaultChanged = !sameValue(
+      [
+        beforeProperty.fillMode,
+        beforeProperty.defaultValue,
+        beforeProperty.defaultFormula,
+        beforeProperty.defaultFormulaBindings,
+      ],
+      [
+        afterProperty.fillMode,
+        afterProperty.defaultValue,
+        afterProperty.defaultFormula,
+        afterProperty.defaultFormulaBindings,
+      ],
+    );
+    if (formulaChanged) {
       if (beforeProperty.type !== 'formula' || afterProperty.type !== 'formula') return false;
-      formulaMetadataChanged = true;
+      calculatedMetadataChanged = true;
     }
+    if (defaultChanged) calculatedMetadataChanged = true;
   }
-  return formulaMetadataChanged;
+  return calculatedMetadataChanged;
 }
 
 function retargetKey(kind: PendingLinkRetarget['kind'], destination: string, targetId: PageId): string {
@@ -560,10 +580,10 @@ export class VaultRepository implements WorkspaceRepository {
       // persisted schema baseline, so a pending structural edit still forces its rows to be written.
       const persistedDatabaseText = this.texts.get(id);
       const persistedDatabase = persistedDatabaseText ? readPageText(persistedDatabaseText).database : null;
-      const formulaOnly =
+      const calculatedOnly =
         !this.pendingDatabaseChildren.has(id) &&
-        onlyFormulaMetadataChanged(this.lastState?.pages[id], state.pages[id], persistedDatabase);
-      if (!formulaOnly) {
+        onlyCalculatedMetadataChanged(this.lastState?.pages[id], state.pages[id], persistedDatabase);
+      if (!calculatedOnly) {
         this.pendingDatabaseChildren.add(id);
         for (const child of childrenOf(state.pages, id, true)) {
           candidates.add(child.id);
@@ -596,10 +616,16 @@ export class VaultRepository implements WorkspaceRepository {
       { op: 'check', path: RECENT_PATH, expect: this.recentText },
     ];
     const guardedCheckPages = new Set(batch.checkPages ?? []);
+    const databasesCreatedInBatch = new Set(
+      batch.pages
+        .filter((page) => page.kind === 'database' && !this.layout.has(page.id))
+        .map((page) => page.id),
+    );
     for (const id of guardedCheckPages) {
       const source = this.layout.get(id);
       const baseline = this.texts.get(id);
       if (!source?.file || baseline === undefined) {
+        if (!this.layout.has(id) && databasesCreatedInBatch.has(id)) continue;
         throw new WorkspaceWriteError(
           'save-conflict',
           'The source database for a staged data edit is no longer available.',

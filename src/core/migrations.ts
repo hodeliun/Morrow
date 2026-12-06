@@ -230,6 +230,18 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     raw.type === 'formula' && typeof raw.formula === 'string'
       ? normalizeFormulaBindings(raw.formula.slice(0, 2000), raw.formulaBindings)
       : [];
+  const fillMode = ['manual', 'default', 'calculated'].includes(raw.fillMode as string)
+    ? (raw.fillMode as PropDef['fillMode'])
+    : undefined;
+  const defaultValue = Object.hasOwn(raw, 'defaultValue') ? normalizeValue(raw.defaultValue) : undefined;
+  const defaultFormula =
+    raw.type !== 'button' && typeof raw.defaultFormula === 'string'
+      ? raw.defaultFormula.slice(0, 2000)
+      : undefined;
+  const defaultFormulaBindings =
+    defaultFormula !== undefined
+      ? normalizeFormulaBindings(defaultFormula, raw.defaultFormulaBindings)
+      : [];
   const rawFormulaFormat = raw.type === 'formula' && isRecord(raw.format) ? raw.format : null;
   const formulaFormat: FormulaResultFormat | undefined = rawFormulaFormat
     ? {
@@ -341,6 +353,10 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       })),
     ...(icon ? { icon } : {}),
     ...(description ? { description } : {}),
+    ...(raw.type !== 'button' && fillMode ? { fillMode } : {}),
+    ...(raw.type !== 'button' && defaultValue !== undefined ? { defaultValue } : {}),
+    ...(defaultFormula !== undefined ? { defaultFormula } : {}),
+    ...(defaultFormulaBindings.length ? { defaultFormulaBindings } : {}),
     ...(raw.type === 'formula' && typeof raw.formula === 'string'
       ? { formula: raw.formula.slice(0, 2000) }
       : {}),

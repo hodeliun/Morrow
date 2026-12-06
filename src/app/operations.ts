@@ -18,7 +18,7 @@ import { canvasDoc, emptyCanvas } from '../core/canvas';
 import type { Command } from '../core/commands';
 import { defaultDatabase } from '../core/database';
 import { displayTitle } from '../core/model';
-import type { FileId, FileMeta, PageId, PageKind, PropValue, Snapshot } from '../core/model';
+import type { FileId, FileMeta, PageId, PageKind, PageMeta, PropValue, Snapshot } from '../core/model';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
 import { buildSite, docToHtml, standalonePage } from '../core/site';
 import {
@@ -56,7 +56,7 @@ import { getTabs } from './tabs';
 import type { PaneId } from './tabs';
 import { dateLocale, t } from './i18n';
 import { confirmAction, setUi, toast } from './ui';
-import { getSession, getState, run, runAll } from './workspace';
+import { getSession, getState, getWorkspaceSessionGeneration, run, runAll } from './workspace';
 
 export function expandPage(id: PageId | null): void {
   if (!id) return;
@@ -382,10 +382,21 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
   const title = hasPlaceholder(template.title)
     ? fillTemplate(template.title, { title: '', date: now }).trim()
     : '';
-  const doc = applyTemplate(state.docs[templateId] ?? { type: 'doc', content: [{ type: 'paragraph' }] }, {
-    title: displayTitle({ title }),
-    date: now,
-  });
+  const values = { title: displayTitle({ title }), date: now };
+  const fill = (value: unknown): unknown =>
+    typeof value === 'string' ? fillTemplate(value, values) : Array.isArray(value) ? value.map(fill) : value;
+  const doc = applyTemplate(
+    state.docs[templateId] ?? { type: 'doc', content: [{ type: 'paragraph' }] },
+    values,
+  );
+  const knownProperties = new Set(
+    (parentId ? state.pages[parentId]?.database?.properties : undefined)?.map((property) => property.id) ?? [],
+  );
+  const properties = Object.fromEntries(
+    Object.entries(template.properties)
+      .filter(([propertyId]) => knownProperties.has(propertyId))
+      .map(([propertyId, value]) => [propertyId, fill(value) as PropValue]),
+  );
   const result = run({
     type: 'page.create',
     id,
@@ -395,6 +406,7 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
     icon: template.icon,
     tags: template.tags,
     doc,
+    ...(Object.keys(properties).length ? { properties } : {}),
     ...(template.kind === 'database' && template.database
       ? { kind: 'database' as const, database: template.database }
       : {}),
@@ -484,11 +496,14 @@ export function trashPage(id: PageId): void {
     const latestState = getState();
     const latestPage = latestState.pages[id];
     if (!latestPage) return;
-    const affected = panesShowing(
-      (route) =>
-        route.name === 'page' &&
-        (route.id === id || descendantsOf(latestState.pages, id).some((child) => child.id === route.id)),
-    );
+    const affected =
+      typeof window === 'undefined'
+        ? []
+        : panesShowing(
+            (route) =>
+              route.name === 'page' &&
+              (route.id === id || descendantsOf(latestState.pages, id).some((child) => child.id === route.id)),
+          );
     const result = run({ type: 'page.trash', id, now: Date.now() });
     if (!result.ok) return;
     for (const pane of affected) {
@@ -519,6 +534,40 @@ export function trashPage(id: PageId): void {
     return;
   }
   executeTrash();
+}
+
+export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: string; run: () => void } | undefined {
+  const session = getSession();
+  const generation = getWorkspaceSessionGeneration();
+  const createdState = session.getState();
+  const createdPage = createdState.pages[id];
+  if (!createdPage || createdPage.parentId !== parentId) return undefined;
+  const stablePage = (page: PageMeta) => {
+    const { lastOpenedAt: _lastOpenedAt, ...content } = page;
+    return content;
+  };
+  const createdSignature = JSON.stringify({ page: stablePage(createdPage), doc: createdState.docs[id] });
+  return {
+    label: t('toasts.undo'),
+    run: () => {
+      if (generation !== getWorkspaceSessionGeneration()) return;
+      try {
+        if (getSession() !== session) return;
+      } catch {
+        return;
+      }
+      const current = session.getState();
+      const page = current.pages[id];
+      if (!page || page.trashedAt !== null || page.parentId !== parentId || childrenOf(current.pages, id).length > 0)
+        return;
+      const currentSignature = JSON.stringify({ page: stablePage(page), doc: current.docs[id] });
+      if (currentSignature !== createdSignature) {
+        toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+        return;
+      }
+      trashPage(id);
+    },
+  };
 }
 
 export function restorePage(id: PageId): void {

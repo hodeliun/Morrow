@@ -144,7 +144,11 @@ export function managedFrontmatter(
   if (FILE_KINDS.has(page.kind)) out.set('kind', page.kind);
   if (page.tags.length > 0) out.set('tags', [...page.tags]);
   for (const prop of parentDatabase?.properties ?? []) {
-    const value = writeProperty(prop, page.properties[prop.id]);
+    const propValue = page.properties[prop.id];
+    const preserveExplicitBlank =
+      Object.hasOwn(page.properties, prop.id) &&
+      (propValue === null || propValue === '' || (Array.isArray(propValue) && propValue.length === 0));
+    const value = writeProperty(prop, propValue, preserveExplicitBlank);
     if (value !== undefined) out.set(prop.name, value);
   }
   if (page.kind === 'database' && page.database) out.set('database', databaseToYaml(page.database));
@@ -253,11 +257,22 @@ export function renderPageText(
 }
 
 export function writeProperty(prop: PropDef, value: PropValue | undefined, preserveNull = false): unknown {
+  if (prop.type === 'formula' || prop.type === 'createdTime' || prop.type === 'updatedTime') return undefined;
   if (value === null && preserveNull) return null;
+  if (value === '' && preserveNull) {
+    return prop.type === 'text' || prop.type === 'richText' ? '' : null;
+  }
+  if (
+    preserveNull &&
+    Array.isArray(value) &&
+    value.length === 0 &&
+    (prop.type === 'multiSelect' || prop.type === 'relation')
+  )
+    return [];
   if (
     value === null ||
     value === undefined ||
-    (value === '' && !(preserveNull && (prop.type === 'text' || prop.type === 'richText')))
+    (value === '' && !preserveNull)
   )
     return undefined;
   switch (prop.type) {
@@ -279,11 +294,6 @@ export function writeProperty(prop: PropDef, value: PropValue | undefined, prese
       const option = prop.options.find((candidate) => candidate.id === value);
       return option?.name;
     }
-    case 'formula':
-    case 'createdTime':
-    case 'updatedTime':
-      // computed every time, never written
-      return undefined;
     case 'date':
       return typeof value === 'string' && isValidCivilDate(value) ? value : undefined;
     case 'datetime':
@@ -379,6 +389,7 @@ export function readProperty(
       return { value: name ? optionFor(name) : null, added };
     }
     case 'multiSelect': {
+      if (preserveOptedInValue && Array.isArray(raw) && raw.length === 0) return { value: [], added };
       const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
       const ids = list
         .map(scalarText)
@@ -391,6 +402,7 @@ export function readProperty(
     case 'updatedTime':
       return { value: null, added };
     case 'relation': {
+      if (preserveOptedInValue && Array.isArray(raw) && raw.length === 0) return { value: [], added };
       const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/,(?![^[]*\]\])/) : [];
       const targets = list
         .map(scalarText)
@@ -449,11 +461,15 @@ export function takeProperties(
     const key = findKey(extra, prop.name);
     if (key === undefined) continue;
     const raw = extra[key];
-    const read = readProperty(prop, raw, newOptionId);
+    const preserveExplicitBlank =
+      raw === null ||
+      raw === '' ||
+      (Array.isArray(raw) && raw.length === 0 && (prop.type === 'multiSelect' || prop.type === 'relation'));
+    const read = readProperty(prop, raw, newOptionId, preserveExplicitBlank);
     if (read.added.length) prop.options.push(...read.added);
-    if (read.value !== null) properties[prop.id] = read.value;
+    if (read.value !== null || preserveExplicitBlank) properties[prop.id] = read.value;
     // a value the property can not hold, like a date written in words, stays so saving never drops it
-    if (read.value !== null || raw === null || raw === '') delete extra[key];
+    if (read.value !== null || preserveExplicitBlank) delete extra[key];
   }
 }
 
@@ -533,6 +549,12 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         id: prop.id,
         name: prop.name,
         type: prop.type,
+        ...(prop.fillMode ? { fillMode: prop.fillMode } : {}),
+        ...(prop.defaultValue !== undefined ? { defaultValue: prop.defaultValue } : {}),
+        ...(prop.defaultFormula !== undefined ? { defaultFormula: prop.defaultFormula } : {}),
+        ...(prop.defaultFormulaBindings?.length
+          ? { defaultFormulaBindings: prop.defaultFormulaBindings.map((binding) => ({ ...binding })) }
+          : {}),
         ...(icon && !/[\r\n\t]/.test(icon) && [...icon].length <= MAX_ICON_LENGTH ? { icon } : {}),
         ...(description ? { description } : {}),
         ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),

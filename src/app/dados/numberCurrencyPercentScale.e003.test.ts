@@ -659,7 +659,7 @@ ${viewMarker({
     await flushTicks();
 
     // Verify Portuguese labels in PropertySettings
-    const radios = [...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radio"]')];
+    const radios = [...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radiogroup"][aria-label="Mostrar como"] [role="radio"]')];
     expect(radios.map((r) => r.textContent)).toEqual([
       'Número',
       'Moeda',
@@ -727,7 +727,7 @@ ${viewMarker({
 
     // Switch to Barra de progresso without custom max -> defaults omitted in YAML (2.3.0 backwards compatibility)
     await act(async () => {
-      [...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radio"]')]
+      [...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radiogroup"][aria-label="Mostrar como"] [role="radio"]')]
         .find((r) => r.textContent === 'Barra de progresso')!
         .click();
     });
@@ -986,7 +986,7 @@ ${viewMarker({
       scoreHeader.click();
     });
     await flushTicks();
-    expect([...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radio"]')].map((r) => r.textContent)).toEqual([
+    expect([...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radiogroup"][aria-label="Show as"] [role="radio"]')].map((r) => r.textContent)).toEqual([
       'Number',
       'Currency',
       'Percent',
@@ -999,7 +999,7 @@ ${viewMarker({
       setPreferences({ locale: 'es', readingMode: false });
     });
     await flushTicks();
-    expect([...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radio"]')].map((r) => r.textContent)).toEqual([
+    expect([...document.body.querySelectorAll<HTMLButtonElement>('.db-panel [role="radiogroup"][aria-label="Mostrar como"] [role="radio"]')].map((r) => r.textContent)).toEqual([
       'Número',
       'Moneda',
       'Porcentaje',

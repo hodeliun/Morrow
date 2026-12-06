@@ -253,6 +253,15 @@ export function setRelatedLookup(lookup: RelatedLookup | null): void {
   relatedLookup = lookup;
 }
 
+export interface FormulaResultOptions {
+  /** Use the command timestamp when a formula is materialized as a row default. */
+  now?: Date;
+  /** Override workspace lookup; null disables it for snapshot-only evaluation. */
+  relatedLookup?: RelatedLookup | null;
+  /** Evaluate this formula with the bounded legacy interpreter so ID bindings are honored. */
+  forceLegacy?: boolean;
+}
+
 // one number from the rows a relation points at: how many, or the sum, average, smallest or largest of a
 // property of theirs, or how many or what share of a checkbox is ticked
 export function rollupOf(values: FormulaValue[], how: string): FormulaValue {
@@ -296,6 +305,7 @@ export function formulaResult(
   prop: PropDef,
   database: DatabaseDef,
   legacyContextForProperty?: LegacyFormulaContextFactory,
+  options?: FormulaResultOptions,
 ): { value: FormulaOutputValue; error: string | null } {
   const contextFactory = legacyContextForProperty ?? activeLegacyFormulaContextFactory ?? undefined;
   return formulaResultWithState(
@@ -303,7 +313,15 @@ export function formulaResult(
     prop,
     database,
     0,
-    { cache: new Map(), visiting: new Set(), evaluatedLegacy: new Set() },
+    {
+      cache: new Map(),
+      visiting: new Set(),
+      evaluatedLegacy: new Set(),
+      now: options?.now ?? new Date(),
+      forceLegacyPropertyIds: options?.forceLegacy ? new Set([prop.id]) : new Set(),
+      relatedLookup:
+        options && Object.hasOwn(options, 'relatedLookup') ? (options.relatedLookup ?? null) : relatedLookup,
+    },
     contextFactory,
   );
 }
@@ -312,6 +330,9 @@ interface FormulaResultEvaluationState {
   readonly cache: Map<string, { value: FormulaOutputValue; error: string | null }>;
   readonly visiting: Set<string>;
   readonly evaluatedLegacy: Set<string>;
+  readonly now: Date;
+  readonly forceLegacyPropertyIds: ReadonlySet<string>;
+  readonly relatedLookup: RelatedLookup | null;
 }
 
 const MAX_LEGACY_FORMULA_REFERENCES = 64;
@@ -346,10 +367,12 @@ function formulaResultWithState(
 ): { value: FormulaOutputValue; error: string | null } {
   if (depth > 8) return { value: null, error: 'Formulas refer to each other in a loop' };
   const source = prop.formula ?? '';
-  const legacy = shouldUseLegacyFormula(source, {
-    hasResultMetadata: prop.formulaResultType !== undefined || prop.format !== undefined,
-    optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
-  });
+  const legacy =
+    state.forceLegacyPropertyIds.has(prop.id) ||
+    shouldUseLegacyFormula(source, {
+      hasResultMetadata: prop.formulaResultType !== undefined || prop.format !== undefined,
+      optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
+    });
   const key = `${page.id}\u0000${prop.id}`;
   const cacheKey = `${key}\u0000${depth}`;
   const cached = state.cache.get(cacheKey);
@@ -399,7 +422,7 @@ function evaluateNativeFormula(
     if (!relation) throw new Error(`There is no relation called ${relationName}`);
     const raw = page.properties[relation.id];
     const titles = (Array.isArray(raw) ? raw : raw ? [String(raw)] : []).map(String);
-    const related = relatedLookup ? relatedLookup(titles, relation.relation) : [];
+    const related = state.relatedLookup ? state.relatedLookup(titles, relation.relation) : [];
     const wanted = targetName.trim().toLowerCase();
     const values = related.map(({ page: other, database: otherDatabase }): FormulaValue => {
       if (!wanted || ['title', 'name'].includes(wanted)) return displayTitle(other);
@@ -481,7 +504,7 @@ function evaluateNativeFormula(
       const text = formatValue(other, value);
       return text === '' ? null : text;
     },
-    new Date(),
+    state.now,
     rollup,
   );
   return validateFormulaResult(prop, result.value, result.error);
@@ -568,7 +591,7 @@ function evaluateLegacyFormula(
     invokeMethod(receiver, name, arguments_, evaluateArgument, span) {
       return extensions?.invokeMethod?.(receiver, name, arguments_, evaluateArgument, span);
     },
-  });
+  }, state.now);
   return validateFormulaResult(property, result.value, result.error);
 }
 

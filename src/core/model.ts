@@ -145,6 +145,11 @@ export interface PropDef {
   name: string;
   type: PropType;
   options: SelectOption[];
+  // manual values are the default; defaults are materialized once when a row is created
+  fillMode?: 'manual' | 'default' | 'calculated';
+  defaultValue?: PropValue;
+  defaultFormula?: string;
+  defaultFormulaBindings?: FormulaReferenceBinding[];
   // optional icon shown alongside the property name; omitted when default
   icon?: string;
   // optional description shown from column header info trigger; omitted when empty

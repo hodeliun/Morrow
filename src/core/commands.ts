@@ -10,8 +10,14 @@ import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
 import { validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
-import { emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
-import type { DatabaseDef, DocNode, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import { bindFormulaReferences } from './formulaBindings';
+import type { FormulaBindingDatabase } from './formulaBindings';
+import { formulaResult } from './database';
+import type { LegacyFormulaContextFactory } from './database';
+import { parseFormula } from './legacyFormula';
+import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
+import { displayTitle, emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
+import type { DatabaseDef, DocNode, FormulaReferenceBinding, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { validateNumericConstraint } from './numberFormatting';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
@@ -271,6 +277,211 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
   }
 }
 
+function coerceDefaultValue(prop: PropDef, value: PropValue): PropValue | undefined {
+  if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) return value;
+  if (prop.type === 'select') {
+    if (typeof value !== 'string') return undefined;
+    return prop.options.find(
+      (option) => option.id === value || option.name.toLowerCase() === value.toLowerCase(),
+    )?.id;
+  }
+  if (prop.type === 'multiSelect') {
+    const entries = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : null;
+    if (!entries) return undefined;
+    const options = entries.map((entry) =>
+      prop.options.find((option) => option.id === entry.trim() || option.name.toLowerCase() === entry.trim().toLowerCase()),
+    );
+    if (options.some((option) => !option)) return undefined;
+    return [...new Set(options.map((option) => option!.id))];
+  }
+  switch (prop.type) {
+    case 'text':
+    case 'richText':
+    case 'url':
+    case 'email':
+    case 'phone':
+    case 'file':
+    case 'image':
+    case 'date':
+    case 'datetime':
+      return typeof value === 'string' ? value : undefined;
+    case 'number':
+    case 'duration':
+      return typeof value === 'number' ? value : undefined;
+    case 'checkbox':
+      return typeof value === 'boolean' ? value : undefined;
+    case 'relation':
+      if (typeof value === 'string') return value;
+      if (Array.isArray(value) && (prop.relationLimit !== 'single' || value.length <= 1)) return value;
+      return undefined;
+    case 'formula':
+    case 'createdTime':
+    case 'updatedTime':
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+function persistentDefaultValue(value: FormulaRuntimeValue): PropValue | undefined {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (Array.isArray(value) && value.length <= 200 && value.every((item) => typeof item === 'string')) return value;
+  return undefined;
+}
+
+function isBlankDefaultValue(value: PropValue | undefined): boolean {
+  return value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0);
+}
+
+const DEFAULT_FORMULA_ALIASES = new Set(['title', 'name', 'created', 'updated', 'edited']);
+
+function inspectDefaultFormulaDependencies(
+  source: string,
+  databaseId: PageId,
+  database: DatabaseDef,
+  formulaPages: readonly FormulaBindingDatabase[],
+  existingBindings: readonly FormulaReferenceBinding[],
+): Result<{ bindings: FormulaReferenceBinding[]; dependencies: string[] }> {
+  let root: Expr;
+  try {
+    root = parseFormula(source);
+  } catch (error) {
+    return fail(`The formula cannot be inspected safely: ${errorMessage(error)}`);
+  }
+
+  const bindings = bindFormulaReferences(source, databaseId, formulaPages, existingBindings);
+  const bindingAt = (span: FormulaSpan) =>
+    bindings.find((binding) => binding.start === span.start && binding.end === span.end);
+  const dependencies = new Set<string>();
+  for (const binding of bindings) {
+    if (binding.kind !== 'property' || binding.databaseId !== databaseId) {
+      return fail(`Formula reference “${binding.source}” needs data outside this table.`);
+    }
+    if (!database.properties.some((property) => property.id === binding.propertyId)) {
+      return fail(`Formula reference “${binding.source}” is no longer available.`);
+    }
+    dependencies.add(binding.propertyId);
+  }
+
+  let issue: string | null = null;
+  const checkPropertyReference = (span: FormulaSpan, name: string) => {
+    if (bindingAt(span)) return;
+    if (DEFAULT_FORMULA_ALIASES.has(name.trim().toLowerCase())) return;
+    issue = `Property reference “${name}” is not available in this table.`;
+  };
+  const visit = (expression: Expr): void => {
+    if (issue) return;
+    if (expression.kind === 'call' && expression.callee.kind === 'identifier') {
+      const name = expression.callee.name.toLowerCase();
+      if (name === 'rollup') {
+        issue = 'Relation rollups are unavailable while creating a row default.';
+        return;
+      }
+      if (name === 'prop') {
+        const argument = expression.args[0];
+        if (argument?.kind !== 'literal' || typeof argument.value !== 'string') {
+          issue = 'Dynamic property reference is unsupported while creating a row default.';
+          return;
+        }
+        checkPropertyReference(argument, argument.value);
+      }
+      if (
+        name === '__index' &&
+        expression.args[0]?.kind === 'identifier' &&
+        expression.args[0].name.toLowerCase() === 'thisrow'
+      ) {
+        const key = expression.args[1];
+        if (key?.kind !== 'literal' || typeof key.value !== 'string') {
+          issue = 'Dynamic property reference is unsupported while creating a row default.';
+          return;
+        }
+        checkPropertyReference(key, key.value);
+      }
+    }
+    if (
+      expression.kind === 'member' &&
+      expression.object.kind === 'identifier' &&
+      expression.object.name.toLowerCase() === 'thisrow'
+    ) {
+      checkPropertyReference({ start: expression.nameStart, end: expression.nameEnd }, expression.name);
+      if (issue) return;
+    }
+    switch (expression.kind) {
+      case 'literal':
+      case 'identifier':
+        return;
+      case 'call':
+        visit(expression.callee);
+        expression.args.forEach(visit);
+        return;
+      case 'member':
+        visit(expression.object);
+        return;
+      case 'list':
+        expression.items.forEach(visit);
+        return;
+      case 'unary':
+        visit(expression.arg);
+        return;
+      case 'binary':
+        visit(expression.left);
+        visit(expression.right);
+        return;
+    }
+  };
+  visit(root);
+  if (issue) return fail(issue);
+  return { ok: true, value: { bindings, dependencies: [...dependencies] } };
+}
+
+function defaultFormulaContext(databaseId: PageId, rowId: PageId): LegacyFormulaContextFactory {
+  return (page, formula, database, evaluateDependency): FormulaEvaluationContext => {
+    const bindingAt = (span: { start: number; end: number }) =>
+      formula.formulaBindings?.find((binding) => binding.start === span.start && binding.end === span.end);
+    const valueForProperty = (propertyId: string): FormulaRuntimeValue => {
+      const referenced = database.properties.find((candidate) => candidate.id === propertyId);
+      if (!referenced) throw new Error('A default formula refers to a property that is no longer available.');
+      if (referenced.type === 'formula') {
+        const calculated = evaluateDependency(page, referenced, database);
+        if (calculated.error) throw new Error(calculated.error);
+        return calculated.value as FormulaRuntimeValue;
+      }
+      if (referenced.type === 'createdTime') return page.createdAt;
+      if (referenced.type === 'updatedTime') return page.updatedAt;
+      return page.properties[referenced.id] ?? null;
+    };
+    const valueForBinding = (binding: NonNullable<ReturnType<typeof bindingAt>>): FormulaRuntimeValue => {
+      if (binding.kind === 'property' && binding.databaseId === databaseId) {
+        return valueForProperty(binding.propertyId);
+      }
+      throw new Error(`Default formula reference “${binding.source}” needs data outside this table.`);
+    };
+    const resolveBinding = (span: { start: number; end: number }) => {
+      const binding = bindingAt(span);
+      return binding ? valueForBinding(binding) : undefined;
+    };
+
+    return {
+      resolveIdentifier: (_name, span) => resolveBinding(span),
+      resolveProperty: (_name, span) => resolveBinding(span),
+      resolveMember: (receiver, _name, span) => {
+        if (
+          typeof receiver === 'object' &&
+          receiver !== null &&
+          !Array.isArray(receiver) &&
+          receiver.formulaKind === 'row' &&
+          receiver.id === rowId
+        ) {
+          return resolveBinding(span);
+        }
+        const binding = bindingAt(span);
+        return binding ? valueForBinding(binding) : undefined;
+      },
+    };
+  };
+}
+
 function createPage(
   state: WorkspaceState,
   command: Extract<Command, { type: 'page.create' }>,
@@ -286,8 +497,9 @@ function createPage(
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
   const parentDb = command.parentId ? state.pages[command.parentId]?.database : null;
-  if (parentDb && command.properties) {
-    for (const [key, value] of Object.entries(command.properties)) {
+  const properties = { ...(command.properties ?? {}) };
+  if (parentDb) {
+    for (const [key, value] of Object.entries(properties)) {
       if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) continue;
       const prop = parentDb.properties.find((candidate) => candidate.id === key);
       if (prop) {
@@ -305,10 +517,157 @@ function createPage(
     createdAt: command.now,
     dailyDate: command.dailyDate ?? null,
     tags: normalizeTags(command.tags ?? []),
-    properties: { ...(command.properties ?? {}) },
+    properties,
     database:
       kind === 'database' ? (normalizeDatabase(command.database) ?? { properties: [], views: [] }) : null,
   });
+  if (parentDb && command.parentId) {
+    const database = parentDb;
+    const defaults = new Map<string, { property: PropDef; bindings: ReturnType<typeof bindFormulaReferences> }>();
+    const formulaProperties = parentDb.properties.filter(
+      (prop) =>
+        !Object.hasOwn(properties, prop.id) && prop.fillMode === 'default' && Boolean(prop.defaultFormula),
+    );
+    const formulaPages = formulaProperties.length
+      ? Object.values(state.pages).map((candidate) => ({
+          id: candidate.id,
+          title: displayTitle(candidate),
+          kind: candidate.kind,
+          ...(candidate.database ? { database: candidate.database } : {}),
+        }))
+      : [];
+
+    for (const prop of parentDb.properties) {
+      if (Object.hasOwn(properties, prop.id) || prop.fillMode !== 'default') continue;
+      const hasFormula = Boolean(prop.defaultFormula);
+      if (
+        prop.type === 'relation' && prop.inversePropertyId &&
+        (hasFormula || (Object.hasOwn(prop, 'defaultValue') && !isBlankDefaultValue(prop.defaultValue)))
+      ) {
+        return fail(`Default for ${prop.name}: reciprocal relations cannot be set during row creation.`);
+      }
+      if (hasFormula) {
+        if (prop.type === 'formula' || isReadOnlyTimestampPropType(prop.type)) {
+          return fail(`Default for ${prop.name}: calculated columns and read-only fields cannot be stored as row defaults.`);
+        }
+        defaults.set(prop.id, {
+          property: prop,
+          bindings: bindFormulaReferences(
+            prop.defaultFormula ?? '',
+            command.parentId,
+            formulaPages,
+            prop.defaultFormulaBindings ?? [],
+          ),
+        });
+        continue;
+      }
+      if (!Object.hasOwn(prop, 'defaultValue')) continue;
+      const value = coerceDefaultValue(prop, prop.defaultValue ?? null);
+      if (value === undefined) return fail(`Default for ${prop.name} uses an unsupported value.`);
+      if (value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)) {
+        const error = validatePropWriteValue(prop, value);
+        if (error) return fail(`Default for ${prop.name}: ${error}`);
+      }
+      properties[prop.id] = value;
+    }
+
+    const complete = new Set<string>();
+    const completeFormulas = new Set<string>();
+    const active = new Set<string>();
+    const contextFactory = defaultFormulaContext(command.parentId, page.id);
+    const formulaOptions = {
+      now: new Date(command.now),
+      relatedLookup: () => {
+        throw new Error('Relation rollups are unavailable while creating a row default.');
+      },
+    };
+    const inspect = (source: string, bindings: readonly FormulaReferenceBinding[]) =>
+      inspectDefaultFormulaDependencies(source, command.parentId!, database, formulaPages, bindings);
+
+    function evaluateProperty(propertyId: string, requestedDefault: PropDef): Result<null> {
+      if (complete.has(propertyId) || completeFormulas.has(propertyId)) return ok(null);
+      const property = database.properties.find((candidate) => candidate.id === propertyId);
+      if (!property) {
+        return fail(`Default for ${requestedDefault.name}: a referenced property is no longer available.`);
+      }
+      if (defaults.has(propertyId)) return evaluateDefault(propertyId);
+      if (property.type !== 'formula' || !property.formula) return ok(null);
+      if (active.has(propertyId)) {
+        return fail(`Default for ${requestedDefault.name}: formula dependency cycle at ${property.name}.`);
+      }
+      active.add(propertyId);
+      const inspected = inspect(property.formula, property.formulaBindings ?? []);
+      if (!inspected.ok) {
+        active.delete(propertyId);
+        return fail(`Default for ${requestedDefault.name}: ${inspected.error}`);
+      }
+      for (const dependency of inspected.value.dependencies) {
+        const nested = evaluateProperty(dependency, requestedDefault);
+        if (!nested.ok) {
+          active.delete(propertyId);
+          return nested;
+        }
+      }
+      active.delete(propertyId);
+      completeFormulas.add(propertyId);
+      return ok(null);
+    }
+
+    function evaluateDefault(propId: string): Result<null> {
+      if (complete.has(propId)) return ok(null);
+      const entry = defaults.get(propId);
+      if (!entry) return ok(null);
+      if (active.has(propId)) return fail(`Default formulas contain a dependency cycle at ${entry.property.name}.`);
+      active.add(propId);
+      const inspected = inspect(entry.property.defaultFormula ?? '', entry.bindings);
+      if (!inspected.ok) {
+        active.delete(propId);
+        return fail(`Default for ${entry.property.name}: ${inspected.error}`);
+      }
+      for (const dependency of inspected.value.dependencies) {
+        const nested = evaluateProperty(dependency, entry.property);
+        if (!nested.ok) {
+          active.delete(propId);
+          return nested;
+        }
+      }
+      page.properties = properties;
+      const calculated = formulaResult(
+        page,
+        { ...entry.property, formula: entry.property.defaultFormula, formulaBindings: inspected.value.bindings },
+        database,
+        contextFactory,
+        { ...formulaOptions, forceLegacy: inspected.value.bindings.length > 0 },
+      );
+      if (calculated.error) {
+        active.delete(propId);
+        return fail(`Default for ${entry.property.name}: ${calculated.error}`);
+      }
+      const persistable = persistentDefaultValue(calculated.value);
+      const value = persistable === undefined ? undefined : coerceDefaultValue(entry.property, persistable);
+      if (value === undefined) {
+        active.delete(propId);
+        return fail(`The default formula for ${entry.property.name} returned the wrong value type or an unknown option.`);
+      }
+      if (value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)) {
+        const error = validatePropWriteValue(entry.property, value);
+        if (error) {
+          active.delete(propId);
+          return fail(`Default for ${entry.property.name}: ${error}`);
+        }
+      }
+      properties[propId] = value;
+      active.delete(propId);
+      complete.add(propId);
+      page.properties = properties;
+      return ok(null);
+    };
+    for (const propId of defaults.keys()) {
+      const result = evaluateDefault(propId);
+      if (!result.ok) return result;
+    }
+    page.properties = properties;
+  }
   const siblings = childrenOf(state.pages, command.parentId);
   const placed = placeAmong(siblings, page, command.index);
   return setDocs(withChanges(state, { pages: placed }), { [page.id]: doc.value });

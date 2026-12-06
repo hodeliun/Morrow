@@ -14,6 +14,7 @@ import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath } from '..
 import { isRichTextPropType, validateRichCellMarkdown } from '../../../core/richCell';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
+import { rowCreationUndoAction } from '../../operations';
 import { getSession } from '../../workspace';
 import { DateField } from '../MonthPicker';
 import { Switch } from '../primitives';
@@ -31,9 +32,25 @@ export function formFields(database: DatabaseDef, hidden: string[]): PropDef[] {
 export function formValues(fields: PropDef[], answers: Record<string, PropValue>): Record<string, PropValue> {
   const values: Record<string, PropValue> = {};
   for (const prop of fields) {
+    if (!Object.hasOwn(answers, prop.id)) continue;
     const value = answers[prop.id];
-    if (value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0))
+    if (value === undefined) continue;
+    const preservesDefault = prop.fillMode === 'default';
+    if (value === null) {
+      if (!preservesDefault) continue;
+      values[prop.id] = null;
       continue;
+    }
+    if (value === '') {
+      if (!preservesDefault) continue;
+      values[prop.id] = prop.type === 'text' || prop.type === 'richText' ? '' : null;
+      continue;
+    }
+    if (Array.isArray(value) && value.length === 0) {
+      if (!preservesDefault) continue;
+      values[prop.id] = prop.type === 'multiSelect' || prop.type === 'relation' ? [] : null;
+      continue;
+    }
     if (prop.type === 'number') {
       const number = Number(value);
       if (Number.isFinite(number)) values[prop.id] = number;
@@ -166,10 +183,12 @@ export function FormView({
         }
       }
     }
-    if (createRow(dbId, formValues(fields, answers), title.trim())) {
+    const id = createRow(dbId, formValues(fields, answers), title.trim());
+    if (id) {
       setTitle('');
       setAnswers({});
-      toast(t('database.formSent'), { durationMs: 2500 });
+      const action = rowCreationUndoAction(dbId, id);
+      toast(t('database.formSent'), action ? { action, durationMs: 5000 } : { durationMs: 2500 });
     }
   };
   return (
