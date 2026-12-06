@@ -78,13 +78,26 @@ import {
 import { planGridFill, validateGridFillRelationTargets } from '../../../core/gridFill';
 import type { GridFillColumn, GridFillMode, GridFillPlan, GridFillResult, GridFillRow } from '../../../core/gridFill';
 import { sameValue } from '../../../core/vault/pageFile';
-import { isEffectivelyTrashed } from '../../../core/tree';
+import { childrenOf, isEffectivelyTrashed } from '../../../core/tree';
+import {
+  createRowClipboardPayload,
+  serializeRowClipboard,
+} from '../../../core/rowClipboard';
+import {
+  observeRowOperation,
+  planDuplicateRows,
+  planReorderRows,
+  planTrashRows,
+  planUndoRowOperation,
+} from '../../../core/rowOperations';
+import type { RowOperationPlan } from '../../../core/rowOperations';
 import {
   getSession,
   getState,
   getWorkspaceSessionGeneration,
   isCurrentWorkspaceSession,
   run,
+  runRowCommands,
   stepProperties,
   useWorkspace,
 } from '../../workspace';
@@ -107,9 +120,10 @@ import type {
 } from '../../../core/model';
 import { fileUrl } from '../../platform/attachments';
 import { newId, pickFiles, saveFile } from '../../platform/files';
+import { copyText } from '../../platform/desktop';
 import { rowCreationUndoAction } from '../../operations';
 import { eventsToIcs, parseIcs } from '../../../core/ics';
-import { toast } from '../../ui';
+import { confirmAction, toast } from '../../ui';
 import { openPage } from '../../router';
 import {
   CELL_EDIT_START_EVENT,
@@ -167,6 +181,61 @@ const VIEW_ICONS: Record<ViewType, LucideIcon> = {
 };
 
 const viewKey = (id: PageId) => `morrow.view.${id}`;
+const EMPTY_RENDERED_ROW_IDS: PageId[] = [];
+
+function protectedRowIds(session: ReturnType<typeof getSession>): Set<PageId> {
+  return new Set([...session.unreadable, ...session.protectedReasons.keys()]);
+}
+
+function rowActionProblem(
+  editable: boolean,
+  session: ReturnType<typeof getSession>,
+  generation: number,
+  databaseId: PageId,
+  rowIds: readonly PageId[],
+): string | null {
+  if (!editable) return t('database.rowActionUnavailable');
+  if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
+    return t('database.rowActionUnavailable');
+  if (session.isMutationFenced) return t('database.rowActionUnavailable');
+  if (session.saveStatus.errorCode === 'save-conflict')
+    return session.saveStatus.error ?? t('database.rowSaveConflict');
+
+  const state = session.getState();
+  const database = state.pages[databaseId];
+  if (
+    !database || database.kind !== 'database' || !database.database || database.encrypted ||
+    isEffectivelyTrashed(state.pages, databaseId)
+  ) return t('database.rowActionUnavailable');
+  if (session.unreadable.has(databaseId) || session.protectedReasons.has(databaseId))
+    return session.protectedReasons.get(databaseId) ?? t('database.rowProtected');
+
+  for (const id of rowIds) {
+    const row = state.pages[id];
+    if (!row || row.parentId !== databaseId || isEffectivelyTrashed(state.pages, id))
+      return t('database.rowActionUnavailable');
+    if (row.encrypted || session.unreadable.has(id) || session.protectedReasons.has(id))
+      return session.protectedReasons.get(id) ?? t('database.rowProtected');
+  }
+  return null;
+}
+
+function rowUndoProblem(
+  editable: boolean,
+  session: ReturnType<typeof getSession>,
+  generation: number,
+  plan: RowOperationPlan,
+): string | null {
+  const ownerProblem = rowActionProblem(editable, session, generation, plan.databaseId, []);
+  if (ownerProblem) return ownerProblem;
+  const state = session.getState();
+  for (const record of plan.records) {
+    const page = state.pages[record.id];
+    if (page?.encrypted || session.unreadable.has(record.id) || session.protectedReasons.has(record.id))
+      return session.protectedReasons.get(record.id) ?? t('database.rowProtected');
+  }
+  return null;
+}
 
 function readViewChoice(id: PageId): string | null {
   try {
@@ -203,6 +272,10 @@ export function DatabaseView({
     () => (view && (view.search ?? '') !== searchDraft ? { ...view, search: searchDraft } : view),
     [searchDraft, view],
   );
+  const displayedViewRef = useRef<{ id: string; view: ViewDef | null }>({ id: view?.id ?? '', view: searchView });
+  useEffect(() => {
+    displayedViewRef.current = { id: view?.id ?? '', view: searchView };
+  }, [searchView, view?.id]);
   const allRows = useMemo(() => rowsOf(state, page.id), [state, page.id]);
   const rows = useMemo(
     () => (searchView ? visibleRows(allRows, searchView, database) : allRows),
@@ -249,10 +322,39 @@ export function DatabaseView({
   const [movingView, setMovingView] = useState<string | null>(null);
   const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
   const selectionScope = `${page.id}:${view?.id ?? ''}`;
+  const tableRootRef = useRef<HTMLElement>(null);
+  const [reportedRows, setReportedRows] = useState<{ scope: string; ids: PageId[] }>({ scope: '', ids: [] });
+  const reportRenderedRows = useCallback((items: PageMeta[]) => {
+    const ids = items.map((row) => row.id);
+    setReportedRows((current) =>
+      current.scope === selectionScope && current.ids.length === ids.length &&
+      current.ids.every((id, index) => id === ids[index])
+        ? current
+        : { scope: selectionScope, ids },
+    );
+  }, [selectionScope]);
+  const renderedRowIds = reportedRows.scope === selectionScope ? reportedRows.ids : EMPTY_RENDERED_ROW_IDS;
+  const orderedRenderedRowIds = useMemo(() => [...new Set(renderedRowIds)], [renderedRowIds]);
+  const currentRenderedRowIds = () => {
+    const selector = `table.db-table[data-database-id="${page.id}"][data-view-id="${view?.id ?? ''}"] tbody tr[data-row-id]`;
+    return Array.from(tableRootRef.current?.querySelectorAll<HTMLTableRowElement>(selector) ?? [])
+      .map((row) => row.dataset.rowId)
+      .filter((id): id is PageId => !!id);
+  };
+  const hasRenderedRows = (ids: readonly PageId[]) => {
+    const current = new Set(currentRenderedRowIds());
+    return ids.every((id) => current.has(id));
+  };
   const [selection, setSelection] = useState<{ scope: string; ids: Set<PageId> }>(() => ({
     scope: selectionScope,
     ids: new Set(),
   }));
+  const [focusRequest, setFocusRequest] = useState<{ rowId: PageId; token: number } | null>(null);
+  const focusToken = useRef(0);
+  const requestRowFocus = (rowId: PageId) => {
+    focusToken.current += 1;
+    setFocusRequest({ rowId, token: focusToken.current });
+  };
   const selected = useMemo(
     () => (selection.scope === selectionScope ? selection.ids : new Set<PageId>()),
     [selection, selectionScope],
@@ -274,9 +376,16 @@ export function DatabaseView({
       updateDatabase(page.id, (current) => ({ ...current, views: [newView('table', current, newId)] }));
   }, [editable, database.views.length, page.id]);
 
+  const rowsById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
   const selectedRows = useMemo(
-    () => (view?.type === 'table' && editable ? rows.filter((row) => selected.has(row.id)) : []),
-    [view?.type, editable, rows, selected],
+    () =>
+      view?.type === 'table' && editable
+        ? orderedRenderedRowIds.flatMap((id) => {
+            const row = rowsById.get(id);
+            return row && selected.has(id) ? [row] : [];
+          })
+        : [],
+    [view?.type, editable, orderedRenderedRowIds, rowsById, selected],
   );
 
   if (!view) return null;
@@ -311,8 +420,319 @@ export function DatabaseView({
     lastSelectedRef.current = { scope: selectionScope, id: null };
   };
 
+  const prepareRowAction = (rowIds: readonly PageId[]) => {
+    if (!hasRenderedRows(rowIds)) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return null;
+    }
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return null;
+    }
+    const generation = getWorkspaceSessionGeneration();
+    const problem = rowActionProblem(editable, session, generation, page.id, rowIds);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return null;
+    }
+    return { session, generation, state: session.getState() };
+  };
+
+  const canReorderWithView = (
+    visibleIds: readonly PageId[],
+    displayedView: ViewDef | null,
+    currentState: WorkspaceState = state,
+  ) => {
+    const siblings = childrenOf(currentState.pages, page.id).map((row) => row.id);
+    return (
+      displayedView?.type === 'table' &&
+      displayedView.sorts.length === 0 &&
+      displayedView.filters.length === 0 &&
+      displayedView.groupBy === null &&
+      !displayedView.search?.trim() &&
+      visibleIds.length === siblings.length &&
+      visibleIds.every((id, index) => id === siblings[index])
+    );
+  };
+
+  const applyRowPlan = (
+    plan: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    sourceIds: readonly PageId[],
+    successMessage: string,
+    afterApply?: () => void,
+  ): boolean => {
+    if (!hasRenderedRows(sourceIds)) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return false;
+    }
+    const problem = rowActionProblem(editable, session, generation, page.id, sourceIds);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return false;
+    }
+    if (session.getState() !== plan.baseState) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return false;
+    }
+    const applied = runRowCommands(plan.commands);
+    if (!applied.ok) return false;
+    const observed = observeRowOperation(plan, applied.value);
+    const undo = () => {
+      const current = session.getState();
+      if (
+        (observed.kind === 'insert' || observed.kind === 'duplicate') &&
+        !hasRenderedRows(observed.rowIds)
+      ) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      const currentSavedView = current.pages[page.id]?.database?.views.find((candidate) => candidate.id === view?.id);
+      const currentDisplayedView = displayedViewRef.current.id === view?.id
+        ? displayedViewRef.current.view
+        : currentSavedView ?? null;
+      if (observed.kind === 'reorder' && !canReorderWithView(currentRenderedRowIds(), currentDisplayedView, current)) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      const undoProblem = rowUndoProblem(editable, session, generation, observed);
+      if (undoProblem) {
+        toast(undoProblem, { tone: 'error' });
+        return;
+      }
+      const commands = planUndoRowOperation(current, observed, Date.now(), protectedRowIds(session));
+      if (!commands.ok) {
+        toast(commands.error, { tone: 'error' });
+        return;
+      }
+      if (session.getState() !== current || !isCurrentWorkspaceSession(session, generation)) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      runRowCommands(commands.value);
+    };
+    toast(successMessage, { action: { label: t('toasts.undo'), run: undo } });
+    afterApply?.();
+    return true;
+  };
+
+  const selectedRowIds = selectedRows.map((row) => row.id);
+  const visibleRowIds = renderedRowIds;
+  const reorderableView =
+    canReorderWithView(visibleRowIds, searchView ?? view, state) &&
+    selectedRowIds.length === selected.size &&
+    selectedRowIds.length > 0;
+  const selectedIndices = visibleRowIds
+    .map((id, index) => (selected.has(id) ? index : -1))
+    .filter((index) => index >= 0);
+  const canMoveSelectedUp = reorderableView && selectedIndices[0]! > 0;
+  const canMoveSelectedDown =
+    reorderableView && selectedIndices.at(-1)! < visibleRowIds.length - 1;
+  const insertSelectedRow = (placement: 'before' | 'after') => {
+    if (!selectedRowIds.length) return;
+    const prepared = prepareRowAction(selectedRowIds);
+    if (!prepared) return;
+    const anchorRowId = placement === 'before' ? selectedRowIds[0]! : selectedRowIds.at(-1)!;
+    const sourceRowIds = [...selectedRowIds];
+    void createRowAsync(page.id, {}, '', undefined, {
+      anchorRowId,
+      placement,
+      isAnchorVisible: () => hasRenderedRows(sourceRowIds),
+    }).then((id) => {
+      if (!isCurrentWorkspaceSession(prepared.session, prepared.generation)) return;
+      if (!id) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      const problem = rowActionProblem(editable, prepared.session, prepared.generation, page.id, [id]);
+      if (problem) {
+        toast(problem, { tone: 'error' });
+        return;
+      }
+      setSelection({ scope: selectionScope, ids: new Set([id]) });
+      lastSelectedRef.current = { scope: selectionScope, id };
+      requestRowFocus(id);
+      const action = rowCreationUndoAction(page.id, id);
+      const visibleAction = action
+        ? {
+            label: action.label,
+            run: () => {
+              if (!hasRenderedRows([id])) {
+                toast(t('database.rowActionStale'), { tone: 'error' });
+                return;
+              }
+              action.run();
+            },
+          }
+        : undefined;
+      toast(t('database.rowCreated'), visibleAction ? { action: visibleAction } : {});
+    });
+  };
+
+  const copySelectedRows = async () => {
+    if (!selectedRowIds.length) return;
+    const prepared = prepareRowAction(selectedRowIds);
+    if (!prepared) return;
+    const payload = createRowClipboardPayload(prepared.state, page.id, selectedRowIds);
+    if (!payload.ok) {
+      toast(payload.error, { tone: 'error' });
+      return;
+    }
+    const serialized = serializeRowClipboard(payload.value);
+    if (!serialized.ok) {
+      toast(serialized.error, { tone: 'error' });
+      return;
+    }
+    const copied = await copyText(serialized.value);
+    if (!isCurrentWorkspaceSession(prepared.session, prepared.generation)) return;
+    if (!copied) {
+      toast(t('database.rowCopyFailed'), { tone: 'error' });
+      return;
+    }
+    toast(
+      t(selectedRowIds.length === 1 ? 'database.rowCopiedOne' : 'database.rowsCopied', {
+        count: selectedRowIds.length,
+      }),
+    );
+  };
+
+  const duplicateSelectedRows = () => {
+    if (!selectedRowIds.length) return;
+    const prepared = prepareRowAction(selectedRowIds);
+    if (!prepared) return;
+    const plan = planDuplicateRows(
+      prepared.state,
+      page.id,
+      selectedRowIds,
+      newId,
+      Date.now(),
+      t('database.rowCopySuffix'),
+      protectedRowIds(prepared.session),
+    );
+    if (!plan.ok) {
+      toast(plan.error, { tone: 'error' });
+      return;
+    }
+    applyRowPlan(
+      plan.value,
+      prepared.session,
+      prepared.generation,
+      selectedRowIds,
+      t(plan.value.rowIds.length === 1 ? 'database.rowDuplicatedOne' : 'database.rowsDuplicated', {
+        count: plan.value.rowIds.length,
+      }),
+      () => {
+        const ids = new Set(plan.value.rowIds);
+        setSelection({ scope: selectionScope, ids });
+        const first = plan.value.rowIds[0]!;
+        lastSelectedRef.current = { scope: selectionScope, id: first };
+        requestRowFocus(first);
+      },
+    );
+  };
+
+  const trashSelectedRows = () => {
+    if (!selectedRowIds.length) return;
+    const prepared = prepareRowAction(selectedRowIds);
+    if (!prepared) return;
+    const selectedSet = new Set(selectedRowIds);
+    const firstIndex = rows.findIndex((row) => selectedSet.has(row.id));
+    const focusAfter =
+      rows.slice(firstIndex).find((row) => !selectedSet.has(row.id)) ??
+      [...rows.slice(0, firstIndex)].reverse().find((row) => !selectedSet.has(row.id));
+    confirmAction({
+      title: t('database.rowTrashConfirmTitle'),
+      body: t('database.rowTrashConfirmBody'),
+      confirmLabel: t('pageMenu.moveToTrash'),
+      danger: true,
+      onConfirm: () => {
+        if (!hasRenderedRows(selectedRowIds)) {
+          toast(t('database.rowActionStale'), { tone: 'error' });
+          return;
+        }
+        const problem = rowActionProblem(
+          editable,
+          prepared.session,
+          prepared.generation,
+          page.id,
+          selectedRowIds,
+        );
+        if (problem) {
+          toast(problem, { tone: 'error' });
+          return;
+        }
+        const state = prepared.session.getState();
+        const plan = planTrashRows(
+          state,
+          page.id,
+          selectedRowIds,
+          Date.now(),
+          protectedRowIds(prepared.session),
+        );
+        if (!plan.ok) {
+          toast(plan.error, { tone: 'error' });
+          return;
+        }
+        applyRowPlan(
+          plan.value,
+          prepared.session,
+          prepared.generation,
+          selectedRowIds,
+          t(selectedRowIds.length === 1 ? 'database.rowTrashedOne' : 'database.rowsTrashed', {
+            count: selectedRowIds.length,
+          }),
+          () => {
+            clearSelection();
+            if (focusAfter) requestRowFocus(focusAfter.id);
+          },
+        );
+      },
+    });
+  };
+
+  const moveSelectedRows = (direction: 'up' | 'down') => {
+    if (!selectedRowIds.length) return;
+    const prepared = prepareRowAction(selectedRowIds);
+    if (!prepared) return;
+    const visibleRowIds = currentRenderedRowIds();
+    const indices = selectedRowIds
+      .map((id) => visibleRowIds.indexOf(id))
+      .filter((index) => index >= 0)
+      .sort((a, b) => a - b);
+    const anchorIndex = direction === 'up' ? indices[0]! - 1 : indices.at(-1)! + 1;
+    const anchorRowId = visibleRowIds[anchorIndex];
+    if (anchorRowId === undefined) return;
+    const plan = planReorderRows(
+      prepared.state,
+      page.id,
+      selectedRowIds,
+      anchorRowId,
+      direction === 'up' ? 'before' : 'after',
+      visibleRowIds,
+      searchView ?? view,
+      protectedRowIds(prepared.session),
+    );
+    if (!plan.ok) {
+      toast(plan.error, { tone: 'error' });
+      return;
+    }
+    applyRowPlan(
+      plan.value,
+      prepared.session,
+      prepared.generation,
+      selectedRowIds,
+      t('database.rowsMoved'),
+      () => requestRowFocus(selectedRowIds[0]!),
+    );
+  };
+
   return (
     <section
+      ref={tableRootRef}
       className="database"
       aria-label={t('sidebar.database')}
       onKeyDown={(event) => {
@@ -415,6 +835,15 @@ export function DatabaseView({
           database={database}
           selectedRows={selectedRows}
           onClear={clearSelection}
+          rowActions={{
+            onInsert: insertSelectedRow,
+            onCopy: () => void copySelectedRows(),
+            onDuplicate: duplicateSelectedRows,
+            onTrash: trashSelectedRows,
+            onMove: moveSelectedRows,
+            canMoveUp: canMoveSelectedUp,
+            canMoveDown: canMoveSelectedDown,
+          }}
         />
       )}
 
@@ -431,6 +860,7 @@ export function DatabaseView({
                 props={visible}
                 editable={editable}
                 selectedIds={selected}
+                focusRequest={focusRequest}
                 onToggleRow={(id, shiftKey) =>
                   toggleRow(
                     id,
@@ -447,11 +877,18 @@ export function DatabaseView({
             );
           const grouped = !!view.groupBy && database.properties.some((prop) => prop.id === view.groupBy);
           return grouped ? (
-            <Grouped dbId={page.id} database={database} view={view} rows={rows} editable={editable}>
+            <Grouped
+              dbId={page.id}
+              database={database}
+              view={view}
+              rows={rows}
+              editable={editable}
+              onVisibleRowsChange={reportRenderedRows}
+            >
               {draw}
             </Grouped>
           ) : (
-            <Limited key={view.id} view={view} rows={rows}>
+            <Limited key={view.id} view={view} rows={rows} onVisibleRowsChange={reportRenderedRows}>
               {draw}
             </Limited>
           );
@@ -1546,6 +1983,8 @@ function RowTitle({
   titleLabel,
   editable,
   autoFocus,
+  focusKey,
+  tableRef,
   expanded,
   onToggleExpand,
 }: {
@@ -1553,6 +1992,8 @@ function RowTitle({
   titleLabel?: string;
   editable: boolean;
   autoFocus?: boolean;
+  focusKey?: string;
+  tableRef?: { current: HTMLTableElement | null };
   expanded?: boolean;
   onToggleExpand?: () => void;
 }) {
@@ -1570,7 +2011,7 @@ function RowTitle({
         editable={editable}
         onCommit={(title) => run({ type: 'page.rename', id: row.id, title, now: Date.now() })}
       />
-      {autoFocus && <FocusLast />}
+      {autoFocus && tableRef && <FocusLast key={focusKey ?? row.id} rowId={row.id} tableRef={tableRef} />}
       {onToggleExpand && (
         <button
           type="button"
@@ -1606,11 +2047,19 @@ function RowTitle({
 }
 
 // moves focus into the title of a row just added to a table
-function FocusLast() {
+function FocusLast({
+  rowId,
+  tableRef,
+}: {
+  rowId: PageId;
+  tableRef: { current: HTMLTableElement | null };
+}) {
   useEffect(() => {
-    const inputs = document.querySelectorAll<HTMLInputElement>('.db-table .db-title-input');
-    inputs[inputs.length - 1]?.focus();
-  }, []);
+    const input = Array.from(
+      tableRef.current?.querySelectorAll<HTMLInputElement>('tbody tr[data-row-id] .db-title-input') ?? [],
+    ).find((candidate) => candidate.closest('tr')?.dataset.rowId === rowId);
+    input?.focus({ preventScroll: true });
+  }, [rowId, tableRef]);
   return null;
 }
 
@@ -1796,10 +2245,12 @@ function TableView({
   props,
   editable,
   selectedIds,
+  focusRequest,
   onToggleRow,
   onToggleAll,
 }: ViewProps & {
   selectedIds: Set<PageId>;
+  focusRequest: { rowId: PageId; token: number } | null;
   onToggleRow: (id: PageId, shiftKey: boolean) => void;
   onToggleAll: (ids: PageId[], checked: boolean) => void;
 }) {
@@ -2414,6 +2865,8 @@ function TableView({
       <table
         ref={tableRef}
         className={`db-table${editable ? ' is-filled' : ''}${isDraggingCells ? ' is-cell-dragging' : ''} is-row-${rowHeight}`}
+        data-database-id={dbId}
+        data-view-id={view.id}
         data-frozen-columns={frozen}
         data-row-height={rowHeight}
         style={{ width: total }}
@@ -2906,7 +3359,15 @@ function TableView({
                         row={row}
                         titleLabel={titleLabel}
                         editable={editable}
-                        autoFocus={focusNew === row.id}
+                        autoFocus={focusNew === row.id || focusRequest?.rowId === row.id}
+                        focusKey={
+                          focusRequest?.rowId === row.id
+                            ? `request:${focusRequest.token}`
+                            : focusNew === row.id
+                              ? `new:${focusNew}`
+                              : undefined
+                        }
+                        tableRef={tableRef}
                         expanded={isExpanded}
                         onToggleExpand={() => toggleExpandedRow(row.id)}
                       />

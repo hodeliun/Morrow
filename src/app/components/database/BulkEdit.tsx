@@ -1,4 +1,4 @@
-import { Check, Pencil, Plus, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Copy, MoreHorizontal, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import {
   isReadOnlyTimestampPropType,
@@ -17,6 +17,7 @@ import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { useWorkspace } from '../../workspace';
 import { Popover } from '../Popover';
+import { Menu } from '../Menu';
 import { PageIcon } from '../Sidebar';
 import { ensureOption, setValues } from './data';
 import { Chip, localizedNumericError } from './PropertyValue';
@@ -27,6 +28,16 @@ export type BulkEditAction =
   | { kind: 'clear' }
   | { kind: 'scalar'; text: string; checked: boolean; optionId: string | null }
   | { kind: 'list'; items: string[]; mode: BulkListMode };
+
+export interface BulkRowActions {
+  onInsert: (placement: 'before' | 'after') => void;
+  onCopy: () => void;
+  onDuplicate: () => void;
+  onTrash: () => void;
+  onMove?: (direction: 'up' | 'down') => void;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
+}
 
 // computes the next property value for one row during a bulk property edit
 export function resolveBulkValue(current: PropValue, prop: PropDef, action: BulkEditAction): PropValue {
@@ -143,13 +154,16 @@ export function BulkEditBar({
   database,
   selectedRows,
   onClear,
+  rowActions,
 }: {
   dbId: PageId;
   database: DatabaseDef;
   selectedRows: PageMeta[];
   onClear: () => void;
+  rowActions?: BulkRowActions;
 }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const [actionsAnchor, setActionsAnchor] = useState<HTMLElement | null>(null);
   return (
     <div className="db-bulk-bar" role="region" aria-label={t('database.editSelectedAria')}>
       <span className="db-bulk-count">{t('database.selectedCount', { count: selectedRows.length })}</span>
@@ -157,6 +171,17 @@ export function BulkEditBar({
         <button type="button" className="button small" onClick={(event) => setAnchor(event.currentTarget)}>
           <Pencil size={13} /> {t('database.editProperty')}
         </button>
+        {rowActions && (
+          <button
+            type="button"
+            className="icon-button tiny"
+            aria-label={t('database.rowActions')}
+            title={t('database.rowActions')}
+            onClick={(event) => setActionsAnchor(event.currentTarget)}
+          >
+            <MoreHorizontal size={15} />
+          </button>
+        )}
         <button
           type="button"
           className="icon-button tiny"
@@ -177,6 +202,30 @@ export function BulkEditBar({
           selectedRows={selectedRows}
           anchor={anchor}
           onClose={() => setAnchor(null)}
+        />
+      )}
+      {actionsAnchor && rowActions && (
+        <Menu
+          anchor={actionsAnchor}
+          label={t('database.rowActions')}
+          onClose={() => setActionsAnchor(null)}
+          entries={[
+            { heading: t('database.selectedCount', { count: selectedRows.length }) },
+            { label: t('database.rowInsertBefore'), icon: Plus, onSelect: () => rowActions.onInsert('before') },
+            { label: t('database.rowInsertAfter'), icon: Plus, onSelect: () => rowActions.onInsert('after') },
+            { label: t('database.rowCopy'), icon: Copy, onSelect: rowActions.onCopy },
+            { label: t('database.rowDuplicate'), icon: Copy, onSelect: rowActions.onDuplicate },
+            ...(rowActions.onMove
+              ? [
+                  { label: t('database.rowMoveUp'), icon: ArrowUp, disabled: !rowActions.canMoveUp, onSelect: () => rowActions.onMove?.('up') },
+                  { label: t('database.rowMoveDown'), icon: ArrowDown, disabled: !rowActions.canMoveDown, onSelect: () => rowActions.onMove?.('down') },
+                ]
+              : []),
+            { separator: true },
+            { label: t('database.rowTrash'), icon: Trash2, danger: true, onSelect: rowActions.onTrash },
+            { separator: true },
+            { label: t('database.clearSelection'), onSelect: onClear },
+          ]}
         />
       )}
     </div>

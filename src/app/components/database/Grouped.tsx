@@ -1,11 +1,13 @@
 import { ChevronRight } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { arrangeGroups, groupKey, groupRows } from '../../../core/database';
 import type { DatabaseDef, PageId, PageMeta, ViewDef } from '../../../core/model';
 import { t } from '../../i18n';
 import { usePreferences } from '../../platform/preferences';
 import { updateView } from './data';
+
+const EMPTY_COLLAPSED_GROUPS: string[] = [];
 
 // how many rows a view shows at first: its own limit, or the default from settings once it has more rows
 // than that. 0 shows them all
@@ -20,19 +22,23 @@ export function Limited({
   view,
   rows,
   children,
+  onVisibleRowsChange,
 }: {
   view: ViewDef;
   rows: PageMeta[];
   children: (rows: PageMeta[]) => ReactNode;
+  onVisibleRowsChange?: (rows: PageMeta[]) => void;
 }) {
   const { databaseLimit } = usePreferences();
   const limit = viewLimit(view, rows.length, databaseLimit);
   const [extra, setExtra] = useState(0);
   const [all, setAll] = useState(false);
   const count = !limit || all ? rows.length : Math.min(rows.length, limit + extra);
+  const shownRows = useMemo(() => (count === rows.length ? rows : rows.slice(0, count)), [count, rows]);
+  useEffect(() => onVisibleRowsChange?.(shownRows), [onVisibleRowsChange, shownRows]);
   return (
     <>
-      {children(count === rows.length ? rows : rows.slice(0, count))}
+      {children(shownRows)}
       {count < rows.length && (
         <div className="db-load-more">
           <span className="muted small">{t('database.showingOf', { count, total: rows.length })}</span>
@@ -57,6 +63,7 @@ export function Grouped({
   rows,
   editable,
   children,
+  onVisibleRowsChange,
 }: {
   dbId: PageId;
   database: DatabaseDef;
@@ -64,11 +71,29 @@ export function Grouped({
   rows: PageMeta[];
   editable: boolean;
   children: (rows: PageMeta[]) => ReactNode;
+  onVisibleRowsChange?: (rows: PageMeta[]) => void;
 }) {
   // a database that can't be changed still folds its groups while it is open
   const [folded, setFolded] = useState<string[] | null>(null);
-  const collapsed = folded ?? view.collapsedGroups ?? [];
-  const groups = arrangeGroups(groupRows(rows, view.groupBy, database), view);
+  const collapsed = folded ?? view.collapsedGroups ?? EMPTY_COLLAPSED_GROUPS;
+  const groups = useMemo(() => arrangeGroups(groupRows(rows, view.groupBy, database), view), [database, rows, view]);
+  const [visibleRowsByGroup, setVisibleRowsByGroup] = useState<Record<string, PageMeta[]>>({});
+  const reportGroupRows = useCallback((key: string, shown: PageMeta[]) => {
+    setVisibleRowsByGroup((current) => {
+      const previous = current[key] ?? [];
+      if (previous.length === shown.length && previous.every((row, index) => row.id === shown[index]?.id))
+        return current;
+      return { ...current, [key]: shown };
+    });
+  }, []);
+  const reportedRows = useMemo(
+    () => groups.flatMap((group) => {
+      const key = groupKey(group);
+      return collapsed.includes(key) ? [] : visibleRowsByGroup[key] ?? [];
+    }),
+    [collapsed, groups, visibleRowsByGroup],
+  );
+  useEffect(() => onVisibleRowsChange?.(reportedRows), [onVisibleRowsChange, reportedRows]);
   const toggle = (key: string) => {
     const next = collapsed.includes(key) ? collapsed.filter((item) => item !== key) : [...collapsed, key];
     if (editable) {
@@ -90,7 +115,7 @@ export function Grouped({
               <span className="section-count">{group.rows.length}</span>
             </button>
             {open && (
-              <Limited view={view} rows={group.rows}>
+              <Limited view={view} rows={group.rows} onVisibleRowsChange={(shown) => reportGroupRows(key, shown)}>
                 {children}
               </Limited>
             )}

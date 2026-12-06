@@ -1,0 +1,404 @@
+import { applyCommand, databaseHasSequenceDefaults } from './commands';
+import type { Command } from './commands';
+import { rowsOf } from './database';
+import { displayTitle, MAX_TITLE_LENGTH } from './model';
+import type { DatabaseDef, DocNode, PageId, PageMeta, PropDef, PropValue, ViewDef, WorkspaceState } from './model';
+import {
+  inspectInverseRelation,
+  planRelationBatchUpdate,
+  relationTargets,
+  resolveRelationTargetRow,
+} from './relations';
+import { fail, ok } from './result';
+import type { Result } from './result';
+import { childrenOf, descendantsOf, isEffectivelyTrashed } from './tree';
+import { createRowClipboardPayload, MAX_ROW_CLIPBOARD_ROWS } from './rowClipboard';
+
+export type RowOperationKind = 'insert' | 'duplicate' | 'trash' | 'reorder';
+export type RowPlacement = 'before' | 'after';
+
+export interface RowOperationRecord {
+  id: PageId;
+  before: PageMeta | null;
+  after: PageMeta | null;
+  beforeDoc: DocNode | null;
+  afterDoc: DocNode | null;
+}
+
+export interface RowOperationPlan {
+  kind: RowOperationKind;
+  databaseId: PageId;
+  rowIds: PageId[];
+  baseState: WorkspaceState;
+  commands: Command[];
+  records: RowOperationRecord[];
+  beforeOrder: PageId[];
+  afterOrder: PageId[];
+}
+
+function hasStoredValue(value: PropValue | undefined): boolean {
+  return value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0);
+}
+
+function isDerived(prop: PropDef): boolean {
+  return (
+    prop.type === 'formula' || prop.type === 'createdTime' || prop.type === 'updatedTime' ||
+    prop.fillMode === 'calculated'
+  );
+}
+
+function tableOf(state: WorkspaceState, databaseId: PageId): DatabaseDef | null {
+  const page = state.pages[databaseId];
+  return page?.kind === 'database' && page.database && page.trashedAt === null ? page.database : null;
+}
+
+function validateTable(
+  state: WorkspaceState,
+  databaseId: PageId,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<DatabaseDef> {
+  const database = tableOf(state, databaseId);
+  if (!database) return fail('The target is no longer a table.');
+  const page = state.pages[databaseId]!;
+  if (page.encrypted || protectedIds.has(databaseId)) return fail('The target table is protected or read only.');
+  return ok(database);
+}
+
+function validateRows(
+  state: WorkspaceState,
+  databaseId: PageId,
+  rowIds: readonly PageId[],
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<PageMeta[]> {
+  if (rowIds.length === 0) return fail('Select at least one row.');
+  if (rowIds.length > MAX_ROW_CLIPBOARD_ROWS)
+    return fail(`A row operation can include at most ${MAX_ROW_CLIPBOARD_ROWS} rows.`);
+  if (new Set(rowIds).size !== rowIds.length) return fail('A row was selected more than once.');
+  const rows: PageMeta[] = [];
+  for (const id of rowIds) {
+    const row = state.pages[id];
+    if (!row || row.parentId !== databaseId || isEffectivelyTrashed(state.pages, id))
+      return fail('A selected row is no longer in this table. Refresh the selection and try again.');
+    if (row.encrypted || protectedIds.has(id)) return fail('Protected rows cannot be operated on.');
+    if (row.kind === 'database' || row.database) return fail('A nested table cannot be operated on as a row.');
+    rows.push(row);
+  }
+  return ok(rows);
+}
+
+function simulate(state: WorkspaceState, commands: readonly Command[]): Result<WorkspaceState> {
+  let next = state;
+  for (const command of commands) {
+    const applied = applyCommand(next, command);
+    if (!applied.ok) return fail(applied.error);
+    next = applied.value.state;
+  }
+  return ok(next);
+}
+
+function makePlan(
+  state: WorkspaceState,
+  kind: RowOperationKind,
+  databaseId: PageId,
+  rowIds: readonly PageId[],
+  commands: Command[],
+): Result<RowOperationPlan> {
+  if (commands.length === 0) return fail('This row operation would not change anything.');
+  const next = simulate(state, commands);
+  if (!next.ok) return next;
+  const changed = new Set<PageId>();
+  const ids = new Set([...Object.keys(state.pages), ...Object.keys(next.value.pages)]);
+  for (const id of ids) {
+    if (state.pages[id] !== next.value.pages[id] || state.docs[id] !== next.value.docs[id]) changed.add(id);
+  }
+  const records = [...changed].sort().map((id) => ({
+    id,
+    before: state.pages[id] ? structuredClone(state.pages[id]!) : null,
+    after: next.value.pages[id] ? structuredClone(next.value.pages[id]!) : null,
+    beforeDoc: state.docs[id] ? structuredClone(state.docs[id]!) : null,
+    afterDoc: next.value.docs[id] ? structuredClone(next.value.docs[id]!) : null,
+  }));
+  return ok({
+    kind,
+    databaseId,
+    rowIds: [...rowIds],
+    baseState: state,
+    commands,
+    records,
+    beforeOrder: childrenOf(state.pages, databaseId).map((row) => row.id),
+    afterOrder: childrenOf(next.value.pages, databaseId).map((row) => row.id),
+  });
+}
+
+/** Resolves a stable before/after anchor against the current sibling order. */
+export function rowInsertionIndex(
+  state: WorkspaceState,
+  databaseId: PageId,
+  anchorRowId: PageId | null,
+  placement: RowPlacement,
+): number | null {
+  const siblings = childrenOf(state.pages, databaseId);
+  if (anchorRowId === null) return siblings.length;
+  const index = siblings.findIndex((row) => row.id === anchorRowId);
+  return index < 0 ? null : index + (placement === 'after' ? 1 : 0);
+}
+
+export function planInsertRow(
+  state: WorkspaceState,
+  databaseId: PageId,
+  anchorRowId: PageId | null,
+  placement: RowPlacement,
+  id: PageId,
+  now: number,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<RowOperationPlan> {
+  const database = validateTable(state, databaseId, protectedIds);
+  if (!database.ok) return database;
+  if (databaseHasSequenceDefaults(database.value))
+    return fail('Rows in this table must be created through the durable sequence reservation flow.');
+  if (state.pages[id]) return fail('The new row id is already in use.');
+  const index = rowInsertionIndex(state, databaseId, anchorRowId, placement);
+  if (index === null) return fail('The row used for insertion is no longer in this table.');
+  return makePlan(state, 'insert', databaseId, [id], [
+    { type: 'page.create', id, parentId: databaseId, title: '', now, index },
+  ]);
+}
+
+export function planTrashRows(
+  state: WorkspaceState,
+  databaseId: PageId,
+  rowIds: readonly PageId[],
+  now: number,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<RowOperationPlan> {
+  const database = validateTable(state, databaseId, protectedIds);
+  if (!database.ok) return database;
+  const rows = validateRows(state, databaseId, rowIds, protectedIds);
+  if (!rows.ok) return rows;
+  return makePlan(state, 'trash', databaseId, rowIds, [
+    ...rowIds.map((id): Command => ({ type: 'page.trash', id, now })),
+  ]);
+}
+
+/** Reorders selected rows only when the active table view is manual and contains every sibling. */
+export function planReorderRows(
+  state: WorkspaceState,
+  databaseId: PageId,
+  rowIds: readonly PageId[],
+  anchorRowId: PageId,
+  placement: RowPlacement,
+  visibleRowIds: readonly PageId[],
+  view: ViewDef,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<RowOperationPlan> {
+  const database = validateTable(state, databaseId, protectedIds);
+  if (!database.ok) return database;
+  const rows = validateRows(state, databaseId, rowIds, protectedIds);
+  if (!rows.ok) return rows;
+  const siblings = childrenOf(state.pages, databaseId);
+  const siblingIds = siblings.map((row) => row.id);
+  if (
+    view.sorts.length > 0 || view.filters.length > 0 ||
+    view.groupBy !== null || Boolean(view.search?.trim()) ||
+    visibleRowIds.length !== siblingIds.length || visibleRowIds.some((id, index) => id !== siblingIds[index])
+  ) return fail('Reordering requires the complete table in an unfiltered, unsorted, ungrouped view.');
+  if (!siblings.some((row) => row.id === anchorRowId)) return fail('The row used for reordering is no longer visible.');
+
+  const selected = new Set(rowIds);
+  if (selected.has(anchorRowId)) return fail('Drop the selected rows before or after a different row.');
+  const orderedSelection = siblingIds.filter((id) => selected.has(id));
+  const desired = siblingIds.filter((id) => !selected.has(id));
+  const anchorIndex = desired.indexOf(anchorRowId);
+  desired.splice(anchorIndex + (placement === 'after' ? 1 : 0), 0, ...orderedSelection);
+  const commands = commandsForOrder(state, databaseId, desired);
+  if (!commands) return fail('The selected rows could not be placed in that order safely.');
+  return makePlan(state, 'reorder', databaseId, orderedSelection, commands);
+}
+
+export function planDuplicateRows(
+  state: WorkspaceState,
+  databaseId: PageId,
+  rowIds: readonly PageId[],
+  newId: () => PageId,
+  now: number,
+  copySuffix: string,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<RowOperationPlan> {
+  const database = validateTable(state, databaseId, protectedIds);
+  if (!database.ok) return database;
+  if (databaseHasSequenceDefaults(database.value))
+    return fail('Batch duplication is unavailable while this table has a numeric sequence. Insert rows one at a time.');
+  const payload = createRowClipboardPayload(state, databaseId, rowIds);
+  if (!payload.ok) return payload;
+  const sourceRows = validateRows(state, databaseId, rowIds, protectedIds);
+  if (!sourceRows.ok) return sourceRows;
+
+  const occupied = new Set(Object.keys(state.pages));
+  const copies: Array<{ source: PageMeta; id: PageId; properties: Record<string, PropValue> }> = [];
+  for (const entry of payload.value.rows) {
+    let id: PageId | null = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const candidate = newId();
+      if (/^[A-Za-z0-9_-]{1,64}$/.test(candidate) && !occupied.has(candidate)) {
+        id = candidate;
+        break;
+      }
+    }
+    if (!id) return fail('A unique row id could not be created. Try the operation again.');
+    occupied.add(id);
+    const properties: Record<string, PropValue> = {};
+    for (const property of database.value.properties) {
+      if (isDerived(property)) continue;
+      if (property.type === 'relation') {
+        const value = entry.page.properties[property.id] ?? null;
+        properties[property.id] = null;
+        if (!hasStoredValue(value)) continue;
+        const inverse = inspectInverseRelation(state, databaseId, property.id);
+        if (inverse.status !== 'none')
+          return fail(`Relation “${property.name}” has a reciprocal link that cannot be duplicated safely without leaving an incorrect back-link.`);
+        const targetId = property.relation;
+        const target = targetId ? state.pages[targetId] : undefined;
+        if (!target || target.kind !== 'database' || isEffectivelyTrashed(state.pages, targetId!))
+          return fail(`Relation “${property.name}” has no available target table and cannot be duplicated safely.`);
+        for (const title of relationTargets(value)) {
+          const matches = rowsOf(state, target.id).filter(
+            (row) => displayTitle(row).trim().toLowerCase() === title.trim().toLowerCase(),
+          );
+          if (matches.length !== 1 || !resolveRelationTargetRow(state, target.id, title))
+            return fail(`Relation “${property.name}” does not point to one unique live row and cannot be duplicated safely.`);
+        }
+      } else {
+        properties[property.id] = structuredClone(entry.page.properties[property.id] ?? null);
+      }
+    }
+    for (const [propertyId, value] of Object.entries(entry.page.properties)) {
+      if (!database.value.properties.some((property) => property.id === propertyId))
+        properties[propertyId] = structuredClone(value);
+    }
+    copies.push({ source: entry.page, id, properties });
+  }
+
+  const insertionIndex = rowInsertionIndex(state, databaseId, rowIds.at(-1) ?? null, 'after');
+  if (insertionIndex === null) return fail('A selected row is no longer in this table.');
+  const createCommands: Command[] = copies.map(({ source, id, properties }, index) => ({
+    type: 'page.create',
+    id,
+    parentId: databaseId,
+    title: `${source.title}${copySuffix ? ` ${copySuffix}` : ''}`.slice(0, MAX_TITLE_LENGTH),
+    now,
+    index: insertionIndex + index,
+    icon: source.icon,
+    tags: structuredClone(source.tags),
+    hideTasks: source.hideTasks,
+    cover: source.cover,
+    extra: structuredClone(source.extra),
+    properties,
+    doc: structuredClone(state.docs[source.id] ?? { type: 'doc' }),
+  }));
+  const created = simulate(state, createCommands);
+  if (!created.ok) return created;
+
+  const relationUpdates = copies.flatMap(({ source, id }) =>
+    database.value.properties
+      .filter((property) => property.type === 'relation' && !isDerived(property))
+      .map((property) => ({ rowId: id, propId: property.id, value: source.properties[property.id] ?? null })),
+  );
+  const relationPlan = planRelationBatchUpdate(created.value, relationUpdates, { protectedIds, now });
+  if (!relationPlan.ok) return fail(relationPlan.reason);
+  const copiedIds = new Set(copies.map((copy) => copy.id));
+  const forwardRelationIds = new Set(
+    database.value.properties.filter((property) => property.type === 'relation').map((property) => property.id),
+  );
+  if (relationPlan.touchedCells.some((cell) => forwardRelationIds.has(cell.propertyId) && !copiedIds.has(cell.rowId)))
+    return fail('Duplicating these relations would change an existing row. The rows were not duplicated.');
+
+  return makePlan(state, 'duplicate', databaseId, copies.map((copy) => copy.id), [
+    ...createCommands,
+    ...relationPlan.commands,
+  ]);
+}
+
+/** Includes synchronous automation changes in the state fingerprint used by a contextual Undo action. */
+export function observeRowOperation(plan: RowOperationPlan, afterState: WorkspaceState): RowOperationPlan {
+  const ids = new Set([...Object.keys(plan.baseState.pages), ...Object.keys(afterState.pages)]);
+  const records = [...ids]
+    .filter((id) => plan.baseState.pages[id] !== afterState.pages[id] || plan.baseState.docs[id] !== afterState.docs[id])
+    .sort()
+    .map((id) => ({
+      id,
+      before: plan.baseState.pages[id] ? structuredClone(plan.baseState.pages[id]!) : null,
+      after: afterState.pages[id] ? structuredClone(afterState.pages[id]!) : null,
+      beforeDoc: plan.baseState.docs[id] ? structuredClone(plan.baseState.docs[id]!) : null,
+      afterDoc: afterState.docs[id] ? structuredClone(afterState.docs[id]!) : null,
+    }));
+  return {
+    ...plan,
+    records,
+    afterOrder: childrenOf(afterState.pages, plan.databaseId).map((row) => row.id),
+  };
+}
+
+/** Plans one guarded Undo for a whole row operation. */
+export function planUndoRowOperation(
+  state: WorkspaceState,
+  plan: RowOperationPlan,
+  now: number,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<Command[]> {
+  if (plan.rowIds.some((id) => protectedIds.has(id)))
+    return fail('Undo is unavailable because one of these rows is protected or read only.');
+  for (const record of plan.records) {
+    if (
+      JSON.stringify(state.pages[record.id] ?? null) !== JSON.stringify(record.after) ||
+      JSON.stringify(state.docs[record.id] ?? null) !== JSON.stringify(record.afterDoc)
+    ) return fail('These rows changed after the operation, so the Undo was not applied.');
+  }
+
+  const recordedIds = new Set(plan.records.map((record) => record.id));
+  let commands: Command[];
+  if (plan.kind === 'insert' || plan.kind === 'duplicate') {
+    const unrecordedChild = plan.rowIds.some((id) =>
+      descendantsOf(state.pages, id).some((child) => !recordedIds.has(child.id)),
+    );
+    if (unrecordedChild)
+      return fail('Undo would also move child pages outside this operation to the trash. Move them first.');
+    commands = plan.rowIds.map((id): Command => ({ type: 'page.trash', id, now }));
+  } else if (plan.kind === 'trash') {
+    const restoreCommands: Command[] = plan.rowIds.map((id) => ({ type: 'page.restore', id }));
+    const restored = simulate(state, restoreCommands);
+    if (!restored.ok) return restored;
+    const orderCommands = commandsForOrder(restored.value, plan.databaseId, plan.beforeOrder);
+    if (!orderCommands) return fail('The original row order could not be restored safely.');
+    commands = [...restoreCommands, ...orderCommands];
+  } else {
+    const orderCommands = commandsForOrder(state, plan.databaseId, plan.beforeOrder);
+    if (!orderCommands) return fail('The original row order could not be restored safely.');
+    commands = orderCommands;
+  }
+  const checked = simulate(state, commands);
+  return checked.ok ? ok(commands) : checked;
+}
+
+function commandsForOrder(state: WorkspaceState, databaseId: PageId, desired: readonly PageId[]): Command[] | null {
+  let next = state;
+  const commands: Command[] = [];
+  const currentIds = childrenOf(state.pages, databaseId).map((row) => row.id);
+  if (
+    desired.length !== currentIds.length ||
+    new Set(desired).size !== desired.length ||
+    desired.some((id) => !currentIds.includes(id))
+  ) return null;
+  for (let index = 0; index < desired.length; index++) {
+    const id = desired[index]!;
+    const current = childrenOf(next.pages, databaseId).map((row) => row.id);
+    if (current[index] === id) continue;
+    const command: Command = { type: 'page.move', id, parentId: databaseId, index };
+    const applied = applyCommand(next, command);
+    if (!applied.ok) return null;
+    next = applied.value.state;
+    commands.push(command);
+  }
+  return childrenOf(next.pages, databaseId).map((row) => row.id).every((id, index) => id === desired[index])
+    ? commands
+    : null;
+}

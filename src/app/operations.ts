@@ -558,8 +558,11 @@ export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: st
       }
       const current = session.getState();
       const page = current.pages[id];
-      if (!page || page.trashedAt !== null || page.parentId !== parentId || childrenOf(current.pages, id).length > 0)
+      if (!page || page.trashedAt !== null || page.parentId !== parentId) return;
+      if (childrenOf(current.pages, id).length > 0) {
+        toast(t('database.rowHasChildrenCannotUndo'), { tone: 'error' });
         return;
+      }
       const currentSignature = JSON.stringify({ page: stablePage(page), doc: current.docs[id] });
       if (currentSignature !== createdSignature) {
         toast(t('database.rowChangedCannotUndo'), { tone: 'error' });

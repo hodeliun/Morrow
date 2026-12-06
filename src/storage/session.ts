@@ -1082,6 +1082,7 @@ export class WorkspaceSession {
   async createSequencedDatabaseRow(
     command: Extract<Command, { type: 'page.create' }>,
     afterCreate?: (before: WorkspaceState, after: WorkspaceState) => void,
+    resolveIndex?: (state: WorkspaceState) => number | null,
   ): Promise<Result<PageId>> {
     const previous = this.sequenceCreationTail;
     let release!: () => void;
@@ -1120,6 +1121,15 @@ export class WorkspaceSession {
         }
 
         const properties = { ...(command.properties ?? {}) };
+        const commandAtCurrentPosition = (current: WorkspaceState): Result<Extract<Command, { type: 'page.create' }>> => {
+          if (!resolveIndex) return ok(command);
+          const index = resolveIndex(current);
+          if (index === null || !Number.isInteger(index) || index < 0)
+            return fail('The row used for insertion is no longer in this table.');
+          return ok({ ...command, index });
+        };
+        const initialCommand = commandAtCurrentPosition(this.state);
+        if (!initialCommand.ok) return fail(initialCommand.error);
         const occupiedRows = childrenOf(this.state.pages, databaseId, true);
         const nextProperties = database.properties.map((property) => {
           const sequence = property.defaultSequence;
@@ -1174,7 +1184,7 @@ export class WorkspaceSession {
         };
         const preflight = applyCommand(
           { ...this.state, pages: preflightPages },
-          { ...command, properties },
+          { ...initialCommand.value, properties },
         );
         if (!preflight.ok) return fail(preflight.error);
 
@@ -1207,9 +1217,14 @@ export class WorkspaceSession {
           return fail('The database sequence changed while the row was being reserved. Reopen the database and retry.');
         }
 
+        const finalCommand = commandAtCurrentPosition(this.state);
+        if (!finalCommand.ok) return fail(finalCommand.error);
+        const finalPreflight = applyCommand(this.state, { ...finalCommand.value, properties });
+        if (!finalPreflight.ok) return fail(finalPreflight.error);
+
         const before = this.state;
         const created = this.executeCommand(
-          { ...command, properties },
+          { ...finalCommand.value, properties },
           undefined,
           undefined,
           { allowSequenceCreate: true },

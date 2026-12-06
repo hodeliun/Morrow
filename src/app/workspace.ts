@@ -311,16 +311,36 @@ export function runAll(commands: Command[]): Result<WorkspaceState> {
   return result;
 }
 
+/** Runs one structural row batch without adding a partial property-only Ctrl+Z entry. */
+export function runRowCommands(commands: Command[]): Result<WorkspaceState> {
+  const prior = getState();
+  const result = getSession().executeAll(commands);
+  if (!result.ok) {
+    toast(result.error, { tone: 'error' });
+    return result;
+  }
+  runAutomations(prior, result.value, commands);
+  return { ok: true, value: getState() };
+}
+
 /** Create a sequenced row through the session's durable reservation path. */
 export async function createSequencedDatabaseRow(
   command: Extract<Command, { type: 'page.create' }>,
+  resolveIndex?: (state: WorkspaceState) => number | null,
 ): Promise<Result<PageId>> {
   const capturedSession = getSession();
   const generation = sessionGeneration;
   const isCurrent = () => isCurrentWorkspaceSession(capturedSession, generation);
-  const result = await capturedSession.createSequencedDatabaseRow(command, (before, after) => {
-    if (isCurrent()) runAutomations(before, after, [command]);
-  });
+  const guardedResolveIndex = resolveIndex
+    ? (state: WorkspaceState) => (isCurrent() ? resolveIndex(state) : null)
+    : undefined;
+  const result = await capturedSession.createSequencedDatabaseRow(
+    command,
+    (before, after) => {
+      if (isCurrent()) runAutomations(before, after, [command]);
+    },
+    guardedResolveIndex,
+  );
   if (!isCurrent()) return { ok: false, error: 'The workspace changed while creating the row. Reopen it and retry.' };
   if (!result.ok) toast(result.error, { tone: 'error' });
   return result;

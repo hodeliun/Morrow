@@ -8,6 +8,7 @@ import {
   titleLabelMatchesProperty,
 } from '../../../core/database';
 import type { DatabaseDef, PageId, PropDef, PropValue, RelationLimit, SelectOption, ViewDef } from '../../../core/model';
+import { isEffectivelyTrashed } from '../../../core/tree';
 import { adoptRows } from '../../../core/properties';
 import {
   planCreateRelationProperty,
@@ -19,7 +20,16 @@ import {
 } from '../../../core/relations';
 import { newId } from '../../platform/files';
 import { toast } from '../../ui';
-import { createSequencedDatabaseRow, getSession, getState, run, runAll } from '../../workspace';
+import {
+  createSequencedDatabaseRow,
+  getSession,
+  getState,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  run,
+  runAll,
+} from '../../workspace';
+import { rowInsertionIndex } from '../../../core/rowOperations';
 
 export function databaseOf(id: PageId): DatabaseDef | null {
   return getState().pages[id]?.database ?? null;
@@ -139,8 +149,24 @@ export async function createRowAsync(
   values: Record<string, PropValue> = {},
   title = '',
   requestedId?: PageId,
+  position?: {
+    anchorRowId: PageId | null;
+    placement: 'before' | 'after';
+    isAnchorVisible?: () => boolean;
+  },
 ): Promise<PageId | null> {
   const id = requestedId ?? newId();
+  const capturedSession = position ? getSession() : null;
+  const sessionGeneration = position ? getWorkspaceSessionGeneration() : null;
+  const currentState = getState();
+  const index = position
+    ? rowInsertionIndex(currentState, dbId, position.anchorRowId, position.placement)
+    : null;
+  if (position && index === null) {
+    toast('The row used for insertion is no longer in this table.', { tone: 'error' });
+    return null;
+  }
+  if (position?.isAnchorVisible && !position.isAnchorVisible()) return null;
   const command: Extract<Command, { type: 'page.create' }> = {
     type: 'page.create',
     id,
@@ -148,9 +174,34 @@ export async function createRowAsync(
     now: Date.now(),
     title,
     properties: values,
+    ...(index !== null ? { index } : {}),
   };
   if (databaseHasSequenceDefaults(databaseOf(dbId))) {
-    const result = await createSequencedDatabaseRow(command);
+    const resolveIndex = position && capturedSession && sessionGeneration !== null
+      ? (state: ReturnType<typeof getState>) => {
+          if (
+            !isCurrentWorkspaceSession(capturedSession, sessionGeneration) ||
+            capturedSession.isClosed ||
+            capturedSession.isMutationFenced ||
+            capturedSession.saveStatus.errorCode === 'save-conflict'
+          ) return null;
+          const databasePage = state.pages[dbId];
+          if (
+            !databasePage || databasePage.kind !== 'database' || !databasePage.database || databasePage.encrypted ||
+            capturedSession.unreadable.has(dbId) || capturedSession.protectedReasons.has(dbId) ||
+            isEffectivelyTrashed(state.pages, dbId)
+          ) return null;
+          if (position.isAnchorVisible && !position.isAnchorVisible()) return null;
+          const anchor = position.anchorRowId ? state.pages[position.anchorRowId] : undefined;
+          if (
+            position.anchorRowId &&
+            (!anchor || anchor.parentId !== dbId || anchor.encrypted || isEffectivelyTrashed(state.pages, anchor.id) ||
+              capturedSession.unreadable.has(anchor.id) || capturedSession.protectedReasons.has(anchor.id))
+          ) return null;
+          return rowInsertionIndex(state, dbId, position.anchorRowId, position.placement);
+        }
+      : undefined;
+    const result = await createSequencedDatabaseRow(command, resolveIndex);
     return result.ok ? result.value : null;
   }
   const result = run(command);

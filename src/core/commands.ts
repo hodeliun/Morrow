@@ -37,6 +37,9 @@ export type Command =
       doc?: DocNode;
       index?: number;
       tags?: string[];
+      hideTasks?: boolean;
+      extra?: Record<string, unknown>;
+      cover?: string | null;
       properties?: Record<string, PropValue>;
       database?: DatabaseDef | null;
     }
@@ -549,6 +552,8 @@ function createPage(
   const icon = normalizeIcon(command.icon ?? null);
   if (!icon.ok) return icon;
   if (command.dailyDate != null && !DATE_PATTERN.test(command.dailyDate)) return fail('Invalid daily date.');
+  const cover = command.cover == null ? null : validCover(command.cover);
+  if (command.cover != null && cover === null) return fail('Invalid cover.');
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
@@ -573,6 +578,9 @@ function createPage(
     createdAt: command.now,
     dailyDate: command.dailyDate ?? null,
     tags: normalizeTags(command.tags ?? []),
+    hideTasks: command.hideTasks === true,
+    extra: normalizeExtra(command.extra ?? {}),
+    cover,
     properties,
     database:
       kind === 'database' ? (normalizeDatabase(command.database) ?? { properties: [], views: [] }) : null,
