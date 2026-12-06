@@ -1,4 +1,5 @@
 import type { NumberDisplayMode, NumberNegativeStyle, PropDef } from './model';
+import { formulaDateKeyToUtcDate } from './dateTimeDuration';
 
 export interface NumberDisplayFormat {
   readonly display?: NumberDisplayMode;
@@ -124,6 +125,30 @@ export function formatFormulaPropNumber(
     return formatPropNumber(value, prop, fallbackLocale);
   }
   return undefined;
+}
+
+/** Formats a validated ISO formula date without applying a local timezone shift. */
+export function formatFormulaPropDate(
+  value: string,
+  prop: Pick<PropDef, 'type' | 'formulaResultType' | 'format'>,
+  fallbackLocale: string,
+): string | undefined {
+  if (prop.type !== 'formula' || prop.formulaResultType !== 'date') return undefined;
+  const date = formulaDateKeyToUtcDate(value);
+  if (!date) return undefined;
+  try {
+    const locale =
+      prop.format?.locale ||
+      (typeof navigator !== 'undefined' ? navigator.language || navigator.languages?.[0] : undefined) ||
+      fallbackLocale ||
+      'en-US';
+    return new Intl.DateTimeFormat(locale, {
+      dateStyle: prop.format?.dateStyle ?? 'medium',
+      timeZone: 'UTC',
+    }).format(date);
+  } catch {
+    return value;
+  }
 }
 
 function formatWithIntl(

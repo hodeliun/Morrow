@@ -268,22 +268,32 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
                 Intl.getCanonicalLocales(rawFormulaFormat.locale.trim())[0] ?? rawFormulaFormat.locale.trim(),
             }
           : {}),
+        ...(formulaResultType === 'date' &&
+        (rawFormulaFormat.dateStyle === 'full' ||
+          rawFormulaFormat.dateStyle === 'long' ||
+          rawFormulaFormat.dateStyle === 'medium' ||
+          rawFormulaFormat.dateStyle === 'short')
+          ? { dateStyle: rawFormulaFormat.dateStyle }
+          : {}),
         ...(typeof rawFormulaFormat.precision === 'number' &&
+        formulaResultType !== 'date' &&
         Number.isFinite(rawFormulaFormat.precision) &&
         rawFormulaFormat.precision >= 0 &&
         rawFormulaFormat.precision <= 8
           ? { precision: rawFormulaFormat.precision }
           : {}),
         ...(rawFormulaFormat.negativeFormat === 'minus' || rawFormulaFormat.negativeFormat === 'parentheses'
-          ? { negativeFormat: rawFormulaFormat.negativeFormat }
+          ? formulaResultType !== 'date'
+            ? { negativeFormat: rawFormulaFormat.negativeFormat }
+            : {}
           : {}),
-        ...(typeof rawFormulaFormat.min === 'number' && Number.isFinite(rawFormulaFormat.min)
+        ...(formulaResultType !== 'date' && typeof rawFormulaFormat.min === 'number' && Number.isFinite(rawFormulaFormat.min)
           ? { min: rawFormulaFormat.min }
           : {}),
-        ...(typeof rawFormulaFormat.max === 'number' && Number.isFinite(rawFormulaFormat.max)
+        ...(formulaResultType !== 'date' && typeof rawFormulaFormat.max === 'number' && Number.isFinite(rawFormulaFormat.max)
           ? { max: rawFormulaFormat.max }
           : {}),
-        ...(typeof rawFormulaFormat.step === 'number' &&
+        ...(formulaResultType !== 'date' && typeof rawFormulaFormat.step === 'number' &&
         Number.isFinite(rawFormulaFormat.step) &&
         rawFormulaFormat.step > 0
           ? { step: rawFormulaFormat.step }

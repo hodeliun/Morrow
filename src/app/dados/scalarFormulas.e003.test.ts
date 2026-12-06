@@ -18,6 +18,16 @@ import { createFormulaEvaluationScope, evaluateCell } from './formulas';
 let sequence = 0;
 const newId = () => `e003-scalar-${++sequence}`;
 const cleanups: Array<() => void> = [];
+let savedNavigatorLanguage: PropertyDescriptor | undefined;
+let navigatorLanguageCaptured = false;
+
+function setNavigatorLanguage(language: string): void {
+  if (!navigatorLanguageCaptured) {
+    savedNavigatorLanguage = Object.getOwnPropertyDescriptor(navigator, 'language');
+    navigatorLanguageCaptured = true;
+  }
+  Object.defineProperty(navigator, 'language', { configurable: true, value: language });
+}
 
 function LiveDatabaseView({ id }: { id: string }) {
   const state = useWorkspace();
@@ -83,6 +93,25 @@ database:
       formulaResultType: number
       format:
         precision: 2
+    - id: calendar-date
+      name: Calendar date
+      type: formula
+      formula: 'If(prop("Amount") > 1, "2024-02-29", "2024-02-28")'
+      formulaResultType: date
+      format:
+        locale: de-DE
+        dateStyle: long
+    - id: date-dependent
+      name: Date dependent
+      type: formula
+      formula: 'Concat(prop("Calendar date"), "!")'
+    - id: browser-date
+      name: Browser locale date
+      type: formula
+      formula: 'If(prop("Amount") > 1, "2024-02-29", "2024-02-28")'
+      formulaResultType: date
+      format:
+        dateStyle: long
     - id: native
       name: Native
       type: formula
@@ -106,7 +135,7 @@ database:
     - id: table
       name: Table
       type: table
-      columns: [amount, thirds, dependent, native, mixed, mapped, mapped-total]
+      columns: [amount, thirds, dependent, calendar-date, date-dependent, browser-date, native, mixed, mapped, mapped-total]
 ---
 # Calculations
 `;
@@ -200,6 +229,12 @@ afterEach(async () => {
     const cleanup = cleanups.pop();
     cleanup?.();
   }
+  if (navigatorLanguageCaptured) {
+    if (savedNavigatorLanguage) Object.defineProperty(navigator, 'language', savedNavigatorLanguage);
+    else Reflect.deleteProperty(navigator, 'language');
+    savedNavigatorLanguage = undefined;
+    navigatorLanguageCaptured = false;
+  }
   setPreferences({ locale: 'en', readingMode: false });
   document.body.innerHTML = '';
   await flushTicks(2);
@@ -208,6 +243,7 @@ afterEach(async () => {
 describe('scalar formulas in the source grid and linked view (#382)', () => {
   it('edits the source row, shows formatted output with raw dependents, and keeps it after reopening', async () => {
     setPreferences({ locale: 'en', readingMode: false });
+    setNavigatorLanguage('pt-BR');
     const { vault } = createScalarVault();
     const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
     if (!opened.ok) throw new Error(opened.error);
@@ -251,11 +287,14 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
       const field = {
         Thirds: 'thirds',
         Dependent: 'dependent',
+        'Calendar date': 'calendar-date',
+        'Date dependent': 'date-dependent',
+        'Browser locale date': 'browser-date',
         Native: 'native',
         Mixed: 'mixed',
         Mapped: 'mapped',
         'Mapped total': 'mapped-total',
-      }[name as 'Thirds' | 'Dependent' | 'Native' | 'Mixed' | 'Mapped' | 'Mapped total'];
+      }[name as 'Thirds' | 'Dependent' | 'Calendar date' | 'Date dependent' | 'Browser locale date' | 'Native' | 'Mixed' | 'Mapped' | 'Mapped total'];
       return originHost
         .querySelector<HTMLElement>(`tbody tr[data-row-id="row-alpha"] td[data-col-id="${field}"]`)
         ?.textContent?.trim();
@@ -267,6 +306,20 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     expect(embedText('thirds')).toBe('0.33');
     expect(originText('Dependent')).toBe('1.00');
     expect(embedText('dependent')).toBe('1.00');
+    const formattedDateBeforeEdit = new Intl.DateTimeFormat('de-DE', {
+      dateStyle: 'long',
+      timeZone: 'UTC',
+    }).format(new Date('2024-02-28T00:00:00Z'));
+    expect(originText('Calendar date')).toBe(formattedDateBeforeEdit);
+    expect(embedText('calendar-date')).toBe(formattedDateBeforeEdit);
+    expect(originText('Date dependent')).toBe('2024-02-28!');
+    expect(embedText('date-dependent')).toBe('2024-02-28!');
+    const browserDateBeforeEdit = new Intl.DateTimeFormat('pt-BR', {
+      dateStyle: 'long',
+      timeZone: 'UTC',
+    }).format(new Date('2024-02-28T00:00:00Z'));
+    expect(originText('Browser locale date')).toBe(browserDateBeforeEdit);
+    expect(embedText('browser-date')).toBe(browserDateBeforeEdit);
     expect(originText('Native')).toBe('2.00');
     expect(embedText('native')).toBe('2.00');
     expect(originText('Mixed')).toBe('0, false, null, 1.5');
@@ -293,6 +346,20 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     // The dependent sees 0.666…, not the displayed 0.67.
     expect(originText('Dependent')).toBe('2.00');
     expect(embedText('dependent')).toBe('2.00');
+    const formattedDateAfterEdit = new Intl.DateTimeFormat('de-DE', {
+      dateStyle: 'long',
+      timeZone: 'UTC',
+    }).format(new Date('2024-02-29T00:00:00Z'));
+    expect(originText('Calendar date')).toBe(formattedDateAfterEdit);
+    expect(embedText('calendar-date')).toBe(formattedDateAfterEdit);
+    expect(originText('Date dependent')).toBe('2024-02-29!');
+    expect(embedText('date-dependent')).toBe('2024-02-29!');
+    const browserDateAfterEdit = new Intl.DateTimeFormat('pt-BR', {
+      dateStyle: 'long',
+      timeZone: 'UTC',
+    }).format(new Date('2024-02-29T00:00:00Z'));
+    expect(originText('Browser locale date')).toBe(browserDateAfterEdit);
+    expect(embedText('browser-date')).toBe(browserDateAfterEdit);
     expect(originText('Mapped')).toBe('2, 4');
     expect(embedText('mapped')).toBe('2, 4');
     expect(originText('Mapped total')).toBe('6');
@@ -305,6 +372,9 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     );
     expect(vault.text('Calculations.md')).toContain("formula: 'thisRow.Amount / 3'");
     expect(vault.text('Calculations.md')).toContain('precision: 2');
+    expect(vault.text('Calculations.md')).toContain('dateStyle: long');
+    expect(vault.text('Calculations.md')).toContain('# Keep formula bytes and this comment on save');
+    expect(vault.text('Calculations/Alpha.md')).not.toMatch(/^(Calendar date|Date dependent):/m);
     await act(async () => {
       originRoot.unmount();
       embedRoot.unmount();
@@ -318,6 +388,11 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     const session2 = reopened.value;
     setSession(session2);
     cleanups.push(() => void session2.close());
+    expect(
+      session2.getState().pages['db-scalars']!.database!.properties.find((property) => property.id === 'calendar-date'),
+    ).toMatchObject({ formulaResultType: 'date', format: { locale: 'de-DE', dateStyle: 'long' } });
+    expect(session2.getState().pages['row-alpha']!.properties).not.toHaveProperty('calendar-date');
+    expect(session2.getState().pages['row-alpha']!.properties).not.toHaveProperty('date-dependent');
     originHost = document.createElement('div');
     embedHost = document.createElement('div');
     document.body.append(originHost, embedHost);
@@ -328,6 +403,12 @@ describe('scalar formulas in the source grid and linked view (#382)', () => {
     expect(embedText('thirds')).toBe('0.67');
     expect(originText('Dependent')).toBe('2.00');
     expect(embedText('dependent')).toBe('2.00');
+    expect(originText('Calendar date')).toBe(formattedDateAfterEdit);
+    expect(embedText('calendar-date')).toBe(formattedDateAfterEdit);
+    expect(originText('Date dependent')).toBe('2024-02-29!');
+    expect(embedText('date-dependent')).toBe('2024-02-29!');
+    expect(originText('Browser locale date')).toBe(browserDateAfterEdit);
+    expect(embedText('browser-date')).toBe(browserDateAfterEdit);
     expect(originText('Mixed')).toBe('0, false, null, 1.5');
     expect(embedText('mixed')).toBe('0, false, null, 1.5');
     expect(originText('Mapped')).toBe('2, 4');

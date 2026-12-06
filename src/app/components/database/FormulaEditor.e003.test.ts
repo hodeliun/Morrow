@@ -20,6 +20,16 @@ const newId = () => `formula-editor-${++sequence}`;
 let activeSession: WorkspaceSession | null = null;
 let activeHost: HTMLDivElement | null = null;
 let activeRoot: ReturnType<typeof createRoot> | null = null;
+let savedNavigatorLanguage: PropertyDescriptor | undefined;
+let navigatorLanguageCaptured = false;
+
+function setNavigatorLanguage(language: string): void {
+  if (!navigatorLanguageCaptured) {
+    savedNavigatorLanguage = Object.getOwnPropertyDescriptor(navigator, 'language');
+    navigatorLanguageCaptured = true;
+  }
+  Object.defineProperty(navigator, 'language', { configurable: true, value: language });
+}
 
 function LiveDatabaseView({ dbId }: { dbId: string }) {
   const state = useWorkspace();
@@ -83,6 +93,13 @@ function setTextareaValue(input: HTMLTextAreaElement, value: string, caret = val
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+function setSelectValue(select: HTMLSelectElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  setter?.call(select, value);
+  select.dispatchEvent(new Event('input', { bubbles: true }));
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
 async function openFormulaEditor(): Promise<HTMLTextAreaElement> {
   if (!activeHost) throw new Error('The database view is not mounted');
   const header = activeHost.querySelector<HTMLButtonElement>('th[data-col-id="ratio"] button.db-header');
@@ -111,10 +128,133 @@ afterEach(async () => {
   activeHost?.remove();
   activeHost = null;
   document.body.innerHTML = '';
+  if (navigatorLanguageCaptured) {
+    if (savedNavigatorLanguage) Object.defineProperty(navigator, 'language', savedNavigatorLanguage);
+    else Reflect.deleteProperty(navigator, 'language');
+    savedNavigatorLanguage = undefined;
+    navigatorLanguageCaptured = false;
+  }
   setPreferences({ locale: 'en', readingMode: false });
 });
 
 describe('formula editor (#389)', () => {
+  it('preserves a stored date result definition while editing its formula', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    setNavigatorLanguage('pt-BR');
+    const vault = makeVault(true);
+    const session = await openSession(vault);
+    expect(
+      updateDatabase('db-amounts', (database) => ({
+        ...database,
+        properties: database.properties.map((property) =>
+          property.id === 'ratio'
+            ? {
+                ...property,
+                formula: '"2024-02-29"',
+                formulaResultType: 'date',
+                format: { locale: 'de-DE', dateStyle: 'long' },
+              }
+            : property,
+        ),
+      })),
+    ).toBe(true);
+    await mountDatabase();
+    const input = await openFormulaEditor();
+    const outputType = document.body.querySelector<HTMLSelectElement>(
+      'select[data-testid="formula-editor-output-type"]',
+    );
+    expect(outputType?.value).toBe('date');
+    expect(outputType?.querySelector<HTMLOptionElement>('option[value="date"]')?.disabled).toBe(true);
+    expect(outputType?.querySelector<HTMLOptionElement>('option[value=""]')?.disabled).toBe(true);
+    expect(document.body.querySelector('.db-number-grid')).toBeNull();
+    expect(document.body.querySelector('.segmented[role="radiogroup"]')).toBeNull();
+    expect(document.body.querySelector('[data-action="prop-locale-select"]')).toBeNull();
+    const formattedPreview = new Intl.DateTimeFormat('de-DE', {
+      dateStyle: 'long',
+      timeZone: 'UTC',
+    }).format(new Date('2024-02-29T00:00:00Z'));
+    expect(document.body.querySelector('[data-testid="formula-editor-preview"]')?.textContent).toContain(
+      formattedPreview,
+    );
+
+    await act(async () => setSelectValue(outputType!, ''));
+    await flushTicks();
+    expect(outputType?.value).toBe('date');
+
+    await act(async () => setTextareaValue(input, '"2024-03-01"'));
+    await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="formula-editor-save"]')?.click());
+
+    const database = session.getState().pages['db-amounts']!.database!;
+    const prop = database.properties.find((property) => property.id === 'ratio')!;
+    expect(prop).toMatchObject({
+      formula: '"2024-03-01"',
+      formulaResultType: 'date',
+      format: { locale: 'de-DE', dateStyle: 'long' },
+    });
+    expect(formulaResult(rowsOf(session.getState(), 'db-amounts')[0]!, prop, database)).toEqual({
+      value: '2024-03-01',
+      error: null,
+    });
+    await session.flush();
+    expect(vault.text('Amounts.md')).toContain('formulaResultType: date');
+    expect(vault.text('Amounts.md')).toContain('dateStyle: long');
+    expect(vault.text('Amounts/Invoice.md')).not.toContain('Ratio:');
+
+    await act(async () => activeRoot?.unmount());
+    activeRoot = null;
+    activeHost?.remove();
+    activeHost = null;
+    await session.close();
+    activeSession = null;
+    const reopened = await openSession(vault);
+    await mountDatabase();
+    await openFormulaEditor();
+    const reopenedDatabase = reopened.getState().pages['db-amounts']!.database!;
+    const reopenedProp = reopenedDatabase.properties.find((property) => property.id === 'ratio')!;
+    expect(reopenedProp.id).toBe('ratio');
+    expect(reopenedProp).toMatchObject({
+      formulaResultType: 'date',
+      format: { locale: 'de-DE', dateStyle: 'long' },
+    });
+    expect(document.body.querySelector('.db-number-grid')).toBeNull();
+    expect(document.body.querySelector('[data-testid="formula-editor-preview"]')?.textContent).toContain(
+      new Intl.DateTimeFormat('de-DE', { dateStyle: 'long', timeZone: 'UTC' }).format(
+        new Date('2024-03-01T00:00:00Z'),
+      ),
+    );
+  });
+
+  it('uses the WebView locale for a date preview when format.locale is absent', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    setNavigatorLanguage('pt-BR');
+    await openSession(makeVault(true));
+    expect(
+      updateDatabase('db-amounts', (database) => ({
+        ...database,
+        properties: database.properties.map((property) =>
+          property.id === 'ratio'
+            ? {
+                ...property,
+                formula: '"2024-02-29"',
+                formulaResultType: 'date',
+                format: { dateStyle: 'long' },
+              }
+            : property,
+        ),
+      })),
+    ).toBe(true);
+    await mountDatabase();
+    await openFormulaEditor();
+
+    const expected = new Intl.DateTimeFormat('pt-BR', {
+      dateStyle: 'long',
+      timeZone: 'UTC',
+    }).format(new Date('2024-02-29T00:00:00Z'));
+    expect(document.body.querySelector('[data-testid="formula-editor-preview"]')?.textContent).toContain(
+      expected,
+    );
+  });
+
   it('keeps a draft until Save, closes a suggestion after accepting it, and persists selected IDs', async () => {
     setPreferences({ locale: 'en', readingMode: false });
     const vault = makeVault(true);

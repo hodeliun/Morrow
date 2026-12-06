@@ -238,14 +238,17 @@ function formulaResultTypeLabel(type: FormulaResultType): string {
       return t('database.typeText');
     case 'checkbox':
       return t('database.typeCheckbox');
+    case 'date':
+      return t('database.typeDate');
   }
 }
 
 function formulaTypeConflictsWithFormat(type: FormulaResultType, prop: PropDef): boolean {
   const format = prop.format;
   if (!format || Object.keys(format).length === 0) return false;
+  if (type === 'date') return Object.keys(format).some((key) => key !== 'locale' && key !== 'dateStyle');
   if ((type === 'text' || type === 'checkbox') && Object.keys(format).length > 0) return true;
-  return type !== 'currency' && format.currency !== undefined;
+  return (type !== 'currency' && format.currency !== undefined) || format.dateStyle !== undefined;
 }
 
 export function FormulaEditor({
@@ -282,7 +285,12 @@ export function FormulaEditor({
   const staleDraft = revisionChanged && !hasLocalDraftChanges;
   const draft = staleDraft ? formula : draftState.source;
   const draftBindings = staleDraft ? savedBindings : draftState.bindings;
-  const draftResultType = staleDraft ? (prop.formulaResultType ?? null) : draftState.resultType;
+  const draftResultType =
+    prop.formulaResultType === 'date'
+      ? 'date'
+      : staleDraft
+        ? (prop.formulaResultType ?? null)
+        : draftState.resultType;
   const caret = staleDraft ? formula.length : draftState.caret;
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
@@ -428,6 +436,9 @@ export function FormulaEditor({
             ...(formulaBindings.length ? { formulaBindings } : {}),
           };
           if (!explicitTypesAllowed) return next;
+          if (latestProp.formulaResultType === 'date') {
+            return { ...next, formulaResultType: 'date' };
+          }
           const { formulaResultType: _oldResultType, ...withoutResultType } = next;
           return {
             ...withoutResultType,
@@ -530,7 +541,7 @@ export function FormulaEditor({
     ? formatFormulaPropNumber(preview.value, previewProp, dateLocale())
     : undefined;
   const formatPreview = preview
-    ? (formattedNumber ?? formatFormulaResultValue(previewProp, preview.value)) || t('database.emptyValue', undefined, locale)
+    ? (formattedNumber ?? formatFormulaResultValue(previewProp, preview.value, dateLocale())) || t('database.emptyValue', undefined, locale)
     : '';
   const previewType = preview
     ? draftResultType
@@ -685,6 +696,16 @@ export function FormulaEditor({
                     database.legacyFormulaDialect,
                   )
                 : draftState;
+              if (prop.formulaResultType === 'date' && value !== 'date') {
+                setDraftState({
+                  ...baseDraft,
+                  source: draft,
+                  bindings: draftBindings,
+                  resultType: 'date',
+                  caret,
+                });
+                return;
+              }
               setDraftState({
                 ...baseDraft,
                 source: draft,
@@ -696,7 +717,14 @@ export function FormulaEditor({
               setSaveError(null);
             }}
           >
-            <option value="">{t('database.formulaAuto', undefined, locale)}</option>
+            <option value="" disabled={prop.formulaResultType === 'date'}>
+              {t('database.formulaAuto', undefined, locale)}
+            </option>
+            {draftResultType === 'date' && (
+              <option value="date" disabled>
+                {formulaResultTypeLabel('date')}
+              </option>
+            )}
             {(['number', 'percent', 'currency', 'text', 'checkbox'] as const).map((type) => (
               <option key={type} value={type} disabled={formulaTypeConflictsWithFormat(type, prop)}>
                 {formulaResultTypeLabel(type)}

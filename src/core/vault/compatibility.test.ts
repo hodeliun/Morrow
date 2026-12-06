@@ -240,6 +240,42 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         databaseNote(scalarDatabase, { polarisDados: { version: 1, provider: 'polaris-dados' } }),
       ),
     ).toBeNull();
+    const dateFormula = {
+      id: 'calendar-date',
+      name: 'Calendar date',
+      type: 'formula',
+      formula: '"0000-02-29"',
+      formulaResultType: 'date',
+      format: { locale: 'pt-BR', dateStyle: 'long' },
+    };
+    const markedDateFormula = databaseNote(
+      { properties: [dateFormula], views: [] },
+      { polarisDados: { version: 1, provider: 'polaris-dados' } },
+    );
+    expect(findUnrepresentablePageContent(markedDateFormula)).toBeNull();
+    expect(hasUnrepresentableDatabaseSchema(markedDateFormula)).toBe(false);
+    expect(findUnrepresentablePageContent(databaseNote({ properties: [dateFormula], views: [] }))).toMatch(
+      /version 1 database marker/i,
+    );
+    for (const unsupported of [
+      { ...dateFormula, format: { dateStyle: 'compact' } },
+      { ...dateFormula, format: { precision: 2 } },
+      { ...dateFormula, format: { currency: 'USD' } },
+      { ...dateFormula, format: { min: 0 } },
+      { ...dateFormula, format: { locale: 'pt-BR', dateStyle: 'long', timeZone: 'UTC' } },
+      { ...dateFormula, format: { locale: 'invalid locale' } },
+      { ...dateFormula, max: 10 },
+      { ...dateFormula, display: 'bar' },
+      { ...dateFormula, formulaResultType: 'datetime' },
+      { ...dateFormula, type: 'date' },
+    ]) {
+      const unsupportedNote = databaseNote(
+        { properties: [unsupported], views: [] },
+        { polarisDados: { version: 1, provider: 'polaris-dados' } },
+      );
+      expect(findUnrepresentablePageContent(unsupportedNote), JSON.stringify(unsupported)).not.toBeNull();
+      expect(hasUnrepresentableDatabaseSchema(unsupportedNote), JSON.stringify(unsupported)).toBe(true);
+    }
     const boundFormula = {
       id: 'bound-formula',
       name: 'Bound total',

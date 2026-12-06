@@ -119,17 +119,19 @@ export interface SelectOption {
 
 export type NumberDisplayMode = 'bar' | 'currency' | 'percent' | 'scale';
 export type NumberNegativeStyle = 'minus' | 'parentheses';
-export type FormulaResultType = 'number' | 'percent' | 'currency' | 'text' | 'checkbox';
+export type FormulaResultType = 'number' | 'percent' | 'currency' | 'text' | 'checkbox' | 'date';
 export const FORMULA_RESULT_TYPES: readonly FormulaResultType[] = [
   'number',
   'percent',
   'currency',
   'text',
   'checkbox',
+  'date',
 ];
 export interface FormulaResultFormat {
   currency?: string;
   locale?: string;
+  dateStyle?: 'full' | 'long' | 'medium' | 'short';
   precision?: number;
   negativeFormat?: NumberNegativeStyle;
   min?: number;

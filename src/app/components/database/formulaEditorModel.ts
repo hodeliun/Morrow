@@ -247,6 +247,7 @@ function listSource(itemType?: PropDef['type'], databaseId: PageId | null = null
 function formulaResultPropType(type: FormulaResultType): PropDef['type'] {
   if (type === 'percent' || type === 'currency' || type === 'number') return 'number';
   if (type === 'checkbox') return 'checkbox';
+  if (type === 'date') return 'date';
   return 'text';
 }
 

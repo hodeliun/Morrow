@@ -1727,10 +1727,10 @@ function formatOriginCellText(
     if (typeof result.value === 'number') {
       return (
         formatFormulaPropNumber(result.value, column, locale) ??
-        formatFormulaResultValue(column, result.value)
+        formatFormulaResultValue(column, result.value, locale)
       );
     }
-    return formatFormulaResultValue(column, result.value);
+    return formatFormulaResultValue(column, result.value, locale);
   }
   if (column.type === 'createdTime') {
     return formatTimestampDisplay(row.createdAt, locale, column.timezone);

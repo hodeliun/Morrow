@@ -17,10 +17,8 @@ import {
   validateDurationValue,
 } from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
-import { databaseRowLabel } from '../../core/database';
-import {
-  planGridFill,
-} from '../../core/gridFill';
+import { databaseRowLabel, formatFormulaResultValue } from '../../core/database';
+import { planGridFill } from '../../core/gridFill';
 import type {
   GridFillCellUpdate,
   GridFillColumn,
@@ -6797,6 +6795,10 @@ export function mountPolarisDados(
         return { ...evaluated, text, accessibleText: text };
       }
       case 'text': {
+        if (property.type === 'formula' && property.formulaResultType === 'date') {
+          const text = formatFormulaResultValue(property, evaluated.value, displayLocale);
+          return { ...evaluated, text, accessibleText: text || messages.blank };
+        }
         if (property.type === 'date') {
           const text = formatCivilDate(evaluated.value, displayLocale);
           return { ...evaluated, text, accessibleText: text || messages.blank };

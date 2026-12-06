@@ -571,7 +571,7 @@ export function PropertySettings({
         </section>
       )}
       <RowDefaultSettings dbId={dbId} prop={prop} />
-      {(prop.type === 'number' || prop.type === 'formula') && (
+      {(prop.type === 'number' || (prop.type === 'formula' && prop.formulaResultType !== 'date')) && (
         <>
           <div className="field">
             <span>{t('database.showAs')}</span>

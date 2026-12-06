@@ -14,6 +14,7 @@ import {
   formatTimestampDisplay,
   isReadOnlyTimestampPropType,
   isValidCivilDate,
+  isValidFormulaDateKey,
   isValidIsoDateTime,
   parseDateTimeInput,
   parseDurationInput,
@@ -50,6 +51,7 @@ import {
 } from './legacyFormula';
 import {
   formatFormulaPropNumber,
+  formatFormulaPropDate,
   formatPropNumber,
   resolveDisplayLocale,
   validateNumericConstraint,
@@ -631,6 +633,16 @@ function validateFormulaResult(
     }
     return { value, error: null };
   }
+  if (resultType === 'date') {
+    if (value === null) return { value: null, error: null };
+    if (typeof value !== 'string' || !isValidFormulaDateKey(value)) {
+      return {
+        value: null,
+        error: `Formula “${property.name}” declared as date must return a valid ISO date (YYYY-MM-DD) or null.`,
+      };
+    }
+    return { value, error: null };
+  }
   if (resultType === 'checkbox') {
     if (value === null || typeof value === 'boolean') return { value, error: null };
     return {
@@ -725,12 +737,18 @@ export function formatValue(prop: PropDef | undefined, value: PropValue): string
 
 /** Formats a derived formula value without widening the persisted PropValue model. */
 export function formatFormulaResultValue(
-  prop: PropDef | undefined,
+  prop: Pick<PropDef, 'type' | 'formulaResultType' | 'format'> | undefined,
   value: FormulaOutputValue,
+  fallbackLocale = 'en',
 ): string {
-  return Array.isArray(value)
-    ? value.map((item) => String(item)).join(', ')
-    : formatValue(prop, value);
+  if (prop?.type === 'formula' && prop.formulaResultType === 'date' && typeof value === 'string') {
+    return formatFormulaPropDate(value, prop, fallbackLocale) ?? value;
+  }
+  if (Array.isArray(value)) return value.map((item) => String(item)).join(', ');
+  if (value === null) return '';
+  if (typeof value === 'number') return String(Math.round(value * 1e6) / 1e6);
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  return String(value);
 }
 
 function isEmpty(value: PropValue): boolean {

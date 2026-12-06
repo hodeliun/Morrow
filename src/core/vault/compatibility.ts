@@ -679,15 +679,39 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       return 'A formula result type is not supported without a valid Polaris Dados version 1 declaration.';
     }
   }
+  if (
+    raw.formulaResultType === 'date' &&
+    ['display', 'currency', 'precision', 'locale', 'negativeStyle', 'min', 'max', 'step'].some((key) =>
+      Object.hasOwn(raw, key),
+    )
+  ) {
+    return 'Date formula results support only formula date formatting metadata.';
+  }
   if (Object.hasOwn(raw, 'format')) {
     if (!polarisDadosFormulaMetadata || raw.type !== 'formula' || !isRecord(raw.format)) {
       return 'A formula result format is not supported without a valid Polaris Dados version 1 declaration.';
     }
-    if (unknownKey(raw.format, new Set(['currency', 'locale', 'precision', 'negativeFormat', 'min', 'max', 'step']))) {
+    if (unknownKey(raw.format, new Set(['currency', 'locale', 'dateStyle', 'precision', 'negativeFormat', 'min', 'max', 'step']))) {
       return 'A formula result format contains fields this version cannot preserve.';
     }
     const resultType = raw.formulaResultType;
     const format = raw.format;
+    if (
+      resultType === 'date' &&
+      Object.keys(format).some((key) => key !== 'locale' && key !== 'dateStyle')
+    ) {
+      return 'Date formula results support only locale and dateStyle formatting.';
+    }
+    if (
+      Object.hasOwn(format, 'dateStyle') &&
+      (resultType !== 'date' ||
+        (format.dateStyle !== 'full' &&
+          format.dateStyle !== 'long' &&
+          format.dateStyle !== 'medium' &&
+          format.dateStyle !== 'short'))
+    ) {
+      return 'A formula result date style uses a format this version cannot preserve.';
+    }
     if (
       (resultType === 'text' || resultType === 'checkbox') &&
       Object.keys(format).length > 0
