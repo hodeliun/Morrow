@@ -64,6 +64,8 @@ const MIGRATIONS: Record<number, (data: RawWorkspace) => RawWorkspace> = {
   1: (data) => data,
   // version 3 added tags, database properties and new page kinds, normalizePage fills their defaults
   2: (data) => data,
+  // version 4 adds persisted numeric row-sequence defaults; older pages already have a valid shape
+  3: (data) => data,
 };
 
 export function migrate(version: number, data: RawWorkspace): Result<RawWorkspace> {
@@ -211,6 +213,14 @@ function normalizeProperties(raw: unknown): Record<string, PropValue> {
 
 function normalizeProp(raw: Record<string, unknown>): PropDef | null {
   if (!validId(raw.id) || !PROP_TYPES.includes(raw.type as PropType)) return null;
+  const defaultSequence = normalizeDefaultSequence(raw.defaultSequence);
+  const sequenceNext = raw.sequenceNext;
+  if (
+    (raw.defaultSequence !== undefined &&
+      (!defaultSequence || raw.type !== 'number' || raw.defaultFormula !== undefined || raw.defaultValue !== undefined ||
+        (raw.fillMode !== undefined && raw.fillMode !== 'default'))) ||
+    (sequenceNext !== undefined && (raw.type !== 'number' || typeof sequenceNext !== 'number' || !Number.isFinite(sequenceNext)))
+  ) return null;
   const icon =
     typeof raw.icon === 'string' &&
     raw.icon.trim() &&
@@ -232,7 +242,9 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       : [];
   const fillMode = ['manual', 'default', 'calculated'].includes(raw.fillMode as string)
     ? (raw.fillMode as PropDef['fillMode'])
-    : undefined;
+    : defaultSequence
+      ? 'default'
+      : undefined;
   const defaultValue = Object.hasOwn(raw, 'defaultValue') ? normalizeValue(raw.defaultValue) : undefined;
   const defaultFormula =
     raw.type !== 'button' && typeof raw.defaultFormula === 'string'
@@ -355,6 +367,8 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(description ? { description } : {}),
     ...(raw.type !== 'button' && fillMode ? { fillMode } : {}),
     ...(raw.type !== 'button' && defaultValue !== undefined ? { defaultValue } : {}),
+    ...(defaultSequence ? { defaultSequence } : {}),
+    ...(sequenceNext !== undefined ? { sequenceNext: sequenceNext as number } : {}),
     ...(defaultFormula !== undefined ? { defaultFormula } : {}),
     ...(defaultFormulaBindings.length ? { defaultFormulaBindings } : {}),
     ...(raw.type === 'formula' && typeof raw.formula === 'string'
@@ -382,6 +396,18 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       ? { notifyWhen: raw.notifyWhen.slice(0, 100) }
       : {}),
   };
+}
+
+function normalizeDefaultSequence(raw: unknown): PropDef['defaultSequence'] | null {
+  if (!isRecord(raw)) return null;
+  const { start, increment } = raw;
+  if (
+    Object.keys(raw).some((key) => key !== 'start' && key !== 'increment') ||
+    typeof start !== 'number' || !Number.isFinite(start) ||
+    typeof increment !== 'number' || !Number.isFinite(increment) || increment <= 0 ||
+    !Number.isFinite(start + increment) || start + increment <= start
+  ) return null;
+  return { start, increment };
 }
 
 function normalizeView(raw: Record<string, unknown>): ViewDef | null {
@@ -473,7 +499,14 @@ function normalizeWidths(raw: Record<string, unknown>): Record<string, number> {
 
 export function normalizeDatabase(raw: unknown): DatabaseDef | null {
   if (!isRecord(raw)) return null;
-  const properties = records(raw.properties).flatMap((prop) => normalizeProp(prop) ?? []);
+  const rawProperties = records(raw.properties);
+  if (
+    rawProperties.some((property) =>
+      (Object.hasOwn(property, 'defaultSequence') || Object.hasOwn(property, 'sequenceNext')) &&
+      normalizeProp(property) === null,
+    )
+  ) return null;
+  const properties = rawProperties.flatMap((prop) => normalizeProp(prop) ?? []);
   const views = records(raw.views).flatMap((view) => normalizeView(view) ?? []);
   const titleLabel =
     typeof raw.titleLabel === 'string'

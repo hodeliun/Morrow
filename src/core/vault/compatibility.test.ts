@@ -51,6 +51,10 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         { id: 'project', name: 'Project', type: 'relation', relation: 'projects-db' },
         { id: 'progress', name: 'Progress', type: 'number', display: 'bar', max: 10 },
         {
+          id: 'serial', name: 'Serial', type: 'number', fillMode: 'default',
+          defaultSequence: { start: 1, increment: 2 }, sequenceNext: 5, step: 0.25,
+        },
+        {
           id: 'price',
           name: 'Price',
           type: 'number',
@@ -106,6 +110,42 @@ describe('vault representability guard for Morrow 2.3.0', () => {
 
     expect(findUnrepresentablePageContent(note)).toBeNull();
     expect(hasUnrepresentableDatabaseSchema(note)).toBe(false);
+  });
+
+  it('accepts historical numeric sequence fields and rejects ambiguous sequence definitions', () => {
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          properties: [
+            { id: 'serial', name: 'Serial', type: 'number', defaultSequence: { start: 2, increment: 3 } },
+          ],
+          views: [],
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          properties: [
+            { id: 'serial', name: 'Serial', type: 'text', defaultSequence: { start: 2, increment: 3 } },
+          ],
+          views: [],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          properties: [
+            {
+              id: 'serial', name: 'Serial', type: 'number', fillMode: 'default',
+              defaultSequence: { start: 2, increment: 0 },
+            },
+          ],
+          views: [],
+        }),
+      ),
+    ).toBe(true);
   });
 
   it('accepts official 2.3.0 codecs: synced blocks, anchors, toggle headings, 2-5 columns, RTL, and official comments', () => {

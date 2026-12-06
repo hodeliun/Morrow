@@ -551,6 +551,10 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         type: prop.type,
         ...(prop.fillMode ? { fillMode: prop.fillMode } : {}),
         ...(prop.defaultValue !== undefined ? { defaultValue: prop.defaultValue } : {}),
+        ...(prop.defaultSequence ? { defaultSequence: { ...prop.defaultSequence } } : {}),
+        ...(prop.sequenceNext !== undefined && Number.isFinite(prop.sequenceNext)
+          ? { sequenceNext: prop.sequenceNext }
+          : {}),
         ...(prop.defaultFormula !== undefined ? { defaultFormula: prop.defaultFormula } : {}),
         ...(prop.defaultFormulaBindings?.length
           ? { defaultFormulaBindings: prop.defaultFormulaBindings.map((binding) => ({ ...binding })) }

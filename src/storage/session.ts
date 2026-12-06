@@ -1,4 +1,4 @@
-import { applyCommand } from '../core/commands';
+import { applyCommand, databaseHasSequenceDefaults } from '../core/commands';
 import { planRelationBatchUpdate } from '../core/relations';
 import {
   isValidCivilDate,
@@ -15,7 +15,7 @@ import { emptyWorkspace } from '../core/model';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, Snapshot, WorkspaceState } from '../core/model';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
-import { isEffectivelyTrashed } from '../core/tree';
+import { childrenOf, isEffectivelyTrashed } from '../core/tree';
 import { isPilotDataHistoryBatch, PilotDataHistory } from './pilotDataHistory';
 import type {
   PilotDataHistoryCellChange,
@@ -32,6 +32,10 @@ const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
 const MUTATION_FENCE_MESSAGE = 'The workspace is preparing to close; changes are disabled.';
 
+function sequenceHighWaterKey(databaseId: PageId, propertyId: string): string {
+  return `${databaseId}\0${propertyId}`;
+}
+
 function defaultSourceDatabase(state: WorkspaceState, command: Command): PageId | null {
   if (command.type !== 'page.create' || !command.parentId) return null;
   const database = state.pages[command.parentId]?.database;
@@ -39,7 +43,7 @@ function defaultSourceDatabase(state: WorkspaceState, command: Command): PageId 
   return database.properties.some(
     (property) =>
       property.fillMode === 'default' &&
-      (Object.hasOwn(property, 'defaultValue') || Boolean(property.defaultFormula)),
+      (Object.hasOwn(property, 'defaultValue') || Boolean(property.defaultFormula) || Boolean(property.defaultSequence)),
   )
     ? command.parentId
     : null;
@@ -63,6 +67,9 @@ export class WorkspaceSession {
   private pilotDataRevisionClock = 0;
   private readonly pilotDataRevisions = new Map<PageId, { fingerprint: string; revision: number }>();
   private readonly pilotDataHistory = new PilotDataHistory();
+  private readonly sequenceHighWater = new Map<string, number>();
+  private readonly activeSequenceReservations = new Set<PageId>();
+  private sequenceCreationTail: Promise<void> = Promise.resolve();
   private readonly lastSnapshot = new Map<PageId, number>();
   // what each page held when it was last kept as a version, or when it was opened. a page saved with
   // nothing really different, such as only its edit time, gets no new version
@@ -85,6 +92,7 @@ export class WorkspaceSession {
     options: SaveQueueOptions,
   ) {
     this.state = initial;
+    this.rememberSequenceHighWater(initial);
     this.queue = new SaveQueue(
       { write: (batch) => this.exclusive(() => repository.write(batch)) },
       () => this.state,
@@ -882,6 +890,161 @@ export class WorkspaceSession {
     return { ok: true, clearedCount: pendingClears.length, revision: stagedRevision };
   }
 
+  /** Persist a sequence reservation before row defaults and formulas are evaluated. */
+  async createSequencedDatabaseRow(
+    command: Extract<Command, { type: 'page.create' }>,
+    afterCreate?: (before: WorkspaceState, after: WorkspaceState) => void,
+  ): Promise<Result<PageId>> {
+    const previous = this.sequenceCreationTail;
+    let release!: () => void;
+    this.sequenceCreationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      if (this.closed) return fail('The workspace session is closed.');
+      if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+      if (command.parentId === null) return fail('A sequence default requires a database parent.');
+
+      const databaseId = command.parentId;
+      this.activeSequenceReservations.add(databaseId);
+      try {
+        if (!(await this.queue.flush())) {
+          return fail(
+            this.queue.status.error ??
+              'The previous save could not be recovered. The row was not created; retry after the save recovers.',
+          );
+        }
+        if (this.state.pages[command.id]?.parentId === databaseId) return ok(command.id);
+
+        const parent = this.state.pages[databaseId];
+        const database = parent?.kind === 'database' ? parent.database : null;
+        if (!parent || !database || !databaseHasSequenceDefaults(database)) {
+          return fail('That database has no active numeric sequence default.');
+        }
+        if (
+          parent.encrypted ||
+          this.unreadable.has(parent.id) ||
+          this.protectedReasons.has(parent.id) ||
+          isEffectivelyTrashed(this.state.pages, parent.id)
+        ) {
+          return fail(this.protectionMessage(parent.id));
+        }
+
+        const properties = { ...(command.properties ?? {}) };
+        const occupiedRows = childrenOf(this.state.pages, databaseId, true);
+        const nextProperties = database.properties.map((property) => {
+          const sequence = property.defaultSequence;
+          if (property.type !== 'number' || property.fillMode !== 'default' || !sequence) return property;
+          const explicit = Object.hasOwn(properties, property.id);
+
+          const occupied = new Set<number>();
+          for (const row of occupiedRows) {
+            const value = row.properties[property.id];
+            if (typeof value === 'number' && Number.isFinite(value)) occupied.add(value);
+          }
+
+          let candidate = Math.max(property.sequenceNext ?? sequence.start, sequence.start);
+          let found = false;
+          for (let attempt = 0; attempt <= occupied.size; attempt++) {
+            if (!Number.isFinite(candidate)) break;
+            if (!occupied.has(candidate)) {
+              found = true;
+              break;
+            }
+            const next = candidate + sequence.increment;
+            if (!Number.isFinite(next) || next <= candidate) break;
+            candidate = next;
+          }
+          if (!found) {
+            // Explicit values remain independent of an exhausted automatic sequence.
+            if (explicit) return property;
+            throw new Error(`The sequence for ${property.name} has exceeded the supported numeric range.`);
+          }
+
+          // An explicit value is validated by the ordinary command preflight. Only advance the
+          // high-water mark when it exactly takes the currently available candidate; unrelated
+          // explicit values (including null) must not inherit that candidate's range failure.
+          if (explicit && properties[property.id] !== candidate) return property;
+          const validation = validateNumericConstraint(property, candidate);
+          if (validation && !explicit) throw new Error(validation.message);
+
+          if (!explicit) properties[property.id] = candidate;
+          const next = candidate + sequence.increment;
+          if (!Number.isFinite(next) || next <= candidate) {
+            if (explicit) return property;
+            throw new Error(`The sequence for ${property.name} has exceeded the supported numeric range.`);
+          }
+          const highWater = Math.max(property.sequenceNext ?? sequence.start, next);
+          return highWater === property.sequenceNext ? property : { ...property, sequenceNext: highWater };
+        });
+
+        const databaseWithReservation = { ...database, properties: nextProperties };
+        const preflightPages = {
+          ...this.state.pages,
+          [databaseId]: { ...parent, database: databaseWithReservation },
+        };
+        const preflight = applyCommand(
+          { ...this.state, pages: preflightPages },
+          { ...command, properties },
+        );
+        if (!preflight.ok) return fail(preflight.error);
+
+        const counterChanged = nextProperties.some((property, index) => property !== database.properties[index]);
+        if (counterChanged) {
+          const reserved = this.executeCommand(
+            { type: 'database.set', id: databaseId, database: databaseWithReservation, now: Date.now() },
+            undefined,
+            undefined,
+            { checkPages: [databaseId], allowSequenceSchemaWrite: true },
+          );
+          if (!reserved.ok) return fail(reserved.error);
+          if (!(await this.queue.flush())) {
+            return fail(
+              this.queue.status.error ??
+                'The sequence reservation could not be saved. No row was created; retry after the save recovers.',
+            );
+          }
+        }
+
+        const currentDatabase = this.state.pages[databaseId]?.database;
+        if (
+          !currentDatabase ||
+          nextProperties.some((reserved) =>
+            reserved.defaultSequence &&
+            currentDatabase.properties.find((property) => property.id === reserved.id)?.sequenceNext !==
+              reserved.sequenceNext,
+          )
+        ) {
+          return fail('The database sequence changed while the row was being reserved. Reopen the database and retry.');
+        }
+
+        const before = this.state;
+        const created = this.executeCommand(
+          { ...command, properties },
+          undefined,
+          undefined,
+          { allowSequenceCreate: true },
+        );
+        if (!created.ok) return fail(created.error);
+        afterCreate?.(before, created.value);
+        if (!(await this.queue.flush())) {
+          return fail(
+            this.queue.status.error ??
+              'The sequence was reserved, but the row could not be saved. Retry the same row id to finish saving it.',
+          );
+        }
+        return ok(command.id);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      } finally {
+        this.activeSequenceReservations.delete(databaseId);
+      }
+    } finally {
+      release();
+    }
+  }
+
   execute(command: Command): Result<WorkspaceState> {
     return this.executeCommand(command);
   }
@@ -902,15 +1065,68 @@ export class WorkspaceSession {
     return this.executeBatch(commands, databaseId, beforeQueue);
   }
 
+  private preserveSequenceHighWater(command: Command, state: WorkspaceState): Command {
+    if (command.type !== 'database.set') return command;
+    const current = state.pages[command.id]?.database;
+    let changed = false;
+    const properties = command.database.properties.map((property) => {
+      if (property.type !== 'number') return property;
+      const previous = current?.properties.find((candidate) => candidate.id === property.id);
+      const values = [
+        property.sequenceNext,
+        previous?.type === 'number' ? previous.sequenceNext : undefined,
+        this.sequenceHighWater.get(sequenceHighWaterKey(command.id, property.id)),
+      ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+      if (values.length === 0) return property;
+      const floor = Math.max(...values);
+      if (property.sequenceNext !== undefined && property.sequenceNext >= floor) return property;
+      changed = true;
+      return { ...property, sequenceNext: floor };
+    });
+    return changed ? { ...command, database: { ...command.database, properties } } : command;
+  }
+
+  private rememberSequenceHighWater(state: WorkspaceState): void {
+    for (const page of Object.values(state.pages)) {
+      if (page.kind !== 'database' || !page.database) continue;
+      for (const property of page.database.properties) {
+        if (property.type !== 'number' || property.sequenceNext === undefined || !Number.isFinite(property.sequenceNext))
+          continue;
+        const key = sequenceHighWaterKey(page.id, property.id);
+        const previous = this.sequenceHighWater.get(key);
+        if (previous === undefined || property.sequenceNext > previous) {
+          this.sequenceHighWater.set(key, property.sequenceNext);
+        }
+      }
+    }
+  }
+
   private executeCommand(
     command: Command,
     pilotDataDatabaseId?: PageId,
     beforeQueue?: () => void,
+    options: { checkPages?: PageId[]; allowSequenceCreate?: boolean; allowSequenceSchemaWrite?: boolean } = {},
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
-    const defaultSource = defaultSourceDatabase(this.state, command);
-    const result = applyCommand(this.state, command);
+    if (
+      command.type === 'database.set' &&
+      this.activeSequenceReservations.has(command.id) &&
+      !options.allowSequenceSchemaWrite
+    ) {
+      return fail('A sequence reservation is in progress for this database. Retry the schema change after it finishes.');
+    }
+    if (
+      command.type === 'page.create' &&
+      command.parentId &&
+      databaseHasSequenceDefaults(this.state.pages[command.parentId]?.database) &&
+      !options.allowSequenceCreate
+    ) {
+      return fail('This database uses sequential defaults. Create the row through the database row creation flow.');
+    }
+    const prepared = this.preserveSequenceHighWater(command, this.state);
+    const defaultSource = defaultSourceDatabase(this.state, prepared);
+    const result = applyCommand(this.state, prepared);
     if (!result.ok) return result;
     const { state, changes } = result.value;
     if (state === this.state) return ok(state);
@@ -926,12 +1142,19 @@ export class WorkspaceSession {
       }
     }
     this.state = state;
+    this.rememberSequenceHighWater(state);
     this.refreshPilotDataRevisions(this.state);
     beforeQueue?.();
     this.queue.enqueue(
       changes,
       command.type === 'page.markOpened',
-      [...new Set([...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []), ...(defaultSource ? [defaultSource] : [])])],
+      [
+        ...new Set([
+          ...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []),
+          ...(defaultSource ? [defaultSource] : []),
+          ...(options.checkPages ?? []),
+        ]),
+      ],
     );
     for (const listener of this.listeners) listener();
     return ok(state);
@@ -953,9 +1176,20 @@ export class WorkspaceSession {
     const defaultSources = new Set<PageId>();
     const all = { pages: new Set<PageId>(), docs: new Set<PageId>(), removed: new Set<PageId>() };
     for (const command of commands) {
-      const defaultSource = defaultSourceDatabase(draft, command);
+      if (command.type === 'database.set' && this.activeSequenceReservations.has(command.id)) {
+        return fail('A sequence reservation is in progress for this database. Retry the schema change after it finishes.');
+      }
+      if (
+        command.type === 'page.create' &&
+        command.parentId &&
+        databaseHasSequenceDefaults(draft.pages[command.parentId]?.database)
+      ) {
+        return fail('This database uses sequential defaults. Create the row through the database row creation flow.');
+      }
+      const prepared = this.preserveSequenceHighWater(command, draft);
+      const defaultSource = defaultSourceDatabase(draft, prepared);
       if (defaultSource) defaultSources.add(defaultSource);
-      const result = applyCommand(draft, command);
+      const result = applyCommand(draft, prepared);
       if (!result.ok) return result;
       draft = result.value.state;
       for (const id of result.value.changes.pages) all.pages.add(id);
@@ -975,6 +1209,7 @@ export class WorkspaceSession {
       }
     }
     this.state = draft;
+    this.rememberSequenceHighWater(draft);
     this.refreshPilotDataRevisions(this.state);
     beforeQueue?.();
     this.queue.enqueue(

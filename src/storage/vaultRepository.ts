@@ -136,6 +136,8 @@ function onlyCalculatedMetadataChanged(
       'formulaResultType',
       'fillMode',
       'defaultValue',
+      'defaultSequence',
+      'sequenceNext',
       'defaultFormula',
       'defaultFormulaBindings',
     ] as const) {
@@ -152,12 +154,16 @@ function onlyCalculatedMetadataChanged(
       [
         beforeProperty.fillMode,
         beforeProperty.defaultValue,
+        beforeProperty.defaultSequence,
+        beforeProperty.sequenceNext,
         beforeProperty.defaultFormula,
         beforeProperty.defaultFormulaBindings,
       ],
       [
         afterProperty.fillMode,
         afterProperty.defaultValue,
+        afterProperty.defaultSequence,
+        afterProperty.sequenceNext,
         afterProperty.defaultFormula,
         afterProperty.defaultFormulaBindings,
       ],

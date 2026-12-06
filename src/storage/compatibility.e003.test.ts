@@ -459,7 +459,7 @@ describe('E003 legacy YAML, Pilot 2.2, native 2.3.0 codecs, and safe refusal', (
       },
       protectedPath: 'Records 12 Unsupported.md',
       rowPath: 'Records 12 Unsupported/Widget.md',
-      reason: /database property has fields this version cannot preserve/i,
+      reason: /database numeric sequence uses a format this version cannot preserve/i,
     });
 
     await expectProtectedSample({

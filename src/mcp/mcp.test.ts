@@ -120,6 +120,32 @@ describe('McpVaultManager', () => {
     expect(onDisk).toContain('State: Ready');
   });
 
+  it('diagnostically refuses direct MCP creation for a database with a sequence default', async () => {
+    await writeFile(
+      path.join(tempDir, 'Sequential.md'),
+      [
+        '---',
+        'kind: database',
+        'database:',
+        '  properties:',
+        '    - id: number',
+        '      name: Number',
+        '      type: number',
+        '      fillMode: default',
+        '      defaultSequence: { start: 1, increment: 1 }',
+        '  views: []',
+        '---',
+        '# Sequential',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const manager = await McpVaultManager.open(tempDir);
+
+    await expect(manager.createPage({ title: 'One', parent: 'Sequential' })).rejects.toThrow(/workspace/i);
+    await expect(readFile(path.join(tempDir, 'Sequential', 'One.md'), 'utf8')).rejects.toThrow();
+  });
+
   it('lists tags and builds graph topology', async () => {
     const manager = await McpVaultManager.open(tempDir);
     const tags = manager.listTags();

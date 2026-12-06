@@ -2,7 +2,7 @@ import type { Automation } from './automations';
 // workspace data model, plain json shared by storage, search, export and the editor
 
 // bump when the persisted shape changes and add a migration in migrations.ts
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const MAX_TITLE_LENGTH = 500;
 export const MAX_PROP_DESCRIPTION_LENGTH = 500;
@@ -148,6 +148,10 @@ export interface PropDef {
   // manual values are the default; defaults are materialized once when a row is created
   fillMode?: 'manual' | 'default' | 'calculated';
   defaultValue?: PropValue;
+  /** A numeric default assigned monotonically as rows are created, independent of format.step. */
+  defaultSequence?: { start: number; increment: number };
+  /** Persisted high-water mark so deletes, undo and restores never reuse assigned values. */
+  sequenceNext?: number;
   defaultFormula?: string;
   defaultFormulaBindings?: FormulaReferenceBinding[];
   // optional icon shown alongside the property name; omitted when default

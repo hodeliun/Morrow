@@ -75,7 +75,15 @@ import {
   type IdCellCoord,
   type IdCellRangeSelection,
 } from '../../../core/cellRange';
-import { getSession, getState, run, stepProperties, useWorkspace } from '../../workspace';
+import {
+  getSession,
+  getState,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  run,
+  stepProperties,
+  useWorkspace,
+} from '../../workspace';
 import { displayTitle, VIEW_TYPES } from '../../../core/model';
 import { formatFormulaPropNumber, formatPropNumber } from '../../../core/numberFormatting';
 import { unclaimedKeys } from '../../../core/properties';
@@ -114,7 +122,7 @@ import { Emoji } from '../Emoji';
 import { PageIcon } from '../Sidebar';
 import {
   addColumnsFromPages,
-  createRow,
+  createRowAsync,
   insertPropertyAt,
   insertRelationPropertyAt,
   setDisplayProperty,
@@ -474,7 +482,7 @@ export function DatabaseView({
         <FormView dbId={page.id} database={database} hidden={view.hidden} editable={editable} />
       )}
       {view.type !== 'table' && view.type !== 'dashboard' && view.type !== 'form' && editable && (
-        <button type="button" className="db-new-row" onClick={() => newRowAndOpen(page.id, {})}>
+        <button type="button" className="db-new-row" onClick={() => void newRowAndOpen(page.id, {})}>
           <Plus size={14} /> {t('database.new')}
         </button>
       )}
@@ -536,12 +544,22 @@ function exportIcs(dbId: PageId, propId: string, rows: PageMeta[]): void {
 
 // each event in a calendar file becomes a row on its date, with its notes as the row's text
 async function importIcs(dbId: PageId, propId: string): Promise<void> {
+  const capturedSession = getSession();
+  const generation = getWorkspaceSessionGeneration();
+  const isCurrent = () => isCurrentWorkspaceSession(capturedSession, generation);
   const [file] = await pickFiles('.ics,text/calendar', false);
-  if (!file) return;
-  const events = parseIcs(await file.text());
+  if (!isCurrent() || !file) return;
+  const text = await file.text();
+  if (!isCurrent()) return;
+  const events = parseIcs(text);
+  let imported = 0;
   for (const event of events.slice(0, 2000)) {
-    const id = createRow(dbId, { [propId]: event.date }, event.title || event.date);
-    if (id && event.description)
+    if (!isCurrent()) return;
+    const id = await createRowAsync(dbId, { [propId]: event.date }, event.title || event.date);
+    if (!isCurrent()) return;
+    if (!id) continue;
+    imported++;
+    if (event.description)
       run({
         type: 'page.setDoc',
         id,
@@ -554,12 +572,15 @@ async function importIcs(dbId: PageId, propId: string): Promise<void> {
         },
       });
   }
-  toast(t('database.importedIcs', { count: events.length }));
+  if (!isCurrent()) return;
+  toast(t('database.importedIcs', { count: imported }));
 }
 
-function newRowAndOpen(dbId: PageId, values: Record<string, PropValue>): void {
-  const id = createRow(dbId, values);
-  if (id) {
+async function newRowAndOpen(dbId: PageId, values: Record<string, PropValue>): Promise<void> {
+  const capturedSession = getSession();
+  const generation = getWorkspaceSessionGeneration();
+  const id = await createRowAsync(dbId, values);
+  if (id && isCurrentWorkspaceSession(capturedSession, generation)) {
     const action = rowCreationUndoAction(dbId, id);
     toast(t('database.rowCreated'), action ? { action } : {});
     openPage(id);
@@ -2538,12 +2559,14 @@ function TableView({
           type="button"
           className="db-new-row"
           onClick={() => {
-            const id = createRow(dbId);
-            if (id) {
+            const capturedSession = getSession();
+            const generation = getWorkspaceSessionGeneration();
+            void createRowAsync(dbId).then((id) => {
+              if (!id || !isCurrentWorkspaceSession(capturedSession, generation)) return;
               const action = rowCreationUndoAction(dbId, id);
               toast(t('database.rowCreated'), action ? { action } : {});
               setFocusNew(id);
-            }
+            });
           }}
         >
           <Plus size={14} /> {t('database.new')}
@@ -2756,7 +2779,7 @@ function BoardView({ dbId, database, view, rows, props, editable }: ViewProps) {
               <button
                 type="button"
                 className="db-new-row"
-                onClick={() => newRowAndOpen(dbId, { [prop.id]: valueFor(group.key) })}
+                onClick={() => void newRowAndOpen(dbId, { [prop.id]: valueFor(group.key) })}
               >
                 <Plus size={13} /> {t('database.new')}
               </button>
@@ -2909,7 +2932,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                   type="button"
                   className="db-day-add"
                   aria-label={t('database.newRowOn', { date: day.toLocaleDateString(dateLocale()) })}
-                  onClick={() => newRowAndOpen(dbId, { [prop.id]: calendarValueForDay(key) })}
+                  onClick={() => void newRowAndOpen(dbId, { [prop.id]: calendarValueForDay(key) })}
                 >
                   <Plus size={12} />
                 </button>

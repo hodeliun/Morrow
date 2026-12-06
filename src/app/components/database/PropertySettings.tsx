@@ -1177,7 +1177,7 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
 function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
   if (!ROW_DEFAULT_TYPES.has(prop.type)) return null;
   const mode = prop.fillMode === 'default' ? 'default' : 'manual';
-  const source = prop.defaultFormula !== undefined ? 'formula' : 'literal';
+  const source = prop.defaultSequence ? 'sequence' : prop.defaultFormula !== undefined ? 'formula' : 'literal';
   return (
     <section className="field" data-row-default-settings={prop.id}>
       <span>{t('database.fillMode')}</span>
@@ -1198,6 +1198,7 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                   defaultValue: _defaultValue,
                   defaultFormula: _defaultFormula,
                   defaultFormulaBindings: _defaultFormulaBindings,
+                  defaultSequence: _defaultSequence,
                   ...rest
                 } = current;
                 return rest;
@@ -1212,7 +1213,7 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         <>
           <span>{t('database.defaultSource')}</span>
           <div className="segmented" role="radiogroup" aria-label={t('database.defaultSource')}>
-            {(['literal', 'formula'] as const).map((next) => (
+            {(['literal', 'formula', ...(prop.type === 'number' ? ['sequence' as const] : [])] as const).map((next) => (
               <button
                 key={next}
                 type="button"
@@ -1222,8 +1223,20 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                 className={source === next ? 'is-active' : ''}
                 onClick={() =>
                   updateProp(dbId, prop.id, (current) => {
+                    if (next === 'sequence') {
+                      const { defaultValue: _defaultValue, defaultFormula: _defaultFormula,
+                        defaultFormulaBindings: _defaultFormulaBindings, ...rest } = current;
+                      return {
+                        ...rest,
+                        fillMode: 'default',
+                        defaultSequence: current.defaultSequence ?? {
+                          start: current.sequenceNext ?? 0,
+                          increment: 1,
+                        },
+                      };
+                    }
                     if (next === 'formula') {
-                      const { defaultValue: _defaultValue, ...rest } = current;
+                      const { defaultValue: _defaultValue, defaultSequence: _defaultSequence, ...rest } = current;
                       return {
                         ...rest,
                         fillMode: 'default',
@@ -1234,17 +1247,20 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                     const {
                       defaultFormula: _defaultFormula,
                       defaultFormulaBindings: _defaultFormulaBindings,
+                      defaultSequence: _defaultSequence,
                       ...rest
                     } = current;
                     return { ...rest, fillMode: 'default' };
                   })
                 }
               >
-                {t(next === 'formula' ? 'database.typeFormula' : 'database.literal')}
+                {t(next === 'formula' ? 'database.typeFormula' : next === 'sequence' ? 'database.sequence' : 'database.literal')}
               </button>
             ))}
           </div>
-          {source === 'literal' ? (
+          {source === 'sequence' ? (
+            <RowDefaultSequence dbId={dbId} prop={prop} />
+          ) : source === 'literal' ? (
             <RowDefaultLiteral dbId={dbId} prop={prop} />
           ) : (
             <RowDefaultFormula key={`${prop.id}:${prop.defaultFormula ?? ''}`} dbId={dbId} prop={prop} />
@@ -1252,6 +1268,48 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         </>
       )}
     </section>
+  );
+}
+
+function RowDefaultSequence({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
+  const sequence = prop.defaultSequence ?? { start: prop.sequenceNext ?? 0, increment: 1 };
+  const set = (key: 'start' | 'increment', text: string) => {
+    const value = Number(text);
+    if (!text.trim() || !Number.isFinite(value) || (key === 'increment' && value <= 0)) {
+      toast(t('database.invalidSequence'), { tone: 'error' });
+      return;
+    }
+    updateProp(dbId, prop.id, (current) => ({
+      ...current,
+      fillMode: 'default',
+      defaultSequence: {
+        ...(current.defaultSequence ?? { start: current.sequenceNext ?? 0, increment: 1 }),
+        [key]: value,
+      },
+    }));
+  };
+  return (
+    <div className="field-grid">
+      <DraftInput
+        label={t('database.sequenceStart')}
+        type="number"
+        dataAction="prop-sequence-start"
+        className="text-input small"
+        value={String(sequence.start)}
+        editable
+        onCommit={(text) => set('start', text)}
+      />
+      <DraftInput
+        label={t('database.sequenceIncrement')}
+        type="number"
+        dataAction="prop-sequence-increment"
+        className="text-input small"
+        value={String(sequence.increment)}
+        editable
+        onCommit={(text) => set('increment', text)}
+      />
+      <small className="muted">{t('database.sequenceHelp')}</small>
+    </div>
   );
 }
 

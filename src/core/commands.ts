@@ -266,15 +266,71 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       const page = requirePage(state, command.id);
       if (!page.ok) return page;
       if (page.value.kind !== 'database') return fail('That page is not a database.');
+      if (hasInvalidSequenceDefinition(command.database)) return fail('Invalid numeric sequence configuration.');
       const database = normalizeDatabase(command.database);
       if (!database) return fail('Invalid database.');
-      return updatePage(state, { ...page.value, database, updatedAt: command.now });
+      return updatePage(state, {
+        ...page.value,
+        database: preserveSequenceHighWater(page.value.database, database),
+        updatedAt: command.now,
+      });
     }
     default: {
       const unknown: never = command;
       return fail(`Unknown command: ${describe(unknown)}`);
     }
   }
+}
+
+function hasInvalidSequenceDefinition(database: unknown): boolean {
+  if (typeof database !== 'object' || database === null || !('properties' in database)) return false;
+  const properties = (database as { properties?: unknown }).properties;
+  if (!Array.isArray(properties)) return false;
+  return properties.some((raw) => {
+    if (typeof raw !== 'object' || raw === null) return false;
+    const property = raw as Record<string, unknown>;
+    if (
+      Object.hasOwn(property, 'sequenceNext') &&
+      (property.type !== 'number' || typeof property.sequenceNext !== 'number' || !Number.isFinite(property.sequenceNext))
+    ) return true;
+    if (!Object.hasOwn(property, 'defaultSequence')) return false;
+    const sequence = property.defaultSequence;
+    if (typeof sequence !== 'object' || sequence === null) return true;
+    const record = sequence as Record<string, unknown>;
+    const { start, increment } = record;
+    return (
+      property.type !== 'number' ||
+      (property.fillMode !== undefined && property.fillMode !== 'default') ||
+      Object.hasOwn(property, 'defaultValue') ||
+      Object.hasOwn(property, 'defaultFormula') ||
+      Object.keys(record).some((key) => key !== 'start' && key !== 'increment') ||
+      typeof start !== 'number' || !Number.isFinite(start) ||
+      typeof increment !== 'number' || !Number.isFinite(increment) || increment <= 0 ||
+      !Number.isFinite(start + increment) || start + increment <= start
+    );
+  });
+}
+
+function preserveSequenceHighWater(current: DatabaseDef | null, next: DatabaseDef): DatabaseDef {
+  const properties = next.properties.map((property) => {
+    if (property.type !== 'number') return property;
+    const previous = current?.properties.find((candidate) => candidate.id === property.id);
+    const floor = previous?.type === 'number' ? previous.sequenceNext : undefined;
+    return floor !== undefined && (property.sequenceNext === undefined || property.sequenceNext < floor)
+      ? { ...property, sequenceNext: floor }
+      : property;
+  });
+  return properties.some((property, index) => property !== next.properties[index])
+    ? { ...next, properties }
+    : next;
+}
+
+export function databaseHasSequenceDefaults(database: DatabaseDef | null | undefined): boolean {
+  return Boolean(
+    database?.properties.some(
+      (property) => property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+    ),
+  );
 }
 
 function coerceDefaultValue(prop: PropDef, value: PropValue): PropValue | undefined {

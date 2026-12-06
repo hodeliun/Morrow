@@ -52,6 +52,8 @@ const PROPERTY_KEYS = new Set([
   'options',
   'fillMode',
   'defaultValue',
+  'defaultSequence',
+  'sequenceNext',
   'defaultFormula',
   'defaultFormulaBindings',
   'formula',
@@ -836,6 +838,31 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (Object.hasOwn(raw, 'step')) {
     if (!numericEligible || typeof raw.step !== 'number' || !Number.isFinite(raw.step) || raw.step <= 0) {
       return 'A database property step uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'defaultSequence')) {
+    const sequence = raw.defaultSequence;
+    if (
+      raw.type !== 'number' ||
+      (raw.fillMode !== undefined && raw.fillMode !== 'default') ||
+      Object.hasOwn(raw, 'defaultValue') ||
+      Object.hasOwn(raw, 'defaultFormula') ||
+      !isRecord(sequence) ||
+      Object.keys(sequence).some((key) => key !== 'start' && key !== 'increment') ||
+      typeof sequence.start !== 'number' ||
+      !Number.isFinite(sequence.start) ||
+      typeof sequence.increment !== 'number' ||
+      !Number.isFinite(sequence.increment) ||
+      sequence.increment <= 0 ||
+      !Number.isFinite(sequence.start + sequence.increment) ||
+      sequence.start + sequence.increment <= sequence.start
+    ) {
+      return 'A database numeric sequence uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'sequenceNext')) {
+    if (raw.type !== 'number' || typeof raw.sequenceNext !== 'number' || !Number.isFinite(raw.sequenceNext)) {
+      return 'A database numeric sequence counter uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'wrap') && (raw.type !== 'text' || typeof raw.wrap !== 'boolean')) {

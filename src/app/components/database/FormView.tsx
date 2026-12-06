@@ -1,5 +1,5 @@
 import { Check } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { titleColumnLabel } from '../../../core/database';
 import {
   isReadOnlyTimestampPropType,
@@ -15,10 +15,15 @@ import { isRichTextPropType, validateRichCellMarkdown } from '../../../core/rich
 import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { rowCreationUndoAction } from '../../operations';
-import { getSession } from '../../workspace';
+import {
+  getSession,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+} from '../../workspace';
+import { newId } from '../../platform/files';
 import { DateField } from '../MonthPicker';
 import { Switch } from '../primitives';
-import { createRow } from './data';
+import { createRowAsync } from './data';
 import { localizedNumericError } from './PropertyValue';
 
 // the properties a form asks for: all but those worked out by themselves
@@ -112,6 +117,12 @@ export function FormView({
   const [title, setTitle] = useState('');
   const [answers, setAnswers] = useState<Record<string, PropValue>>({});
   const [vaultFiles, setVaultFiles] = useState<FileMeta[]>([]);
+  const pendingCreate = useRef<{
+    id: PageId;
+    databaseId: PageId;
+    generation: number;
+    signature: string;
+  } | null>(null);
   useEffect(() => {
     let session: ReturnType<typeof getSession> | null = null;
     try {
@@ -136,7 +147,9 @@ export function FormView({
     };
   }, []);
   const answer = (id: string, value: PropValue) => setAnswers((current) => ({ ...current, [id]: value }));
-  const send = () => {
+  const send = async () => {
+    const requestSession = getSession();
+    const generation = getWorkspaceSessionGeneration();
     if (!title.trim()) {
       toast(t('database.formNeedsName'), { tone: 'error' });
       return;
@@ -183,10 +196,30 @@ export function FormView({
         }
       }
     }
-    const id = createRow(dbId, formValues(fields, answers), title.trim());
+    const values = formValues(fields, answers);
+    const signature = JSON.stringify([dbId, title.trim(), values]);
+    if (
+      !pendingCreate.current ||
+      pendingCreate.current.databaseId !== dbId ||
+      pendingCreate.current.generation !== generation ||
+      pendingCreate.current.signature !== signature
+    ) {
+      pendingCreate.current = { id: newId(), databaseId: dbId, generation, signature };
+    }
+    const request = pendingCreate.current;
+    const id = await createRowAsync(dbId, values, title.trim(), request.id);
+    if (!isCurrentWorkspaceSession(requestSession, generation)) return;
     if (id) {
-      setTitle('');
-      setAnswers({});
+      const requestStillCurrent =
+        pendingCreate.current?.id === request.id &&
+        pendingCreate.current.databaseId === dbId &&
+        pendingCreate.current.generation === generation &&
+        pendingCreate.current.signature === signature;
+      if (requestStillCurrent) {
+        pendingCreate.current = null;
+        setTitle('');
+        setAnswers({});
+      }
       const action = rowCreationUndoAction(dbId, id);
       toast(t('database.formSent'), action ? { action, durationMs: 5000 } : { durationMs: 2500 });
     }
@@ -196,7 +229,7 @@ export function FormView({
       className="db-form"
       onSubmit={(event) => {
         event.preventDefault();
-        send();
+        void send();
       }}
     >
       <label className="db-form-field">

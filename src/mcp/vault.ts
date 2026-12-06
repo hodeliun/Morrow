@@ -7,7 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { displayTitle, emptyDoc } from '../core/model';
 import type { PageId, PageMeta, WorkspaceState } from '../core/model';
-import { applyCommand } from '../core/commands';
+import { applyCommand, databaseHasSequenceDefaults } from '../core/commands';
 import type { Command } from '../core/commands';
 import { searchWorkspace } from '../core/search';
 import type { SearchResult } from '../core/search';
@@ -260,6 +260,11 @@ export class McpVaultManager {
       }
       if (this.unreadable.has(parentPage.id)) {
         throw new Error(this.protectedMessage(parentPage));
+      }
+      if (parentPage.kind === 'database' && databaseHasSequenceDefaults(parentPage.database)) {
+        throw new Error(
+          'This database uses sequential defaults. Direct MCP creation cannot safely persist its reservation; create the row through the workspace instead.',
+        );
       }
       parentId = parentPage.id;
     }

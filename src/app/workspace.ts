@@ -279,6 +279,11 @@ export function getWorkspaceSessionGeneration(): number {
   return sessionGeneration;
 }
 
+/** True only while an async result still belongs to the workspace that started it. */
+export function isCurrentWorkspaceSession(expected: WorkspaceSession, generation: number): boolean {
+  return session === expected && sessionGeneration === generation;
+}
+
 export function subscribeWorkspaceSession(listener: () => void): () => void {
   sessionListeners.add(listener);
   return () => sessionListeners.delete(listener);
@@ -303,6 +308,21 @@ export function runAll(commands: Command[]): Result<WorkspaceState> {
     if (before) recordProperties(before);
     runAutomations(prior, result.value, commands);
   }
+  return result;
+}
+
+/** Create a sequenced row through the session's durable reservation path. */
+export async function createSequencedDatabaseRow(
+  command: Extract<Command, { type: 'page.create' }>,
+): Promise<Result<PageId>> {
+  const capturedSession = getSession();
+  const generation = sessionGeneration;
+  const isCurrent = () => isCurrentWorkspaceSession(capturedSession, generation);
+  const result = await capturedSession.createSequencedDatabaseRow(command, (before, after) => {
+    if (isCurrent()) runAutomations(before, after, [command]);
+  });
+  if (!isCurrent()) return { ok: false, error: 'The workspace changed while creating the row. Reopen it and retry.' };
+  if (!result.ok) toast(result.error, { tone: 'error' });
   return result;
 }
 

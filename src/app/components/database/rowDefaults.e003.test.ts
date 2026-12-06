@@ -3,20 +3,34 @@
 
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
-import { rowsOf } from '../../../core/database';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { newView, rowsOf } from '../../../core/database';
+import type { VaultOp, VaultOpResult } from '../../../core/vault/plan';
 import { MemoryVault } from '../../../storage/memoryVault';
 import { WorkspaceSession } from '../../../storage/session';
 import { VaultRepository } from '../../../storage/vaultRepository';
 import { setPreferences } from '../../platform/preferences';
 import { setSession, useWorkspace } from '../../workspace';
 import { DatabaseView } from './DatabaseView';
+import { FormView } from './FormView';
+import * as databaseData from './data';
 
 let sequence = 0;
 const newId = () => `row-default-ui-${++sequence}`;
 let activeSession: WorkspaceSession | null = null;
 let activeHost: HTMLDivElement | null = null;
 let activeRoot: ReturnType<typeof createRoot> | null = null;
+
+class RecordedMemoryVault extends MemoryVault {
+  readonly writePaths: string[] = [];
+
+  override async apply(operations: VaultOp[]): Promise<VaultOpResult[]> {
+    this.writePaths.push(
+      ...operations.flatMap((operation) => (operation.op === 'write' ? [operation.path] : [])),
+    );
+    return super.apply(operations);
+  }
+}
 
 function LiveDatabaseView({ dbId }: { dbId: string }) {
   const state = useWorkspace();
@@ -37,6 +51,7 @@ function makeVault(): MemoryVault {
       '    - id: score',
       '      name: Score',
       '      type: number',
+      '      step: 0.5',
       '    - id: active',
       '      name: Active',
       '      type: checkbox',
@@ -61,6 +76,15 @@ function makeVault(): MemoryVault {
   });
 }
 
+function textFilesOf(vault: MemoryVault): Record<string, string> {
+  return Object.fromEntries(
+    [...vault.files].map(([path, value]) => {
+      if (typeof value !== 'string') throw new Error(`Expected a text fixture at ${path}.`);
+      return [path, value];
+    }),
+  );
+}
+
 async function flushTicks(rounds = 4): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await act(async () => {
@@ -78,12 +102,44 @@ async function waitForSelector<T extends Element>(root: ParentNode, selector: st
   throw new Error(`Could not find ${selector}`);
 }
 
-async function openSession(): Promise<WorkspaceSession> {
-  const opened = await WorkspaceSession.open(new VaultRepository(makeVault(), newId), { delayMs: 0 });
+async function openSession(vault: MemoryVault = makeVault()): Promise<WorkspaceSession> {
+  const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
   if (!opened.ok) throw new Error(opened.error);
   activeSession = opened.value;
   setSession(activeSession);
   return activeSession;
+}
+
+async function addDateSequenceCalendar(session: WorkspaceSession): Promise<void> {
+  const page = session.getState().pages['db-records'];
+  if (!page?.database) throw new Error('The database fixture was not opened.');
+  const database = {
+    ...page.database,
+    properties: [
+      ...page.database.properties,
+      { id: 'event-date', name: 'Event date', type: 'date' as const, options: [] },
+      {
+        id: 'serial',
+        name: 'Serial',
+        type: 'number' as const,
+        options: [],
+        fillMode: 'default' as const,
+        defaultSequence: { start: 1, increment: 1 },
+      },
+    ],
+  };
+  const configured = {
+    ...database,
+    views: [newView('calendar', database, () => 'ics-calendar')],
+  };
+  const result = session.execute({
+    type: 'database.set',
+    id: page.id,
+    database: configured,
+    now: 10,
+  });
+  if (!result.ok) throw new Error(result.error);
+  if (!(await session.flush())) throw new Error(session.saveStatus.error ?? 'The calendar schema did not save.');
 }
 
 async function mountDatabase(): Promise<void> {
@@ -110,7 +166,16 @@ function setTextareaValue(input: HTMLTextAreaElement, value: string): void {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (activeRoot) {
     await act(async () => activeRoot?.unmount());
     activeRoot = null;
@@ -225,5 +290,194 @@ describe('row defaults settings (#385)', () => {
         row.properties.active === false,
     );
     expect(created).toBeDefined();
+  });
+
+  it('configures numeric start and increment separately from format step and creates unique rows', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const session = await openSession();
+    await mountDatabase();
+
+    const scoreHeader = await waitForSelector<HTMLButtonElement>(
+      activeHost!,
+      'th[data-col-id="score"] button.db-header',
+    );
+    await act(async () => scoreHeader.click());
+    await flushTicks();
+    await act(async () => {
+      (await waitForSelector<HTMLButtonElement>(document.body, '[data-action="prop-fill-mode-default"]')).click();
+    });
+    await flushTicks();
+    await act(async () => {
+      (await waitForSelector<HTMLButtonElement>(document.body, '[data-action="prop-default-source-sequence"]')).click();
+    });
+    await flushTicks();
+
+    const start = await waitForSelector<HTMLInputElement>(document.body, 'input[data-action="prop-sequence-start"]');
+    await act(async () => {
+      start.focus();
+      setInputValue(start, '10');
+      start.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flushTicks();
+    const increment = await waitForSelector<HTMLInputElement>(
+      document.body,
+      'input[data-action="prop-sequence-increment"]',
+    );
+    await act(async () => {
+      increment.focus();
+      setInputValue(increment, '4');
+      increment.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flushTicks();
+    expect(session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'score'))
+      .toMatchObject({ fillMode: 'default', defaultSequence: { start: 10, increment: 4 }, step: 0.5 });
+
+    for (let i = 0; i < 2; i++) {
+      const addRow = await waitForSelector<HTMLButtonElement>(activeHost!, 'button.db-new-row');
+      await act(async () => addRow.click());
+      for (let attempt = 0; attempt < 20 && rowsOf(session.getState(), 'db-records').length < i + 1; attempt++) {
+        await flushTicks(1);
+      }
+    }
+    const values = rowsOf(session.getState(), 'db-records').map((row) => row.properties.score).sort();
+    expect(values).toEqual([10, 14]);
+    expect(session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'score')?.sequenceNext)
+      .toBe(18);
+  });
+
+  it('aborts the remaining ICS events when the workspace changes during the first row', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const vaultA = new RecordedMemoryVault(textFilesOf(makeVault()));
+    const sessionA = await openSession(vaultA);
+    await addDateSequenceCalendar(sessionA);
+
+    const vaultB = new RecordedMemoryVault({
+      'Records.md': vaultA.text('Records.md')!,
+      '.morrow/workspace.json': vaultA.text('.morrow/workspace.json')!,
+    });
+    const sessionB = await openSession(vaultB);
+    vaultB.writePaths.length = 0;
+    const originalBFiles = vaultB.paths().map((path) => [path, vaultB.text(path)]);
+
+    setSession(sessionA);
+    activeSession = sessionA;
+    await mountDatabase();
+
+    let switched = false;
+    const unsubscribe = sessionA.subscribe(() => {
+      if (!switched && rowsOf(sessionA.getState(), 'db-records').length === 1) {
+        switched = true;
+        setSession(sessionB);
+      }
+    });
+    const pickerClick = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      const importButton = await waitForSelector<HTMLButtonElement>(
+        activeHost!,
+        '.db-calendar-files button[title="Add the events in an .ics file as rows"]',
+      );
+      const pickerTask = new File(
+        [
+          [
+            'BEGIN:VCALENDAR',
+            'VERSION:2.0',
+            'BEGIN:VEVENT',
+            'UID:first',
+            'DTSTART;VALUE=DATE:20261201',
+            'SUMMARY:First event',
+            'DESCRIPTION:First description',
+            'END:VEVENT',
+            'BEGIN:VEVENT',
+            'UID:second',
+            'DTSTART;VALUE=DATE:20261202',
+            'SUMMARY:Second event',
+            'DESCRIPTION:Second description',
+            'END:VEVENT',
+            'END:VCALENDAR',
+          ].join('\r\n'),
+        ],
+        'events.ics',
+        { type: 'text/calendar' },
+      );
+      await act(async () => importButton.click());
+      const input = await waitForSelector<HTMLInputElement>(document.body, 'input[type="file"]');
+      Object.defineProperty(input, 'files', { configurable: true, value: [pickerTask] });
+      await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+      await flushTicks(24);
+
+      expect(switched).toBe(true);
+      expect(rowsOf(sessionA.getState(), 'db-records').map((row) => row.title)).toEqual(['First event']);
+      expect(rowsOf(sessionB.getState(), 'db-records')).toEqual([]);
+      expect(vaultB.writePaths).toEqual([]);
+      expect(vaultB.paths().map((path) => [path, vaultB.text(path)])).toEqual(originalBFiles);
+    } finally {
+      unsubscribe();
+      pickerClick.mockRestore();
+      setSession(sessionA);
+      activeSession = sessionA;
+      await sessionB.close();
+    }
+  });
+
+  it('keeps a newer form draft when an earlier create resolves', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const session = await openSession();
+    const first = deferred<string | null>();
+    const second = deferred<string | null>();
+    const requests: Array<{ dbId: string; title: string; id: string | undefined }> = [];
+    vi.spyOn(databaseData, 'createRowAsync').mockImplementation(async (dbId, _values, title, requestedId) => {
+      requests.push({ dbId, title: title ?? '', id: requestedId });
+      return requests.length === 1 ? first.promise : second.promise;
+    });
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+    await act(async () => {
+      activeRoot!.render(
+        createElement(FormView, {
+          dbId: 'db-records',
+          database: session.getState().pages['db-records']!.database!,
+          hidden: [],
+          editable: true,
+        }),
+      );
+    });
+    await flushTicks();
+
+    const titleInput = await waitForSelector<HTMLInputElement>(activeHost, '.db-form input.text-input');
+    const submit = await waitForSelector<HTMLButtonElement>(activeHost, '.db-form button[type="submit"]');
+    await act(async () => {
+      setInputValue(titleInput, 'Draft A');
+      submit.click();
+    });
+    await flushTicks(1);
+    await act(async () => {
+      setInputValue(titleInput, 'Draft B');
+      submit.click();
+    });
+    await flushTicks(1);
+
+    expect(requests.map(({ dbId, title }) => [dbId, title])).toEqual([
+      ['db-records', 'Draft A'],
+      ['db-records', 'Draft B'],
+    ]);
+    expect(requests[0]?.id).toBeTruthy();
+    expect(requests[1]?.id).toBeTruthy();
+    expect(requests[1]?.id).not.toBe(requests[0]?.id);
+
+    await act(async () => {
+      first.resolve('row-a');
+      await first.promise;
+    });
+    await flushTicks(1);
+    expect(titleInput.value).toBe('Draft B');
+
+    await act(async () => {
+      second.resolve('row-b');
+      await second.promise;
+    });
+    await flushTicks(1);
+    expect(titleInput.value).toBe('');
   });
 });

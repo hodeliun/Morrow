@@ -1,3 +1,4 @@
+import { databaseHasSequenceDefaults } from '../../../core/commands';
 import type { Command } from '../../../core/commands';
 import {
   insertPropertyInDatabase,
@@ -18,7 +19,7 @@ import {
 } from '../../../core/relations';
 import { newId } from '../../platform/files';
 import { toast } from '../../ui';
-import { getSession, getState, run, runAll } from '../../workspace';
+import { createSequencedDatabaseRow, getSession, getState, run, runAll } from '../../workspace';
 
 export function databaseOf(id: PageId): DatabaseDef | null {
   return getState().pages[id]?.database ?? null;
@@ -130,6 +131,29 @@ export function ensureOption(dbId: PageId, propId: string, name: string): Select
 export function createRow(dbId: PageId, values: Record<string, PropValue> = {}, title = ''): PageId | null {
   const id = newId();
   const result = run({ type: 'page.create', id, parentId: dbId, now: Date.now(), title, properties: values });
+  return result.ok ? id : null;
+}
+
+export async function createRowAsync(
+  dbId: PageId,
+  values: Record<string, PropValue> = {},
+  title = '',
+  requestedId?: PageId,
+): Promise<PageId | null> {
+  const id = requestedId ?? newId();
+  const command: Extract<Command, { type: 'page.create' }> = {
+    type: 'page.create',
+    id,
+    parentId: dbId,
+    now: Date.now(),
+    title,
+    properties: values,
+  };
+  if (databaseHasSequenceDefaults(databaseOf(dbId))) {
+    const result = await createSequencedDatabaseRow(command);
+    return result.ok ? result.value : null;
+  }
+  const result = run(command);
   return result.ok ? id : null;
 }
 
