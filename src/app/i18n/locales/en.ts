@@ -658,6 +658,11 @@ export const en = {
     splitWith: 'Split with {title}',
     missingPage: 'Missing page',
     restoreTemporary: 'The saved tab layout is not supported here. Changes will stay temporary.',
+    chooseLayout: 'Choose pane layout',
+    layoutSingle: 'One pane',
+    layoutTwoColumns: 'Two columns',
+    layoutLeftTwoRight: 'One left, two right',
+    layoutTwoByTwo: 'Two by two',
   },
   vaultChooser: {
     title: 'Where should your notes live?',

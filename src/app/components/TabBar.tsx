@@ -7,6 +7,7 @@ import {
   GraduationCap,
   Hash,
   Home,
+  LayoutGrid,
   Network,
   Pin,
   PinOff,
@@ -35,9 +36,12 @@ import {
   openSide,
   openTab,
   reopenClosedTab,
+  setPanePreset,
   setTabPinned,
   useTabs,
 } from '../tabs';
+import { panePresetOf } from '../paneLayout';
+import type { PanePreset } from '../paneLayout';
 import type { Tab } from '../tabs';
 import { setUi } from '../ui';
 import { useWorkspace } from '../workspace';
@@ -106,11 +110,18 @@ function describe(hash: string, state: WorkspaceState): { title: string; icon: R
 
 // every open tab, in the row the window's own buttons sit in
 export function TabBar() {
-  const { tabs, active, closed, layoutMode } = useTabs();
+  const tabState = useTabs();
+  const { tabs, active, closed, layoutMode } = tabState;
   // titles and icons catch up just after typing
   const state = useDeferredValue(useWorkspace());
   const [menu, setMenu] = useState<{ tab: Tab; at: DOMRect } | null>(null);
+  const [layoutMenuAt, setLayoutMenuAt] = useState<DOMRect | null>(null);
   const strip = useRef<HTMLDivElement>(null);
+  const selectedPreset = tabState.layoutTemplate
+    ? panePresetOf(tabState.layoutTemplate)
+    : tabs.find((tab) => tab.id === active)?.side
+      ? 'two-columns'
+      : 'single';
   // the tab being shown stays in view when there are more tabs than room
   useEffect(() => {
     strip.current
@@ -160,7 +171,7 @@ export function TabBar() {
 
   return (
     // the bar keeps clear of the window's own buttons, the strip inside it scrolls when tabs run out of room
-    <div className={`tab-bar${tabs.length < 2 ? ' is-single' : ''}`}>
+    <div className={`tab-bar${tabs.length < 2 && !layoutMode ? ' is-single' : ''}`}>
       <div ref={strip} className="tab-strip" role="tablist" aria-label={t('tabs.openTabsAria')}>
         {tabs.map((tab, index) => {
           const main = describe(tab.hash, state);
@@ -217,6 +228,15 @@ export function TabBar() {
           );
         })}
       </div>
+      <button
+        type="button"
+        className="icon-button tab-layout"
+        title={t('tabs.chooseLayout')}
+        aria-label={t('tabs.chooseLayout')}
+        onClick={(event) => setLayoutMenuAt(event.currentTarget.getBoundingClientRect())}
+      >
+        <LayoutGrid size={14} />
+      </button>
       {!layoutMode && <button
         type="button"
         className="icon-button tab-new"
@@ -236,6 +256,25 @@ export function TabBar() {
           entries={entries(menu.tab)}
           onClose={() => setMenu(null)}
           label={t('tabs.tabOptions')}
+        />
+      )}
+      {layoutMenuAt && (
+        <Menu
+          anchor={layoutMenuAt}
+          entries={(
+            [
+              ['single', 'tabs.layoutSingle'],
+              ['two-columns', 'tabs.layoutTwoColumns'],
+              ['one-left-two-right', 'tabs.layoutLeftTwoRight'],
+              ['two-by-two', 'tabs.layoutTwoByTwo'],
+            ] as const
+          ).map(([preset, label]) => ({
+            label: t(label),
+            checked: selectedPreset === preset,
+            onSelect: () => setPanePreset(preset as PanePreset),
+          }))}
+          onClose={() => setLayoutMenuAt(null)}
+          label={t('tabs.chooseLayout')}
         />
       )}
     </div>

@@ -665,6 +665,11 @@ export const es: TranslationSchema = {
     splitWith: 'Dividir con {title}',
     missingPage: 'Página no encontrada',
     restoreTemporary: 'Este diseño de pestañas guardado no es compatible. Los cambios serán temporales.',
+    chooseLayout: 'Elegir diseño de paneles',
+    layoutSingle: 'Un panel',
+    layoutTwoColumns: 'Dos columnas',
+    layoutLeftTwoRight: 'Uno a la izquierda, dos a la derecha',
+    layoutTwoByTwo: 'Dos por dos',
   },
   vaultChooser: {
     title: '¿Dónde deberían guardarse tus notas?',

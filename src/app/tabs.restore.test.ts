@@ -400,6 +400,362 @@ describe('saved two-pane session restore', () => {
     expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
   });
 
+  it('uses live pane routes and history when presets suspend and restore instances', async () => {
+    storage.values.set(KEY, fourPaneFixture());
+    setHash('#/page/group-one');
+    let tabs = await loadTabs();
+
+    tabs.showInPane('#/page/beta-live', 'two');
+    expect(tabs.getTabs().tabs.find((tab) => tab.id === 'group-one:side')).toMatchObject({
+      hash: '#/page/beta-live',
+      back: ['#/page/group-one:side'],
+    });
+
+    tabs.setPanePreset('single');
+    const collapsed = JSON.parse(storage.values.get(KEY)!) as {
+      tabs: Array<{ id: string; target: string; back: string[] }>;
+    };
+    expect(collapsed.tabs.find((tab) => tab.id === 'group-one:side')).toMatchObject({
+      target: '#/page/beta-live',
+      back: ['#/page/group-one:side'],
+    });
+
+    vi.resetModules();
+    tabs = await import('./tabs');
+    tabs.setPanePreset('two-columns');
+    const resumed = tabs.getTabs().layoutTemplate!;
+    expect(resumed.tabs.find((tab) => tab.id === 'group-one:side')).toMatchObject({
+      target: '#/page/beta-live',
+      back: ['#/page/group-one:side'],
+    });
+  });
+
+  it('creates a persisted instance when a user navigates into an empty pane', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      paneLayout: { root: { first: { first: { tabId: string | null } } } };
+    };
+    snapshot.paneLayout.root.first.first.tabId = null;
+    storage.values.set(KEY, JSON.stringify(snapshot));
+    setHash('#/');
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+
+    tabs.showInPane('#/page/new-empty-pane', 'one');
+
+    const state = tabs.getTabs();
+    const leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const assigned = leaves.find((leaf) => leaf.id === 'one')?.tabId;
+    expect(assigned).toBeTruthy();
+    expect(tabs.routeHashForPane('one')).toBe('#/page/new-empty-pane');
+    expect(state.tabs.find((tab) => tab.id === assigned)).toMatchObject({
+      hash: '#/page/new-empty-pane',
+      back: [],
+    });
+    expect(leaves).toHaveLength(4);
+    expect(leaves.filter((leaf) => leaf.tabId === assigned)).toHaveLength(1);
+    const stored = JSON.parse(storage.values.get(KEY)!) as { tabs: Array<{ id: string; target: string }> };
+    expect(stored.tabs.find((tab) => tab.id === assigned)?.target).toBe('#/page/new-empty-pane');
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates a new instance in an empty pane after a v0 session opts into four panes', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    tabs.setPanePreset('two-by-two');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const emptyPane = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).find((leaf) => leaf.tabId === null);
+    expect(emptyPane).toBeTruthy();
+
+    tabs.showInPane('#/page/new-v0-pane', emptyPane!.id);
+
+    const state = tabs.getTabs();
+    const assigned = visiblePaneLeaves(state.layoutTemplate!).find((leaf) => leaf.id === emptyPane!.id)?.tabId;
+    expect(assigned).toBeTruthy();
+    expect(tabs.routeHashForPane(emptyPane!.id)).toBe('#/page/new-v0-pane');
+    expect(state.tabs.find((tab) => tab.id === assigned)).toMatchObject({
+      hash: '#/page/new-v0-pane',
+      back: [],
+    });
+    expect(visiblePaneLeaves(state.layoutTemplate!)).toHaveLength(4);
+    const stored = JSON.parse(storage.values.get(KEY)!) as {
+      schemaVersion: number;
+      tabs: Array<{ id: string; target: string }>;
+    };
+    expect(stored.schemaVersion).toBe(2);
+    expect(stored.tabs.find((tab) => tab.id === assigned)?.target).toBe('#/page/new-v0-pane');
+  });
+
+  it('prefers the two-pane legacy adapter when a representable v2 snapshot has background tabs', async () => {
+    const snapshot = JSON.parse(currentFixture()) as {
+      tabs: Array<{ id: string; groupId: string; target: string; back: string[]; forward: string[] }>;
+    };
+    snapshot.tabs.push({
+      id: 'background',
+      groupId: 'background',
+      target: '#/page/background',
+      back: ['#/page/background-before'],
+      forward: [],
+    });
+    storage.values.set(KEY, JSON.stringify(snapshot));
+    setHash('#/page/pane-test-alpha');
+    const tabs = await loadTabs();
+
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: false, persistenceMode: 'current' });
+    expect(tabs.getTabs().tabs.map((tab) => tab.id)).toContain('background');
+    tabs.activateTab('background');
+    expect(tabs.getTabs()).toMatchObject({ active: 'background', layoutMode: false });
+    expect(window.location.hash).toBe('#/page/background');
+    const written = JSON.parse(storage.values.get(KEY)!) as { schemaVersion: number };
+    expect(written.schemaVersion).toBe(2);
+  });
+
+  it('restores a valid two-pane v2 tree whose leaves belong to separate groups', async () => {
+    const raw = ambiguousTwoPaneFixture();
+    storage.values.set(KEY, raw);
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'current', persistenceIssue: null });
+    const leaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!);
+    expect(leaves.map((leaf) => leaf.tabId)).toEqual(['legacy-one', 'legacy-two']);
+    expect(tabs.routeHashForPane(leaves[0]!.id)).toBe('#/page/pane-test-alpha');
+    expect(tabs.routeHashForPane(leaves[1]!.id)).toBe('#/page/pane-test-beta');
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    tabs.startTabs();
+    expect(window.location.hash).toBe('#/page/pane-test-alpha');
+    expect(storage.values.get(KEY)).toBe(raw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('reopens a v0 single-tab two-column layout with an empty pane, then persists a new group in it', async () => {
+    const source = legacyFixture();
+    source.tabs.splice(1);
+    source.tabs[0]!.side = null;
+    source.pane = 'main';
+    source.closed = [];
+    storage.values.set(KEY, JSON.stringify(source));
+    setHash('#/');
+    let tabs = await loadTabs();
+
+    tabs.setPanePreset('two-columns');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const firstWrite = JSON.parse(storage.values.get(KEY)!) as { schemaVersion: number };
+    expect(firstWrite.schemaVersion).toBe(2);
+    let leaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!);
+    expect(leaves).toHaveLength(2);
+    expect(leaves[1]!.tabId).toBeNull();
+
+    const writesBeforeReopen = storage.setItem.mock.calls.length;
+    vi.resetModules();
+    tabs = await import('./tabs');
+    leaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!);
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'current' });
+    expect(leaves).toHaveLength(2);
+    expect(leaves[1]!.tabId).toBeNull();
+    expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
+
+    const emptyPane = leaves[1]!;
+    tabs.showInPane('#/page/new-v0-group', emptyPane.id);
+    const createdId = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).find(
+      (leaf) => leaf.id === emptyPane.id,
+    )?.tabId;
+    expect(createdId).toBeTruthy();
+    expect(tabs.getTabs().layoutTemplate!.tabs.find((tab) => tab.id === createdId)?.groupId).not.toBe('tab-one');
+    expect(tabs.routeHashForPane(emptyPane.id)).toBe('#/page/new-v0-group');
+
+    vi.resetModules();
+    tabs = await import('./tabs');
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'current' });
+    expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map((leaf) => leaf.tabId)).toEqual([
+      'tab-one',
+      createdId,
+    ]);
+    expect(tabs.routeHashForPane(emptyPane.id)).toBe('#/page/new-v0-group');
+  });
+
+  it('suspends v2 pane instances with their histories and restores them after reopening presets', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      tabs: Array<{ id: string; back: string[]; forward: string[] }>;
+    };
+    for (const tab of snapshot.tabs) {
+      tab.back = [`#/page/${tab.id}-before`];
+      tab.forward = [`#/page/${tab.id}-after`];
+    }
+    const raw = JSON.stringify(snapshot);
+    storage.values.set(KEY, raw);
+    setHash('#/page/group-one');
+    let tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+
+    for (const [preset, count] of [
+      ['single', 1],
+      ['two-columns', 2],
+      ['one-left-two-right', 3],
+      ['two-by-two', 4],
+    ] as const) {
+      tabs.setPanePreset(preset);
+      const state = tabs.getTabs();
+      const layout = state.layoutTemplate!;
+      const leaves = visiblePaneLeaves(layout);
+      expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'current' });
+      expect(leaves).toHaveLength(count);
+      expect(leaves.length).toBeLessThanOrEqual(4);
+      expect(state.pane).toBe(layout.focusedPaneId);
+      expect(leaves.find((leaf) => leaf.id === state.pane)?.tabId).toBe(state.active);
+    }
+
+    const persisted = JSON.parse(storage.values.get(KEY)!) as {
+      tabs: Array<{ id: string; back: string[]; forward: string[] }>;
+      paneLayout: { focusedPaneId: string };
+    };
+    expect(persisted.tabs.map((tab) => tab.id)).toEqual(snapshot.tabs.map((tab) => tab.id));
+    expect(persisted.tabs).toEqual(snapshot.tabs);
+    expect(persisted.paneLayout.focusedPaneId).toBe(tabs.getTabs().pane);
+
+    const writesBeforeReopen = storage.setItem.mock.calls.length;
+    vi.resetModules();
+    tabs = await import('./tabs');
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'current' });
+    expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!)).toHaveLength(4);
+    expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
+  });
+
+  it.each([
+    ['single', 1],
+    ['two-columns', 2],
+  ] as const)(
+    'reopens %s with suspended histories, then grows to three and four panes',
+    async (preset, count) => {
+      const snapshot = JSON.parse(fourPaneFixture()) as {
+        tabs: Array<{ id: string; back: string[]; forward: string[] }>;
+      };
+      for (const tab of snapshot.tabs) {
+        tab.back = [`#/page/${tab.id}-before`];
+        tab.forward = [`#/page/${tab.id}-after`];
+      }
+      storage.values.set(KEY, JSON.stringify(snapshot));
+      setHash('#/page/group-one');
+      let tabs = await loadTabs();
+      const { visiblePaneLeaves } = await import('./paneLayout');
+      const originalIds = snapshot.tabs.map((tab) => tab.id);
+
+      tabs.setPanePreset(preset);
+      const focusedId = tabs.getTabs().active;
+      expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!)).toHaveLength(count);
+      const hiddenWrite = JSON.parse(storage.values.get(KEY)!) as {
+        paneLayout: { focusedPaneId: string };
+        tabs: Array<{ id: string; target: string; back: string[]; forward: string[] }>;
+      };
+      expect(hiddenWrite.tabs.map((tab) => tab.id)).toEqual(originalIds);
+      expect(hiddenWrite.tabs).toEqual(snapshot.tabs);
+      expect(hiddenWrite.paneLayout.focusedPaneId).toBe(tabs.getTabs().pane);
+
+      const writesBeforeReopen = storage.setItem.mock.calls.length;
+      vi.resetModules();
+      tabs = await import('./tabs');
+      expect(tabs.getTabs()).toMatchObject({
+        layoutMode: true,
+        active: focusedId,
+        pane: hiddenWrite.paneLayout.focusedPaneId,
+      });
+      expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!)).toHaveLength(count);
+      expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
+
+      tabs.setPanePreset('one-left-two-right');
+      expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!)).toHaveLength(3);
+      tabs.setPanePreset('two-by-two');
+      const resumed = tabs.getTabs();
+      const leaves = visiblePaneLeaves(resumed.layoutTemplate!);
+      expect(leaves).toHaveLength(4);
+      expect(new Set(leaves.flatMap((leaf) => (leaf.tabId ? [leaf.tabId] : []))).size).toBe(4);
+      expect(leaves.find((leaf) => leaf.id === resumed.pane)?.tabId).toBe(focusedId);
+      expect(resumed.layoutTemplate!.tabs.map((tab) => tab.id)).toEqual(originalIds);
+      expect(resumed.layoutTemplate!.tabs).toEqual(snapshot.tabs);
+    },
+  );
+
+  it('upgrades v0 only after an explicit preset and shows suspended tabs in an available pane', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+
+    tabs.setPanePreset('one-left-two-right');
+
+    const state = tabs.getTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    expect(state).toMatchObject({ layoutMode: true, persistenceMode: 'current', active: 'tab-one:side' });
+    expect(visiblePaneLeaves(state.layoutTemplate!).map((leaf) => leaf.tabId)).toEqual([
+      'tab-one',
+      'tab-one:side',
+      'tab-two',
+    ]);
+    const stored = JSON.parse(storage.values.get(KEY)!) as {
+      schemaVersion: number;
+      tabs: Array<{ id: string }>;
+    };
+    expect(stored.schemaVersion).toBe(2);
+    expect(stored.tabs.map((tab) => tab.id)).toEqual(['tab-one', 'tab-one:side', 'tab-two']);
+
+    tabs.setPanePreset('single');
+    tabs.activateTab('tab-two');
+    expect(tabs.getTabs().active).toBe('tab-two');
+    expect(window.location.hash).toBe('#/page/other');
+    expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map((leaf) => leaf.tabId)).toEqual(['tab-two']);
+    expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!).length).toBeLessThanOrEqual(4);
+    tabs.setPanePreset('two-by-two');
+    const resumed = visiblePaneLeaves(tabs.getTabs().layoutTemplate!);
+    expect(resumed).toHaveLength(4);
+    expect(new Set(resumed.flatMap((leaf) => (leaf.tabId ? [leaf.tabId] : [])))).toEqual(
+      new Set(['tab-one', 'tab-one:side', 'tab-two']),
+    );
+    expect(resumed.filter((leaf) => leaf.tabId === null)).toHaveLength(1);
+  });
+
+  it.each([
+    ['Today startup overlay', '#/', '#/page/today'],
+    ['explicit launch route', '#/page/launch-page', '#/page/launch-page'],
+  ])('migrates v0 from its original baseline after a %s', async (_name, initialHash, expectedTarget) => {
+    const raw = JSON.stringify(legacyFixture());
+    storage.values.set(KEY, raw);
+    setHash(initialHash);
+    const tabs = await loadTabs();
+    tabs.startTabs({ restoreMainHash: false });
+    if (initialHash === '#/') {
+      expect(tabs.runStartupNavigation(() => tabs.showInMain('#/page/today', true))).toBe(true);
+    }
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    tabs.setPanePreset('two-by-two');
+
+    const stored = JSON.parse(storage.values.get(KEY)!) as {
+      schemaVersion: number;
+      tabs: Array<{ id: string; target: string }>;
+    };
+    expect(stored.schemaVersion).toBe(2);
+    expect(stored.tabs.find((tab) => tab.id === 'tab-one')?.target).toBe(expectedTarget);
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a conflicted v2 baseline protected when a preset changes the pane tree', async () => {
+    const raw = fourPaneFixture();
+    storage.values.set(KEY, raw);
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+    expect(tabs.getTabs().persistenceMode).toBe('current');
+    const externalRaw = `${raw} `;
+    storage.values.set(KEY, externalRaw);
+
+    tabs.setPanePreset('two-columns');
+
+    expect(tabs.getTabs()).toMatchObject({
+      layoutMode: true,
+      persistenceMode: 'temporary',
+      persistenceIssue: 'storage-conflict',
+    });
+    expect(storage.values.get(KEY)).toBe(externalRaw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
   it('restores a neutral URL from the primary pane even when another pane held focus', async () => {
     const raw = fourPaneFixture();
     storage.values.set(KEY, raw);
@@ -475,6 +831,26 @@ describe('saved two-pane session restore', () => {
     tabs.showInPane('#/page/next-database', 'one');
     expect(tabs.routeHashForPane('one')).toBe('#/page/next-database');
     expect(window.location.hash).toBe('#/page/next-database');
+    expect(storage.values.get(KEY)).toBe(raw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('keeps a launch overlay visible without materializing it when a preset is selected', async () => {
+    const raw = emptyPrimaryFourPaneFixture();
+    const launch = '#/page/test-database';
+    storage.values.set(KEY, raw);
+    setHash(launch);
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+
+    tabs.setPanePreset('two-columns');
+
+    expect(tabs.getTabs()).toMatchObject({ layoutMode: true, persistenceMode: 'temporary' });
+    const primary = visiblePaneLeaves(tabs.getTabs().layoutTemplate!)[0]!;
+    expect(tabs.routeHashForPane(primary.id)).toBe(launch);
+    expect(window.location.hash).toBe(launch);
+    expect(primary.tabId).toBeNull();
+    expect(tabs.getTabs().layoutTemplate!.tabs.some((tab) => tab.target === launch)).toBe(false);
     expect(storage.values.get(KEY)).toBe(raw);
     expect(storage.setItem).not.toHaveBeenCalled();
   });
@@ -772,7 +1148,6 @@ describe('saved two-pane session restore', () => {
   });
 
   it.each([
-    ['ambiguous panes', ambiguousTwoPaneFixture()],
     ['future schema', '{"schemaVersion":3,"tabs":[]}'],
     ['invalid schema', '{"schemaVersion":2,"paneLayout":{"version":1},"tabs":[],"closed":[]}'],
     ['malformed data', '{not-json'],

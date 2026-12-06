@@ -594,6 +594,12 @@
   align-self: flex-end;
   margin: 0 0 2px 2px;
 }
+.tab-layout {
+  flex: none;
+  -webkit-app-region: no-drag;
+  align-self: flex-end;
+  margin: 0 0 2px 2px;
+}
 .tab-split {
   display: grid;
   place-items: center;

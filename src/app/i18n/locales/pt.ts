@@ -665,6 +665,11 @@ export const pt: TranslationSchema = {
     splitWith: 'Dividir com {title}',
     missingPage: 'Página não encontrada',
     restoreTemporary: 'Este layout de abas salvo não é compatível. As alterações ficarão temporárias.',
+    chooseLayout: 'Escolher layout dos painéis',
+    layoutSingle: 'Um painel',
+    layoutTwoColumns: 'Duas colunas',
+    layoutLeftTwoRight: 'Um à esquerda, dois à direita',
+    layoutTwoByTwo: 'Dois por dois',
   },
   vaultChooser: {
     title: 'Onde suas notas devem ficar?',

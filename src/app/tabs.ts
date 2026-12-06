@@ -2,16 +2,23 @@
 // a tab can be split in two, each side with its own back and forward history
 import { createContext, useContext, useSyncExternalStore } from 'react';
 import {
+  applyPanePresetPreservingAssignments,
   allocateSideInstanceId,
   isSideInstanceIdFor,
+  migrateLegacySplit,
   visiblePaneLeaves,
 } from './paneLayout';
-import type { PaneLayout, PaneLeaf, PaneNode, PaneTabInstance } from './paneLayout';
+import type { PaneLayout, PaneLeaf, PaneNode, PanePreset, PaneTabInstance } from './paneLayout';
 import {
   isLosslessPaneTabsSource,
   persistLegacyTabsSnapshot,
   persistPaneTabsSnapshot,
+  persistPaneTabsSnapshotAfterLegacyEquivalence,
   readPaneTabsSnapshot,
+} from './paneLayoutStorage';
+import {
+  MAX_LEGACY_GROUPS,
+  MAX_PANE_TAB_INSTANCES,
 } from './paneLayoutStorage';
 import type { CurrentTabsSnapshot, LegacyTabsSnapshot, PaneTabsWriteResult } from './paneLayoutStorage';
 
@@ -41,6 +48,7 @@ interface TabState {
   persistenceMode: 'legacy' | 'current' | 'temporary';
   persistenceIssue: string | null;
   observedRaw: string | null;
+  legacyBaseline: LegacyTabsSnapshot | null;
   layoutTemplate: PaneLayout<PaneTabInstance<string>> | null;
   layoutMode: boolean;
   runtimePaneTargets: Record<string, Tab>;
@@ -68,6 +76,7 @@ function stateMetadata(
     Pick<
       TabState,
       | 'persistenceIssue'
+      | 'legacyBaseline'
       | 'layoutTemplate'
       | 'layoutMode'
       | 'runtimePaneTargets'
@@ -83,6 +92,7 @@ function stateMetadata(
   | 'persistenceMode'
   | 'persistenceIssue'
   | 'observedRaw'
+  | 'legacyBaseline'
   | 'layoutTemplate'
   | 'layoutMode'
   | 'runtimePaneTargets'
@@ -96,6 +106,7 @@ function stateMetadata(
     persistenceMode,
     persistenceIssue: extras.persistenceIssue ?? null,
     observedRaw,
+    legacyBaseline: extras.legacyBaseline ?? null,
     layoutTemplate: extras.layoutTemplate ?? null,
     layoutMode: extras.layoutMode ?? false,
     runtimePaneTargets: extras.runtimePaneTargets ?? {},
@@ -254,6 +265,7 @@ function legacyRuntime(snapshot: LegacyTabsSnapshot, raw: string): TabState {
     pane: snapshot.pane === 'side' && activeTab.side ? 'side' : 'main',
     closed: [...snapshot.closed],
     ...stateMetadata('legacy', raw, {
+      legacyBaseline: snapshot,
       restoredFromStorage: true,
       restoreMainHashOnStart: !launchHash() && window.location.hash !== activeTab.hash,
       hasExplicitLaunchRoute: Boolean(launchHash()),
@@ -354,7 +366,7 @@ function legacyRuntimeFromCurrent(snapshot: CurrentTabsSnapshot, raw: string): T
 function paneLayoutRuntimeFromCurrent(snapshot: CurrentTabsSnapshot, raw: string): TabState | null {
   const { layout } = snapshot;
   const leaves = visiblePaneLeaves(layout);
-  if (leaves.length < 3 || leaves.length > 4) return null;
+  if (leaves.length < 1 || leaves.length > 4) return null;
   const focused = leaves.find((leaf) => leaf.id === layout.focusedPaneId);
   const focusedInstance = focused?.tabId
     ? layout.tabs.find((instance) => instance.id === focused.tabId)
@@ -424,10 +436,10 @@ function load(): TabState {
   }
   if (parsed.kind === 'current') {
     if (!validCurrentTargets(parsed.snapshot)) return freshState(here, 'unsupported-route', 'temporary', raw);
-    const paneLayout = paneLayoutRuntimeFromCurrent(parsed.snapshot, raw);
-    if (paneLayout) return paneLayout;
     const restored = legacyRuntimeFromCurrent(parsed.snapshot, raw);
-    return restored ?? freshState(here, 'unsupported-layout', 'temporary', raw);
+    if (restored) return restored;
+    const paneLayout = paneLayoutRuntimeFromCurrent(parsed.snapshot, raw);
+    return paneLayout ?? freshState(here, 'unsupported-layout', 'temporary', raw);
   }
   return freshState(here, 'unsupported-snapshot', 'temporary', raw);
 }
@@ -445,6 +457,28 @@ const current = (): TabState => {
 };
 
 function set(next: TabState): void {
+  if (next.layoutMode && next.layoutTemplate && Object.keys(next.runtimePaneTargets).length > 0) {
+    const leaves = visiblePaneLeaves(next.layoutTemplate);
+    const runtimePaneTargets = Object.fromEntries(
+      Object.entries(next.runtimePaneTargets).filter(([paneId]) =>
+        leaves.some((leaf) => leaf.id === paneId && leaf.tabId === null),
+      ),
+    );
+    const retainedIds = new Set(Object.values(runtimePaneTargets).map((tab) => tab.id));
+    const droppedIds = new Set(Object.values(next.runtimePaneTargets).map((tab) => tab.id));
+    for (const id of retainedIds) droppedIds.delete(id);
+    if (droppedIds.size > 0) {
+      const tabs = next.tabs.filter((tab) => !droppedIds.has(tab.id));
+      const focusedLeaf = leaves.find((leaf) => leaf.id === next.pane);
+      const focusedTab = focusedLeaf?.tabId ? tabs.find((tab) => tab.id === focusedLeaf.tabId) : null;
+      next = {
+        ...next,
+        tabs,
+        active: droppedIds.has(next.active) ? focusedTab?.id ?? tabs[0]?.id ?? next.active : next.active,
+        runtimePaneTargets,
+      };
+    }
+  }
   const overlay = startupPositionOverlay;
   if (overlay) {
     const owner = next.tabs.find((tab) => tab.id === overlay.tabId);
@@ -473,13 +507,21 @@ function set(next: TabState): void {
     try {
       result =
         next.persistenceMode === 'current'
-          ? persistPaneTabsSnapshot(localStorage, currentSnapshot(next), next.closed, next.observedRaw)
+          ? state?.persistenceMode === 'legacy' && state.observedRaw !== null && next.layoutMode
+            ? persistPaneTabsSnapshotAfterLegacyEquivalence(
+                localStorage,
+                currentSnapshot(next),
+                next.closed,
+                state.observedRaw,
+                state.legacyBaseline ?? legacySnapshot(state),
+              )
+            : persistPaneTabsSnapshot(localStorage, currentSnapshot(next), next.closed, next.observedRaw)
           : persistLegacyTabsSnapshot(localStorage, legacySnapshot(next), next.observedRaw);
     } catch {
       result = { kind: 'storage-error', operation: 'write' };
     }
     if (result.kind === 'written' || result.kind === 'unchanged') {
-      persisted = { ...next, observedRaw: result.raw, persistenceIssue: null };
+      persisted = { ...next, observedRaw: result.raw, persistenceIssue: null, legacyBaseline: null };
     } else {
       persisted = {
         ...next,
@@ -594,6 +636,183 @@ function currentSnapshot(value: TabState): PaneLayout<PaneTabInstance<string>> {
     if (value.pane === 'side') focusedPaneId = secondLeaf.id;
   }
   return { ...template, root, focusedPaneId, tabs };
+}
+
+function replaceLeafAssignments(node: PaneNode, assignments: ReadonlyMap<string, string>): PaneNode {
+  if (node.kind === 'leaf') {
+    const tabId = assignments.get(node.id);
+    return tabId === undefined ? node : { ...node, tabId };
+  }
+  const first = replaceLeafAssignments(node.first, assignments);
+  const second = replaceLeafAssignments(node.second, assignments);
+  return first === node.first && second === node.second ? node : { ...node, first, second };
+}
+
+function clearLeafAssignment(node: PaneNode, paneId: string): PaneNode {
+  if (node.kind === 'leaf') return node.id === paneId ? { ...node, tabId: null } : node;
+  const first = clearLeafAssignment(node.first, paneId);
+  const second = clearLeafAssignment(node.second, paneId);
+  return first === node.first && second === node.second ? node : { ...node, first, second };
+}
+
+function preservePaneIds(
+  previous: PaneLayout<PaneTabInstance<string>>,
+  next: PaneLayout<PaneTabInstance<string>>,
+): PaneLayout<PaneTabInstance<string>> {
+  const previousLeaves = visiblePaneLeaves(previous);
+  const previousByTab = new Map(
+    previousLeaves.flatMap((leaf) => (leaf.tabId ? [[leaf.tabId, leaf.id] as const] : [])),
+  );
+  const emptyIds = previousLeaves.filter((leaf) => leaf.tabId === null).map((leaf) => leaf.id);
+  const splitIds = new Set<string>();
+  const collectSplits = (node: PaneNode) => {
+    if (node.kind === 'leaf') return;
+    splitIds.add(node.id);
+    collectSplits(node.first);
+    collectSplits(node.second);
+  };
+  collectSplits(next.root);
+
+  const replacements = new Map<string, string>();
+  const used = new Set(splitIds);
+  for (const leaf of visiblePaneLeaves(next)) {
+    const preferred = leaf.tabId ? previousByTab.get(leaf.tabId) : emptyIds.shift();
+    if (preferred && !used.has(preferred)) {
+      replacements.set(leaf.id, preferred);
+      used.add(preferred);
+    } else {
+      let id = leaf.id;
+      let suffix = 2;
+      while (used.has(id)) id = `${next.id}:pane:${suffix++}`;
+      if (id !== leaf.id) replacements.set(leaf.id, id);
+      used.add(id);
+    }
+  }
+  if (replacements.size === 0) return next;
+
+  const replaceIds = (node: PaneNode): PaneNode => {
+    if (node.kind === 'leaf') {
+      const id = replacements.get(node.id);
+      return id === undefined ? node : { ...node, id };
+    }
+    const first = replaceIds(node.first);
+    const second = replaceIds(node.second);
+    return first === node.first && second === node.second ? node : { ...node, first, second };
+  };
+  return {
+    ...next,
+    root: replaceIds(next.root),
+    focusedPaneId: replacements.get(next.focusedPaneId) ?? next.focusedPaneId,
+  };
+}
+
+const suspendedPaneTabs = new Map<string, string[]>();
+
+function applyPresetWithSuspendedTabs(
+  layout: PaneLayout<PaneTabInstance<string>>,
+  preset: PanePreset,
+): PaneLayout<PaneTabInstance<string>> {
+  const resized = applyPanePresetPreservingAssignments(layout, preset);
+  let next = resized === layout ? layout : preservePaneIds(layout, resized);
+  const registered = new Set(next.tabs.map((tab) => tab.id));
+  const leaves = visiblePaneLeaves(next);
+  const assigned = new Set(leaves.flatMap((leaf) => (leaf.tabId ? [leaf.tabId] : [])));
+  const previousVisible = new Set(
+    visiblePaneLeaves(layout).flatMap((leaf) => (leaf.tabId ? [leaf.tabId] : [])),
+  );
+  const remembered = suspendedPaneTabs.get(layout.id) ?? [];
+  const suspended = [
+    ...remembered,
+    ...layout.tabs.filter((tab) => !previousVisible.has(tab.id)).map((tab) => tab.id),
+  ].filter((id, index, all) => all.indexOf(id) === index && registered.has(id) && !assigned.has(id));
+  for (const leaf of visiblePaneLeaves(layout)) {
+    if (
+      leaf.tabId &&
+      registered.has(leaf.tabId) &&
+      !assigned.has(leaf.tabId) &&
+      !suspended.includes(leaf.tabId)
+    )
+      suspended.push(leaf.tabId);
+  }
+
+  const updates = new Map<string, string>();
+  for (const leaf of leaves) {
+    if (leaf.tabId) continue;
+    const tabId = suspended.shift();
+    if (!tabId) break;
+    updates.set(leaf.id, tabId);
+    assigned.add(tabId);
+  }
+  if (updates.size > 0) {
+    const root = replaceLeafAssignments(next.root, updates);
+    next = { ...next, root };
+  }
+  if (suspended.length > 0) suspendedPaneTabs.set(layout.id, suspended);
+  else suspendedPaneTabs.delete(layout.id);
+  return next;
+}
+
+function runtimeTabsForLayout(layout: PaneLayout<PaneTabInstance<string>>): Tab[] {
+  return layout.tabs.map((instance) => ({
+    id: instance.id,
+    hash: instance.target,
+    back: [...instance.back],
+    forward: [...instance.forward],
+    side: null,
+    ...(instance.pinned ? { pinned: true } : {}),
+  }));
+}
+
+function layoutFromLegacyState(now: TabState): PaneLayout<PaneTabInstance<string>> {
+  if (now.layoutTemplate) return currentSnapshot(now);
+  return migrateLegacySplit(
+    `layout:${now.active}`,
+    { tabs: now.tabs, active: now.active, pane: now.pane === 'side' ? 'side' : 'main' },
+    now.splitShare ?? 0.5,
+  );
+}
+
+/** Changes the visible pane preset while keeping hidden tab instances and their histories in v2 storage. */
+export function setPanePreset(preset: PanePreset): void {
+  const now = current();
+  const liveLayout = now.layoutMode ? currentSnapshot(now) : layoutFromLegacyState(now);
+  let layout = liveLayout;
+  layout = applyPresetWithSuspendedTabs(layout, preset);
+  const runtimePaneTargets: Record<string, Tab> = {};
+  for (const [previousPaneId, target] of Object.entries(now.runtimePaneTargets)) {
+    let pane = visiblePaneLeaves(layout).find(
+      (leaf) => leaf.id === previousPaneId && leaf.tabId === null,
+    );
+    if (!pane) {
+      const primary = visiblePaneLeaves(layout)[0];
+      if (!primary) continue;
+      layout = { ...layout, root: clearLeafAssignment(layout.root, primary.id) };
+      pane = { ...primary, tabId: null };
+    }
+    runtimePaneTargets[pane.id] = target;
+  }
+  const focused = visiblePaneLeaves(layout).find((leaf) => leaf.id === layout.focusedPaneId);
+  const runtimeTabs = runtimeTabsForLayout(layout);
+  for (const target of Object.values(runtimePaneTargets)) {
+    if (!runtimeTabs.some((tab) => tab.id === target.id)) runtimeTabs.push(target);
+  }
+  const focusedId = focused?.tabId ?? runtimePaneTargets[focused?.id ?? '']?.id ?? now.active;
+
+  startupWorkCancelled = true;
+  startupPositionOverlay = null;
+  set({
+    ...now,
+    tabs: runtimeTabs,
+    active: runtimeTabs.some((tab) => tab.id === focusedId) ? focusedId : runtimeTabs[0]!.id,
+    pane: layout.focusedPaneId,
+    layoutTemplate: layout,
+    layoutMode: true,
+    runtimePaneTargets,
+    instanceIds: {},
+    persistenceMode: now.persistenceMode === 'temporary' ? 'temporary' : 'current',
+  });
+  const primary = layoutPrimaryPane();
+  if (primary) go(routeHashForPane(primary));
 }
 
 const activeTab = (now = current()): Tab => now.tabs.find((tab) => tab.id === now.active) ?? now.tabs[0]!;
@@ -993,8 +1212,59 @@ export function showInPane(hash: string, pane: PaneId = targetPane(), replace = 
     else showInMain(hash, replace);
     return;
   }
+  if (!now.layoutTemplate) return;
   const shouldFocus = startupNavigationSuppressionDepth === 0;
   if (shouldFocus && routeHashForPane(pane) !== hash) startupWorkCancelled = true;
+  const paneId = paneIdInLayout(pane, now.layoutTemplate);
+  const leaf = paneId
+    ? visiblePaneLeaves(now.layoutTemplate).find((item) => item.id === paneId)
+    : undefined;
+  if (paneId && leaf?.tabId === null && !now.runtimePaneTargets[paneId]) {
+    const liveLayout = currentSnapshot(now);
+    const groupIds = new Set(liveLayout.tabs.map((tab) => tab.groupId));
+    if (
+      liveLayout.tabs.length >= MAX_PANE_TAB_INSTANCES ||
+      groupIds.size >= MAX_LEGACY_GROUPS
+    )
+      return;
+    let id = newTabId();
+    const usedIds = new Set(liveLayout.tabs.flatMap((tab) => [tab.id, tab.groupId]));
+    for (const tab of now.tabs) usedIds.add(tab.id);
+    while (usedIds.has(id)) id = newTabId();
+    const instance: PaneTabInstance<string> = {
+      id,
+      groupId: id,
+      target: hash,
+      back: [],
+      forward: [],
+    };
+    const tab: Tab = { id, hash, back: [], forward: [], side: null };
+    const layoutTemplate: PaneLayout<PaneTabInstance<string>> = {
+      ...liveLayout,
+      root: replaceLeafAssignments(liveLayout.root, new Map([[paneId, id]])),
+      focusedPaneId: shouldFocus ? paneId : liveLayout.focusedPaneId,
+      tabs: [...liveLayout.tabs, instance],
+    };
+    set({
+      ...now,
+      tabs: [...now.tabs, tab],
+      active: shouldFocus ? id : now.active,
+      pane: shouldFocus ? paneId : now.pane,
+      layoutTemplate,
+      runtimePaneTargets: now.runtimePaneTargets,
+    });
+    if (paneId === layoutPrimaryPane()) {
+      if (replace) {
+        if (window.location.hash !== hash) {
+          history.replaceState(null, '', hash);
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+        }
+      } else {
+        go(hash);
+      }
+    }
+    return;
+  }
   const updated = updateLayoutPane(
     pane,
     (item) => ({ ...item, ...visit(item, hash, replace) }),
@@ -1117,7 +1387,24 @@ export function activateTab(id: string): void {
     const leaf = visiblePaneLeaves(now.layoutTemplate).find((item) => item.tabId === id);
     const runtimePane = Object.entries(now.runtimePaneTargets).find(([, target]) => target.id === id)?.[0];
     const paneId = leaf?.id ?? runtimePane;
-    if (!paneId || (id === now.active && paneId === now.pane)) return;
+    if (!paneId) {
+      const focusedLeaf =
+        visiblePaneLeaves(now.layoutTemplate).find((item) => item.id === now.pane) ??
+        visiblePaneLeaves(now.layoutTemplate)[0];
+      if (!focusedLeaf) return;
+      const root = replaceLeafAssignments(now.layoutTemplate.root, new Map([[focusedLeaf.id, id]]));
+      set({
+        ...now,
+        active: id,
+        pane: focusedLeaf.id,
+        layoutTemplate: { ...now.layoutTemplate, root, focusedPaneId: focusedLeaf.id },
+      });
+      startupWorkCancelled = true;
+      startupPositionOverlay = null;
+      if (focusedLeaf.id === layoutPrimaryPane()) go(tab.hash);
+      return;
+    }
+    if (id === now.active && paneId === now.pane) return;
     set({
       ...now,
       active: id,
