@@ -5,6 +5,14 @@ import {
   type FormulaOutputValue,
 } from '../../core/legacyFormula';
 import type { DatabaseDef, PageMeta, PropDef, PropValue } from '../../core/model';
+import {
+  createLegacyTableProjectionContext,
+  createLegacyTableProjectionScope,
+  resolveLegacyTableDatabaseTitle,
+  type LegacyTableDatabasePage,
+  type LegacyTableDatabaseTitleResolution,
+  type LegacyTableProjectionScope,
+} from '../../core/legacyTableProjection';
 import type { DataApiRow, DataApiSnapshot } from '../plugins/dataApi';
 
 export type ReadySnapshot = Extract<DataApiSnapshot, { status: 'ready' }>;
@@ -19,21 +27,14 @@ export type EvaluatedCell =
   | { readonly kind: 'list'; readonly value: readonly FormulaOutputValue[] }
   | { readonly kind: 'error'; readonly message: string };
 
-export interface FormulaDatabasePage {
-  readonly id: string;
-  readonly title: string;
-  readonly kind: string;
-}
+export type FormulaDatabasePage = LegacyTableDatabasePage;
 
-export type FormulaDatabaseTitleResolution =
-  | { readonly status: 'resolved'; readonly title: string }
-  | { readonly status: 'ambiguous'; readonly title: string; readonly competingDatabaseIds: readonly string[] }
-  | { readonly status: 'unavailable' }
-  | { readonly status: 'missing' };
+export type FormulaDatabaseTitleResolution = LegacyTableDatabaseTitleResolution;
 
 export interface FormulaEvaluationScope {
   readonly snapshot: ReadySnapshot;
   readonly databaseTitle: FormulaDatabaseTitleResolution;
+  readonly tableProjection: LegacyTableProjectionScope;
 }
 
 // Keep this in sync with the current upstream formula function catalog. Calls outside this
@@ -44,30 +45,18 @@ export function resolveFormulaDatabaseTitle(
   databaseId: string,
   pages: readonly FormulaDatabasePage[],
 ): FormulaDatabaseTitleResolution {
-  const matchingPages = pages.filter((page) => page.id === databaseId && page.kind === 'database');
-  if (matchingPages.length !== 1) return { status: 'missing' };
-
-  const title = matchingPages[0]!.title.trim();
-  if (!title) return { status: 'missing' };
-  const foldedTitle = title.toLocaleLowerCase();
-  const sameTitle = pages.filter(
-    (page) => page.kind === 'database' && page.title.trim().toLocaleLowerCase() === foldedTitle,
-  );
-  if (sameTitle.length !== 1) {
-    return {
-      status: 'ambiguous',
-      title,
-      competingDatabaseIds: sameTitle.map((page) => page.id).sort(),
-    };
-  }
-  return { status: 'resolved', title };
+  return resolveLegacyTableDatabaseTitle(databaseId, pages);
 }
 
 export function createFormulaEvaluationScope(
   snapshot: ReadySnapshot,
   databaseTitle: FormulaDatabaseTitleResolution = { status: 'unavailable' },
 ): FormulaEvaluationScope {
-  return { snapshot, databaseTitle };
+  return {
+    snapshot,
+    databaseTitle,
+    tableProjection: createLegacyTableProjectionScope(snapshot, databaseTitle),
+  };
 }
 
 export function evaluateCell(
@@ -141,14 +130,30 @@ function evaluateFormulaProperty(
       dailyDate: null,
       lastOpenedAt: null,
       encrypted: false,
-      properties: row.properties as Record<string, PropValue>,
+      get properties() {
+        return row.properties as Record<string, PropValue>;
+      },
       extra: {},
       database: null,
     };
     const database: DatabaseDef = scope
       ? (scope.snapshot.schema as unknown as DatabaseDef)
       : { properties: properties as unknown as PropDef[], views: [] };
-    const result = formulaResult(pageMeta, property as unknown as PropDef, database);
+    const result = formulaResult(
+      pageMeta,
+      property as unknown as PropDef,
+      database,
+      scope
+        ? (formulaPage, formulaProperty, formulaDatabase) => {
+            if (formulaPage.parentId !== scope.snapshot.databaseId) return undefined;
+            return createLegacyTableProjectionContext(
+              scope.tableProjection,
+              formulaDatabase.properties,
+              formulaProperty.formula ?? '',
+            );
+          }
+        : undefined,
+    );
     return formulaResultCell(result.value, result.error);
   } catch (caught) {
     return { kind: 'error', message: caught instanceof Error ? caught.message : String(caught) };

@@ -363,17 +363,29 @@ export function shouldUseLegacyFormula(
 }
 
 export interface FormulaEvaluationContext {
-  resolveIdentifier?: (name: string, span: FormulaSpan) => FormulaRuntimeValue;
+  /** Return undefined to let the caller continue with its normal identifier resolver. */
+  resolveIdentifier?: (
+    name: string,
+    span: FormulaSpan,
+    resolveDefault?: () => FormulaRuntimeValue,
+  ) => FormulaRuntimeValue | undefined;
   /** Optional resolver used only by the built-in prop() call; omitted contexts keep the identifier fallback. */
   resolveProperty?: (name: string, span: FormulaSpan) => FormulaRuntimeValue;
-  resolveMember?: (receiver: FormulaRuntimeValue, name: string, span: FormulaSpan, receiverExpression?: Expr) => FormulaRuntimeValue;
+  /** Return undefined to let the caller continue with its normal member resolver. */
+  resolveMember?: (
+    receiver: FormulaRuntimeValue,
+    name: string,
+    span: FormulaSpan,
+    receiverExpression?: Expr,
+  ) => FormulaRuntimeValue | undefined;
+  /** Return undefined to use the local list-method implementation. */
   invokeMethod?: (
     receiver: FormulaRuntimeValue,
     name: string,
     arguments_: Expr[],
     evaluate: (expr: Expr, currentValue?: FormulaRuntimeValue) => FormulaRuntimeValue,
     span: FormulaSpan,
-  ) => FormulaRuntimeValue;
+  ) => FormulaRuntimeValue | undefined;
 }
 
 const toNumber = (value: FormulaRuntimeValue): number => {
@@ -514,7 +526,7 @@ const LOCAL_LIST_METHODS = new Set([
   'last',
 ]);
 
-function invokeLocalListMethod(
+export function invokeLocalListMethod(
   receiver: FormulaRuntimeValue,
   name: string,
   argumentCount: number,
@@ -562,14 +574,21 @@ export function evaluateRuntimeFormula(
       case 'identifier': {
         if (scope.locals.has(node.name.toLowerCase())) return scope.locals.get(node.name.toLowerCase())!;
         if (node.name.toLowerCase() === 'currentvalue' && scope.currentValue !== undefined) return scope.currentValue;
-        if (!context.resolveIdentifier) throw new Error(`There is no value or table called “${node.name}”`);
-        return context.resolveIdentifier(node.name, node);
+        const resolved = context.resolveIdentifier?.(node.name, node);
+        if (resolved !== undefined) return resolved;
+        throw new Error(`There is no value or table called “${node.name}”`);
       }
       case 'list': return node.items.map((item) => run(item, scope));
       case 'member': {
         const receiver = run(node.object, scope);
-        if (!context.resolveMember) throw new Error(`Cannot read “${node.name}” from ${describeType(receiver)}`);
-        return context.resolveMember(receiver, node.name, { start: node.nameStart, end: node.nameEnd }, node.object);
+        const resolved = context.resolveMember?.(
+          receiver,
+          node.name,
+          { start: node.nameStart, end: node.nameEnd },
+          node.object,
+        );
+        if (resolved !== undefined) return resolved;
+        throw new Error(`Cannot read “${node.name}” from ${describeType(receiver)}`);
       }
       case 'unary': {
         const value = run(node.arg, scope);
@@ -599,11 +618,10 @@ export function evaluateRuntimeFormula(
       case 'call': {
         if (node.callee.kind === 'member') {
           const receiver = run(node.callee.object, scope);
-          if (!context.invokeMethod) {
-            return invokeLocalListMethod(receiver, node.callee.name, node.args.length);
-          }
-          return context.invokeMethod(receiver, node.callee.name, node.args, (arg, currentValue) =>
+          const handled = context.invokeMethod?.(receiver, node.callee.name, node.args, (arg, currentValue) =>
             run(arg, currentValue === undefined ? scope : { ...scope, currentValue }), node.callee);
+          if (handled !== undefined) return handled;
+          return invokeLocalListMethod(receiver, node.callee.name, node.args.length);
         }
         if (node.callee.kind !== 'identifier') throw new Error('Only named functions can be called');
         const name = node.callee.name.toLowerCase();
@@ -620,17 +638,20 @@ export function evaluateRuntimeFormula(
             return receiver.rows[index < 0 ? receiver.rows.length + index : index] ?? null;
           }
           if (typeof key === 'string' && receiver !== null && typeof receiver === 'object' && !Array.isArray(receiver)) {
-            if (!context.resolveMember) throw new Error(`Cannot read “${key}” from ${describeType(receiver)}`);
-            return context.resolveMember(receiver, key, node.args[1]!);
+            const resolved = context.resolveMember?.(receiver, key, node.args[1]!);
+            if (resolved !== undefined) return resolved;
+            throw new Error(`Cannot read “${key}” from ${describeType(receiver)}`);
           }
           throw new Error('Use a number to access a list item or a text name to access a row field');
         }
         if (name === 'prop') {
           if (node.args.length !== 1) throw new Error('prop() expects one property name');
           const property = toText(run(node.args[0]!, scope));
-          if (context.resolveProperty) return context.resolveProperty(property, node.args[0]!);
-          if (!context.resolveIdentifier) throw new Error('prop() is only available in a database formula');
-          return context.resolveIdentifier(property, node.args[0]!);
+          const resolved = context.resolveProperty?.(property, node.args[0]!);
+          if (resolved !== undefined) return resolved;
+          const identifier = context.resolveIdentifier?.(property, node.args[0]!);
+          if (identifier !== undefined) return identifier;
+          throw new Error('prop() is only available in a database formula');
         }
         if (name === 'withname') {
           if (node.args.length !== 3) throw new Error('WithName() expects a value, a name and an expression');

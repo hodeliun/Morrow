@@ -44,6 +44,7 @@ import {
   formulaOutputValidationError,
   shouldUseLegacyFormula,
   type FormulaOutputValue,
+  type FormulaEvaluationContext,
   type FormulaRuntimeValue,
   type FormulaRowRef,
 } from './legacyFormula';
@@ -294,13 +295,16 @@ export function formulaResult(
   page: PageMeta,
   prop: PropDef,
   database: DatabaseDef,
+  legacyContextForProperty?: LegacyFormulaContextFactory,
 ): { value: FormulaOutputValue; error: string | null } {
+  const contextFactory = legacyContextForProperty ?? activeLegacyFormulaContextFactory ?? undefined;
   return formulaResultWithState(
     page,
     prop,
     database,
     0,
     { cache: new Map(), visiting: new Set(), evaluatedLegacy: new Set() },
+    contextFactory,
   );
 }
 
@@ -312,12 +316,26 @@ interface FormulaResultEvaluationState {
 
 const MAX_LEGACY_FORMULA_REFERENCES = 64;
 
+export type LegacyFormulaContextFactory = (
+  page: PageMeta,
+  property: PropDef,
+  database: DatabaseDef,
+) => FormulaEvaluationContext | undefined;
+
+let activeLegacyFormulaContextFactory: LegacyFormulaContextFactory | null = null;
+
+/** Install a workspace-owned, lazy projection provider for formulas evaluated outside a plugin view. */
+export function setLegacyFormulaContextFactory(factory: LegacyFormulaContextFactory | null): void {
+  activeLegacyFormulaContextFactory = factory;
+}
+
 function formulaResultWithState(
   page: PageMeta,
   prop: PropDef,
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
+  legacyContextForProperty?: LegacyFormulaContextFactory,
 ): { value: FormulaOutputValue; error: string | null } {
   if (depth > 8) return { value: null, error: 'Formulas refer to each other in a loop' };
   const source = prop.formula ?? '';
@@ -340,8 +358,8 @@ function formulaResultWithState(
   let result: { value: FormulaOutputValue; error: string | null };
   try {
     result = legacy
-      ? evaluateLegacyFormula(page, prop, database, depth, state)
-      : evaluateNativeFormula(page, prop, database, depth, state);
+      ? evaluateLegacyFormula(page, prop, database, depth, state, legacyContextForProperty)
+      : evaluateNativeFormula(page, prop, database, depth, state, legacyContextForProperty);
   } finally {
     state.visiting.delete(key);
   }
@@ -355,6 +373,7 @@ function evaluateNativeFormula(
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
+  legacyContextForProperty?: LegacyFormulaContextFactory,
 ): { value: FormulaOutputValue; error: string | null } {
   const rollup = (relationName: string, targetName: string, how: string): FormulaValue => {
     const relation = database.properties.find(
@@ -371,7 +390,20 @@ function evaluateNativeFormula(
       const target = otherDatabase?.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!target) return null;
       if (target.type === 'formula') {
-        const result = formulaResultWithState(other, target, otherDatabase!, depth + 1, state);
+        // A rollup target belongs to a different database. It must not inherit the
+        // mounted source table's projection context.
+        const sameDatabase =
+          Boolean(page.parentId) &&
+          Boolean(other.parentId) &&
+          page.parentId === other.parentId;
+        const result = formulaResultWithState(
+          other,
+          target,
+          otherDatabase!,
+          depth + 1,
+          state,
+          sameDatabase ? legacyContextForProperty : undefined,
+        );
         if (
           result.error &&
           isLegacyOrTypedFormulaProperty(target, otherDatabase!)
@@ -407,7 +439,14 @@ function evaluateNativeFormula(
         return null;
       }
       if (other.type === 'formula') {
-        const result = formulaResultWithState(page, other, database, depth + 1, state);
+        const result = formulaResultWithState(
+          page,
+          other,
+          database,
+          depth + 1,
+          state,
+          legacyContextForProperty,
+        );
         if (result.error && isLegacyOrTypedFormulaProperty(other, database))
           throw new Error(result.error);
         return requireScalarFormulaResult(result.value, 'prop()');
@@ -454,6 +493,7 @@ function evaluateLegacyFormula(
   database: DatabaseDef,
   depth: number,
   state: FormulaResultEvaluationState,
+  legacyContextForProperty?: LegacyFormulaContextFactory,
 ): { value: FormulaOutputValue; error: string | null } {
   const currentRow: FormulaRowRef = {
     formulaKind: 'row',
@@ -472,7 +512,14 @@ function evaluateLegacyFormula(
       throw new Error(`There is no property called “${name}”.`);
     }
     if (referenced.type === 'formula') {
-      const result = formulaResultWithState(page, referenced, database, depth + 1, state);
+      const result = formulaResultWithState(
+        page,
+        referenced,
+        database,
+        depth + 1,
+        state,
+        legacyContextForProperty,
+      );
       if (result.error) throw new Error(result.error);
       return result.value;
     }
@@ -482,16 +529,27 @@ function evaluateLegacyFormula(
     return toFormulaRuntimeValue(page.properties[referenced.id] ?? null);
   };
 
+  const extensions = legacyContextForProperty?.(page, property, database);
   const result = computeRuntimeFormula(property.formula ?? '', {
-    resolveIdentifier(name) {
-      return name.trim().toLowerCase() === 'thisrow' ? currentRow : resolveProperty(name);
+    resolveIdentifier(name, span) {
+      if (name.trim().toLowerCase() === 'thisrow') return currentRow;
+      const resolved = extensions?.resolveIdentifier?.(name, span, () => resolveProperty(name));
+      return resolved !== undefined ? resolved : resolveProperty(name);
     },
-    resolveProperty,
-    resolveMember(receiver, name) {
+    resolveProperty(name, span) {
+      const resolved = extensions?.resolveProperty?.(name, span);
+      return resolved !== undefined ? resolved : resolveProperty(name);
+    },
+    resolveMember(receiver, name, span, receiverExpression) {
+      const resolved = extensions?.resolveMember?.(receiver, name, span, receiverExpression);
+      if (resolved !== undefined) return resolved;
       if (receiver !== currentRow) {
         throw new Error('Only the current row supports property access in a database formula.');
       }
       return resolveProperty(name);
+    },
+    invokeMethod(receiver, name, arguments_, evaluateArgument, span) {
+      return extensions?.invokeMethod?.(receiver, name, arguments_, evaluateArgument, span);
     },
   });
   return validateFormulaResult(property, result.value, result.error);

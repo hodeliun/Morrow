@@ -2,12 +2,23 @@ import { useSyncExternalStore } from 'react';
 import type { Command } from '../core/commands';
 import { automationValues } from '../core/automations';
 import { dateKey } from '../core/daily';
-import { rowsOf, setRelatedLookup } from '../core/database';
+import { rowsOf, setLegacyFormulaContextFactory, setRelatedLookup } from '../core/database';
+import {
+  createLegacyTableProjectionContext,
+  createLegacyTableProjectionScope,
+  formulaMayProjectLegacyTable,
+  MAX_TABLE_PROJECTION_ROWS,
+  resolveLegacyTableDatabaseTitle,
+  type LegacyTableDatabaseTitleResolution,
+  type LegacyTableProjectionScope,
+} from '../core/legacyTableProjection';
+import { isEffectivelyTrashed } from '../core/tree';
 import { displayTitle } from '../core/model';
 import type { PageId, PageMeta, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
 import type { WorkspaceSession } from '../storage/session';
+import { createPilotDataBackend } from '../storage/pilotData';
 import { toast } from './ui';
 
 let session: WorkspaceSession | null = null;
@@ -18,7 +29,78 @@ export function setSession(next: WorkspaceSession): void {
   if (session === next) return;
   session = next;
   sessionGeneration += 1;
-  for (const listener of [...sessionListeners]) listener();
+
+  const pilotData = createPilotDataBackend(next);
+  const projectionScopes = new WeakMap<
+    WorkspaceState,
+    Map<
+      string,
+      {
+        readonly databaseTitle: LegacyTableDatabaseTitleResolution;
+        readonly projectionCandidates: Map<string, boolean>;
+        scope?: LegacyTableProjectionScope | null;
+      }
+    >
+  >();
+  setLegacyFormulaContextFactory((page, property, database) => {
+    const state = next.getState();
+    const databaseId = page.parentId;
+    if (!databaseId) return undefined;
+    const databasePage = state.pages[databaseId];
+    if (
+      state.pages[page.id] !== page ||
+      !databasePage ||
+      databasePage.kind !== 'database' ||
+      databasePage.database !== database
+    ) {
+      return undefined;
+    }
+
+    let scopesForState = projectionScopes.get(state);
+    if (!scopesForState) {
+      scopesForState = new Map();
+      projectionScopes.set(state, scopesForState);
+    }
+    if (!scopesForState.has(databaseId)) {
+      const pages = Object.values(state.pages)
+        .filter((candidate) => !isEffectivelyTrashed(state.pages, candidate.id))
+        .map((candidate) => ({ id: candidate.id, title: displayTitle(candidate), kind: candidate.kind }));
+      scopesForState.set(databaseId, {
+        databaseTitle: resolveLegacyTableDatabaseTitle(databaseId, pages),
+        projectionCandidates: new Map(),
+      });
+    }
+
+    const projectionEntry = scopesForState.get(databaseId)!;
+    const source = property.formula ?? '';
+    let mayProject = projectionEntry.projectionCandidates.get(source);
+    if (mayProject === undefined) {
+      mayProject = formulaMayProjectLegacyTable(source, projectionEntry.databaseTitle);
+      projectionEntry.projectionCandidates.set(source, mayProject);
+    }
+    if (!mayProject) return undefined;
+    if (projectionEntry.scope === undefined) {
+      const currentRows = rowsOf(state, databaseId);
+      if (currentRows.length > MAX_TABLE_PROJECTION_ROWS) {
+        // The adapter rejects before reading row properties; avoid cloning a source already over limit.
+        projectionEntry.scope = createLegacyTableProjectionScope(
+          { databaseId, rows: currentRows },
+          projectionEntry.databaseTitle,
+        );
+      } else {
+        const snapshot = pilotData.snapshot(databaseId);
+        projectionEntry.scope =
+          snapshot.status === 'ready'
+            ? createLegacyTableProjectionScope(snapshot, projectionEntry.databaseTitle)
+            : null;
+      }
+    }
+
+    const scope = projectionEntry.scope;
+    if (!scope) return undefined;
+    return createLegacyTableProjectionContext(scope, database.properties, source);
+  });
+
   // a formula's rollup() finds a relation's rows in the workspace open now
   setRelatedLookup((titles, databaseId) => {
     const state = next.getState();
@@ -34,6 +116,7 @@ export function setSession(next: WorkspaceSession): void {
         return { page, database: parent?.kind === 'database' ? (parent.database ?? null) : null };
       });
   });
+  for (const listener of [...sessionListeners]) listener();
 }
 
 export function getSession(): WorkspaceSession {
