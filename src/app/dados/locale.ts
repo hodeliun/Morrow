@@ -226,6 +226,15 @@ export interface ProviderMessages {
   readonly richUploadImage: string;
   readonly cellsCopied: (count: number) => string;
   readonly cellsCleared: (count: number) => string;
+  readonly fillHandle: string;
+  readonly fillCopy: string;
+  readonly fillSequence: string;
+  readonly fillApply: string;
+  readonly fillCancel: string;
+  readonly fillPreview: (count: number) => string;
+  readonly fillApplied: (count: number) => string;
+  readonly fillUnavailable: string;
+  readonly fillStale: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -480,6 +489,15 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       count === 1 ? '1 célula copiada.' : `${count} células copiadas.`,
     cellsCleared: (count) =>
       count === 1 ? '1 célula limpa.' : `${count} células limpas.`,
+    fillHandle: 'Preencher células',
+    fillCopy: 'Copiar padrão',
+    fillSequence: 'Continuar série',
+    fillApply: 'Aplicar preenchimento',
+    fillCancel: 'Cancelar preenchimento',
+    fillPreview: (count) => `Prévia: ${count} célula(s).`,
+    fillApplied: (count) => `${count} célula(s) preenchida(s).`,
+    fillUnavailable: 'Este intervalo não pode ser preenchido com segurança.',
+    fillStale: 'Os dados ou a visualização mudaram. Cancele e refaça a prévia.',
   },
   en: {
     region: 'Polaris Data',
@@ -726,6 +744,15 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     richUploadImage: 'Upload from device',
     cellsCopied: (count) => (count === 1 ? '1 cell copied.' : `${count} cells copied.`),
     cellsCleared: (count) => (count === 1 ? '1 cell cleared.' : `${count} cells cleared.`),
+    fillHandle: 'Fill cells',
+    fillCopy: 'Copy pattern',
+    fillSequence: 'Continue series',
+    fillApply: 'Apply fill',
+    fillCancel: 'Cancel fill',
+    fillPreview: (count) => `Preview: ${count} cell(s).`,
+    fillApplied: (count) => `${count} cell(s) filled.`,
+    fillUnavailable: 'This range cannot be filled safely.',
+    fillStale: 'The data or view changed. Cancel and preview again.',
   },
   es: {
     region: 'Polaris Datos',
@@ -980,6 +1007,15 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       count === 1 ? '1 celda copiada.' : `${count} celdas copiadas.`,
     cellsCleared: (count) =>
       count === 1 ? '1 celda limpiada.' : `${count} celdas limpiadas.`,
+    fillHandle: 'Rellenar celdas',
+    fillCopy: 'Copiar patrón',
+    fillSequence: 'Continuar serie',
+    fillApply: 'Aplicar relleno',
+    fillCancel: 'Cancelar relleno',
+    fillPreview: (count) => `Vista previa: ${count} celda(s).`,
+    fillApplied: (count) => `${count} celda(s) rellenada(s).`,
+    fillUnavailable: 'Este rango no se puede rellenar de forma segura.',
+    fillStale: 'Los datos o la vista cambiaron. Cancela y vuelve a previsualizar.',
   },
 };
 

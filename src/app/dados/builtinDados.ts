@@ -3,6 +3,7 @@ import {
   inspectSourceChangeCompatibility,
 } from '../../core/databaseDependencies';
 import { displayTitle } from '../../core/model';
+import { validateGridFillRelationTargets } from '../../core/gridFill';
 import { isEffectivelyTrashed } from '../../core/tree';
 import type { WorkspaceSession } from '../../storage/session';
 import { captureEditorInsertionTarget } from '../editor/editorInsertion';
@@ -25,6 +26,7 @@ import {
   type LinkedViewHostActions,
 } from './linkedViewHost';
 import { mountPolarisDados } from './mount';
+import type { GridFillMountActions } from './gridFillActions';
 import { readFormulaDatabaseSnapshot } from './formulaDatabaseSnapshot';
 export { readFormulaDatabaseSnapshot };
 
@@ -264,21 +266,90 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
       };
     };
 
+    const createGridFillActions = (
+      context: Parameters<typeof mountPolarisDados>[0],
+      hostActions: LinkedViewHostActions | undefined,
+    ): GridFillMountActions => ({
+      applyCells: (input) => {
+        if (
+          !isActive() ||
+          context.signal.aborted ||
+          !context.editable ||
+          getPreferences().readingMode ||
+          context.databaseId !== input.databaseId
+        ) {
+          return { ok: false, message: 'This grid is no longer editable.' };
+        }
+        let snapshot: ReturnType<typeof context.data.snapshot>;
+        try {
+          snapshot = context.data.snapshot(context.databaseId);
+        } catch {
+          return { ok: false, message: 'The database snapshot is no longer available.' };
+        }
+        if (snapshot.status !== 'ready' || snapshot.readonly || snapshot.revision !== input.expectedRevision) {
+          return { ok: false, message: 'The database changed or became read only.' };
+        }
+
+        if (context.view) {
+          let viewSnapshot: ReturnType<typeof context.view.snapshot>;
+          try {
+            viewSnapshot = context.view.snapshot();
+          } catch {
+            return { ok: false, message: 'The linked view is no longer available.' };
+          }
+          const expectedView = input.expectedView;
+          if (
+            !expectedView ||
+            viewSnapshot.status !== 'ready' ||
+            viewSnapshot.readonly ||
+            viewSnapshot.pageId !== expectedView.pageId ||
+            viewSnapshot.viewId !== expectedView.viewId ||
+            viewSnapshot.sourceDatabaseId !== expectedView.sourceDatabaseId ||
+            viewSnapshot.revision !== expectedView.revision ||
+            !hostActions?.isHostWritable()
+          ) {
+            return { ok: false, message: 'The linked view changed or became read only.' };
+          }
+        } else if (input.expectedView !== null) {
+          return { ok: false, message: 'The linked view identity is no longer available.' };
+        }
+
+        const relationCheck = validateGridFillRelationTargets(
+          session.getState(),
+          context.databaseId,
+          input.cells,
+          input.sourceCells,
+        );
+        if (!relationCheck.ok) {
+          return { ok: false, message: 'A relation target is missing or ambiguous; nothing was changed.' };
+        }
+        const applied = session.applyPilotDataCells({
+          databaseId: context.databaseId,
+          cells: input.cells,
+          expectedRevision: input.expectedRevision,
+        });
+        return applied.ok ? applied : { ok: false, message: applied.message };
+      },
+    });
+
     const unregisterProvider = registerDatabaseProvider(BUILTIN_OWNER, isActive, data, {
       id: POLARIS_DADOS_PROVIDER_ID,
       apiVersion: 1,
-      mount: (context) =>
-        mountPolarisDados(
+      mount: (context) => {
+        const hostActions = createHostActions(context);
+        return mountPolarisDados(
           context,
           () =>
             Object.values(session.getState().pages)
               .filter((page) => !isEffectivelyTrashed(session.getState().pages, page.id))
               .map((page) => ({ id: page.id, title: displayTitle(page), kind: page.kind })),
           (pageId) => openPage(pageId),
-          createHostActions(context),
+          hostActions,
           (targetDatabaseId) => readFormulaDatabaseSnapshot(session, targetDatabaseId),
           (listener) => session.subscribe(listener),
-        ),
+          createGridFillActions(context, hostActions),
+        );
+      },
     });
     cleanups.push(unregisterProvider);
     cleanups.push(

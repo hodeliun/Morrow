@@ -345,6 +345,221 @@ afterEach(async () => {
   await flushTicks(2);
 });
 
+describe('grid fill copy and preview (#387 · PAR-025)', () => {
+  it('rejects a whole origin fill when an unchanged destination is protected', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId, rowBetaId, rowGammaId, getApplyCount } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+    expect(session.execute({
+      type: 'page.setProperties',
+      id: rowGammaId,
+      values: { score: 10 },
+      now: 50,
+    }).ok).toBe(true);
+    await session.flush();
+    clearPropertyHistory();
+    session.protectedReasons.set(rowGammaId, 'synthetic protected destination');
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      host.remove();
+    });
+    await act(async () => root.render(createElement(LiveDatabaseView, { id: dbId, editable: true })));
+    const table = await waitForSelector<HTMLTableElement>(host, 'table.db-table');
+    const cellAt = (rowId: string) =>
+      table.querySelector<HTMLTableCellElement>(`tbody tr[data-row-id="${rowId}"] td[data-col-id="score"]`)!;
+    const pointer = (type: string, target: EventTarget, pointerId: number) => {
+      target.dispatchEvent(new PointerEvent(type, { button: 0, bubbles: true, pointerId, pointerType: 'mouse' }));
+    };
+    const alphaCell = cellAt(rowAlphaId);
+    await act(async () => {
+      pointer('pointerdown', alphaCell, 301);
+      alphaCell.focus();
+    });
+    await flushTicks(2);
+    const handle = await waitForSelector<HTMLButtonElement>(table, '[data-testid="grid-fill-handle"]');
+    const writesBeforeApply = getApplyCount();
+    await act(async () => {
+      pointer('pointerdown', handle, 302);
+      pointer('pointermove', cellAt(rowGammaId), 302);
+      pointer('pointerup', document, 302);
+    });
+    await flushTicks(2);
+    expect(cellAt(rowBetaId).dataset.fillPreviewValue).toBe('10');
+    expect(cellAt(rowGammaId).dataset.fillPreviewValue).toBe('10');
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(10);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="grid-fill-apply"]')!.click());
+    await flushTicks(2);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(10);
+    expect(getApplyCount()).toBe(writesBeforeApply);
+    expect(stepProperties('undo')).toBe(false);
+  });
+
+  it('previews destination values without writes and applies one undo in origin and linked grids', async () => {
+    setPreferences({ readingMode: false, locale: 'en' });
+    const fixture = createSyntheticVault();
+    const { vault, dbId, rowAlphaId, rowBetaId, rowGammaId, hostId, betaPath, gammaPath, getApplyCount } = fixture;
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const originHost = document.createElement('div');
+    document.body.append(originHost);
+    const originRoot = createRoot(originHost);
+    cleanups.push(() => {
+      act(() => originRoot.unmount());
+      originHost.remove();
+    });
+    await act(async () => {
+      originRoot.render(createElement(LiveDatabaseView, { id: dbId, editable: true }));
+    });
+    const originTable = await waitForSelector<HTMLTableElement>(originHost, 'table.db-table');
+    const cellAt = (table: HTMLTableElement, rowId: string) =>
+      table.querySelector<HTMLTableCellElement>(`tbody tr[data-row-id="${rowId}"] td[data-col-id="score"]`)!;
+    const pointer = (type: string, target: EventTarget, pointerId: number) => {
+      target.dispatchEvent(new PointerEvent(type, { button: 0, bubbles: true, pointerId, pointerType: 'mouse' }));
+    };
+
+    const originAlpha = cellAt(originTable, rowAlphaId);
+    await act(async () => {
+      pointer('pointerdown', originAlpha, 101);
+      originAlpha.focus();
+    });
+    await flushTicks(2);
+    const originHandle = await waitForSelector<HTMLButtonElement>(originTable, '[data-testid="grid-fill-handle"]');
+    const writesBeforeOriginPreview = getApplyCount();
+    await act(async () => {
+      pointer('pointerdown', originHandle, 100);
+      pointer('pointermove', document.body, 100);
+      pointer('pointerup', document, 100);
+    });
+    await flushTicks(2);
+    expect(originHost.querySelector('[data-testid="grid-fill-preview"]')).toBeNull();
+    expect(getApplyCount()).toBe(writesBeforeOriginPreview);
+    const originHandleAfterCancel = await waitForSelector<HTMLButtonElement>(originTable, '[data-testid="grid-fill-handle"]');
+    await act(async () => {
+      pointer('pointerdown', originHandleAfterCancel, 102);
+      pointer('pointermove', cellAt(originTable, rowGammaId), 102);
+      pointer('pointerup', document, 102);
+    });
+    await flushTicks(2);
+    await waitForSelector(originHost, '[data-testid="grid-fill-preview"]');
+    expect(document.activeElement).toBe(originHost.querySelector('[data-testid="grid-fill-copy"]'));
+    expect(cellAt(originTable, rowBetaId).dataset.fillPreviewValue).toBe('10');
+    expect(cellAt(originTable, rowGammaId).dataset.fillPreviewValue).toBe('10');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    expect(getApplyCount()).toBe(writesBeforeOriginPreview);
+    await act(async () => {
+      originHost.querySelector<HTMLButtonElement>('[data-testid="grid-fill-apply"]')!.click();
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(10);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(10);
+    await act(async () => dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true }));
+    await flushTicks(6);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+
+    await act(async () => dispatchKey(document.activeElement!, { key: 'ArrowDown', shiftKey: true }));
+    await flushTicks(2);
+    expect(originTable.querySelectorAll('td[data-cell-selected="true"]').length).toBe(2);
+    const seriesHandle = await waitForSelector<HTMLButtonElement>(
+      cellAt(originTable, rowBetaId),
+      '[data-testid="grid-fill-handle"]',
+    );
+    const writesBeforeSeriesPreview = getApplyCount();
+    await act(async () => {
+      pointer('pointerdown', seriesHandle, 103);
+      pointer('pointermove', cellAt(originTable, rowGammaId), 103);
+      pointer('pointerup', document, 103);
+    });
+    await flushTicks(2);
+    expect(cellAt(originTable, rowGammaId).dataset.fillPreviewValue).toBe('10');
+    await act(async () => {
+      originHost.querySelector<HTMLButtonElement>('[data-testid="grid-fill-sequence"]')!.click();
+    });
+    await flushTicks(2);
+    expect(cellAt(originTable, rowGammaId).dataset.fillPreviewValue).toBe('40');
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    expect(getApplyCount()).toBe(writesBeforeSeriesPreview);
+    await act(async () => {
+      originHost.querySelector<HTMLButtonElement>('[data-testid="grid-fill-cancel"]')!.click();
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    expect(getApplyCount()).toBe(writesBeforeSeriesPreview);
+
+    const noteHost = document.createElement('div');
+    document.body.append(noteHost);
+    const noteRoot = createRoot(noteHost);
+    cleanups.push(() => {
+      act(() => noteRoot.unmount());
+      noteHost.remove();
+    });
+    await act(async () => {
+      noteRoot.render(createElement(PageEditor, {
+        pageId: hostId,
+        doc: session.getState().docs[hostId]!,
+        editable: true,
+        find: null,
+        onExitTop: () => {},
+        onDirty: () => {},
+      }));
+    });
+    const linkedRoot = await waitForSelector<HTMLElement>(noteHost, '.polaris-dados-linked-provider-root');
+    const linkedTable = await waitForSelector<HTMLTableElement>(linkedRoot, 'table.polaris-dados-grid');
+    const linkedAlpha = cellAt(linkedTable, rowAlphaId);
+    await act(async () => {
+      pointer('pointerdown', linkedAlpha, 201);
+      linkedAlpha.focus();
+    });
+    await flushTicks(2);
+    const linkedHandle = await waitForSelector<HTMLButtonElement>(linkedTable, '[data-testid="grid-fill-handle"]');
+    const writesBeforeLinkedPreview = getApplyCount();
+    await act(async () => {
+      pointer('pointerdown', linkedHandle, 202);
+      pointer('pointermove', cellAt(linkedTable, rowGammaId), 202);
+      pointer('pointerup', document, 202);
+    });
+    await flushTicks(2);
+    await waitForSelector(linkedRoot, '[data-testid="grid-fill-preview"]');
+    expect(document.activeElement).toBe(linkedRoot.querySelector('[data-testid="grid-fill-copy"]'));
+    expect(cellAt(linkedTable, rowBetaId).dataset.fillPreviewValue).toBe('10');
+    expect(cellAt(linkedTable, rowGammaId).dataset.fillPreviewValue).toBe('10');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    expect(getApplyCount()).toBe(writesBeforeLinkedPreview);
+    await act(async () => {
+      linkedRoot.querySelector<HTMLButtonElement>('[data-testid="grid-fill-apply"]')!.click();
+    });
+    await flushTicks(8);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(10);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(10);
+    expect(vault.text(betaPath)).toContain('Score: 10');
+    expect(vault.text(gammaPath)).toContain('Score: 10');
+    expect(session.pilotDataHistorySnapshot(dbId).canUndo).toBe(true);
+    expect(linkedRoot.contains(document.activeElement)).toBe(true);
+    await act(async () => dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true }));
+    await flushTicks(8);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    await session.flush();
+  });
+});
+
 describe('rectangular cell range selection, calculated TSV copy, and atomic clear with undo (#380 · PAR-023)', () => {
   it('normalizes coordinates, expands Shift+Arrow & pointer ranges, filters editable types, and serializes TSV', () => {
     expect(clampCellCoord({ rowIndex: -2, colIndex: 10 }, 3, 4)).toEqual({ rowIndex: 0, colIndex: 3 });

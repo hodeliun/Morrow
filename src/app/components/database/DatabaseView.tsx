@@ -32,7 +32,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
 import { dateTimeCalendarDay, isValidCivilDate, parseDateTimeInput } from '../../../core/dateTimeDuration';
 import {
@@ -75,6 +75,10 @@ import {
   type IdCellCoord,
   type IdCellRangeSelection,
 } from '../../../core/cellRange';
+import { planGridFill, validateGridFillRelationTargets } from '../../../core/gridFill';
+import type { GridFillColumn, GridFillMode, GridFillPlan, GridFillResult, GridFillRow } from '../../../core/gridFill';
+import { sameValue } from '../../../core/vault/pageFile';
+import { isEffectivelyTrashed } from '../../../core/tree';
 import {
   getSession,
   getState,
@@ -1769,6 +1773,21 @@ function formatOriginCellText(
   return formatValue(column, raw);
 }
 
+interface OriginGridFillInteraction {
+  readonly sourceRange: IdCellRangeSelection;
+  readonly expectedRevision: string;
+  readonly expectedRowIds: readonly PageId[];
+  readonly expectedColumnIds: readonly string[];
+  readonly viewId: string;
+  readonly session: ReturnType<typeof getSession>;
+  readonly sessionGeneration: number;
+  targetCell: IdCellCoord | null;
+  mode: GridFillMode;
+  plan: GridFillResult<GridFillPlan> | null;
+  dragging: boolean;
+  pointerId: number | null;
+}
+
 function TableView({
   dbId,
   database,
@@ -1827,6 +1846,112 @@ function TableView({
     [cellRange, rowIds, colIds],
   );
   const isMultiCellSelected = resolvedRange ? cellRangeSize(resolvedRange.bounds) > 1 : false;
+  const [gridFill, setGridFill] = useState<OriginGridFillInteraction | null>(null);
+  const gridFillRef = useRef<OriginGridFillInteraction | null>(gridFill);
+  const focusGridFillCopyRef = useRef(false);
+  useLayoutEffect(() => {
+    gridFillRef.current = gridFill;
+  }, [gridFill]);
+  const setGridFillInteraction = useCallback((next: OriginGridFillInteraction | null) => {
+    gridFillRef.current = next;
+    setGridFill(next);
+  }, []);
+  const fillPlannerRows: GridFillRow[] = rows.map((row) => ({
+    id: row.id,
+    title: displayTitle(row),
+    properties: row.properties as Record<string, PropValue>,
+  }));
+  const fillPlannerColumns: GridFillColumn[] = columns.map((column) =>
+    column === TITLE_PROP
+      ? { id: TITLE_PROP, type: 'title', editable: false }
+      : {
+          id: column.id,
+          type: column.type,
+          property: column,
+          editable: editable && isEditableCellPropertyType(column.type) && column.fillMode !== 'calculated',
+        },
+  );
+  const buildGridFillPlan = (
+    sourceRange: IdCellRangeSelection,
+    targetCell: IdCellCoord,
+    mode: GridFillMode,
+  ) => planGridFill({
+    rows: fillPlannerRows,
+    columns: fillPlannerColumns,
+    sourceRange,
+    targetCell,
+    mode,
+  });
+  const fillPlannerRef = useRef(buildGridFillPlan);
+  useLayoutEffect(() => {
+    fillPlannerRef.current = buildGridFillPlan;
+  });
+  const sameCellRange = (left: IdCellRangeSelection | null, right: IdCellRangeSelection): boolean => Boolean(
+    left &&
+    left.anchor.rowId === right.anchor.rowId &&
+    left.anchor.colId === right.anchor.colId &&
+    left.focus.rowId === right.focus.rowId &&
+    left.focus.colId === right.focus.colId,
+  );
+  const isGridFillStale = (interaction: OriginGridFillInteraction): boolean => {
+    if (
+      !sameCellRange(cellRange, interaction.sourceRange) ||
+      interaction.viewId !== view.id ||
+      rowIds.length !== interaction.expectedRowIds.length ||
+      colIds.length !== interaction.expectedColumnIds.length ||
+      rowIds.some((id, index) => id !== interaction.expectedRowIds[index]) ||
+      colIds.some((id, index) => id !== interaction.expectedColumnIds[index]) ||
+      !isCurrentWorkspaceSession(interaction.session, interaction.sessionGeneration)
+    ) return true;
+    try {
+      return interaction.session.pilotDataRevision(dbId) !== interaction.expectedRevision;
+    } catch {
+      return true;
+    }
+  };
+  const fillSourceEditable = Boolean(
+    editable &&
+    resolvedRange &&
+    fillPlannerColumns.slice(resolvedRange.bounds.colStart, resolvedRange.bounds.colEnd + 1).length > 0 &&
+    fillPlannerColumns
+      .slice(resolvedRange.bounds.colStart, resolvedRange.bounds.colEnd + 1)
+      .every((column) => column.editable),
+  );
+  const fillSession = getSession();
+  const fillOwner = state.pages[dbId];
+  const fillSourceRows = resolvedRange
+    ? rows.slice(resolvedRange.bounds.rowStart, resolvedRange.bounds.rowEnd + 1)
+    : [];
+  const fillCanStart = Boolean(
+    fillSourceEditable &&
+    !gridFill &&
+    !fillSession.isClosed &&
+    fillSession.saveStatus.errorCode !== 'save-conflict' &&
+    !fillSession.unreadable.has(dbId) &&
+    !fillSession.protectedReasons.has(dbId) &&
+    fillOwner &&
+    !fillOwner.encrypted &&
+    fillSourceRows.every((row) =>
+      !fillSession.unreadable.has(row.id) && !fillSession.protectedReasons.has(row.id) && !row.encrypted,
+    ),
+  );
+  const gridFillStale = gridFill ? isGridFillStale(gridFill) : false;
+  const gridFillPreviewValues = new Map<string, string>();
+  if (gridFill?.plan?.ok && !gridFillStale) {
+    for (const update of gridFill.plan.value.updates) {
+      const row = state.pages[update.rowId];
+      const column = columns.find((candidate) => candidate !== TITLE_PROP && candidate.id === update.propertyId);
+      if (!row || !column) continue;
+      const previewRow = {
+        ...row,
+        properties: { ...row.properties, [update.propertyId]: update.value },
+      };
+      gridFillPreviewValues.set(
+        `${update.rowId}\0${update.propertyId}`,
+        formatOriginCellText(previewRow, column, database, state),
+      );
+    }
+  }
 
   const focusTableCell = (coord: IdCellCoord, focusControl = true) => {
     const table = tableRef.current;
@@ -1849,6 +1974,207 @@ function TableView({
     }
   };
 
+  const beginGridFill = (event?: React.PointerEvent<HTMLButtonElement>) => {
+    if (event && event.button !== 0) return;
+    if (!fillSourceEditable || !cellRange || !tableRef.current) return;
+    const session = getSession();
+    const owner = session.getState().pages[dbId];
+    if (
+      session.isClosed ||
+      session.saveStatus.errorCode === 'save-conflict' ||
+      session.unreadable.has(dbId) ||
+      session.protectedReasons.has(dbId) ||
+      owner?.encrypted ||
+      !owner ||
+      !resolveIdCellRange(cellRange, rowIds, colIds)
+    ) {
+      toast(t('database.fillUnavailable'), { tone: 'error' });
+      return;
+    }
+    const source = resolveIdCellRange(cellRange, rowIds, colIds);
+    if (!source) return;
+    const sourceRows = rows.slice(source.bounds.rowStart, source.bounds.rowEnd + 1);
+    if (sourceRows.some((row) =>
+      session.unreadable.has(row.id) || session.protectedReasons.has(row.id) || row.encrypted,
+    )) {
+      toast(t('database.fillUnavailable'), { tone: 'error' });
+      return;
+    }
+    const interaction: OriginGridFillInteraction = {
+      sourceRange: { anchor: { ...cellRange.anchor }, focus: { ...cellRange.focus } },
+      expectedRevision: session.pilotDataRevision(dbId),
+      expectedRowIds: [...rowIds],
+      expectedColumnIds: [...colIds],
+      viewId: view.id,
+      session,
+      sessionGeneration: getWorkspaceSessionGeneration(),
+      targetCell: null,
+      mode: 'copy',
+      plan: null,
+      dragging: true,
+      pointerId: event?.pointerId ?? null,
+    };
+    if (!event) {
+      const targetRowIndex = source.bounds.rowEnd + 1 < rowIds.length
+        ? source.bounds.rowEnd + 1
+        : source.bounds.rowStart > 0
+          ? source.bounds.rowStart - 1
+          : -1;
+      const target = targetRowIndex >= 0
+        ? { rowId: rowIds[targetRowIndex]!, colId: colIds[source.bounds.colEnd]! }
+        : source.bounds.colEnd + 1 < colIds.length
+          ? { rowId: rowIds[source.bounds.rowEnd]!, colId: colIds[source.bounds.colEnd + 1]! }
+          : null;
+      if (!target) return;
+      interaction.targetCell = target;
+      interaction.plan = fillPlannerRef.current(interaction.sourceRange, target, 'copy');
+      interaction.dragging = false;
+      focusGridFillCopyRef.current = true;
+    }
+    setGridFillInteraction(interaction);
+    event?.preventDefault();
+    event?.stopPropagation();
+  };
+
+  const setOriginGridFillMode = (mode: GridFillMode) => {
+    const current = gridFillRef.current;
+    if (!current?.targetCell) return;
+    const plan = fillPlannerRef.current(current.sourceRange, current.targetCell, mode);
+    setGridFillInteraction({ ...current, mode, plan });
+  };
+
+  const cancelOriginGridFill = useCallback(() => {
+    const current = gridFillRef.current;
+    if (current) pendingCellFocusRef.current = current.sourceRange.focus;
+    setGridFillInteraction(null);
+  }, [setGridFillInteraction]);
+
+  const applyOriginGridFill = () => {
+    const interaction = gridFillRef.current;
+    if (!interaction?.plan?.ok || !interaction.targetCell || isGridFillStale(interaction)) {
+      if (interaction) setGridFillInteraction({ ...interaction, dragging: false, plan: null });
+      toast(t('database.fillStale'), { tone: 'error' });
+      return;
+    }
+    const session = getSession();
+    if (
+      session !== interaction.session ||
+      !isCurrentWorkspaceSession(interaction.session, interaction.sessionGeneration) ||
+      session.saveStatus.errorCode === 'save-conflict'
+    ) {
+      toast(t('database.fillStale'), { tone: 'error' });
+      return;
+    }
+    const currentPlan = fillPlannerRef.current(interaction.sourceRange, interaction.targetCell, interaction.mode);
+    if (
+      !currentPlan.ok ||
+      JSON.stringify(currentPlan.value.updates) !== JSON.stringify(interaction.plan.value.updates)
+    ) {
+      setGridFillInteraction({ ...interaction, plan: { ok: false, error: 'selection-unavailable' } });
+      toast(t('database.fillStale'), { tone: 'error' });
+      return;
+    }
+    const latestState = session.getState();
+    const owner = latestState.pages[dbId];
+    if (
+      !owner ||
+      owner.kind !== 'database' ||
+      owner.encrypted ||
+      isEffectivelyTrashed(latestState.pages, dbId) ||
+      session.unreadable.has(dbId) ||
+      session.protectedReasons.has(dbId)
+    ) {
+      toast(t('database.fillUnavailable'), { tone: 'error' });
+      return;
+    }
+    const source = resolveIdCellRange(interaction.sourceRange, rowIds, colIds);
+    if (!source) {
+      toast(t('database.fillStale'), { tone: 'error' });
+      return;
+    }
+    const sourceCells: Array<{ rowId: PageId; propertyId: string; value: PropValue }> = [];
+    const sourceRowIds = new Set<PageId>();
+    for (let rowIndex = source.bounds.rowStart; rowIndex <= source.bounds.rowEnd; rowIndex += 1) {
+      const row = rows[rowIndex]!;
+      sourceRowIds.add(row.id);
+      for (let columnIndex = source.bounds.colStart; columnIndex <= source.bounds.colEnd; columnIndex += 1) {
+        const column = columns[columnIndex]!;
+        sourceCells.push({
+          rowId: row.id,
+          propertyId: column === TITLE_PROP ? TITLE_PROP : column.id,
+          value: column === TITLE_PROP ? displayTitle(row) : (row.properties[column.id] ?? null),
+        });
+      }
+    }
+    const protectedSource = [...sourceRowIds].some((rowId) => {
+      const row = latestState.pages[rowId];
+      return !row || row.parentId !== dbId || row.encrypted || isEffectivelyTrashed(latestState.pages, rowId) ||
+        session.unreadable.has(rowId) || session.protectedReasons.has(rowId);
+    });
+    if (protectedSource) {
+      toast(t('database.fillUnavailable'), { tone: 'error' });
+      return;
+    }
+    const protectedDestination = currentPlan.value.updates.find((update) => {
+      const row = latestState.pages[update.rowId];
+      return !row || row.parentId !== dbId || row.encrypted || isEffectivelyTrashed(latestState.pages, row.id) ||
+        session.unreadable.has(row.id) || session.protectedReasons.has(row.id);
+    });
+    if (protectedDestination) {
+      toast(t('database.fillUnavailable'), { tone: 'error' });
+      return;
+    }
+    const changedUpdates = currentPlan.value.updates.filter((update) => {
+      const row = latestState.pages[update.rowId]!;
+      const currentValue = row.properties[update.propertyId] ?? null;
+      return !sameValue(currentValue, update.value);
+    });
+    const relationCheck = validateGridFillRelationTargets(
+      latestState,
+      dbId,
+      changedUpdates,
+      sourceCells,
+    );
+    if (!relationCheck.ok) {
+      toast(t('database.fillUnavailable'), { tone: 'error' });
+      return;
+    }
+    if (changedUpdates.length === 0) {
+      pendingCellFocusRef.current = interaction.sourceRange.focus;
+      setGridFillInteraction(null);
+      return;
+    }
+    const applied = setValues(changedUpdates.map((update) => ({
+      rowId: update.rowId,
+      propId: update.propertyId,
+      value: update.value,
+    })));
+    if (!applied) return;
+    pendingCellFocusRef.current = interaction.sourceRange.focus;
+    setGridFillInteraction(null);
+    toast(t('database.fillApplied', { count: changedUpdates.length }));
+  };
+
+  useEffect(() => {
+    if (!gridFill) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelOriginGridFill();
+    };
+    document.addEventListener('keydown', onEscape, true);
+    return () => document.removeEventListener('keydown', onEscape, true);
+  }, [gridFill, cancelOriginGridFill]);
+
+  useLayoutEffect(() => {
+    if (!gridFill || gridFill.dragging || !focusGridFillCopyRef.current) return;
+    focusGridFillCopyRef.current = false;
+    pendingCellFocusRef.current = null;
+    const fillCopy = tableRef.current?.parentElement?.querySelector<HTMLButtonElement>('[data-testid="grid-fill-copy"]');
+    fillCopy?.focus({ preventScroll: true });
+  }, [gridFill]);
+
   useLayoutEffect(() => {
     const pending = pendingCellFocusRef.current;
     if (!pending) return;
@@ -1861,6 +2187,36 @@ function TableView({
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
+      const fill = gridFillRef.current;
+      if (fill?.dragging && (fill.pointerId === null || fill.pointerId === event.pointerId)) {
+        const table = tableRef.current;
+        if (!table) return;
+      const pointTarget = event.pointerType === 'touch' && typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint(event.clientX, event.clientY)
+        : null;
+      const targetEl =
+          event.target && typeof (event.target as Element).closest === 'function'
+            ? (event.target as Element)
+            : null;
+      let fillCell = pointTarget?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ??
+        targetEl?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+        if ((!fillCell || fillCell.closest('table') !== table) && typeof document.elementFromPoint === 'function') {
+          const point = document.elementFromPoint(event.clientX, event.clientY);
+          fillCell = point?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+        }
+        if (!fillCell || fillCell.closest('table') !== table) {
+          setGridFillInteraction({ ...fill, targetCell: null, plan: null });
+          return;
+        }
+        const rowId = fillCell.dataset.rowId;
+        const colId = fillCell.dataset.colId;
+        if (!rowId || !colId) return;
+        const targetCell = { rowId, colId };
+        const plan = fillPlannerRef.current(fill.sourceRange, targetCell, fill.mode);
+        setGridFillInteraction({ ...fill, targetCell, plan });
+        window.getSelection()?.removeAllRanges();
+        return;
+      }
       const anchor = dragAnchorRef.current;
       const table = tableRef.current;
       if (!anchor || !table) return;
@@ -1885,7 +2241,25 @@ function TableView({
       setCellRange({ anchor, focus: focusCoord });
       focusTableCell(focusCoord, false);
     };
-    const finishDrag = () => {
+    const finishDrag = (event: PointerEvent) => {
+      const fill = gridFillRef.current;
+      if (fill?.dragging && (fill.pointerId === null || fill.pointerId === event.pointerId)) {
+        if (event.type === 'pointercancel') {
+          cancelOriginGridFill();
+          return;
+        }
+        if (!fill.targetCell) {
+          cancelOriginGridFill();
+          return;
+        }
+        suppressClickRef.current = true;
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+        focusGridFillCopyRef.current = true;
+        setGridFillInteraction({ ...fill, dragging: false, pointerId: null });
+        return;
+      }
       if (!dragAnchorRef.current && !isDraggingRef.current) return;
       if (isDraggingRef.current) {
         suppressClickRef.current = true;
@@ -1905,7 +2279,7 @@ function TableView({
       document.removeEventListener('pointerup', finishDrag, true);
       document.removeEventListener('pointercancel', finishDrag, true);
     };
-  }, []);
+  }, [cancelOriginGridFill, setGridFillInteraction]);
 
   const copySelectedCells = (copyEvent?: ClipboardEvent): boolean => {
     if (!resolvedRange) return false;
@@ -2117,6 +2491,7 @@ function TableView({
         onFocusCapture={(event) => {
           if (updatingRangeFocusRef.current || isDraggingRef.current) return;
           const target = event.target as HTMLElement;
+          if (target.closest('[data-testid="grid-fill-handle"]')) return;
           if (target.closest('.db-col-select, thead, [data-action="db-row-expand"], .db-panel, [role="dialog"], [role="menu"]')) {
             return;
           }
@@ -2499,7 +2874,16 @@ function TableView({
                   const isCellFocus = resolvedRange
                     ? rowIndex === resolvedRange.focus.rowIndex && index === resolvedRange.focus.colIndex
                     : false;
-                  const rangeClasses = `${inCellRange ? ' is-cell-selected' : ''}${isCellAnchor ? ' is-cell-anchor' : ''}${isCellFocus ? ' is-cell-focus' : ''}`;
+                  const fillPreviewValue = gridFillPreviewValues.get(`${row.id}\0${colId}`);
+                  const isFillPreview = fillPreviewValue !== undefined;
+                  const isFillHandleCell = Boolean(
+                    fillCanStart &&
+                    resolvedRange &&
+                    column !== TITLE_PROP &&
+                    rowIndex === resolvedRange.bounds.rowEnd &&
+                    index === resolvedRange.bounds.colEnd,
+                  );
+                  const rangeClasses = `${inCellRange ? ' is-cell-selected' : ''}${isCellAnchor ? ' is-cell-anchor' : ''}${isCellFocus ? ' is-cell-focus' : ''}${isFillPreview ? ' is-fill-preview' : ''}${isFillHandleCell ? ' db-fill-anchor' : ''}`;
                   const rangeAttrs = {
                     tabIndex: -1,
                     'data-row-id': row.id,
@@ -2509,6 +2893,7 @@ function TableView({
                     'data-cell-selected': inCellRange ? 'true' : undefined,
                     'data-cell-anchor': isCellAnchor ? 'true' : undefined,
                     'data-cell-focus': isCellFocus ? 'true' : undefined,
+                    'data-fill-preview-value': fillPreviewValue,
                   } as const;
                   return column === TITLE_PROP ? (
                     <td
@@ -2545,6 +2930,19 @@ function TableView({
                         editable={editable}
                         expanded={isExpanded}
                       />
+                      {isFillHandleCell && (
+                        <button
+                          type="button"
+                          className="db-fill-handle"
+                          data-testid="grid-fill-handle"
+                          aria-label={t('database.fillHandle')}
+                          title={t('database.fillHandle')}
+                          onPointerDown={beginGridFill}
+                          onClick={(event) => {
+                            if (event.detail === 0) beginGridFill();
+                          }}
+                        />
+                      )}
                     </td>
                   );
                 })}
@@ -2554,6 +2952,46 @@ function TableView({
           })}
         </tbody>
       </table>
+      {gridFill && !gridFill.dragging && (
+        <div className="db-fill-controls" data-testid="grid-fill-preview" role="group" aria-label={t('database.fillHandle')}>
+          <span className="db-fill-preview-count" data-testid="grid-fill-preview-count" role="status">
+            {gridFillStale
+              ? t('database.fillStale')
+              : gridFill.plan?.ok
+                ? t('database.fillPreview', { count: gridFill.plan.value.affectedCells })
+                : t('database.fillUnavailable')}
+          </span>
+          <button
+            type="button"
+            data-testid="grid-fill-copy"
+            aria-pressed={gridFill.mode === 'copy'}
+            disabled={gridFillStale}
+            onClick={() => setOriginGridFillMode('copy')}
+          >
+            {t('database.fillCopy')}
+          </button>
+          <button
+            type="button"
+            data-testid="grid-fill-sequence"
+            aria-pressed={gridFill.mode === 'sequence'}
+            disabled={gridFillStale || !gridFill.plan?.ok || !gridFill.plan.value.canSequence}
+            onClick={() => setOriginGridFillMode('sequence')}
+          >
+            {t('database.fillSequence')}
+          </button>
+          <button
+            type="button"
+            data-testid="grid-fill-apply"
+            disabled={gridFillStale || !gridFill.plan?.ok}
+            onClick={applyOriginGridFill}
+          >
+            {t('database.fillApply')}
+          </button>
+          <button type="button" data-testid="grid-fill-cancel" onClick={cancelOriginGridFill}>
+            {t('database.fillCancel')}
+          </button>
+        </div>
+      )}
       {editable && (
         <button
           type="button"

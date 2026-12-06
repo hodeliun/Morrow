@@ -890,6 +890,194 @@ export class WorkspaceSession {
     return { ok: true, clearedCount: pendingClears.length, revision: stagedRevision };
   }
 
+  /** Applies a validated built-in grid fill as one protected session transaction and Undo entry. */
+  applyPilotDataCells(input: {
+    databaseId: PageId;
+    cells: unknown;
+    expectedRevision: string;
+  }):
+    | { ok: true; updatedCount: number; revision: string }
+    | { ok: false; code: string; message: string } {
+    if (this.closed) return { ok: false, code: 'session-closed', message: 'The workspace session is closed.' };
+    if (this.isMutationFenced) return { ok: false, code: 'read-only', message: MUTATION_FENCE_MESSAGE };
+    const captured = ownDataFields(input, ['databaseId', 'cells', 'expectedRevision']);
+    const raw = captured?.values;
+    if (!captured?.valid || !raw || !isPilotDataId(raw.databaseId)) {
+      return { ok: false, code: 'invalid-value', message: 'Grid fill requires a valid database identifier.' };
+    }
+    const databaseId = raw.databaseId;
+    const expectedRevision = raw.expectedRevision;
+    if (
+      !isPilotDataRevision(expectedRevision) ||
+      !Array.isArray(raw.cells) ||
+      raw.cells.length === 0 ||
+      raw.cells.length > 1000
+    ) {
+      return { ok: false, code: 'invalid-value', message: 'Grid fill requires between 1 and 1,000 valid cells.' };
+    }
+    const requested: Array<{ rowId: PageId; propertyId: string; value: unknown }> = [];
+    const seen = new Set<string>();
+    for (const item of raw.cells) {
+      const fields = ownDataFields(item, ['rowId', 'propertyId', 'value']);
+      const cell = fields?.values;
+      if (
+        !fields?.valid ||
+        !cell ||
+        !isPilotDataId(cell.rowId) ||
+        !isPilotDataId(cell.propertyId) ||
+        !isPilotDataCellCandidateShape(cell.value)
+      ) {
+        return { ok: false, code: 'invalid-value', message: 'Grid fill contains an invalid coordinate or value.' };
+      }
+      const key = `${cell.rowId}\0${cell.propertyId}`;
+      if (seen.has(key)) return { ok: false, code: 'invalid-value', message: 'Grid fill contains a duplicate destination.' };
+      seen.add(key);
+      requested.push({ rowId: cell.rowId, propertyId: cell.propertyId, value: cell.value });
+    }
+
+    const database = ownPage(this.state.pages, databaseId);
+    if (!database || database.kind !== 'database') {
+      return { ok: false, code: 'not-opted-in', message: 'That database is not available.' };
+    }
+    if (
+      !database.database ||
+      database.encrypted ||
+      this.unreadable.has(database.id) ||
+      this.protectedReasons.has(database.id) ||
+      isEffectivelyTrashed(this.state.pages, database.id) ||
+      hasLiveCanvasRow(this.state.pages, database.id)
+    ) {
+      return { ok: false, code: 'unsupported', message: 'That database is unavailable or protected.' };
+    }
+    const revision = this.pilotDataRevision(database.id);
+    if (expectedRevision !== revision) {
+      return { ok: false, code: 'stale-revision', message: 'The database changed after the grid fill preview.' };
+    }
+    if (this.queue.status.errorCode === 'save-conflict') {
+      return {
+        ok: false,
+        code: 'save-conflict',
+        message: this.queue.status.error ?? 'A prior save conflicted with external changes; reopen the vault before editing again.',
+      };
+    }
+
+    const pending: Array<{
+      rowId: PageId;
+      propertyId: string;
+      property: NonNullable<PageMeta['database']>['properties'][number];
+      value: PropValue;
+      before: PilotDataHistoryCellValue;
+    }> = [];
+    for (const cell of requested) {
+      const row = ownPage(this.state.pages, cell.rowId);
+      if (
+        !row ||
+        row.parentId !== database.id ||
+        isEffectivelyTrashed(this.state.pages, row.id) ||
+        row.encrypted ||
+        this.unreadable.has(row.id) ||
+        this.protectedReasons.has(row.id)
+      ) {
+        return { ok: false, code: 'row-not-found', message: 'A destination row is unavailable or read only.' };
+      }
+      const matches = database.database.properties.filter((candidate) => candidate.id === cell.propertyId);
+      if (matches.length !== 1) {
+        return {
+          ok: false,
+          code: matches.length === 0 ? 'property-not-found' : 'unsupported',
+          message: matches.length === 0 ? 'A destination property no longer exists.' : 'A destination property identifier is ambiguous.',
+        };
+      }
+      const property = matches[0]!;
+      if (!isPilotDataEditableType(property.type) || property.fillMode === 'calculated') {
+        return { ok: false, code: 'read-only', message: 'Only editable properties can receive a grid fill.' };
+      }
+      const candidateValue = property.type === 'relation' && typeof cell.value === 'string'
+        ? [cell.value]
+        : cell.value;
+      const invalid = property.type === 'number' && cell.value === null
+        ? null
+        : validatePilotDataCellCandidate(property, candidateValue);
+      if (invalid) return { ok: false, code: 'invalid-value', message: invalid };
+      const value: PropValue =
+        property.type === 'multiSelect' && Array.isArray(candidateValue)
+          ? candidateValue.length > 0 ? [...candidateValue] : null
+          : property.type === 'relation' && Array.isArray(candidateValue)
+            ? candidateValue.length > 0 ? candidateValue.map((item) => String(item).trim()) : null
+            : property.type === 'datetime' && typeof candidateValue === 'string'
+              ? new Date(Date.parse(candidateValue)).toISOString()
+              : (candidateValue as PropValue);
+      const before = pilotDataCellValue(row.properties, property.id);
+      if (!before || !isPilotDataHistoryCellValueForType(before, property.type)) {
+        return { ok: false, code: 'unsupported', message: 'A destination cell cannot be represented safely.' };
+      }
+      if (samePilotDataRawValue(before.value, value) || (!before.present && value === null)) continue;
+      pending.push({ rowId: row.id, propertyId: property.id, property, value, before });
+    }
+    if (pending.length === 0) return { ok: true, updatedCount: 0, revision };
+
+    const now = Date.now();
+    const relationUpdates = pending
+      .filter((cell) => cell.property.type === 'relation')
+      .map((cell) => ({ rowId: cell.rowId, propId: cell.propertyId, value: cell.value }));
+    const relationPlan = planRelationBatchUpdate(this.state, relationUpdates, {
+      protectedIds: this.protectedPilotIds(),
+      now,
+    });
+    if (!relationPlan.ok) return { ok: false, code: 'read-only', message: relationPlan.reason };
+
+    const valuesByRow = new Map<PageId, Record<string, PropValue>>();
+    for (const cell of pending) {
+      if (cell.property.type === 'relation') continue;
+      const values = valuesByRow.get(cell.rowId) ?? {};
+      values[cell.propertyId] = cell.value;
+      valuesByRow.set(cell.rowId, values);
+    }
+    const commands: Command[] = [
+      ...[...valuesByRow].map(([rowId, values]): Command => ({ type: 'page.setProperties', id: rowId, values, now })),
+      ...relationPlan.commands,
+    ];
+    if (commands.length === 0) return { ok: true, updatedCount: 0, revision };
+
+    const touchedByKey = new Map<string, { rowId: PageId; propertyId: string }>();
+    for (const cell of pending) touchedByKey.set(`${cell.rowId}\0${cell.propertyId}`, cell);
+    const otherDatabaseIds = new Set<PageId>();
+    for (const cell of relationPlan.touchedCells) {
+      const row = ownPage(this.state.pages, cell.rowId);
+      if (row?.parentId && row.parentId !== database.id) otherDatabaseIds.add(row.parentId);
+      touchedByKey.set(`${cell.rowId}\0${cell.propertyId}`, cell);
+    }
+    const beforeByCell = new Map<string, PilotDataHistoryCellValue>();
+    for (const cell of touchedByKey.values()) {
+      const row = ownPage(this.state.pages, cell.rowId);
+      const before = row ? pilotDataCellValue(row.properties, cell.propertyId) : null;
+      if (before) beforeByCell.set(`${cell.rowId}\0${cell.propertyId}`, before);
+    }
+
+    let stagedRevision = revision;
+    const result = this.executePilotDataCommands(commands, database.id, () => {
+      for (const otherDatabaseId of otherDatabaseIds) this.pilotDataHistory.invalidate(otherDatabaseId);
+      stagedRevision = this.pilotDataRevision(database.id);
+      const changes: PilotDataHistoryCellChange[] = [];
+      for (const cell of touchedByKey.values()) {
+        const key = `${cell.rowId}\0${cell.propertyId}`;
+        const before = beforeByCell.get(key);
+        const row = ownPage(this.state.pages, cell.rowId);
+        const after = (row ? pilotDataCellValue(row.properties, cell.propertyId) : null) ?? {
+          present: false as const,
+          value: null,
+        };
+        if (before && !samePilotDataCellValue(before, after)) {
+          changes.push({ rowId: cell.rowId, propertyId: cell.propertyId, before, after });
+        }
+      }
+      if (changes.length === 1) this.pilotDataHistory.record(database.id, changes[0]!);
+      else if (changes.length > 1) this.pilotDataHistory.record(database.id, { kind: 'batch', changes });
+    });
+    if (!result.ok) return { ok: false, code: 'read-only', message: result.error };
+    return { ok: true, updatedCount: pending.length, revision: stagedRevision };
+  }
+
   /** Persist a sequence reservation before row defaults and formulas are evaluated. */
   async createSequencedDatabaseRow(
     command: Extract<Command, { type: 'page.create' }>,
@@ -1481,6 +1669,18 @@ function ownDataFields(
 
 function isPilotDataId(value: unknown): value is string {
   return typeof value === 'string' && PILOT_DATA_ID_PATTERN.test(value);
+}
+
+function isPilotDataCellCandidateShape(value: unknown): boolean {
+  return (
+    value === null ||
+    (typeof value === 'string' && value.length <= 10_000) ||
+    typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value)) ||
+    (Array.isArray(value) &&
+      value.length <= 200 &&
+      value.every((item) => typeof item === 'string' && item.length <= 500))
+  );
 }
 
 function isPilotDataRevision(value: unknown): value is string {

@@ -5,6 +5,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { formulaResult } from '../../core/database';
+import { validateGridFillRelationTargets } from '../../core/gridFill';
 import {
   planDeletePropertyWithCleanup,
   planEnableInverseRelation,
@@ -185,6 +186,94 @@ afterEach(async () => {
 });
 
 describe('E003-G67 (#379 · PAR-028): reciprocal relation creation and undo', () => {
+  it('protects inverse-single owners and keeps inverse-multiple seed links through one undo', async () => {
+    const { vault, projectDbId, taskDbId } = createVault();
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    cleanups.push(() => void session.close());
+
+    const initial = session.getState();
+    const sourceDb = initial.pages[projectDbId]!;
+    const targetDb = initial.pages[taskDbId]!;
+    const sourceProp = sourceDb.database!.properties.find((prop) => prop.id === 'tasks')!;
+    const inverseProp = {
+      id: 'project-relation',
+      name: 'Project',
+      type: 'relation' as const,
+      options: [],
+      relation: projectDbId,
+      relationLimit: 'single' as const,
+      inversePropertyId: sourceProp.id,
+    };
+    const linkedSource = { ...sourceProp, inversePropertyId: inverseProp.id };
+    const setup = session.executeAll([
+      {
+        type: 'database.set',
+        id: projectDbId,
+        database: {
+          ...sourceDb.database!,
+          properties: sourceDb.database!.properties.map((property) =>
+            property.id === sourceProp.id ? linkedSource : property,
+          ),
+        },
+        now: 40,
+      },
+      {
+        type: 'database.set',
+        id: taskDbId,
+        database: { ...targetDb.database!, properties: [...targetDb.database!.properties, inverseProp] },
+        now: 40,
+      },
+      { type: 'page.setProperties', id: 'project-alpha', values: { [sourceProp.id]: ['Task A'] }, now: 41 },
+      { type: 'page.setProperties', id: 'task-a', values: { [inverseProp.id]: ['Alpha'] }, now: 41 },
+    ]);
+    expect(setup.ok).toBe(true);
+
+    const update = [{ rowId: 'project-gamma', propertyId: sourceProp.id, value: ['Task A'] }];
+    const protectedSource = [{ rowId: 'project-alpha', propertyId: sourceProp.id, value: ['Task A'] }];
+    expect(validateGridFillRelationTargets(session.getState(), projectDbId, update, protectedSource).ok).toBe(false);
+    expect(session.getState().pages['project-alpha']!.properties[sourceProp.id]).toEqual(['Task A']);
+    expect(session.getState().pages['project-gamma']!.properties[sourceProp.id]).toBeUndefined();
+
+    const currentTargetDb = session.getState().pages[taskDbId]!;
+    const multipleSetup = session.execute({
+      type: 'database.set',
+      id: taskDbId,
+      database: {
+        ...currentTargetDb.database!,
+        properties: currentTargetDb.database!.properties.map((property) =>
+          property.id === inverseProp.id ? { ...property, relationLimit: 'multiple' as const } : property,
+        ),
+      },
+      now: 42,
+    });
+    expect(multipleSetup.ok).toBe(true);
+    expect(validateGridFillRelationTargets(session.getState(), projectDbId, update, protectedSource).ok).toBe(true);
+    const applied = session.applyPilotDataCells({
+      databaseId: projectDbId,
+      cells: update,
+      expectedRevision: session.pilotDataRevision(projectDbId),
+    });
+    expect(applied.ok).toBe(true);
+    expect(session.getState().pages['project-alpha']!.properties[sourceProp.id]).toEqual(['Task A']);
+    expect(session.getState().pages['project-gamma']!.properties[sourceProp.id]).toEqual(['Task A']);
+    expect(session.getState().pages['task-a']!.properties[inverseProp.id]).toEqual(['Alpha', 'Gamma']);
+    expect(session.pilotDataHistorySnapshot(projectDbId).canUndo).toBe(true);
+
+    const undone = session.pilotDataHistoryChange({
+      databaseId: projectDbId,
+      direction: 'undo',
+      expectedRevision: session.pilotDataRevision(projectDbId),
+    });
+    expect(undone.ok).toBe(true);
+    expect(session.getState().pages['project-alpha']!.properties[sourceProp.id]).toEqual(['Task A']);
+    expect(session.getState().pages['project-gamma']!.properties[sourceProp.id]).toBeUndefined();
+    expect(session.getState().pages['task-a']!.properties[inverseProp.id]).toEqual(['Alpha']);
+    await session.flush();
+  });
+
   it('creates and unlinks inverses atomically, syncs single/multiple edits, keeps native rollups, filters and display labels, and reopens from Markdown', async () => {
     setPreferences({ locale: 'en', readingMode: false });
     const { vault, projectDbId, taskDbId, hostId } = createVault();

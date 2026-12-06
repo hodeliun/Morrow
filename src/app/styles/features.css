@@ -407,6 +407,85 @@
   min-width: 0;
   overflow-x: auto;
 }
+
+.db-fill-anchor {
+  position: relative;
+}
+
+.db-fill-handle,
+.polaris-dados-fill-handle {
+  width: 10px;
+  height: 10px;
+  min-width: 10px;
+  padding: 0;
+  border: 2px solid var(--bg, #fff);
+  border-radius: 2px;
+  background: var(--accent, #4b7bec);
+  cursor: crosshair;
+  touch-action: none;
+  z-index: 5;
+}
+
+.db-fill-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+}
+
+.polaris-dados-fill-controls,
+.db-fill-controls {
+  position: fixed;
+  inset-inline-start: 50%;
+  bottom: 1rem;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: max-content;
+  max-width: calc(100vw - 2rem);
+  gap: 0.45rem;
+  margin: 0;
+  padding: 0.55rem 0.7rem;
+  transform: translateX(-50%);
+  border: 1px solid var(--text-faint, rgb(0 0 0 / 18%));
+  border-radius: 0.55rem;
+  background: var(--bg, #fff);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 18%);
+}
+
+.polaris-dados-fill-controls [role='status'],
+.db-fill-preview-count {
+  margin-inline-end: 0.35rem;
+}
+
+.db-table td.is-fill-preview,
+.polaris-dados-grid td[data-fill-preview] {
+  outline: 2px dashed currentColor;
+  outline-offset: -2px;
+  background-color: rgb(64 128 220 / 12%);
+}
+td[data-fill-preview-value] {
+  position: relative;
+  color: transparent !important;
+  font-size: 0 !important;
+}
+td[data-fill-preview-value] > * {
+  visibility: hidden !important;
+}
+td[data-fill-preview-value]::after {
+  position: absolute;
+  inset: 0.35rem 0.5rem;
+  overflow: hidden;
+  color: var(--text, currentColor);
+  font-size: 0.9rem;
+  font-weight: normal;
+  line-height: normal;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  content: attr(data-fill-preview-value);
+  pointer-events: none;
+}
 .polaris-dados-grid .is-frozen {
   background: var(--bg);
 }

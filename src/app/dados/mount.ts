@@ -18,6 +18,18 @@ import {
 } from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
 import { databaseRowLabel } from '../../core/database';
+import {
+  planGridFill,
+} from '../../core/gridFill';
+import type {
+  GridFillCellUpdate,
+  GridFillColumn,
+  GridFillMode,
+  GridFillPlan,
+  GridFillResult,
+  GridFillRow,
+} from '../../core/gridFill';
+import type { PropDef, PropType, PropValue } from '../../core/model';
 import { resolveRelationTargetRow } from '../../core/relations';
 import {
   isVaultFilePropType,
@@ -61,6 +73,7 @@ import type {
   PolarisDadosViewLayout,
 } from '../../core/polarisDadosView';
 import type { LinkedViewHostActions } from './linkedViewHost';
+import type { GridFillMountActions, GridFillViewIdentity } from './gridFillActions';
 import type {
   DataApi,
   DataApiDiagnostic,
@@ -245,6 +258,20 @@ interface PendingFlush {
   readonly kind: 'cell' | 'history';
   errorDetail: string | null;
   retryAvailable: boolean;
+}
+
+interface GridFillInteraction {
+  readonly sourceRange: IdCellRangeSelection;
+  readonly sourceCells: readonly GridFillCellUpdate[];
+  readonly expectedRevision: string;
+  readonly expectedRowIds: readonly string[];
+  readonly expectedColumnIds: readonly string[];
+  readonly expectedView: GridFillViewIdentity | null;
+  targetCell: IdCellCoord | null;
+  mode: GridFillMode;
+  plan: GridFillResult<GridFillPlan> | null;
+  dragging: boolean;
+  pointerId: number | null;
 }
 
 interface TextFocusReturnIntent {
@@ -502,6 +529,7 @@ export function mountPolarisDados(
   hostActions?: LinkedViewHostActions,
   readFormulaDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult,
   subscribeFormulaDatabaseChanges?: (listener: () => void) => () => void,
+  gridFillActions?: GridFillMountActions,
 ): () => void {
   const { element, databaseId, data, locale, editable, signal } = context;
   const transientState = context.transientState;
@@ -566,6 +594,7 @@ export function mountPolarisDados(
   const cellExpandKey = (rowId: string, columnId: string) => `${rowId}:${columnId}`;
   const expandFocusKey = (rowId: string, columnId: string) => `expand:${rowId}:${columnId}`;
   let cellRange: IdCellRangeSelection | null = null;
+  let gridFill: GridFillInteraction | null = null;
   let dragAnchor: IdCellCoord | null = null;
   let isDraggingRange = false;
   let suppressNextRangeClick = false;
@@ -665,6 +694,10 @@ export function mountPolarisDados(
     pointerGesture = { released: false, afterClick: [] };
   };
   const onDocumentPointerMove = (event: PointerEvent) => {
+    if (gridFill?.dragging && (gridFill.pointerId === null || gridFill.pointerId === event.pointerId)) {
+      updateGridFillTarget(event);
+      return;
+    }
     if (!dragAnchor || disposed || signal.aborted) return;
     const table = container.querySelector<HTMLTableElement>('table.polaris-dados-grid');
     if (!table) return;
@@ -694,7 +727,13 @@ export function mountPolarisDados(
     }
     syncGridRangeAttributes(table);
   };
-  const onDocumentPointerUp = () => {
+  const onDocumentPointerUp = (event: PointerEvent) => {
+    if (gridFill?.dragging && (gridFill.pointerId === null || gridFill.pointerId === event.pointerId)) {
+      gridFill.dragging = false;
+      gridFill.pointerId = null;
+      if (!gridFill.targetCell) gridFill = null;
+      render(false, gridFill ? 'grid-fill-copy' : null);
+    }
     if (isDraggingRange) {
       suppressNextRangeClick = true;
       document.defaultView?.setTimeout(() => {
@@ -711,7 +750,11 @@ export function mountPolarisDados(
       if (pointerGesture === completedGesture) pointerGesture = null;
     }, 0);
   };
-  const onDocumentPointerCancel = () => {
+  const onDocumentPointerCancel = (event: PointerEvent) => {
+    if (gridFill?.dragging && (gridFill.pointerId === null || gridFill.pointerId === event.pointerId)) {
+      gridFill = null;
+      render(false);
+    }
     dragAnchor = null;
     isDraggingRange = false;
     suppressNextRangeClick = false;
@@ -1141,6 +1184,9 @@ export function mountPolarisDados(
       fragment.append(renderDetachedDraftNotice());
     appendCurrentNotice(fragment);
     container.replaceChildren(fragment);
+    const activeGridTable = container.querySelector<HTMLTableElement>('table.polaris-dados-grid');
+    if (activeGridTable) syncGridRangeAttributes(activeGridTable);
+    syncGridFillControls();
 
     if (focusRoot) {
       element.focus({ preventScroll: true });
@@ -3756,6 +3802,8 @@ export function mountPolarisDados(
         cell.classList.toggle('is-cell-focus', isFocus);
       }
     }
+    const model = getActiveGridTableModel();
+    if (model?.table === table) decorateGridForFill(table, model.rows, model.columns);
   };
 
   const attachGridRangeListeners = (table: HTMLTableElement): void => {
@@ -3861,7 +3909,7 @@ export function mountPolarisDados(
         event.target && typeof (event.target as Element).closest === 'function'
           ? (event.target as Element)
           : null;
-      if (!target || target.closest('thead, [data-action="toggle-expand"]')) return;
+      if (!target || target.closest('thead, [data-action="toggle-expand"], [data-action="grid-fill-handle"]')) return;
       const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
       if (!cell || cell.closest('table') !== table) return;
       const rowId = cell.dataset.rowId;
@@ -5154,6 +5202,8 @@ export function mountPolarisDados(
     if (toolbarTitle) toolbarTitle.textContent = currentViewSnapshot.config.title;
     refreshNotices(currentSnapshot);
     const nextTable = replacement.querySelector<HTMLTableElement>('table');
+    if (nextTable) syncGridRangeAttributes(nextTable);
+    syncGridFillControls();
     if (gridFocus && nextTable) restoreGridFocus(gridFocus, nextTable);
   };
 
@@ -7097,6 +7147,17 @@ export function mountPolarisDados(
   function snapshotUpdated(snapshot: DataApiSnapshot): void {
     if (disposed) return;
     currentSnapshot = snapshot;
+    if (gridFill && (snapshot.status !== 'ready' || snapshot.revision !== gridFill.expectedRevision)) {
+      gridFill.dragging = false;
+      gridFill.pointerId = null;
+      gridFill.plan = null;
+      render();
+      return;
+    }
+    if (gridFill) {
+      render();
+      return;
+    }
     if (patchIntentPending && !busy) resolveRestoredPatchIntent(snapshot);
     if (draft) {
       if (!busy && pendingFlush?.kind !== 'cell') {
@@ -7939,6 +8000,476 @@ export function mountPolarisDados(
     };
   };
 
+  const gridFillRowsFor = (rows: readonly DataApiRow[]): GridFillRow[] =>
+    rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      properties: row.properties as Record<string, PropValue>,
+    }));
+
+  const gridFillColumnsFor = (
+    model: NonNullable<ReturnType<typeof getActiveGridTableModel>>,
+  ): GridFillColumn[] => {
+    const writable =
+      Boolean(gridFillActions) &&
+      editable &&
+      !model.snapshot.readonly &&
+      !busy &&
+      !pendingFlush &&
+      !draft &&
+      !viewDraft &&
+      !viewPanelOpen &&
+      !viewBusy &&
+      !viewPendingFlush &&
+      (!view || !isLinkedReadOnly());
+    return model.columns.map((column) => {
+      if (column.kind === 'row-title') {
+        return { id: column.colId, type: 'row-title', editable: false };
+      }
+      const property = column.property as PropDef;
+      const relationFillAvailable = column.property.type === 'relation' && Boolean(gridFillActions);
+      return {
+        id: column.colId,
+        type: column.property.type as PropType,
+        property,
+        editable:
+          writable &&
+          (canEditProperty(column.property) || relationFillAvailable) &&
+          column.property.fillMode !== 'calculated',
+      };
+    });
+  };
+
+  const currentGridFillViewIdentity = (): GridFillViewIdentity | null | undefined => {
+    if (!view) return null;
+    try {
+      const snapshot = view.snapshot();
+      if (snapshot.status !== 'ready') return undefined;
+      return {
+        pageId: snapshot.pageId,
+        viewId: snapshot.viewId,
+        sourceDatabaseId: snapshot.sourceDatabaseId,
+        revision: snapshot.revision,
+      };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const sameFillView = (
+    left: GridFillViewIdentity | null | undefined,
+    right: GridFillViewIdentity | null,
+  ): boolean =>
+    left === null && right === null ||
+    Boolean(
+      left && right &&
+      left.pageId === right.pageId &&
+      left.viewId === right.viewId &&
+      left.sourceDatabaseId === right.sourceDatabaseId &&
+      left.revision === right.revision,
+    );
+
+  const sameFillRange = (
+    left: IdCellRangeSelection | null,
+    right: IdCellRangeSelection,
+  ): boolean => Boolean(
+    left &&
+    left.anchor.rowId === right.anchor.rowId &&
+    left.anchor.colId === right.anchor.colId &&
+    left.focus.rowId === right.focus.rowId &&
+    left.focus.colId === right.focus.colId,
+  );
+
+  const gridFillPlanFor = (
+    interaction: GridFillInteraction,
+    model: NonNullable<ReturnType<typeof getActiveGridTableModel>>,
+    targetCell: IdCellCoord,
+    mode: GridFillMode,
+  ): GridFillResult<GridFillPlan> => planGridFill({
+    rows: gridFillRowsFor(model.rows),
+    columns: gridFillColumnsFor(model),
+    sourceRange: interaction.sourceRange,
+    targetCell,
+    mode,
+  });
+
+  const isGridFillStale = (
+    interaction: GridFillInteraction,
+    model: ReturnType<typeof getActiveGridTableModel> = getActiveGridTableModel(),
+  ): boolean => {
+    if (!model || !sameFillRange(cellRange, interaction.sourceRange)) return true;
+    if (
+      model.snapshot.revision !== interaction.expectedRevision ||
+      model.rows.length !== interaction.expectedRowIds.length ||
+      model.columns.length !== interaction.expectedColumnIds.length ||
+      model.rows.some((row, index) => row.id !== interaction.expectedRowIds[index]) ||
+      model.columns.some((column, index) => column.colId !== interaction.expectedColumnIds[index])
+    ) return true;
+    let latest: DataApiSnapshot;
+    try {
+      latest = data.snapshot(databaseId);
+    } catch {
+      return true;
+    }
+    if (latest.status !== 'ready' || latest.readonly || latest.revision !== interaction.expectedRevision) return true;
+    return !sameFillView(currentGridFillViewIdentity(), interaction.expectedView);
+  };
+
+  const updateGridFillTarget = (event: PointerEvent): void => {
+    const interaction = gridFill;
+    if (!interaction?.dragging || disposed || signal.aborted) return;
+    if (interaction.pointerId !== null && interaction.pointerId !== event.pointerId) return;
+    const model = getActiveGridTableModel();
+    if (!model) return;
+    const pointTarget = event.pointerType === 'touch' && typeof document.elementFromPoint === 'function'
+      ? document.elementFromPoint(event.clientX, event.clientY)
+      : null;
+    const targetEl = event.target instanceof document.defaultView!.Element ? event.target : null;
+    let cell = pointTarget?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ??
+      targetEl?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    if ((!cell || cell.closest('table') !== model.table) && typeof document.elementFromPoint === 'function') {
+      const point = document.elementFromPoint(event.clientX, event.clientY);
+      cell = point?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    }
+    if (!cell || cell.closest('table') !== model.table) {
+      interaction.targetCell = null;
+      interaction.plan = null;
+      paintGridFillPreview(model.table, interaction);
+      return;
+    }
+    const rowId = cell.dataset.rowId;
+    const colId = cell.dataset.colId;
+    if (!rowId || !colId) return;
+    interaction.targetCell = { rowId, colId };
+    interaction.plan = isGridFillStale(interaction, model)
+      ? { ok: false, error: 'selection-unavailable' }
+      : gridFillPlanFor(interaction, model, interaction.targetCell, interaction.mode);
+    paintGridFillPreview(model.table, interaction);
+    document.defaultView?.getSelection()?.removeAllRanges();
+  };
+
+  const beginGridFill = (event?: PointerEvent): void => {
+    if (event && event.button !== 0) return;
+    if (busy || pendingFlush || draft || viewDraft || viewPanelOpen || disposed || signal.aborted || !cellRange) return;
+    const model = getActiveGridTableModel();
+    if (!model || !gridFillActions || model.snapshot.readonly || (view && isLinkedReadOnly())) return;
+    const rowIds = model.rows.map((row) => row.id);
+    const columnIds = model.columns.map((column) => column.colId);
+    if (!resolveIdCellRange(cellRange, rowIds, columnIds)) return;
+    const columns = gridFillColumnsFor(model);
+    const resolved = resolveIdCellRange(cellRange, rowIds, columnIds);
+    if (!resolved) return;
+    const sourceColumns = columns.slice(resolved.bounds.colStart, resolved.bounds.colEnd + 1);
+    if (sourceColumns.some((column) => !column.editable)) {
+      notice = { kind: 'status', message: messages.fillUnavailable };
+      refreshCurrentNotice();
+      return;
+    }
+    let latest: DataApiSnapshot;
+    try {
+      latest = data.snapshot(databaseId);
+    } catch {
+      return;
+    }
+    if (latest.status !== 'ready' || latest.readonly || latest.revision !== model.snapshot.revision) return;
+    const expectedView = currentGridFillViewIdentity();
+    if (expectedView === undefined) return;
+    const sourceCells: GridFillCellUpdate[] = [];
+    for (let rowIndex = resolved.bounds.rowStart; rowIndex <= resolved.bounds.rowEnd; rowIndex += 1) {
+      for (let columnIndex = resolved.bounds.colStart; columnIndex <= resolved.bounds.colEnd; columnIndex += 1) {
+        const row = model.rows[rowIndex]!;
+        const column = model.columns[columnIndex]!;
+        const sourceValue = column.kind === 'property' ? (row.properties[column.colId] ?? null) : row.title;
+        const value: PropValue = Array.isArray(sourceValue)
+          ? [...sourceValue] as string[]
+          : sourceValue as PropValue;
+        sourceCells.push({
+          rowId: row.id,
+          propertyId: column.colId,
+          value,
+        });
+      }
+    }
+    gridFill = {
+      sourceRange: { anchor: { ...cellRange.anchor }, focus: { ...cellRange.focus } },
+      sourceCells,
+      expectedRevision: latest.revision,
+      expectedRowIds: rowIds,
+      expectedColumnIds: columnIds,
+      expectedView,
+      targetCell: null,
+      mode: 'copy',
+      plan: null,
+      dragging: true,
+      pointerId: event?.pointerId ?? null,
+    };
+    event?.preventDefault();
+    event?.stopPropagation();
+  };
+
+  const setGridFillMode = (mode: GridFillMode): void => {
+    if (!gridFill || !gridFill.targetCell) return;
+    gridFill.mode = mode;
+    const model = getActiveGridTableModel();
+    gridFill.plan = model && !isGridFillStale(gridFill, model)
+      ? gridFillPlanFor(gridFill, model, gridFill.targetCell, mode)
+      : { ok: false, error: 'selection-unavailable' };
+    render(false, mode === 'copy' ? 'grid-fill-copy' : 'grid-fill-sequence');
+  };
+
+  const cancelGridFill = (focusSource = true): void => {
+    const source = gridFill?.sourceRange.focus;
+    gridFill = null;
+    const focusKey = focusSource && source ? focusKeyForCell(source.rowId, source.colId) : null;
+    render(false, focusKey);
+  };
+
+  const focusKeyForCell = (rowId: string, colId: string): string => gridCellFocusKey(rowId, `property:${colId}`);
+
+  const renderGridFillControls = (): HTMLElement | null => {
+    const interaction = gridFill;
+    if (!interaction || interaction.dragging) return null;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'polaris-dados-fill-controls';
+    wrapper.dataset.testid = 'grid-fill-preview';
+    wrapper.setAttribute('role', 'group');
+    wrapper.setAttribute('aria-label', messages.fillHandle);
+    const stale = isGridFillStale(interaction);
+    const preview = document.createElement('span');
+    preview.dataset.testid = 'grid-fill-preview-count';
+    preview.setAttribute('role', 'status');
+    preview.textContent = stale ? messages.fillStale : interaction.plan?.ok
+      ? messages.fillPreview(interaction.plan.value.affectedCells)
+      : messages.fillUnavailable;
+    wrapper.append(preview);
+
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.dataset.testid = 'grid-fill-copy';
+    copy.dataset.focusKey = 'grid-fill-copy';
+    copy.textContent = messages.fillCopy;
+    copy.setAttribute('aria-pressed', String(interaction.mode === 'copy'));
+    copy.disabled = stale;
+    copy.addEventListener('click', () => setGridFillMode('copy'));
+    wrapper.append(copy);
+
+    const sequence = document.createElement('button');
+    sequence.type = 'button';
+    sequence.dataset.testid = 'grid-fill-sequence';
+    sequence.dataset.focusKey = 'grid-fill-sequence';
+    sequence.textContent = messages.fillSequence;
+    sequence.setAttribute('aria-pressed', String(interaction.mode === 'sequence'));
+    sequence.disabled = stale || !interaction.plan?.ok || !interaction.plan.value.canSequence;
+    sequence.addEventListener('click', () => setGridFillMode('sequence'));
+    wrapper.append(sequence);
+
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.dataset.testid = 'grid-fill-apply';
+    apply.dataset.focusKey = 'grid-fill-apply';
+    apply.textContent = messages.fillApply;
+    apply.disabled = stale || !interaction.plan?.ok || busy || !!pendingFlush;
+    apply.addEventListener('click', () => void applyGridFill());
+    wrapper.append(apply);
+
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.dataset.testid = 'grid-fill-cancel';
+    cancel.dataset.focusKey = 'grid-fill-cancel';
+    cancel.textContent = messages.fillCancel;
+    cancel.addEventListener('click', () => cancelGridFill());
+    wrapper.append(cancel);
+    return wrapper;
+  };
+
+  const syncGridFillControls = (): void => {
+    const existing = container.querySelector<HTMLElement>('[data-testid="grid-fill-preview"]');
+    const controls = renderGridFillControls();
+    if (existing && controls) existing.replaceWith(controls);
+    else if (existing) existing.remove();
+    else if (controls) container.append(controls);
+  };
+
+  const applyGridFill = async (): Promise<void> => {
+    const interaction = gridFill;
+    if (
+      !interaction ||
+      !interaction.plan?.ok ||
+      !interaction.targetCell ||
+      !gridFillActions ||
+      busy ||
+      pendingFlush ||
+      disposed ||
+      signal.aborted
+    ) return;
+    const model = getActiveGridTableModel();
+    if (!model || isGridFillStale(interaction, model)) {
+      notice = { kind: 'error', message: messages.fillStale };
+      render();
+      return;
+    }
+    const latestPlan = gridFillPlanFor(interaction, model, interaction.targetCell, interaction.mode);
+    if (
+      !latestPlan.ok ||
+      JSON.stringify(latestPlan.value.updates) !== JSON.stringify(interaction.plan.value.updates)
+    ) {
+      notice = { kind: 'error', message: messages.fillStale };
+      render();
+      return;
+    }
+    let latestView: GridFillViewIdentity | null | undefined;
+    try {
+      const snapshot = data.snapshot(databaseId);
+      if (snapshot.status !== 'ready' || snapshot.readonly || snapshot.revision !== interaction.expectedRevision) {
+        throw new Error(messages.fillStale);
+      }
+      latestView = currentGridFillViewIdentity();
+    } catch {
+      notice = { kind: 'error', message: messages.fillStale };
+      render();
+      return;
+    }
+    if (!sameFillView(latestView, interaction.expectedView)) {
+      notice = { kind: 'error', message: messages.fillStale };
+      render();
+      return;
+    }
+    const applied = gridFillActions.applyCells({
+      databaseId,
+      cells: latestPlan.value.updates,
+      sourceCells: interaction.sourceCells,
+      expectedRevision: interaction.expectedRevision,
+      expectedView: interaction.expectedView,
+    });
+    if (!applied.ok) {
+      notice = { kind: 'error', message: messages.fillUnavailable, detail: applied.message };
+      refreshCurrentNotice();
+      return;
+    }
+    gridFill = null;
+    notice = null;
+    if (applied.updatedCount === 0) {
+      render(false, focusKeyForCell(interaction.sourceRange.focus.rowId, interaction.sourceRange.focus.colId));
+      return;
+    }
+    pendingFlush = { kind: 'history', errorDetail: null, retryAvailable: false };
+    render(false, focusKeyForCell(interaction.sourceRange.focus.rowId, interaction.sourceRange.focus.colId));
+    await flushPending({ preserveFocus: true });
+    if (signal.aborted || disposed) return;
+    if (!pendingFlush?.errorDetail) {
+      notice = { kind: 'status', message: messages.fillApplied(applied.updatedCount) };
+      refreshCurrentNotice();
+    }
+  };
+
+  const paintGridFillPreview = (table: HTMLTableElement, interaction: GridFillInteraction): void => {
+    for (const cell of table.querySelectorAll<HTMLTableCellElement>('td[data-fill-preview]')) {
+      delete cell.dataset.fillPreview;
+      delete cell.dataset.fillPreviewValue;
+      cell.style.outline = '';
+      cell.style.backgroundColor = '';
+    }
+    if (!interaction.plan?.ok || isGridFillStale(interaction)) return;
+    const model = getActiveGridTableModel();
+    if (!model || model.table !== table) return;
+    for (const update of interaction.plan.value.updates) {
+      const row = CSS.escape(update.rowId);
+      const col = CSS.escape(update.propertyId);
+      const cell = table.querySelector<HTMLTableCellElement>(`td[data-row-id="${row}"][data-col-id="${col}"]`);
+      if (!cell) continue;
+      const sourceRow = model.rows.find((candidate) => candidate.id === update.rowId);
+      const column = model.columns.find((candidate) => candidate.colId === update.propertyId);
+      if (!sourceRow || !column) continue;
+      const previewRow: DataApiRow = {
+        ...sourceRow,
+        properties: { ...sourceRow.properties, [update.propertyId]: update.value },
+      };
+      cell.dataset.fillPreview = 'true';
+      cell.dataset.fillPreviewValue = formatClipboardCell(model.snapshot, previewRow, column, model.formulaScope);
+      cell.style.outline = '2px dashed currentColor';
+      cell.style.backgroundColor = 'rgba(64, 128, 220, 0.12)';
+    }
+  };
+
+  const decorateGridForFill = (
+    table: HTMLTableElement,
+    rows: readonly DataApiRow[],
+    columns: readonly (
+      | { readonly kind: 'row-title'; readonly colId: string }
+      | { readonly kind: 'property'; readonly colId: string; readonly property: ProviderProperty }
+    )[],
+  ): void => {
+    for (const oldHandle of table.querySelectorAll<HTMLButtonElement>('[data-action="grid-fill-handle"]')) {
+      oldHandle.remove();
+    }
+    const interaction = gridFill;
+    if (interaction) {
+      paintGridFillPreview(table, interaction);
+      return;
+    }
+    if (!gridFillActions || !editable || !cellRange) return;
+    const rowIds = rows.map((row) => row.id);
+    const columnIds = columns.map((column) => column.colId);
+    const resolved = resolveIdCellRange(cellRange, rowIds, columnIds);
+    if (!resolved) return;
+    const model = getActiveGridTableModel();
+    if (!model || model.table !== table || model.snapshot.readonly || (view && isLinkedReadOnly())) return;
+    const sourceColumns = gridFillColumnsFor(model).slice(resolved.bounds.colStart, resolved.bounds.colEnd + 1);
+    if (sourceColumns.length === 0 || sourceColumns.some((column) => !column.editable)) return;
+    const rowId = rowIds[resolved.bounds.rowEnd];
+    const colId = columnIds[resolved.bounds.colEnd];
+    if (!rowId || !colId) return;
+    const anchorCell = table.querySelector<HTMLTableCellElement>(
+      `td[data-row-id="${CSS.escape(rowId)}"][data-col-id="${CSS.escape(colId)}"]`,
+    );
+    if (!anchorCell) return;
+    if (!anchorCell.style.position) anchorCell.style.position = 'relative';
+    const handle = document.createElement('button');
+    handle.type = 'button';
+    handle.className = 'polaris-dados-fill-handle';
+    handle.dataset.testid = 'grid-fill-handle';
+    handle.dataset.action = 'grid-fill-handle';
+    handle.setAttribute('aria-label', messages.fillHandle);
+    handle.title = messages.fillHandle;
+    handle.style.position = 'absolute';
+    handle.style.right = '-4px';
+    handle.style.bottom = '-4px';
+    handle.style.width = '10px';
+    handle.style.height = '10px';
+    handle.style.padding = '0';
+    handle.style.zIndex = '5';
+    handle.style.cursor = 'crosshair';
+    handle.addEventListener('pointerdown', (event) => beginGridFill(event));
+    handle.addEventListener('click', (event) => {
+      if (event.detail !== 0) return;
+      const clickModel = getActiveGridTableModel();
+      if (!clickModel || !cellRange) return;
+      const clickRowIds = clickModel.rows.map((row) => row.id);
+      const clickColIds = clickModel.columns.map((column) => column.colId);
+      const clickRange = resolveIdCellRange(cellRange, clickRowIds, clickColIds);
+      if (!clickRange) return;
+      const targetRowIndex = clickRange.bounds.rowEnd + 1 < clickRowIds.length
+        ? clickRange.bounds.rowEnd + 1
+        : clickRange.bounds.rowStart > 0
+          ? clickRange.bounds.rowStart - 1
+          : -1;
+      const target = targetRowIndex >= 0
+        ? { rowId: clickRowIds[targetRowIndex]!, colId: clickColIds[clickRange.bounds.colEnd]! }
+        : clickRange.bounds.colEnd + 1 < clickColIds.length
+          ? { rowId: clickRowIds[clickRange.bounds.rowEnd]!, colId: clickColIds[clickRange.bounds.colEnd + 1]! }
+          : null;
+      if (!target) return;
+      beginGridFill();
+      if (!gridFill) return;
+      gridFill.dragging = false;
+      gridFill.pointerId = null;
+      gridFill.targetCell = target;
+      gridFill.plan = gridFillPlanFor(gridFill, clickModel, target, 'copy');
+      render(false, 'grid-fill-copy');
+    });
+    anchorCell.append(handle);
+  };
+
   const formatClipboardCell = (
     snapshot: ReadySnapshot,
     row: DataApiRow,
@@ -8321,6 +8852,12 @@ export function mountPolarisDados(
   };
 
   const onRootKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && gridFill) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelGridFill();
+      return;
+    }
     if (openLinkedRowFromTitle(event)) return;
     if (toggleLinkedCellFromKeyboard(event)) return;
     if (handleRangeShiftArrow(event)) return;
@@ -8363,6 +8900,7 @@ export function mountPolarisDados(
     closeActiveRichModal();
     cancelTextFocusReturnIntent();
     pointerGesture = null;
+    gridFill = null;
     dragAnchor = null;
     isDraggingRange = false;
     unsubscribeData();
