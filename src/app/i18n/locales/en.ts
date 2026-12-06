@@ -2216,6 +2216,7 @@ export const en = {
     activeFilters: 'Active filters: {count}',
     cellsCopied: '{count} cell(s) copied',
     cellsCleared: '{count} cell(s) cleared',
+    pasteRefused: 'The clipboard data cannot be pasted into this selection.',
     protectedRangeRefused: 'Cannot clear cells because a protected row is in the selected range.',
     readonlyRangeRefused: 'Cannot clear cells in read-only mode.',
     options: 'Options',

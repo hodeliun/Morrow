@@ -25,6 +25,7 @@ import {
   type LinkedViewHostActions,
 } from './linkedViewHost';
 import { mountPolarisDados } from './mount';
+import type { GridClipboardMountActions } from './gridClipboard';
 import { readFormulaDatabaseSnapshot } from './formulaDatabaseSnapshot';
 export { readFormulaDatabaseSnapshot };
 
@@ -264,21 +265,91 @@ export function ensureBuiltinDadosProvider(targetSession?: WorkspaceSession): bo
       };
     };
 
+    const createGridClipboardActions = (
+      context: Parameters<typeof mountPolarisDados>[0],
+      hostActions: LinkedViewHostActions | undefined,
+    ): GridClipboardMountActions => ({
+      applyCells: (input) => {
+        if (
+          !isActive() ||
+          context.signal.aborted ||
+          !context.editable ||
+          getPreferences().readingMode ||
+          context.databaseId !== input.databaseId
+        ) {
+          return { ok: false, message: 'The provider mount is inactive or read only.' };
+        }
+        let snapshot: ReturnType<typeof context.data.snapshot>;
+        try {
+          snapshot = context.data.snapshot(context.databaseId);
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) };
+        }
+        if (snapshot.status !== 'ready' || snapshot.readonly || snapshot.revision !== input.expectedRevision) {
+          return {
+            ok: false,
+            message:
+              snapshot.status === 'ready'
+                ? snapshot.diagnostic?.message ?? 'The database changed or became read only.'
+                : snapshot.status === 'unsupported'
+                  ? snapshot.diagnostic.message
+                  : 'The database is no longer available.',
+          };
+        }
+
+        if (context.view) {
+          let viewSnapshot: ReturnType<typeof context.view.snapshot>;
+          try {
+            viewSnapshot = context.view.snapshot();
+          } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : String(error) };
+          }
+          const expectedView = input.expectedView;
+          if (
+            !expectedView ||
+            viewSnapshot.status !== 'ready' ||
+            viewSnapshot.readonly ||
+            viewSnapshot.pageId !== expectedView.pageId ||
+            viewSnapshot.viewId !== expectedView.viewId ||
+            viewSnapshot.sourceDatabaseId !== expectedView.sourceDatabaseId ||
+            viewSnapshot.revision !== expectedView.revision ||
+            !hostActions?.isHostWritable()
+          ) {
+            return { ok: false, message: 'The linked view changed or became read only.' };
+          }
+        } else if (input.expectedView !== null) {
+          return { ok: false, message: 'The linked view identity is no longer available.' };
+        }
+
+        const applied = session.applyPilotDataCells({
+          databaseId: context.databaseId,
+          cells: input.cells,
+          expectedRevision: input.expectedRevision,
+        });
+        return applied.ok
+          ? applied
+          : { ok: false, message: applied.message };
+      },
+    });
+
     const unregisterProvider = registerDatabaseProvider(BUILTIN_OWNER, isActive, data, {
       id: POLARIS_DADOS_PROVIDER_ID,
       apiVersion: 1,
-      mount: (context) =>
-        mountPolarisDados(
+      mount: (context) => {
+        const hostActions = createHostActions(context);
+        return mountPolarisDados(
           context,
           () =>
             Object.values(session.getState().pages)
               .filter((page) => !isEffectivelyTrashed(session.getState().pages, page.id))
               .map((page) => ({ id: page.id, title: displayTitle(page), kind: page.kind })),
           (pageId) => openPage(pageId),
-          createHostActions(context),
+          hostActions,
           (targetDatabaseId) => readFormulaDatabaseSnapshot(session, targetDatabaseId),
           (listener) => session.subscribe(listener),
-        ),
+          createGridClipboardActions(context, hostActions),
+        );
+      },
     });
     cleanups.push(unregisterProvider);
     cleanups.push(

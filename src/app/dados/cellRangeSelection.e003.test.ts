@@ -19,6 +19,8 @@ import {
 import { t } from '../i18n';
 import { providerMessages } from './locale';
 import { formatTimestampDisplay } from '../../core/dateTimeDuration';
+import { gridClipboardHtml, serializeGridClipboard } from '../../core/gridClipboard';
+import type { GridClipboardCell } from '../../core/gridClipboard';
 import { encodePolarisDadosViewMarker, POLARIS_DADOS_ROW_TITLE_COLUMN } from '../../core/polarisDadosView';
 import type { PolarisDadosViewData } from '../../core/polarisDadosView';
 import { MemoryVault } from '../../storage/memoryVault';
@@ -67,6 +69,27 @@ function dispatchKey(target: EventTarget, options: KeyboardEventInit): KeyboardE
   });
   target.dispatchEvent(event);
   return event;
+}
+
+function clipboardEvent(type: 'copy' | 'paste', values: Record<string, string> = {}): ClipboardEvent {
+  const data = new Map(Object.entries(values));
+  const event = new Event(type, { bubbles: true, cancelable: true }) as ClipboardEvent;
+  Object.defineProperty(event, 'clipboardData', {
+    value: {
+      getData: (format: string) => data.get(format) ?? '',
+      setData: (format: string, value: string) => data.set(format, value),
+    },
+  });
+  Object.defineProperty(event, 'testClipboardData', { value: data });
+  return event;
+}
+
+function typedClipboardText(rows: readonly (readonly GridClipboardCell[])[]): { text: string; html: string } {
+  const serialized = serializeGridClipboard(rows);
+  if (!serialized.ok) throw new Error(serialized.error);
+  const html = gridClipboardHtml(serialized.envelope);
+  if (!html) throw new Error('Could not create synthetic typed clipboard HTML.');
+  return { text: serialized.text, html };
 }
 
 function createClipboardMock() {
@@ -532,6 +555,95 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     });
     expect(nativeCopy.defaultPrevented).toBe(true);
     expect(copyData.get('text/plain')).toBe(clipboard.writes[0]);
+    expect(copyData.get('text/html')).toContain('data-morrow-grid-clipboard=');
+
+    const originEditor = document.createElement('input');
+    cellAt(rowAlphaId, 'notes').append(originEditor);
+    originEditor.focus();
+    originEditor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'に' }));
+    const pasteIntoOriginEditor = clipboardEvent('paste', { 'text/plain': 'editor text' });
+    const editorPasteWritesBefore = getApplyCount();
+    await act(async () => {
+      originEditor.dispatchEvent(pasteIntoOriginEditor);
+    });
+    expect(pasteIntoOriginEditor.defaultPrevented).toBe(false);
+    expect(getApplyCount()).toBe(editorPasteWritesBefore);
+    originEditor.remove();
+
+    // 2a. One native paste event carries TSV and metadata from the same snapshot.
+    const originPaste = typedClipboardText([[
+      { type: 'text', value: null, display: '' },
+      { type: 'number', value: 0, display: '0' },
+      { type: 'checkbox', value: false, display: 'false' },
+      { type: 'select', value: 'Open', display: 'Open' },
+      { type: 'multiSelect', value: ['UI'], display: 'UI' },
+    ]]);
+    await act(async () => {
+      cellAt(rowBetaId, 'notes').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      cellAt(rowBetaId, 'notes').focus();
+    });
+    await flushTicks(1);
+    const pasteWritesBefore = getApplyCount();
+    const paste = clipboardEvent('paste', { 'text/plain': originPaste.text, 'text/html': originPaste.html });
+    await act(async () => {
+      cellAt(rowBetaId, 'notes').dispatchEvent(paste);
+    });
+    await flushTicks(5);
+    expect(paste.defaultPrevented).toBe(true);
+    expect(session.getState().pages[rowBetaId]!.properties.notes).toBeUndefined();
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(0);
+    expect(session.getState().pages[rowBetaId]!.properties.done).toBe(false);
+    expect(session.getState().pages[rowBetaId]!.properties.status).toBe('opt-open');
+    expect(session.getState().pages[rowBetaId]!.properties.labels).toEqual(['tag-b']);
+    expect(getApplyCount()).toBe(pasteWritesBefore + 1);
+    await act(async () => {
+      expect(stepProperties('undo')).toBe(true);
+    });
+    await flushTicks(4);
+    expect(session.getState().pages[rowBetaId]!.properties.notes).toBe('Beta note');
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowBetaId]!.properties.status).toBe('opt-done');
+
+    // A late invalid cell and a protected row both reject the whole paste without writes or undo.
+    const invalidOriginPaste = typedClipboardText([[
+      { type: 'number', value: 0, display: '0' },
+      { type: 'text', value: 'not a checkbox', display: 'not a checkbox' },
+    ]]);
+    const pasteWritesBeforeInvalid = getApplyCount();
+    await act(async () => {
+      cellAt(rowBetaId, 'score').dispatchEvent(
+        clipboardEvent('paste', { 'text/plain': invalidOriginPaste.text, 'text/html': invalidOriginPaste.html }),
+      );
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(getApplyCount()).toBe(pasteWritesBeforeInvalid);
+    await act(async () => {
+      expect(stepProperties('undo')).toBe(false);
+    });
+
+    const protectedFill = typedClipboardText([[{ type: 'text', value: 'Protected overwrite', display: 'Protected overwrite' }]]);
+    session.unreadable.add(rowBetaId);
+    session.protectedReasons.set(rowBetaId, 'Protected synthetic paste row (#386)');
+    const pasteWritesBeforeProtected = getApplyCount();
+    await act(async () => {
+      cellAt(rowAlphaId, 'notes').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      cellAt(rowAlphaId, 'notes').focus();
+      cellAt(rowBetaId, 'notes').dispatchEvent(new PointerEvent('pointerdown', { button: 0, shiftKey: true, bubbles: true }));
+      cellAt(rowBetaId, 'notes').dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    await flushTicks(1);
+    await act(async () => {
+      cellAt(rowBetaId, 'notes').dispatchEvent(
+        clipboardEvent('paste', { 'text/plain': protectedFill.text, 'text/html': protectedFill.html }),
+      );
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Alpha note');
+    expect(session.getState().pages[rowBetaId]!.properties.notes).toBe('Beta note');
+    expect(getApplyCount()).toBe(pasteWritesBeforeProtected);
+    session.unreadable.delete(rowBetaId);
+    session.protectedReasons.delete(rowBetaId);
 
     // List-valued formula output uses the same formatted text in the grid clipboard path.
     await act(async () => {
@@ -708,6 +820,13 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     expect(clipboard.writes.at(-1)!).toContain('200');
     expect(getApplyCount()).toBe(writesBeforeReadonly);
     expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+    const readonlyPasteWrites = getApplyCount();
+    const readonlyPaste = clipboardEvent('paste', { 'text/plain': '0' });
+    await act(async () => {
+      roCellAlphaScore.dispatchEvent(readonlyPaste);
+    });
+    expect(readonlyPaste.defaultPrevented).toBe(true);
+    expect(getApplyCount()).toBe(readonlyPasteWrites);
   });
 
   it('supports mouse & keyboard cell range selection, calculated TSV copy (editable & readonly), atomic clear across editable types, single-step undo, and focus conservation in PolarisDadosView', async () => {
@@ -861,6 +980,90 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     await flushTicks(2);
     expect(clipboard.writes.at(-1)).toBe('0, false, null, 1.5\n0, false, null, 1.5');
 
+    const linkedNativeCopy = clipboardEvent('copy');
+    await act(async () => {
+      document.activeElement!.dispatchEvent(linkedNativeCopy);
+    });
+    const nativeCopyData = (linkedNativeCopy as ClipboardEvent & { testClipboardData: Map<string, string> })
+      .testClipboardData;
+    expect(nativeCopyData.get('text/plain')).toBe(clipboard.writes.at(-1));
+    expect(nativeCopyData.get('text/html')).toContain('data-morrow-grid-clipboard=');
+
+    const linkedEditor = document.createElement('input');
+    lvCellAt(rowAlphaId, 'notes').append(linkedEditor);
+    linkedEditor.focus();
+    linkedEditor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'に' }));
+    const pasteIntoLinkedEditor = clipboardEvent('paste', { 'text/plain': 'editor text' });
+    const linkedEditorWritesBefore = getApplyCount();
+    await act(async () => {
+      linkedEditor.dispatchEvent(pasteIntoLinkedEditor);
+    });
+    expect(pasteIntoLinkedEditor.defaultPrevented).toBe(false);
+    expect(getApplyCount()).toBe(linkedEditorWritesBefore);
+    linkedEditor.remove();
+
+    // Same-event typed paste converts values in PolarisDadosView and creates one undo entry.
+    const linkedPaste = typedClipboardText([[
+      { type: 'number', value: 0, display: '0' },
+      { type: 'checkbox', value: true, display: 'true' },
+      { type: 'select', value: 'Open', display: 'Open' },
+    ]]);
+    await act(async () => {
+      lvCellAt(rowBetaId, 'score').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      lvCellAt(rowBetaId, 'score').focus();
+    });
+    await flushTicks(1);
+    const linkedPasteWritesBefore = getApplyCount();
+    const linkedPasteEvent = clipboardEvent('paste', { 'text/plain': linkedPaste.text, 'text/html': linkedPaste.html });
+    await act(async () => {
+      lvCellAt(rowBetaId, 'score').dispatchEvent(linkedPasteEvent);
+    });
+    await flushTicks(6);
+    expect(linkedPasteEvent.defaultPrevented).toBe(true);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(0);
+    expect(session.getState().pages[rowBetaId]!.properties.done).toBe(true);
+    expect(session.getState().pages[rowBetaId]!.properties.status).toBe('opt-open');
+    expect(getApplyCount()).toBe(linkedPasteWritesBefore + 1);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true });
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowBetaId]!.properties.done).toBe(false);
+    expect(session.getState().pages[rowBetaId]!.properties.status).toBe('opt-done');
+
+    const invalidLinkedPasteWrites = getApplyCount();
+    const invalidLinkedPaste = clipboardEvent('paste', { 'text/plain': '0\tnot-a-boolean' });
+    await act(async () => {
+      lvCellAt(rowBetaId, 'score').dispatchEvent(invalidLinkedPaste);
+    });
+    await flushTicks(2);
+    expect(getApplyCount()).toBe(invalidLinkedPasteWrites);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowBetaId]!.properties.done).toBe(false);
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true });
+    });
+    await flushTicks(2);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+    expect(session.getState().pages[rowBetaId]!.properties.done).toBe(false);
+
+    // Portable empty TSV clears a filled number cell through the scoped internal batch route.
+    const emptyNumberPasteWrites = getApplyCount();
+    const emptyNumberPaste = clipboardEvent('paste', { 'text/plain': '""' });
+    await act(async () => {
+      lvCellAt(rowBetaId, 'score').dispatchEvent(emptyNumberPaste);
+    });
+    await flushTicks(6);
+    expect(emptyNumberPaste.defaultPrevented).toBe(true);
+    expect(getApplyCount()).toBe(emptyNumberPasteWrites + 1);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBeUndefined();
+    await act(async () => {
+      dispatchKey(document.activeElement!, { key: 'z', ctrlKey: true });
+    });
+    await flushTicks(6);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
+
     // 3. Mouse drag over Alpha..Beta and atomic Delete clear (preserving row-title, formula, createdTime, and Gamma)
     await act(async () => {
       lvCellAt(rowAlphaId, POLARIS_DADOS_ROW_TITLE_COLUMN).dispatchEvent(
@@ -1003,6 +1206,13 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     expect(clipboard.writes.at(-1)!).toContain('198');
     expect(getApplyCount()).toBe(writesBeforeRo);
     expect(session.getState().pages[rowGammaId]!.properties.score).toBe(99);
+    const readonlyProviderPasteWrites = getApplyCount();
+    const readonlyProviderPaste = clipboardEvent('paste', { 'text/plain': '0' });
+    await act(async () => {
+      roScoreCell.dispatchEvent(readonlyProviderPaste);
+    });
+    expect(readonlyProviderPaste.defaultPrevented).toBe(true);
+    expect(getApplyCount()).toBe(readonlyProviderPasteWrites);
   });
 
   it('preserves focus in clipboard fallback, keeps BulkEdit & DraftInput intact, enforces session clearPilotDataCells guards, and provides pt/en/es messages', async () => {
@@ -1037,8 +1247,11 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
       expect(t('database.cellsCleared', { count: 4 }, loc)).toContain('4');
       expect(t('database.protectedRangeRefused', undefined, loc).length).toBeGreaterThan(5);
       expect(t('database.readonlyRangeRefused', undefined, loc).length).toBeGreaterThan(5);
+      expect(t('database.pasteRefused', undefined, loc).length).toBeGreaterThan(5);
       expect(providerMessages(loc).cellsCopied(3)).toContain('3');
       expect(providerMessages(loc).cellsCleared(3)).toContain('3');
+      expect(providerMessages(loc).cellsPasted(3)).toContain('3');
+      expect(providerMessages(loc).pasteRefused.length).toBeGreaterThan(5);
     }
 
     // 3. Session clearPilotDataCells guards (stale revision, #357 protection, all-empty no-op) + BulkEdit coexistence
@@ -1072,6 +1285,17 @@ describe('rectangular cell range selection, calculated TSV copy, and atomic clea
     });
     expect(protectedRes.ok).toBe(false);
     expect(session.getState().pages[rowAlphaId]!.properties.notes).toBe('Alpha note');
+    const protectedPasteRes = session.applyPilotDataCells({
+      databaseId: dbId,
+      cells: [
+        { rowId: rowAlphaId, propertyId: 'score', value: 0 },
+        { rowId: rowBetaId, propertyId: 'score', value: 0 },
+      ],
+      expectedRevision: rev,
+    });
+    expect(protectedPasteRes.ok).toBe(false);
+    expect(session.getState().pages[rowAlphaId]!.properties.score).toBe(10);
+    expect(session.getState().pages[rowBetaId]!.properties.score).toBe(25);
     session.unreadable.delete(rowBetaId);
     session.protectedReasons.delete(rowBetaId);
 

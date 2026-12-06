@@ -226,6 +226,8 @@ export interface ProviderMessages {
   readonly richUploadImage: string;
   readonly cellsCopied: (count: number) => string;
   readonly cellsCleared: (count: number) => string;
+  readonly cellsPasted: (count: number) => string;
+  readonly pasteRefused: string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -480,6 +482,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       count === 1 ? '1 célula copiada.' : `${count} células copiadas.`,
     cellsCleared: (count) =>
       count === 1 ? '1 célula limpa.' : `${count} células limpas.`,
+    cellsPasted: (count) =>
+      count === 1 ? '1 célula colada.' : `${count} células coladas.`,
+    pasteRefused: 'Não foi possível colar os dados nesta seleção.',
   },
   en: {
     region: 'Polaris Data',
@@ -726,6 +731,8 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     richUploadImage: 'Upload from device',
     cellsCopied: (count) => (count === 1 ? '1 cell copied.' : `${count} cells copied.`),
     cellsCleared: (count) => (count === 1 ? '1 cell cleared.' : `${count} cells cleared.`),
+    cellsPasted: (count) => (count === 1 ? '1 cell pasted.' : `${count} cells pasted.`),
+    pasteRefused: 'The clipboard data cannot be pasted into this selection.',
   },
   es: {
     region: 'Polaris Datos',
@@ -980,6 +987,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
       count === 1 ? '1 celda copiada.' : `${count} celdas copiadas.`,
     cellsCleared: (count) =>
       count === 1 ? '1 celda limpiada.' : `${count} celdas limpiadas.`,
+    cellsPasted: (count) =>
+      count === 1 ? '1 celda pegada.' : `${count} celdas pegadas.`,
+    pasteRefused: 'No se pueden pegar los datos del portapapeles en esta selección.',
   },
 };
 

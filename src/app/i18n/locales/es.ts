@@ -2236,6 +2236,7 @@ export const es: TranslationSchema = {
     activeFilters: 'Filtros activos: {count}',
     cellsCopied: '{count} celda(s) copiada(s)',
     cellsCleared: '{count} celda(s) limpiada(s)',
+    pasteRefused: 'No se pueden pegar los datos del portapapeles en esta selección.',
     protectedRangeRefused: 'No se pueden limpiar celdas porque hay una fila protegida en el rango seleccionado.',
     readonlyRangeRefused: 'No se pueden limpiar celdas en modo de solo lectura.',
     options: 'Opciones',

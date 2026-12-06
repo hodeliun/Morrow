@@ -18,6 +18,9 @@ import {
 } from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
 import { databaseRowLabel } from '../../core/database';
+import { planGridClipboardPaste, serializeGridClipboard } from '../../core/gridClipboard';
+import type { GridClipboardCell, GridPasteColumn } from '../../core/gridClipboard';
+import type { PropDef, PropValue } from '../../core/model';
 import { resolveRelationTargetRow } from '../../core/relations';
 import {
   isVaultFilePropType,
@@ -120,12 +123,13 @@ import {
   isCellInRange,
   isEditableCellPropertyType,
   resolveIdCellRange,
-  serializeCellRangeTsv,
   type CellRangeDirection,
   type IdCellCoord,
   type IdCellRangeSelection,
 } from '../../core/cellRange';
 import { providerMessages } from './locale';
+import { readGridClipboardEvent, writeGridClipboard } from './gridClipboard';
+import type { GridClipboardMountActions, GridClipboardViewIdentity } from './gridClipboard';
 import {
   formatFormulaPropNumber,
   formatNumberCell as formatSharedNumberCell,
@@ -502,6 +506,7 @@ export function mountPolarisDados(
   hostActions?: LinkedViewHostActions,
   readFormulaDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult,
   subscribeFormulaDatabaseChanges?: (listener: () => void) => () => void,
+  gridClipboardActions?: GridClipboardMountActions,
 ): () => void {
   const { element, databaseId, data, locale, editable, signal } = context;
   const transientState = context.transientState;
@@ -7964,6 +7969,49 @@ export function mountPolarisDados(
     return value.text;
   };
 
+  const typedClipboardCell = (
+    snapshot: ReadySnapshot,
+    row: DataApiRow,
+    column:
+      | { readonly kind: 'row-title'; readonly colId: string }
+      | { readonly kind: 'property'; readonly colId: string; readonly property: ProviderProperty },
+    formulaScope: FormulaEvaluationScope,
+  ): GridClipboardCell => {
+    const display = formatClipboardCell(snapshot, row, column, formulaScope);
+    if (column.kind === 'row-title') return { type: 'title', value: row.title, display };
+    const { property } = column;
+    if (property.type === 'formula') {
+      const evaluated = evaluateCell(row, snapshot.schema.properties, property, formulaScope);
+      if (evaluated.kind === 'number') return { type: 'number', value: evaluated.value, display };
+      if (evaluated.kind === 'boolean') return { type: 'checkbox', value: evaluated.value, display };
+      if (evaluated.kind === 'text') return { type: 'text', value: evaluated.value, display };
+      if (evaluated.kind === 'null' || evaluated.kind === 'missing') {
+        return { type: 'formula', value: null, display: '' };
+      }
+      return { type: 'text', value: display, display };
+    }
+    if (property.type === 'createdTime' || property.type === 'updatedTime') {
+      return { type: 'text', value: display, display };
+    }
+    const raw = row.properties[property.id] ?? null;
+    if (property.type === 'select') {
+      if (raw === null) return { type: 'select', value: null, display };
+      const option = typeof raw === 'string' ? property.options.find((candidate) => candidate.id === raw) : undefined;
+      return option
+        ? { type: 'select', value: option.name, display }
+        : { type: 'text', value: display, display };
+    }
+    if (property.type === 'multiSelect') {
+      if (raw === null) return { type: 'multiSelect', value: null, display };
+      const ids = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : null;
+      const names = ids?.map((id) => property.options.find((candidate) => candidate.id === id)?.name);
+      return names && names.every((name): name is string => typeof name === 'string')
+        ? { type: 'multiSelect', value: names, display }
+        : { type: 'text', value: display, display };
+    }
+    return { type: property.type, value: structuredClone(raw) as PropValue, display };
+  };
+
   const copySelectedRange = async (copyEvent?: ClipboardEvent): Promise<boolean> => {
     const model = getActiveGridTableModel();
     if (!model || !cellRange) return false;
@@ -7971,12 +8019,208 @@ export function mountPolarisDados(
     const colIds = model.columns.map((col) => col.colId);
     const resolved = resolveIdCellRange(cellRange, rowIds, colIds);
     if (!resolved) return false;
-    const tsv = serializeCellRangeTsv(resolved.bounds, (r, c) =>
-      formatClipboardCell(model.snapshot, model.rows[r]!, model.columns[c]!, model.formulaScope),
-    );
-    await copyPlainTextToClipboard(tsv, document, copyEvent);
+    const clipboardRows: GridClipboardCell[][] = [];
+    for (let rowIndex = resolved.bounds.rowStart; rowIndex <= resolved.bounds.rowEnd; rowIndex += 1) {
+      const row: GridClipboardCell[] = [];
+      for (let colIndex = resolved.bounds.colStart; colIndex <= resolved.bounds.colEnd; colIndex += 1) {
+        row.push(
+          typedClipboardCell(
+            model.snapshot,
+            model.rows[rowIndex]!,
+            model.columns[colIndex]!,
+            model.formulaScope,
+          ),
+        );
+      }
+      clipboardRows.push(row);
+    }
+    const copied = serializeGridClipboard(clipboardRows);
+    if (copied.ok) await writeGridClipboard(copied.envelope, document, copyEvent);
+    else await copyPlainTextToClipboard(copied.text, document, copyEvent);
     notice = { kind: 'status', message: messages.cellsCopied(cellRangeSize(resolved.bounds)) };
     refreshCurrentNotice();
+    return true;
+  };
+
+  const pasteSelectedRange = async (pasteEvent: ClipboardEvent): Promise<boolean> => {
+    if (busy || pendingFlush || draft || viewDraft || viewPanelOpen || disposed || signal.aborted) return false;
+    const eventTarget = pasteEvent.target instanceof document.defaultView!.HTMLElement ? pasteEvent.target : null;
+    if (
+      eventTarget &&
+      (isTextEditingTarget(eventTarget, document) ||
+        eventTarget.closest('[role="menu"], [role="listbox"], [role="dialog"], [data-col-menu]'))
+    ) return false;
+    if (isTextEditingTarget(document.activeElement, document) || !cellRange) return false;
+    const model = getActiveGridTableModel();
+    if (!model) return false;
+    const cell = eventTarget?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    if (!cell || cell.closest('table') !== model.table) return false;
+    const rowId = cell.dataset.rowId;
+    const colId = cell.dataset.colId;
+    if (!rowId || !colId) return false;
+
+    pasteEvent.preventDefault();
+    pasteEvent.stopPropagation();
+    const selection =
+      cellRange.focus.rowId === rowId && cellRange.focus.colId === colId
+        ? cellRange
+        : { anchor: { rowId, colId }, focus: { rowId, colId } };
+    let expectedView: GridClipboardViewIdentity | null = null;
+    let linkedViewReadonly = false;
+    if (view) {
+      let viewSnapshot: LinkedViewSnapshot;
+      try {
+        viewSnapshot = view.snapshot();
+      } catch {
+        notice = { kind: 'error', message: messages.pasteRefused, detail: messages.staleDraft };
+        refreshCurrentNotice();
+        return true;
+      }
+      if (
+        viewSnapshot.status !== 'ready' ||
+        viewSnapshot.sourceDatabaseId !== databaseId ||
+        currentViewSnapshot?.status !== 'ready' ||
+        currentViewSnapshot.revision !== viewSnapshot.revision
+      ) {
+        notice = { kind: 'error', message: messages.pasteRefused, detail: messages.staleDraft };
+        refreshCurrentNotice();
+        return true;
+      }
+      linkedViewReadonly = viewSnapshot.readonly;
+      expectedView = {
+        pageId: viewSnapshot.pageId,
+        viewId: viewSnapshot.viewId,
+        sourceDatabaseId: viewSnapshot.sourceDatabaseId,
+        revision: viewSnapshot.revision,
+      };
+    }
+    const readOnly =
+      !editable ||
+      model.snapshot.readonly ||
+      (view !== null && (isLinkedReadOnly() || linkedViewReadonly)) ||
+      viewBusy ||
+      !!viewPendingFlush;
+    if (readOnly) {
+      notice = { kind: 'status', message: messages.readonly };
+      refreshCurrentNotice();
+      return true;
+    }
+
+    const parsed = readGridClipboardEvent(pasteEvent);
+    if (!parsed.ok) {
+      notice = { kind: 'error', message: messages.pasteRefused, detail: parsed.error };
+      refreshCurrentNotice();
+      return true;
+    }
+    const rowIds = model.rows.map((row) => row.id);
+    const columns: GridPasteColumn[] = model.columns.map((column) =>
+      column.kind === 'row-title'
+        ? { id: column.colId, type: 'title', editable: false }
+        : {
+            id: column.colId,
+            type: column.property.type,
+            property: column.property as unknown as PropDef,
+            editable:
+              isEditableCellPropertyType(column.property.type) &&
+              canEditProperty(column.property) &&
+              column.property.fillMode !== 'calculated',
+          },
+    );
+    const planned = planGridClipboardPaste({
+      payload: parsed.value.payload,
+      rowIds,
+      columns,
+      selection,
+      locale,
+    });
+    if (!planned.ok) {
+      notice = { kind: 'error', message: messages.pasteRefused, detail: planned.error };
+      refreshCurrentNotice();
+      return true;
+    }
+
+    const currentModel = getActiveGridTableModel();
+    const latestRowIds = currentModel?.rows.map((row) => row.id) ?? [];
+    const latestColIds = currentModel?.columns.map((column) => column.colId) ?? [];
+    if (
+      !currentModel ||
+      currentModel.table !== model.table ||
+      currentModel.snapshot.revision !== model.snapshot.revision ||
+      latestRowIds.length !== rowIds.length ||
+      latestRowIds.some((id, index) => id !== rowIds[index]) ||
+      latestColIds.length !== columns.length ||
+      latestColIds.some((id, index) => id !== columns[index]?.id)
+    ) {
+      notice = { kind: 'error', message: messages.pasteRefused, detail: messages.staleDraft };
+      refreshCurrentNotice();
+      return true;
+    }
+
+    let latestSnapshot: DataApiSnapshot;
+    try {
+      latestSnapshot = data.snapshot(databaseId);
+    } catch (error) {
+      notice = { kind: 'error', message: messages.pasteRefused, detail: messages.saveError(String(error)) };
+      refreshCurrentNotice();
+      return true;
+    }
+    if (latestSnapshot.status !== 'ready' || latestSnapshot.readonly || latestSnapshot.revision !== model.snapshot.revision) {
+      notice = {
+        kind: 'error',
+        message: messages.pasteRefused,
+        detail:
+          latestSnapshot.status === 'ready'
+            ? latestSnapshot.diagnostic?.message ?? messages.staleDraft
+            : latestSnapshot.status === 'unsupported'
+              ? latestSnapshot.diagnostic.message
+              : messages.staleDraft,
+      };
+      refreshCurrentNotice();
+      return true;
+    }
+
+    const hadGridFocus = captureGridFocus(model.table);
+    busy = true;
+    let result:
+      | { readonly ok: true; readonly updatedCount: number; readonly revision: string }
+      | { readonly ok: false; readonly message: string };
+    try {
+      if (!gridClipboardActions || signal.aborted || disposed) {
+        busy = false;
+        notice = { kind: 'error', message: messages.pasteRefused, detail: messages.readonly };
+        refreshCurrentNotice();
+        return true;
+      }
+      result = gridClipboardActions.applyCells({
+        databaseId,
+        cells: planned.value.updates,
+        expectedRevision: latestSnapshot.revision,
+        expectedView,
+      });
+    } catch (error) {
+      result = { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
+    if (signal.aborted || disposed) return true;
+    if (!result.ok) {
+      busy = false;
+      notice = { kind: 'error', message: messages.pasteRefused, detail: result.message };
+      refreshCurrentNotice();
+      return true;
+    }
+    if (result.updatedCount === 0) {
+      busy = false;
+      return true;
+    }
+    pendingFlush = { kind: 'history', errorDetail: null, retryAvailable: false };
+    await flushPending({
+      preserveFocus: true,
+      returnFocusKey: hadGridFocus?.key ?? hadGridFocus?.cellKey ?? null,
+    });
+    if (signal.aborted || disposed) return true;
+    if (notice?.kind !== 'error') {
+      notice = { kind: 'status', message: messages.cellsPasted(result.updatedCount) };
+      refreshCurrentNotice();
+    }
     return true;
   };
 
@@ -8352,6 +8596,11 @@ export function mountPolarisDados(
     void copySelectedRange(event);
   };
 
+  const onRootPaste = (event: ClipboardEvent) => {
+    if (viewPanelOpen || viewDraft || draft || !cellRange) return;
+    void pasteSelectedRange(event);
+  };
+
   const onUserInteraction = () => {
     restoreDraftFocusPending = false;
   };
@@ -8371,6 +8620,7 @@ export function mountPolarisDados(
     unsubscribeFormulaDatabaseChanges();
     element.removeEventListener('keydown', onRootKeyDown);
     element.removeEventListener('copy', onRootCopy);
+    element.removeEventListener('paste', onRootPaste);
     element.removeEventListener('pointerdown', onUserInteraction, true);
     element.removeEventListener('focusin', onUserInteraction, true);
     element.removeEventListener('keydown', onUserInteraction, true);
@@ -8390,6 +8640,7 @@ export function mountPolarisDados(
 
   element.addEventListener('keydown', onRootKeyDown);
   element.addEventListener('copy', onRootCopy);
+  element.addEventListener('paste', onRootPaste);
   element.addEventListener('pointerdown', onUserInteraction, true);
   element.addEventListener('focusin', onUserInteraction, true);
   element.addEventListener('keydown', onUserInteraction, true);

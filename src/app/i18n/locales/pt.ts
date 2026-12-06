@@ -2234,6 +2234,7 @@ export const pt: TranslationSchema = {
     activeFilters: 'Filtros ativos: {count}',
     cellsCopied: '{count} célula(s) copiada(s)',
     cellsCleared: '{count} célula(s) limpa(s)',
+    pasteRefused: 'Não foi possível colar os dados nesta seleção.',
     protectedRangeRefused: 'Não é possível limpar células porque há uma linha protegida no intervalo selecionado.',
     readonlyRangeRefused: 'Não é possível limpar células em modo somente leitura.',
     options: 'Opções',
