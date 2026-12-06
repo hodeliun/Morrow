@@ -240,6 +240,53 @@ describe('database row actions (#378)', () => {
     expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-beta', 'row-gamma', 'row-delta']);
   });
 
+  it('previews destination property incompatibility without mutating the session or using the clipboard', async () => {
+    const session = await openDatabase();
+    const seeded = session.execute({
+      type: 'page.create',
+      id: 'db-conflict',
+      parentId: null,
+      title: 'Conflict',
+      kind: 'database',
+      now: 20,
+      database: {
+        properties: [{ id: 'score', name: 'Score', type: 'number', options: [] }],
+        views: [],
+      },
+    });
+    expect(seeded.ok).toBe(true);
+    await mountDatabase();
+    await act(async () => selectRow('Alpha'));
+    const before = session.getState();
+
+    const menu = await openActionsMenu();
+    await chooseMenuItem(menu, 'Preview move…');
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.querySelector('[data-testid="row-move-preview-only"]')?.textContent).toMatch(/no rows will be moved/i);
+    expect(dialog?.textContent).toContain('YAML fields kept with these rows');
+    expect(dialog?.textContent).toContain('source: "synthetic"');
+    const destination = dialog?.querySelector<HTMLSelectElement>('[data-testid="row-move-preview-destination"]');
+    expect(destination?.value).toBe('db-conflict');
+    const mapping = dialog?.querySelector<HTMLSelectElement>('select[aria-label="Map Label to"]');
+    expect(mapping).not.toBeNull();
+    await act(async () => {
+      mapping!.value = 'score';
+      mapping!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toMatch(/cannot map/i);
+    expect(session.getState()).toBe(before);
+    expect(copyMock).not.toHaveBeenCalled();
+    expect(host?.querySelector<HTMLInputElement>('input[aria-label="Select Alpha"]')?.checked).toBe(true);
+
+    await act(async () => {
+      dialog?.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
+    });
+    expect(session.getState()).toBe(before);
+    expect(host?.querySelector<HTMLInputElement>('input[aria-label="Select Alpha"]')?.checked).toBe(true);
+  });
+
   it('uses arranged grouped order for copy and duplicate batches', async () => {
     const session = await openDatabase(false, { groupBy: 'checked', groupOrder: ['true', 'false'] });
     await mountDatabase();

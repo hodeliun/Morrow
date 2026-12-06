@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Check, Copy, MoreHorizontal, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Copy, Eye, MoreHorizontal, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import {
   isReadOnlyTimestampPropType,
@@ -32,6 +32,7 @@ export type BulkEditAction =
 export interface BulkRowActions {
   onInsert: (placement: 'before' | 'after') => void;
   onCopy: () => void;
+  onPreviewMove?: () => void;
   onDuplicate: () => void;
   onTrash: () => void;
   onMove?: (direction: 'up' | 'down') => void;
@@ -214,6 +215,9 @@ export function BulkEditBar({
             { label: t('database.rowInsertBefore'), icon: Plus, onSelect: () => rowActions.onInsert('before') },
             { label: t('database.rowInsertAfter'), icon: Plus, onSelect: () => rowActions.onInsert('after') },
             { label: t('database.rowCopy'), icon: Copy, onSelect: rowActions.onCopy },
+            ...(rowActions.onPreviewMove
+              ? [{ label: t('database.rowMovePreview'), icon: Eye, onSelect: rowActions.onPreviewMove }]
+              : []),
             { label: t('database.rowDuplicate'), icon: Copy, onSelect: rowActions.onDuplicate },
             ...(rowActions.onMove
               ? [

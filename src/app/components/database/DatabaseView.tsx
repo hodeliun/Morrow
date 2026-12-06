@@ -152,6 +152,7 @@ import {
   updateView,
 } from './data';
 import { BulkEditBar, toggleRowSelection } from './BulkEdit';
+import { RowMovePreviewDialog } from './RowMovePreviewDialog';
 import { Grouped, Limited } from './Grouped';
 import { AutomationsPanel } from './AutomationsPanel';
 import { DashboardView } from './DashboardView';
@@ -349,6 +350,12 @@ export function DatabaseView({
     scope: selectionScope,
     ids: new Set(),
   }));
+  const [movePreview, setMovePreview] = useState<{
+    session: ReturnType<typeof getSession>;
+    generation: number;
+    state: WorkspaceState;
+    rowIds: PageId[];
+  } | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ rowId: PageId; token: number } | null>(null);
   const focusToken = useRef(0);
   const requestRowFocus = (rowId: PageId) => {
@@ -521,6 +528,23 @@ export function DatabaseView({
   };
 
   const selectedRowIds = selectedRows.map((row) => row.id);
+  const openMovePreview = () => {
+    if (!selectedRowIds.length) return;
+    const prepared = prepareRowAction(selectedRowIds);
+    if (!prepared) return;
+    setMovePreview({ ...prepared, rowIds: [...selectedRowIds] });
+  };
+  const movePreviewProblem = movePreview
+    ? rowActionProblem(editable, movePreview.session, movePreview.generation, page.id, movePreview.rowIds)
+    : null;
+  const movePreviewStale = Boolean(
+    movePreview && (
+      movePreviewProblem ||
+      movePreview.session.isClosed ||
+      movePreview.session.getState() !== movePreview.state ||
+      !movePreview.rowIds.every((id) => renderedRowIds.includes(id))
+    ),
+  );
   const visibleRowIds = renderedRowIds;
   const reorderableView =
     canReorderWithView(visibleRowIds, searchView ?? view, state) &&
@@ -838,6 +862,7 @@ export function DatabaseView({
           rowActions={{
             onInsert: insertSelectedRow,
             onCopy: () => void copySelectedRows(),
+            onPreviewMove: openMovePreview,
             onDuplicate: duplicateSelectedRows,
             onTrash: trashSelectedRows,
             onMove: moveSelectedRows,
@@ -956,6 +981,16 @@ export function DatabaseView({
           view={tabMenu.view}
           anchor={tabMenu.anchor}
           onClose={() => setTabMenu(null)}
+        />
+      )}
+      {movePreview && (
+        <RowMovePreviewDialog
+          state={movePreview.state}
+          sourceDatabaseId={page.id}
+          rowIds={movePreview.rowIds}
+          protectedIds={protectedRowIds(movePreview.session)}
+          stale={movePreviewStale}
+          onClose={() => setMovePreview(null)}
         />
       )}
     </section>
