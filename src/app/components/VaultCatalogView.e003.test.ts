@@ -368,9 +368,11 @@ describe('integrated vault catalog view', () => {
     mounts.push(view);
     await view.render(vault);
 
-    expect(view.container.querySelectorAll('[data-testid="vault-catalog-open-file"]')).toHaveLength(2);
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-open-file"]')).toHaveLength(3);
     expect(view.container.querySelectorAll('[data-testid="vault-catalog-reveal-file"]')).toHaveLength(2);
-    expect(view.container.querySelector('[data-file-path="Media/Preview.pdf"] button')).toBeNull();
+    expect(
+      view.container.querySelector('[data-file-path="Media/Preview.pdf"] [data-testid="vault-catalog-open-file"]'),
+    ).not.toBeNull();
 
     await act(async () => {
       view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
@@ -470,6 +472,69 @@ describe('integrated vault catalog view', () => {
     });
     expect(actOnFile).not.toHaveBeenCalled();
     expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('opens an internal PDF as its own tab without changing the saved extension preference or note storage', async () => {
+    setPreferences({ fileOpenPreferences: { pdf: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-pdf-vault', name: 'PDF vault' }),
+      listFilesPage: async () => page(64, [entry('Manuals/Review.pdf')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const sourceTabId = getTabs().active;
+    const storedFilesBefore = await session!.listVaultFiles();
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    const tabs = getTabs();
+    const activeTab = tabs.tabs.find((tab) => tab.id === tabs.active);
+    expect(tabs.tabs).toHaveLength(tabsBefore + 1);
+    expect(parseRoute(activeTab?.hash ?? '')).toEqual({
+      name: 'pdf',
+      path: 'Manuals/Review.pdf',
+      vaultId: 'catalog-pdf-vault',
+      originTabId: sourceTabId,
+    });
+    expect(getPreferences().fileOpenPreferences.pdf).toEqual({ mode: 'internal' });
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('keeps PDF system opening routed through the selected file action', async () => {
+    setPreferences({ fileOpenPreferences: { pdf: { mode: 'system' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-pdf-system', name: 'PDF vault' }),
+      listFilesPage: async () => page(65, [entry('Manuals/System.pdf')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).toHaveBeenCalledWith('Manuals/System.pdf', 65, 'open', undefined);
+    expect(getTabs().tabs).toHaveLength(tabsBefore);
+    expect(getPreferences().fileOpenPreferences.pdf).toEqual({ mode: 'system' });
   });
 
   it('shows an invalid image path in the catalog instead of silently navigating home', async () => {

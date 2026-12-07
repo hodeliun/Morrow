@@ -32,6 +32,7 @@ const MAX_CURSOR_BYTES: usize = 8192;
 const MAX_CURSOR_NAME_BYTES: usize = 1024;
 const MAX_RELATIVE_PATH_BYTES: usize = 4096;
 const MAX_CATALOG_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_CATALOG_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const TEMP_MARK: &str = ".morrow-tmp-";
 const MOVE_MARK: &str = ".morrow-move-";
 #[cfg(windows)]
@@ -90,6 +91,17 @@ pub struct VaultFileActionResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultImageReadStatus {
+    NotFound,
+    Blocked,
+    InvalidResource,
+    Stale,
+    TooLarge,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultPdfReadStatus {
     NotFound,
     Blocked,
     InvalidResource,
@@ -742,6 +754,28 @@ fn image_read_io_status(error: &io::Error) -> VaultImageReadStatus {
     }
 }
 
+fn pdf_read_action_status(status: VaultFileActionStatus) -> VaultPdfReadStatus {
+    match status {
+        VaultFileActionStatus::NotFound => VaultPdfReadStatus::NotFound,
+        VaultFileActionStatus::Blocked => VaultPdfReadStatus::Blocked,
+        VaultFileActionStatus::InvalidResource => VaultPdfReadStatus::InvalidResource,
+        VaultFileActionStatus::Stale => VaultPdfReadStatus::Stale,
+        VaultFileActionStatus::Unavailable => VaultPdfReadStatus::Unavailable,
+        VaultFileActionStatus::Opened
+        | VaultFileActionStatus::Revealed
+        | VaultFileActionStatus::NoAssociation
+        | VaultFileActionStatus::Failed => VaultPdfReadStatus::Failed,
+    }
+}
+
+fn pdf_read_io_status(error: &io::Error) -> VaultPdfReadStatus {
+    match error.kind() {
+        io::ErrorKind::NotFound => VaultPdfReadStatus::NotFound,
+        io::ErrorKind::PermissionDenied => VaultPdfReadStatus::Blocked,
+        _ => VaultPdfReadStatus::Failed,
+    }
+}
+
 /// Reads one image through the same pinned, generation-authorized target used by catalog actions.
 /// The renderer always receives image bytes and never a filesystem URL or document markup.
 pub(crate) fn read_image(
@@ -787,6 +821,54 @@ pub(crate) fn read_image(
     {
         let _ = target;
         Err(VaultImageReadStatus::Unavailable)
+    }
+}
+
+/// Reads one PDF through a generation-scoped pinned target for the dedicated read-only viewer.
+/// The renderer receives bounded bytes, never a filesystem URL or a write capability.
+pub(crate) fn read_pdf(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+) -> Result<Vec<u8>, VaultPdfReadStatus> {
+    let name = requested
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(VaultPdfReadStatus::InvalidResource)?;
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension != "pdf" {
+        return Err(VaultPdfReadStatus::InvalidResource);
+    }
+
+    let mut target = action_target(snapshot, requested, VaultFileAction::Open)
+        .map_err(pdf_read_action_status)?;
+    #[cfg(any(unix, windows))]
+    {
+        let file = &mut target._pin._file;
+        let size = file
+            .metadata()
+            .map_err(|error| pdf_read_io_status(&error))?
+            .len();
+        if size > MAX_CATALOG_PDF_BYTES {
+            return Err(VaultPdfReadStatus::TooLarge);
+        }
+        let mut data = Vec::with_capacity(size.min(MAX_CATALOG_PDF_BYTES) as usize);
+        file.take(MAX_CATALOG_PDF_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| pdf_read_io_status(&error))?;
+        if data.len() as u64 > MAX_CATALOG_PDF_BYTES {
+            return Err(VaultPdfReadStatus::TooLarge);
+        }
+        Ok(data)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        Err(VaultPdfReadStatus::Unavailable)
     }
 }
 
@@ -1184,6 +1266,50 @@ mod tests {
         assert_eq!(
             read_image(&snapshot, "Media/huge.jpg").unwrap_err(),
             VaultImageReadStatus::TooLarge
+        );
+
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pdf_reads_are_read_only_path_safe_and_bounded() {
+        let root = test_root("pdf-read");
+        fs::create_dir_all(root.join("Media")).unwrap();
+        fs::write(
+            root.join("Media/official.PDF"),
+            b"%PDF-1.4 synthetic PDF bytes",
+        )
+        .unwrap();
+        fs::write(root.join("Media/photo.png"), b"not a PDF").unwrap();
+        fs::write(root.join("Media/.hidden.pdf"), b"hidden PDF").unwrap();
+        let huge = fs::File::create(root.join("Media/huge.pdf")).unwrap();
+        huge.set_len(MAX_CATALOG_PDF_BYTES + 1).unwrap();
+        let snapshot = snapshot_for(&root, 116);
+
+        assert_eq!(
+            read_pdf(&snapshot, "Media/official.PDF").unwrap(),
+            b"%PDF-1.4 synthetic PDF bytes"
+        );
+        assert_eq!(
+            read_pdf(&snapshot, "Media/photo.png").unwrap_err(),
+            VaultPdfReadStatus::InvalidResource
+        );
+        assert_eq!(
+            read_pdf(&snapshot, "Media/missing.pdf").unwrap_err(),
+            VaultPdfReadStatus::NotFound
+        );
+        assert_eq!(
+            read_pdf(&snapshot, "../outside.pdf").unwrap_err(),
+            VaultPdfReadStatus::Blocked
+        );
+        assert_eq!(
+            read_pdf(&snapshot, "Media/.hidden.pdf").unwrap_err(),
+            VaultPdfReadStatus::Blocked
+        );
+        assert_eq!(
+            read_pdf(&snapshot, "Media/huge.pdf").unwrap_err(),
+            VaultPdfReadStatus::TooLarge
         );
 
         drop(snapshot);

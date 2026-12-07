@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_VAULT_CATALOG_IMAGE_PATH_BYTES, validateVaultCatalogImagePath } from '../core/vaultFiles';
+import {
+  MAX_VAULT_CATALOG_IMAGE_PATH_BYTES,
+  MAX_VAULT_CATALOG_PDF_PATH_BYTES,
+  validateVaultCatalogImagePath,
+  validateVaultCatalogPdfPath,
+} from '../core/vaultFiles';
 import { parseRoute, routeHash } from './router';
 
 describe('catalog route', () => {
@@ -20,6 +25,20 @@ describe('catalog route', () => {
     expect(parseRoute('#/image?path=Media%2FPhoto.pdf&vault=vault-test-1')).toEqual({ name: 'home' });
   });
 
+  it('round-trips a scoped PDF resource route and rejects unsafe or non-PDF paths', () => {
+    const route = { name: 'pdf', path: ' Manual/Guide 1.PDF', vaultId: 'vault-pdf-1' } as const;
+    expect(parseRoute(routeHash(route))).toEqual(route);
+    expect(
+      parseRoute(routeHash({ ...route, path: '../outside.pdf' })),
+    ).toEqual({ name: 'home' });
+    expect(
+      parseRoute(routeHash({ ...route, path: 'Manual/Photo.png' })),
+    ).toEqual({ name: 'home' });
+    expect(parseRoute('#/pdf?path=Manual%2FGuide.pdf&vault=vault-pdf-1&extra=1')).toEqual({
+      name: 'home',
+    });
+  });
+
   it('preserves exact catalog names and accepts paths up to the native UTF-8 byte limit', () => {
     for (const path of [' Photo.png', `${'x'.repeat(600)}.png`, `${'界'.repeat(1364)}.png`]) {
       const route = { name: 'image', path, vaultId: 'vault-test-1', originTabId: 'catalog-tab' } as const;
@@ -32,5 +51,22 @@ describe('catalog route', () => {
     expect(validateVaultCatalogImagePath('%2e%2e/outside.png')).toMatchObject({ ok: false, reason: 'unsafe' });
     expect(parseRoute(routeHash({ name: 'image', path: '../outside.png', vaultId: 'vault-test-1' })))
       .toEqual({ name: 'home' });
+  });
+
+  it('preserves exact PDF names and enforces the native UTF-8 path byte limit', () => {
+    for (const path of [' Guide.pdf', 'Manual/' + 'x'.repeat(600) + '.pdf', 'Manual/' + '界'.repeat(1360) + '.pdf']) {
+      expect(new TextEncoder().encode(path).byteLength).toBeLessThanOrEqual(MAX_VAULT_CATALOG_PDF_PATH_BYTES);
+      const route = { name: 'pdf', path, vaultId: 'vault-pdf-2', originTabId: 'catalog-tab' } as const;
+      expect(parseRoute(routeHash(route))).toEqual(route);
+    }
+    expect(validateVaultCatalogPdfPath(' Manual.pdf')).toEqual({ ok: true, value: ' Manual.pdf' });
+    expect(validateVaultCatalogPdfPath('Manual/' + '界'.repeat(1365) + '.pdf')).toMatchObject({
+      ok: false,
+      reason: 'too-long',
+    });
+    expect(validateVaultCatalogPdfPath('%2e%2e/outside.pdf')).toMatchObject({
+      ok: false,
+      reason: 'unsafe',
+    });
   });
 });

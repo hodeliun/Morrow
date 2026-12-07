@@ -9,6 +9,7 @@ import type {
   VaultFileActionResult,
   VaultFilePage,
   VaultImageReadStatus,
+  VaultPdfReadStatus,
 } from './desktop';
 import type { OpenApplication } from './fileOpening';
 import { createVaultFilePageSession, usesLegacyMobileSystemOpen } from './vaultCatalogBridge';
@@ -81,6 +82,16 @@ function imageReadStatus(error: unknown): VaultImageReadStatus {
   return 'failed';
 }
 
+function pdfReadStatus(error: unknown): VaultPdfReadStatus {
+  const message = String(error).toLowerCase();
+  for (const status of ['notfound', 'blocked', 'invalidresource', 'stale', 'toolarge', 'unavailable'] as const) {
+    if (message.includes(`morrow-pdf:${status}`))
+      return status === 'notfound' ? 'notFound' : status === 'invalidresource' ? 'invalidResource' :
+        status === 'toolarge' ? 'tooLarge' : status;
+  }
+  return 'failed';
+}
+
 async function bytesOrNull(command: string, args: Record<string, unknown>): Promise<Uint8Array | null> {
   try {
     return new Uint8Array(await invoke<ArrayBuffer>(command, args));
@@ -132,6 +143,17 @@ export function tauriBridge(): DesktopBridge | null {
         return { status: 'ready', data: new Uint8Array(data) };
       } catch (error) {
         return { status: imageReadStatus(error), data: null };
+      }
+    },
+    async (request) => {
+      try {
+        const data = await invoke<ArrayBuffer>('vault_catalog_read_pdf', {
+          path: request.path,
+          generation: request.generation,
+        });
+        return { status: 'ready', data: new Uint8Array(data) };
+      } catch (error) {
+        return { status: pdfReadStatus(error), data: null };
       }
     },
   );
@@ -353,6 +375,7 @@ export function tauriBridge(): DesktopBridge | null {
       actOnFile: (path, generation, action, applicationId) =>
         vaultFilePages.actOnFile(path, generation, action, applicationId),
       readCatalogImage: (path, generation) => vaultFilePages.readImageAtGeneration(path, generation),
+      readCatalogPdf: (path, generation) => vaultFilePages.readPdfAtGeneration(path, generation),
       subscribeGeneration: (listener) => vaultFilePages.subscribeGeneration(listener),
       listOpenApplications: (extension) => invoke<OpenApplication[]>('vault_open_applications', { extension }),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { validateVaultCatalogImagePath } from '../../core/vaultFiles';
+import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../../core/vaultFiles';
 import { t } from '../i18n';
 import { desktop } from '../platform/desktop';
 import type {
@@ -12,7 +12,7 @@ import { getPreferences } from '../platform/preferences';
 import { internalViewerForExtension, resolveFileOpenRoute } from '../platform/fileOpening';
 import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
 import { routeHash } from '../router';
-import { openImageResourceTab, usePane } from '../tabs';
+import { openImageResourceTab, openPdfResourceTab, usePane } from '../tabs';
 import { TopBar } from './TopBar';
 
 // The catalog acts on listed files only through the generation-bound host capability.
@@ -62,7 +62,8 @@ function supportsFileActions(entry: VaultFileMetadata): boolean {
 }
 
 function supportsOpenAction(entry: VaultFileMetadata): boolean {
-  return supportsFileActions(entry) || (entry.kind === 'file' && internalViewerForExtension(entry.path) === 'image');
+  return supportsFileActions(entry) ||
+    (entry.kind === 'file' && ['image', 'pdf'].includes(internalViewerForExtension(entry.path) ?? ''));
 }
 
 function actionStatusText(
@@ -244,13 +245,14 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
       ? resolveFileOpenRoute(path, getPreferences().fileOpenPreferences)
       : null;
     const opensInternalImage = route?.preference.mode === 'internal' && route.internalViewer === 'image';
+    const opensInternalPdf = route?.preference.mode === 'internal' && route.internalViewer === 'pdf';
     if (
       !identityId ||
       generation === null ||
       generation === undefined ||
       !entry ||
       (action === 'open' ? !supportsOpenAction(entry) : !supportsFileActions(entry)) ||
-      (!act && !opensInternalImage)
+      (!act && !opensInternalImage && !opensInternalPdf)
     ) {
       setFileAction({
         path,
@@ -292,13 +294,41 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
       return;
     }
 
+    if (opensInternalPdf) {
+      const checkedPath = validateVaultCatalogPdfPath(path);
+      if (!checkedPath.ok) {
+        setFileAction({
+          path,
+          action,
+          status: 'invalidResource',
+          identity: identityId,
+          generation,
+        });
+        return;
+      }
+      const hash = routeHash({ name: 'pdf', path: checkedPath.value, vaultId: identityId });
+      const result = openPdfResourceTab(hash, pane);
+      if (result !== 'opened') {
+        setFileAction({
+          path,
+          action,
+          status: result === 'invalid' ? 'invalidResource' : 'unavailable',
+          identity: identityId,
+          generation,
+        });
+        return;
+      }
+      setFileAction(null);
+      return;
+    }
+
     const token = ++fileActionToken.current;
     setFileAction({ path, action, status: 'running', identity: identityId, generation });
     const preference = route?.preference ?? null;
     let result: Awaited<ReturnType<NonNullable<VaultCatalogBridge['actOnFile']>>>;
     if (route?.preference.mode === 'internal') {
       // The integrated catalog only owns native DOCX/PSD files; internal viewers are opened by the
-      // attachment router, which has a WorkspaceSession and can bind reads to that session.
+      // attachment or resource router, which can bind reads to the active workspace session.
       result = { generation, status: 'unavailable' };
     } else if (preference?.mode === 'application' && !preference.applicationId) {
       result = { generation, status: 'unavailable' };

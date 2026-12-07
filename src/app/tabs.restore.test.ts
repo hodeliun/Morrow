@@ -592,6 +592,154 @@ describe('saved two-pane session restore', () => {
     expect(JSON.parse(storage.values.get(KEY)!).tabs.some((tab: { target: string }) => tab.target === image.hash)).toBe(false);
   });
 
+  it('opens and closes a PDF tab in its selected v2 pane while restoring that pane source', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    tabs.activateTab('legacy-one');
+    expect(tabs.getTabs().active).toBe('legacy-one');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const beforeLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }));
+    const { parseRoute, routeHash } = await import('./router');
+    const result = tabs.openPdfResourceTab(
+      routeHash({ name: 'pdf', path: 'Manuals/Guide 1.pdf', vaultId: 'pdf-vault' }),
+      'second',
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const pdf = state.tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    expect(leaves.map(({ id }) => id)).toEqual(beforeLeaves.map(({ id }) => id));
+    expect(leaves.find((leaf) => leaf.id === 'first')?.tabId).toBe('legacy-one');
+    expect(tabs.routeHashForPane('first')).toBe('#/page/pane-test-alpha');
+    expect(tabs.routeHashForPane('second')).toBe(pdf.hash);
+    expect(parseRoute(pdf.hash)).toMatchObject({
+      name: 'pdf',
+      path: 'Manuals/Guide 1.pdf',
+      vaultId: 'pdf-vault',
+      originTabId: 'legacy-two',
+    });
+
+    tabs.closeTab(pdf.id);
+    state = tabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(leaves.map(({ id, tabId }) => ({ id, tabId }))).toEqual(beforeLeaves);
+    expect(state.tabs.some((tab) => tab.id === pdf.id)).toBe(false);
+    expect(state.closed.at(-1)).toBe(pdf.hash);
+  });
+
+  it('restores a V1 PDF origin when closing even if another tab is to its right', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { parseRoute, routeHash } = await import('./router');
+    const sourceHash = tabs.getTabs().tabs.find((tab) => tab.id === 'tab-one')!.hash;
+    const result = tabs.openPdfResourceTab(
+      routeHash({ name: 'pdf', path: 'Manuals/Guide.pdf', vaultId: 'pdf-vault' }),
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    const pdf = state.tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    expect(parseRoute(pdf.hash)).toMatchObject({ name: 'pdf', originTabId: 'tab-one' });
+    expect(state.tabs.map((tab) => tab.id)).toContain('tab-two');
+
+    tabs.closeTab(pdf.id);
+    state = tabs.getTabs();
+    expect(state.active).toBe('tab-one');
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.hash).toBe(sourceHash);
+    expect(state.tabs.some((tab) => tab.id === 'tab-two')).toBe(true);
+  });
+
+  it('keeps a pinned V1 source through restart and restores it when the PDF resource closes', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    let tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.setTabPinned('tab-one', true);
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Pinned.pdf', vaultId: 'pdf-vault' }));
+    const resourceHash = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!.hash;
+
+    tabs = await loadTabs();
+    let state = tabs.getTabs();
+    const pdf = state.tabs.find((tab) => tab.hash === resourceHash)!;
+    expect(pdf).toBeDefined();
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.pinned).toBe(true);
+
+    tabs.closeTab(pdf.id);
+    state = tabs.getTabs();
+    expect(state.active).toBe('tab-one');
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.pinned).toBe(true);
+    expect(state.closed.at(-1)).toBe(resourceHash);
+  });
+
+  it('discards a stale V1 PDF route without keeping its path in closed tabs', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Same Name.pdf', vaultId: 'old-vault' }));
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+
+    expect(tabs.discardPdfResourceTabForPane('main')).toBe(true);
+    const state = tabs.getTabs();
+    expect(state.tabs.some((tab) => tab.id === pdf.id)).toBe(false);
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.hash).toBe('#/page/pane-test-alpha');
+    expect(state.active).toBe('tab-one');
+    expect(state.closed).not.toContain(pdf.hash);
+    expect(JSON.stringify(state)).not.toContain('Same Name.pdf');
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.pdf');
+  });
+
+  it('hides a pinned stale V1 PDF path while keeping the pinned tab shell', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { routeHash, parseRoute } = await import('./router');
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Pinned Old.pdf', vaultId: 'old-vault' }));
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    tabs.setTabPinned(pdf.id, true);
+
+    expect(tabs.discardPdfResourceTabForPane('main')).toBe(true);
+    const state = tabs.getTabs();
+    const hidden = state.tabs.find((tab) => tab.id === pdf.id)!;
+    expect(hidden.pinned).toBe(true);
+    expect(parseRoute(hidden.hash).name).toBe('home');
+    expect(hidden.hash).toBe('#/');
+    expect(state.closed).not.toContain(pdf.hash);
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Pinned Old.pdf');
+  });
+
+  it('discards a stale PDF path from its v2 pane and restores the pane origin', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openPdfResourceTab(
+      routeHash({ name: 'pdf', path: 'Manuals/Same Name.pdf', vaultId: 'old-vault' }),
+      'second',
+    );
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+
+    expect(tabs.discardPdfResourceTabForPane('second')).toBe(true);
+    const state = tabs.getTabs();
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(state.tabs.some((tab) => tab.id === pdf.id)).toBe(false);
+    expect(state.closed).not.toContain(pdf.hash);
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.pdf');
+  });
+
+  it('keeps a pinned V2 PDF resource open when its pane close shortcut runs', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Pinned V2.pdf', vaultId: 'pdf-vault' }), 'second');
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    tabs.setTabPinned(pdf.id, true);
+
+    tabs.closeTab(pdf.id);
+    const state = tabs.getTabs();
+    expect(state.tabs.find((tab) => tab.id === pdf.id)).toMatchObject({ hash: pdf.hash, pinned: true });
+    expect(tabs.routeHashForPane('second')).toBe(pdf.hash);
+    expect(state.closed).not.toContain(pdf.hash);
+  });
+
   it('reopens a v0 single-tab two-column layout with an empty pane, then persists a new group in it', async () => {
     const source = legacyFixture();
     source.tabs.splice(1);

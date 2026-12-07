@@ -65,6 +65,14 @@ export interface VaultImageReadResult {
   data: Uint8Array | null;
 }
 
+export type VaultPdfReadStatus = VaultImageReadStatus;
+
+export interface VaultPdfReadResult {
+  generation: number;
+  status: VaultPdfReadStatus;
+  data: Uint8Array | null;
+}
+
 export interface DesktopVaultApi {
   state(): Promise<{
     current: string | null;
@@ -101,6 +109,8 @@ export interface DesktopVaultApi {
   ): Promise<VaultFileActionResult>;
   // Reads one supported image from the catalog capability bound to the listed generation.
   readCatalogImage?(path: string, generation: number): Promise<VaultImageReadResult>;
+  // Reads one bounded PDF from a pinned target bound to the listed native vault generation.
+  readCatalogPdf?(path: string, generation: number): Promise<VaultPdfReadResult>;
   subscribeGeneration?(listener: () => void): () => void;
   listOpenApplications?(extension: string): Promise<OpenApplication[]>;
   reveal(path?: string): Promise<void>;

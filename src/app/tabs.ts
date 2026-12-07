@@ -31,7 +31,7 @@ import {
 } from './paneLayoutStorage';
 import type { CurrentTabsSnapshot, LegacyTabsSnapshot, PaneTabsWriteResult } from './paneLayoutStorage';
 import { clearReadingPlaceInstances, setReadingPlaceInstanceTargets } from './readingPlace';
-import { validateVaultCatalogImagePath } from '../core/vaultFiles';
+import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../core/vaultFiles';
 import { internalViewerForExtension } from './platform/fileOpening';
 
 export type PaneId = string;
@@ -170,6 +170,30 @@ function isLocalRouteHash(hash: string): boolean {
       onlyQueryKeys(['path', 'vault', 'from']) &&
       checked.ok &&
       internalViewerForExtension(checked.value) === 'image' &&
+      vaultId.trim().length > 0 &&
+      vaultId.length <= 256 &&
+      (!params.has('from') ||
+        (Boolean(originTabId) &&
+          originTabId!.length <= 128 &&
+          ![...originTabId!].some((character) => {
+            const code = character.charCodeAt(0);
+            return code < 0x20 || code === 0x7f;
+          }))) &&
+      ![...vaultId].some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 0x20 || code === 0x7f;
+      })
+    );
+  }
+  if (name === 'pdf') {
+    const checked = validateVaultCatalogPdfPath(params.get('path') ?? '');
+    const vaultId = params.get('vault') ?? '';
+    const originTabId = params.get('from');
+    return (
+      segments.length === 1 &&
+      onlyQueryKeys(['path', 'vault', 'from']) &&
+      checked.ok &&
+      internalViewerForExtension(checked.value) === 'pdf' &&
       vaultId.trim().length > 0 &&
       vaultId.length <= 256 &&
       (!params.has('from') ||
@@ -1643,15 +1667,27 @@ export function openTab(hash = '#/', options: { background?: boolean } = {}): vo
   go(hash);
 }
 
-export type OpenImageResourceTabResult = 'opened' | 'invalid' | 'unavailable';
+export type OpenResourceTabResult = 'opened' | 'invalid' | 'unavailable';
+export type OpenImageResourceTabResult = OpenResourceTabResult;
 
-/** Opens an image as a resource instance without changing the pane tree or replacing another tab. */
-export function openImageResourceTab(hash: string, pane: PaneId = targetPane()): OpenImageResourceTabResult {
-  if (!hash.startsWith('#/image?') || !isLocalRouteHash(hash)) return 'invalid';
+/** Opens a resource as its own instance without changing the pane tree or replacing another tab. */
+function openResourceTab(
+  hash: string,
+  resource: 'image' | 'pdf',
+  pane: PaneId = targetPane(),
+): OpenResourceTabResult {
+  if (!hash.startsWith('#/' + resource + '?') || !isLocalRouteHash(hash)) return 'invalid';
   const now = current();
+  const params = new URLSearchParams(hash.slice(hash.indexOf('?') + 1));
+  if (resource === 'pdf' && !now.layoutMode && !params.has('from')) {
+    const source = now.tabs.find((tab) => tab.id === now.active);
+    if (source) params.set('from', source.id);
+  }
+  const target = '#/' + resource + '?' + params.toString();
+  if (!isLocalRouteHash(target)) return 'invalid';
   if (!now.layoutMode) {
     if (now.tabs.length >= MAX_TABS) return 'unavailable';
-    openTab(hash);
+    openTab(target);
     return 'opened';
   }
   if (!now.layoutTemplate) return 'unavailable';
@@ -1660,10 +1696,9 @@ export function openImageResourceTab(hash: string, pane: PaneId = targetPane()):
   const leaf = paneId ? visiblePaneLeaves(now.layoutTemplate).find((item) => item.id === paneId) : undefined;
   if (!paneId || !leaf) return 'unavailable';
   const source = layoutTabForPane(paneId, now);
-  const params = new URLSearchParams(hash.slice(hash.indexOf('?') + 1));
   if (source && !params.has('from')) params.set('from', source.id);
-  const target = `#/image?${params.toString()}`;
-  if (!isLocalRouteHash(target)) return 'invalid';
+  const paneTarget = '#/' + resource + '?' + params.toString();
+  if (!isLocalRouteHash(paneTarget)) return 'invalid';
 
   const layout = currentSnapshot(now);
   const promoteSource = source && !layout.tabs.some((instance) => instance.id === source.id);
@@ -1695,10 +1730,10 @@ export function openImageResourceTab(hash: string, pane: PaneId = targetPane()):
         ...(source!.pinned ? { pinned: true } : {}),
       }]
     : [];
-  const imageInstance: PaneTabInstance<string> = {
+  const resourceInstance: PaneTabInstance<string> = {
     id,
     groupId: id,
-    target,
+    target: paneTarget,
     back: [],
     forward: [],
   };
@@ -1706,7 +1741,7 @@ export function openImageResourceTab(hash: string, pane: PaneId = targetPane()):
     ...layout,
     root: replaceLeafAssignments(layout.root, new Map([[paneId, id]])),
     focusedPaneId: paneId,
-    tabs: [...layout.tabs, ...promoted, imageInstance],
+    tabs: [...layout.tabs, ...promoted, resourceInstance],
   };
   const runtimePaneTargets = { ...now.runtimePaneTargets };
   delete runtimePaneTargets[paneId];
@@ -1724,8 +1759,18 @@ export function openImageResourceTab(hash: string, pane: PaneId = targetPane()):
     layoutTemplate: nextLayout,
     runtimePaneTargets,
   });
-  if (paneId === layoutPrimaryPane()) go(target);
+  if (paneId === layoutPrimaryPane()) go(paneTarget);
   return 'opened';
+}
+
+/** Opens an image as a resource instance without changing the pane tree or replacing another tab. */
+export function openImageResourceTab(hash: string, pane: PaneId = targetPane()): OpenImageResourceTabResult {
+  return openResourceTab(hash, 'image', pane);
+}
+
+/** Opens a PDF as a resource instance without changing the pane tree or replacing another tab. */
+export function openPdfResourceTab(hash: string, pane: PaneId = targetPane()): OpenResourceTabResult {
+  return openResourceTab(hash, 'pdf', pane);
 }
 
 export function activateTab(id: string): void {
@@ -1788,10 +1833,10 @@ export function setTabPinned(id: string, pinned: boolean): void {
   set({ ...now, tabs: pinnedFirst(others) });
 }
 
-function closeLayoutImageTab(id: string, now: TabState): void {
+function closeLayoutResourceTab(id: string, now: TabState): void {
   if (!now.layoutMode || !now.layoutTemplate) return;
   const resource = now.tabs.find((tab) => tab.id === id);
-  if (!resource || !resource.hash.startsWith('#/image?')) return;
+  if (!resource || (!resource.hash.startsWith('#/image?') && !resource.hash.startsWith('#/pdf?'))) return;
 
   const layout = currentSnapshot(now);
   if (!layout.tabs.some((instance) => instance.id === id)) return;
@@ -1864,7 +1909,9 @@ function closeLayoutImageTab(id: string, now: TabState): void {
 export function closeTab(id = current().active): void {
   const now = current();
   if (now.layoutMode) {
-    closeLayoutImageTab(id, now);
+    const tab = now.tabs.find((item) => item.id === id);
+    if (tab?.pinned && tab.hash.startsWith('#/pdf?')) return;
+    closeLayoutResourceTab(id, now);
     return;
   }
   if (now.tabs.length <= 1) return;
@@ -1876,9 +1923,65 @@ export function closeTab(id = current().active): void {
     set({ ...now, tabs, closed });
     return;
   }
-  const next = tabs[Math.min(index, tabs.length - 1)]!;
+  const originId = now.tabs[index]!.hash.startsWith('#/pdf?')
+    ? new URLSearchParams(now.tabs[index]!.hash.slice(now.tabs[index]!.hash.indexOf('?') + 1)).get('from')
+    : null;
+  const next = tabs.find((tab) => tab.id === originId) ?? tabs[Math.min(index, tabs.length - 1)]!;
   set({ ...now, tabs, active: next.id, pane: 'main', closed });
   go(next.hash);
+}
+
+function replaceStalePdfWithHome(id: string, resourceHash: string, now: TabState): void {
+  const tabs = now.tabs.map((tab) =>
+    tab.id === id ? { ...tab, hash: '#/', back: [], forward: [] } : tab,
+  );
+  let layoutTemplate = now.layoutTemplate;
+  if (now.layoutMode && layoutTemplate) {
+    layoutTemplate = {
+      ...layoutTemplate,
+      tabs: layoutTemplate.tabs.map((instance) =>
+        instance.id === id ? { ...instance, target: '#/', back: [], forward: [] } : instance,
+      ),
+    };
+  }
+  const closed = now.closed.filter((hash) => hash !== resourceHash);
+  set({ ...now, tabs, closed, layoutTemplate });
+  const primaryHash = now.layoutMode
+    ? routeHashForPane(layoutPrimaryPane() ?? 'main')
+    : tabs.find((tab) => tab.id === now.active)?.hash ?? '#/';
+  if (primaryHash !== window.location.hash) {
+    arriving = primaryHash;
+    history.replaceState(null, '', primaryHash);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  }
+}
+
+/** Discards a PDF resource route when its vault identity no longer matches the open native vault. */
+export function discardPdfResourceTabForPane(pane: PaneId = targetPane()): boolean {
+  const now = current();
+  const id = tabIdForPane(pane);
+  const resource = id ? now.tabs.find((tab) => tab.id === id) : null;
+  if (!id || !resource || !resource.hash.startsWith('#/pdf?') || !isLocalRouteHash(resource.hash)) return false;
+
+  if (resource.pinned || (!now.layoutMode && now.tabs.length <= 1)) {
+    replaceStalePdfWithHome(id, resource.hash, now);
+    return true;
+  }
+
+  closeTab(id);
+  const after = current();
+  if (after.closed.includes(resource.hash)) {
+    set({ ...after, closed: after.closed.filter((hash) => hash !== resource.hash) });
+  }
+  const primaryHash = after.layoutMode
+    ? routeHashForPane(layoutPrimaryPane() ?? 'main')
+    : after.tabs.find((tab) => tab.id === after.active)?.hash ?? '#/';
+  if (primaryHash !== window.location.hash) {
+    arriving = primaryHash;
+    history.replaceState(null, '', primaryHash);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  }
+  return true;
 }
 
 export function closeOtherTabs(id = current().active): void {
