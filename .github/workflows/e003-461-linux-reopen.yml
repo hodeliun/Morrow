@@ -25,9 +25,9 @@ jobs:
       - name: Verify no product differences from pinned source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = '3e34209311aa042983b960dc2f56786825036f3a'
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/e003-461-linux-reopen.yml'
+          git merge-base --is-ancestor '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21' HEAD
+          test "$(git rev-parse '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21^{tree}')" = '3e34209311aa042983b960dc2f56786825036f3a'
+          test "$(git diff --name-only '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21' HEAD)" = '.github/workflows/e003-461-linux-reopen.yml'
       - name: Linux build and display libraries
         shell: bash
         run: |
@@ -39,8 +39,21 @@ jobs:
       - run: npm run build:web
       - name: Build candidate Debian installer
         run: npm run tauri -- build --ci --config src-tauri/tauri.candidate.conf.json --features candidate --bundles deb
-      - name: Assemble candidate artifact and manifest
-        run: node scripts/candidate/package-candidate.mjs --platform linux --arch x64 --output "$RUNNER_TEMP/morrow-461-output" --bundle-dirs src-tauri/target/release/bundle/deb
+      - name: Stage the single tested installer and the canonical demonstration vault
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/morrow-461-output"
+          e="$RUNNER_TEMP/morrow-461-evidence"
+          mkdir -p "$d/Installers" "$e"
+          mapfile -d '' debs < <(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print0)
+          test "${#debs[@]}" -eq 1
+          expected='Morrow Candidate_2.3.0_amd64.deb'
+          cp -- "${debs[0]}" "$d/Installers/$expected"
+          cp -a docs/candidate/DemoVault "$d/DemoVault"
+          dpkg-deb --field "$d/Installers/$expected" Package Version Architecture > "$e/deb-metadata.txt"
+          grep -Fqx 'Architecture: amd64' "$e/deb-metadata.txt"
+          cp -- "$d/Installers/$expected" "$e/$expected"
       - name: Open and reopen the same journal in C.UTF-8, then run en-US control
         shell: bash
         run: |
