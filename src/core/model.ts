@@ -226,9 +226,18 @@ export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'
     (property.fillMode === 'calculated' && isCalculatedScalarType(property.type));
 }
 
-export type NamedControlType = 'text';
+export type NamedControlType = 'text' | 'number' | 'slider' | 'checkbox' | 'date';
 
-/** A page-scoped text input referenced by an inline Markdown marker. */
+export type NamedControlValue = string | number | boolean | null;
+
+/** The scalar constraints supported by the original named-control format. */
+export interface NamedControlFormat {
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+/** A page-scoped scalar input referenced by an inline Markdown marker. */
 export interface NamedControlDef {
   id: string;
   name: string;
@@ -236,8 +245,9 @@ export interface NamedControlDef {
   /** Empty inert field emitted by the earlier scalar-control format. */
   options?: [];
   textFormat?: 'plain' | 'email';
-  value: string | null;
-  defaultValue: string | null;
+  format?: NamedControlFormat;
+  value: NamedControlValue;
+  defaultValue: NamedControlValue;
 }
 
 export interface FormulaBindingSpan {

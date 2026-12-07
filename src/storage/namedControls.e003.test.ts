@@ -17,19 +17,33 @@ describe('named text control vault roundtrip (#452)', () => {
     if (!opened.ok) throw new Error(opened.error);
     activeSession = opened.value;
     const created = activeSession.execute({
-      type: 'page.create', id: 'control-page', parentId: null, title: 'Controls', now: 1,
+      type: 'page.create',
+      id: 'control-page',
+      parentId: null,
+      title: 'Controls',
+      now: 1,
     });
     if (!created.ok) throw new Error(created.error);
     const control = {
-      id: 'summary', name: 'Summary', type: 'text' as const,
-      value: 'Current', defaultValue: 'Initial',
+      id: 'summary',
+      name: 'Summary',
+      type: 'text' as const,
+      value: 'Current',
+      defaultValue: 'Initial',
     };
     const doc = {
       type: 'doc',
-      content: [{
-        type: 'paragraph',
-        content: [{ type: 'namedControl', attrs: { controlId: 'summary', pageId: 'control-page', label: 'Summary', provisional: false } }],
-      }],
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'namedControl',
+              attrs: { controlId: 'summary', pageId: 'control-page', label: 'Summary', provisional: false },
+            },
+          ],
+        },
+      ],
     };
     const saved = activeSession.executeAll([
       { type: 'page.control.configure', id: 'control-page', control, now: 2 },
@@ -44,7 +58,10 @@ describe('named text control vault roundtrip (#452)', () => {
     expect(sourceBeforeDuplicate).toContain('<span data-morrow-control="summary">Summary</span>');
 
     const duplicated = activeSession.execute({
-      type: 'page.duplicate', id: 'control-page', newId: 'control-copy', now: 3,
+      type: 'page.duplicate',
+      id: 'control-page',
+      newId: 'control-copy',
+      now: 3,
     });
     if (!duplicated.ok) throw new Error(duplicated.error);
     expect(await activeSession.flush()).toBe(true);
@@ -59,13 +76,205 @@ describe('named text control vault roundtrip (#452)', () => {
     await activeSession.close();
     activeSession = null;
 
-    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), { delayMs: 0 });
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), {
+      delayMs: 0,
+    });
     if (!reopened.ok) throw new Error(reopened.error);
     activeSession = reopened.value;
     const page = activeSession.getState().pages['control-page']!;
     expect(page.controls).toEqual([control]);
     expect(activeSession.getState().docs['control-page']!.content?.[0]?.content?.[0]).toMatchObject({
-      type: 'namedControl', attrs: { controlId: 'summary', label: 'Summary' },
+      type: 'namedControl',
+      attrs: { controlId: 'summary', label: 'Summary' },
     });
+  });
+
+  it('reopens the T23 scalar fixture with its current values, defaults and inert options', async () => {
+    const fixture = [
+      '---',
+      'morrowControls:',
+      '  - id: contact',
+      '    name: Contact email',
+      '    type: text',
+      '    textFormat: email',
+      '    value: ada@example.com',
+      '    defaultValue: ""',
+      '    options: []',
+      '  - id: amount',
+      '    name: Amount',
+      '    type: number',
+      '    value: 2.5',
+      '    defaultValue: 0',
+      '    options: []',
+      '    format:',
+      '      min: 0',
+      '      max: 10',
+      '      step: 0.5',
+      '  - id: progress',
+      '    name: Slider',
+      '    type: slider',
+      '    value: 6',
+      '    defaultValue: 2',
+      '    options: []',
+      '    format:',
+      '      min: 0',
+      '      max: 10',
+      '      step: 2',
+      '  - id: complete',
+      '    name: Complete',
+      '    type: checkbox',
+      '    value: false',
+      '    defaultValue: true',
+      '    options: []',
+      '  - id: due',
+      '    name: Due date',
+      '    type: date',
+      '    value: 2026-12-07',
+      '    defaultValue: null',
+      '    options: []',
+      '---',
+      '',
+      '# Legacy controls',
+      '',
+      'Email: <span data-morrow-control="contact">Contact email</span>',
+      '',
+      'Amount: <span data-morrow-control="amount">Amount</span>',
+      '',
+      'Slider: <span data-morrow-control="progress">Slider</span>',
+      '',
+      'Done: <span data-morrow-control="complete">Complete</span>',
+      '',
+      'Date: <span data-morrow-control="due">Due date</span>',
+      '',
+    ].join('\n');
+    const vault = new MemoryVault({ 'Legacy controls.md': fixture });
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    activeSession = opened.value;
+
+    const page = Object.values(activeSession.getState().pages).find(
+      (item) => item.title === 'Legacy controls',
+    );
+    expect(page).toBeDefined();
+    expect(activeSession.protectedReasons.has(page!.id)).toBe(false);
+    expect(page!.controls).toMatchObject([
+      {
+        id: 'contact',
+        type: 'text',
+        textFormat: 'email',
+        value: 'ada@example.com',
+        defaultValue: '',
+        options: [],
+      },
+      {
+        id: 'amount',
+        type: 'number',
+        value: 2.5,
+        defaultValue: 0,
+        format: { min: 0, max: 10, step: 0.5 },
+        options: [],
+      },
+      {
+        id: 'progress',
+        type: 'slider',
+        value: 6,
+        defaultValue: 2,
+        format: { min: 0, max: 10, step: 2 },
+        options: [],
+      },
+      { id: 'complete', type: 'checkbox', value: false, defaultValue: true, options: [] },
+      { id: 'due', type: 'date', value: '2026-12-07', defaultValue: null, options: [] },
+    ]);
+    expect(await activeSession.flush()).toBe(true);
+    expect(vault.text('Legacy controls.md')).toBe(fixture);
+
+    await activeSession.close();
+    activeSession = null;
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), {
+      delayMs: 0,
+    });
+    if (!reopened.ok) throw new Error(reopened.error);
+    activeSession = reopened.value;
+    const reopenedPage = Object.values(activeSession.getState().pages).find(
+      (item) => item.title === 'Legacy controls',
+    );
+    expect(reopenedPage?.controls).toEqual(page!.controls);
+    expect(vault.text('Legacy controls.md')).toBe(fixture);
+  });
+
+  it('protects nonrepresentable control metadata without rewriting its bytes', async () => {
+    const fixture = [
+      '---',
+      'morrowControls:',
+      '  - id: choice',
+      '    name: Choice',
+      '    type: select',
+      '    value: alpha',
+      '    defaultValue: alpha',
+      '    options:',
+      '      - id: alpha',
+      '        name: Alpha',
+      '        color: blue',
+      '---',
+      '',
+      'Choice: <span data-morrow-control="choice">Choice</span>',
+      '',
+    ].join('\n');
+    const vault = new MemoryVault({ 'Future control.md': fixture });
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    activeSession = opened.value;
+
+    const page = Object.values(activeSession.getState().pages).find(
+      (item) => item.title === 'Future control',
+    );
+    expect(page).toBeDefined();
+    expect(activeSession.protectedReasons.get(page!.id)).toMatch(/named control metadata/i);
+    expect(await activeSession.flush()).toBe(true);
+    expect(vault.text('Future control.md')).toBe(fixture);
+  });
+
+  it('protects T23 sliders with invalid effective bounds without rewriting their bytes', async () => {
+    const fixture = (formatKey: 'min' | 'max', formatValue: number) =>
+      [
+        '---',
+        'morrowControls:',
+        '  - id: slider',
+        '    name: Slider',
+        '    type: slider',
+        '    value: null',
+        '    defaultValue: null',
+        '    options: []',
+        '    format:',
+        `      ${formatKey}: ${formatValue}`,
+        '---',
+        '',
+        'Value: <span data-morrow-control="slider">Slider</span>',
+        '',
+      ].join('\n');
+    const minimumFixture = fixture('min', 101);
+    const maximumFixture = fixture('max', -1);
+    const vault = new MemoryVault({
+      'Invalid slider minimum.md': minimumFixture,
+      'Invalid slider maximum.md': maximumFixture,
+    });
+    let generatedId = 0;
+    const opened = await WorkspaceSession.open(
+      new VaultRepository(vault, () => `generated-${++generatedId}`),
+      {
+        delayMs: 0,
+      },
+    );
+    if (!opened.ok) throw new Error(opened.error);
+    activeSession = opened.value;
+
+    for (const title of ['Invalid slider minimum', 'Invalid slider maximum']) {
+      const page = Object.values(activeSession.getState().pages).find((item) => item.title === title);
+      expect(page).toBeDefined();
+      expect(activeSession.protectedReasons.get(page!.id)).toMatch(/named control metadata/i);
+    }
+    expect(await activeSession.flush()).toBe(true);
+    expect(vault.text('Invalid slider minimum.md')).toBe(minimumFixture);
+    expect(vault.text('Invalid slider maximum.md')).toBe(maximumFixture);
   });
 });

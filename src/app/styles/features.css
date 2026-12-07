@@ -5603,6 +5603,18 @@ button.calendar-chip {
   background: var(--bg);
   color: var(--text);
 }
+.named-control-value[type='range'] {
+  min-width: 96px;
+  max-width: 150px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.named-control-value[type='checkbox'] {
+  min-width: 0;
+  width: auto;
+  margin: 0 4px;
+}
 .named-control-action {
   padding: 1px 4px;
   font-size: 0.8em;
@@ -5632,6 +5644,17 @@ button.calendar-chip {
 .named-control-popover select {
   min-width: 0;
   width: 100%;
+}
+.named-control-popover .named-control-default-check input {
+  width: auto;
+}
+.named-control-number-format {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.named-control-number-format label {
+  min-width: 0;
 }
 .named-control-actions {
   justify-content: flex-end;

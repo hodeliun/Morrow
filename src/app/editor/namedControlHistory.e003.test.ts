@@ -7,11 +7,19 @@ import type { DocNode, NamedControlDef } from '../../core/model';
 import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
-import { clearPropertyHistory, run, setSession, stepProperties } from '../workspace';
+import { clearPropertyHistory, run, runAll, setSession, stepProperties } from '../workspace';
 import { NamedControl } from './NamedControl';
-import { capturePageEditorRevision, commitPageEditorRevision, registerPageEditorCoordinator } from './pageEditorCoordination';
+import {
+  capturePageEditorRevision,
+  commitPageEditorRevision,
+  registerPageEditorCoordinator,
+} from './pageEditorCoordination';
 import type { PageEditorCoordinator } from './pageEditorCoordination';
-import { hasNamedControlHistory, recordNamedControlConfiguration, stepNamedControlHistory } from './namedControlHistory';
+import {
+  hasNamedControlHistory,
+  recordNamedControlConfiguration,
+  stepNamedControlHistory,
+} from './namedControlHistory';
 
 const TestControl = Node.create({
   name: 'namedControl',
@@ -24,7 +32,11 @@ const TestControl = Node.create({
     label: { default: 'Control' },
     provisional: { default: false },
   }),
-  renderHTML: ({ node }) => ['span', { 'data-morrow-control': node.attrs.controlId }, String(node.attrs.label)],
+  renderHTML: ({ node }) => [
+    'span',
+    { 'data-morrow-control': node.attrs.controlId },
+    String(node.attrs.label),
+  ],
 });
 
 const control: NamedControlDef = {
@@ -57,13 +69,21 @@ afterEach(async () => {
 });
 
 async function setupConfiguredControlHistory(pageId: string) {
-  const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), { delayMs: 0 });
+  const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), {
+    delayMs: 0,
+  });
   if (!opened.ok) throw new Error(opened.error);
   activeSession = opened.value;
   setSession(activeSession);
   clearPropertyHistory();
   const configured: NamedControlDef = { ...control, id: `control-${pageId}`, name: 'Saved control' };
-  const created = activeSession.execute({ type: 'page.create', id: pageId, parentId: null, title: 'Controls', now: 1 });
+  const created = activeSession.execute({
+    type: 'page.create',
+    id: pageId,
+    parentId: null,
+    title: 'Controls',
+    now: 1,
+  });
   if (!created.ok) throw new Error(created.error);
   const initialDoc = activeSession.getState().docs[pageId]!;
   coordinator = registerPageEditorCoordinator(activeSession, pageId, initialDoc, true, () => {});
@@ -76,23 +96,31 @@ async function setupConfiguredControlHistory(pageId: string) {
   coordinator.attach(editor);
   coordinator.ready();
   const provisional = editor.schema.nodes.namedControl!.create({
-    controlId: configured.id, pageId, label: configured.name, provisional: true,
+    controlId: configured.id,
+    pageId,
+    label: configured.name,
+    provisional: true,
   });
   editor.view.dispatch(editor.state.tr.insert(1, provisional));
   const revision = capturePageEditorRevision(editor, pageId);
   expect(revision).not.toBeNull();
   let markerPosition = -1;
   editor.state.doc.descendants((node, position) => {
-    if (node.type.name === 'namedControl' && node.attrs.controlId === configured.id) markerPosition = position;
+    if (node.type.name === 'namedControl' && node.attrs.controlId === configured.id)
+      markerPosition = position;
   });
   const marker = editor.state.doc.nodeAt(markerPosition);
   expect(marker?.type.name).toBe('namedControl');
   const result = commitPageEditorRevision(
     editor,
     revision!,
-    closeHistory(editor.state.tr).setNodeMarkup(markerPosition, undefined, {
-      ...marker!.attrs, label: configured.name, provisional: false,
-    }).setMeta('addToHistory', true),
+    closeHistory(editor.state.tr)
+      .setNodeMarkup(markerPosition, undefined, {
+        ...marker!.attrs,
+        label: configured.name,
+        provisional: false,
+      })
+      .setMeta('addToHistory', true),
     { type: 'configure', control: configured },
   );
   if (!result.ok) throw new Error(result.error);
@@ -114,9 +142,13 @@ describe('named text control history', () => {
     const modified = { ...original, defaultValue: 'Changed only default' };
     let transaction = closeHistory(editor!.state.tr).setMeta('addToHistory', true);
     for (const position of controlPositions(original.id)) {
-      transaction = transaction.setNodeMarkup(position, undefined, { ...editor!.state.doc.nodeAt(position)!.attrs });
+      transaction = transaction.setNodeMarkup(position, undefined, {
+        ...editor!.state.doc.nodeAt(position)!.attrs,
+      });
     }
-    expect(commitPageEditorRevision(editor!, revision, transaction, { type: 'configure', control: modified }).ok).toBe(true);
+    expect(
+      commitPageEditorRevision(editor!, revision, transaction, { type: 'configure', control: modified }).ok,
+    ).toBe(true);
     recordNamedControlConfiguration(editor!, pageId, original.id, original, modified);
     return modified;
   }
@@ -129,7 +161,11 @@ describe('named text control history', () => {
     setSession(activeSession);
     clearPropertyHistory();
     const created = activeSession.execute({
-      type: 'page.create', id: 'control-page', parentId: null, title: 'Controls', now: 1,
+      type: 'page.create',
+      id: 'control-page',
+      parentId: null,
+      title: 'Controls',
+      now: 1,
     });
     if (!created.ok) throw new Error(created.error);
 
@@ -145,7 +181,10 @@ describe('named text control history', () => {
     coordinator.ready();
 
     const provisional = editor.schema.nodes.namedControl!.create({
-      controlId: control.id, pageId: 'control-page', label: 'Summary', provisional: true,
+      controlId: control.id,
+      pageId: 'control-page',
+      label: 'Summary',
+      provisional: true,
     });
     editor.view.dispatch(editor.state.tr.insert(1, provisional));
 
@@ -158,10 +197,18 @@ describe('named text control history', () => {
     });
     const marker = editor.state.doc.nodeAt(markerPosition);
     expect(marker?.type.name).toBe('namedControl');
-    const transaction = closeHistory(editor.state.tr).setMeta('addToHistory', true).setNodeMarkup(markerPosition, undefined, {
-      ...marker!.attrs, label: control.name, provisional: false,
-    }).setMeta('addToHistory', true);
-    const firstSave = commitPageEditorRevision(editor, revision!, transaction, { type: 'configure', control });
+    const transaction = closeHistory(editor.state.tr)
+      .setMeta('addToHistory', true)
+      .setNodeMarkup(markerPosition, undefined, {
+        ...marker!.attrs,
+        label: control.name,
+        provisional: false,
+      })
+      .setMeta('addToHistory', true);
+    const firstSave = commitPageEditorRevision(editor, revision!, transaction, {
+      type: 'configure',
+      control,
+    });
     if (!firstSave.ok) throw new Error(firstSave.error);
     recordNamedControlConfiguration(editor, 'control-page', control.id, null, control);
 
@@ -173,21 +220,30 @@ describe('named text control history', () => {
     expect(stepNamedControlHistory(editor, 'undo')).toBe(true);
     expect(activeSession.getState().pages['control-page']!.controls).toEqual([]);
     expect(editor.getText()).toContain('newer prose');
-    const markerAfterUndo = (editor.getJSON() as DocNode).content?.[0]?.content?.find((item) => item.type === 'namedControl');
+    const markerAfterUndo = (editor.getJSON() as DocNode).content?.[0]?.content?.find(
+      (item) => item.type === 'namedControl',
+    );
     expect(markerAfterUndo).toMatchObject({
-      type: 'namedControl', attrs: { controlId: 'summary', provisional: true },
+      type: 'namedControl',
+      attrs: { controlId: 'summary', provisional: true },
     });
     await activeSession.flush();
-    const literal = vault.paths().map((path) => vault.text(path) ?? '').find((text) => text.includes('newer prose'));
+    const literal = vault
+      .paths()
+      .map((path) => vault.text(path) ?? '')
+      .find((text) => text.includes('newer prose'));
     expect(literal).toContain('newer prose');
     expect(literal).not.toContain('data-morrow-control="summary"');
 
     expect(stepNamedControlHistory(editor, 'redo')).toBe(true);
     expect(activeSession.getState().pages['control-page']!.controls).toEqual([control]);
     expect(editor.getText()).toContain('newer prose');
-    const markerAfterRedo = (editor.getJSON() as DocNode).content?.[0]?.content?.find((item) => item.type === 'namedControl');
+    const markerAfterRedo = (editor.getJSON() as DocNode).content?.[0]?.content?.find(
+      (item) => item.type === 'namedControl',
+    );
     expect(markerAfterRedo).toMatchObject({
-      type: 'namedControl', attrs: { controlId: 'summary', provisional: false },
+      type: 'namedControl',
+      attrs: { controlId: 'summary', provisional: false },
     });
   });
 
@@ -199,18 +255,27 @@ describe('named text control history', () => {
     setSession(activeSession);
     clearPropertyHistory();
     const created = activeSession.execute({
-      type: 'page.create', id: 'value-page', parentId: null, title: 'Values', now: 1,
+      type: 'page.create',
+      id: 'value-page',
+      parentId: null,
+      title: 'Values',
+      now: 1,
     });
     if (!created.ok) throw new Error(created.error);
     const body: DocNode = {
       type: 'doc',
-      content: [{
-        type: 'paragraph',
-        content: [
-          { type: 'text', text: 'Keep this prose. ' },
-          { type: 'namedControl', attrs: { controlId: control.id, pageId: 'value-page', label: control.name, provisional: false } },
-        ],
-      }],
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'Keep this prose. ' },
+            {
+              type: 'namedControl',
+              attrs: { controlId: control.id, pageId: 'value-page', label: control.name, provisional: false },
+            },
+          ],
+        },
+      ],
     };
     const setup = activeSession.executeAll([
       { type: 'page.control.configure', id: 'value-page', control, now: 2 },
@@ -228,14 +293,27 @@ describe('named text control history', () => {
     coordinator.attach(editor);
     coordinator.ready();
 
-    const changed = run({ type: 'page.control.setValue', id: 'value-page', controlId: control.id, value: null, now: 3 });
+    const changed = run({
+      type: 'page.control.setValue',
+      id: 'value-page',
+      controlId: control.id,
+      value: null,
+      now: 3,
+    });
     if (!changed.ok) throw new Error(changed.error);
 
     const second: NamedControlDef = {
-      id: 'other', name: 'Other', type: 'text', value: 'B value', defaultValue: 'B default',
+      id: 'other',
+      name: 'Other',
+      type: 'text',
+      value: 'B value',
+      defaultValue: 'B default',
     };
     const provisional = editor.schema.nodes.namedControl!.create({
-      controlId: second.id, pageId: 'value-page', label: second.name, provisional: true,
+      controlId: second.id,
+      pageId: 'value-page',
+      label: second.name,
+      provisional: true,
     });
     editor.view.dispatch(editor.state.tr.insert(editor.state.doc.content.size - 1, provisional));
     const revision = capturePageEditorRevision(editor, 'value-page');
@@ -249,7 +327,9 @@ describe('named text control history', () => {
       editor,
       revision!,
       editor.state.tr.setNodeMarkup(secondPosition, undefined, {
-        ...secondMarker!.attrs, label: second.name, provisional: false,
+        ...secondMarker!.attrs,
+        label: second.name,
+        provisional: false,
       }),
       { type: 'configure', control: second },
     );
@@ -261,11 +341,19 @@ describe('named text control history', () => {
     expect(coordinator.commit()).toBe(true);
 
     expect(stepProperties('undo')).toBe(true);
-    expect(activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === control.id)?.value).toBe('Initial');
-    expect(activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === second.id)?.value).toBe('B value');
+    expect(
+      activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === control.id)?.value,
+    ).toBe('Initial');
+    expect(
+      activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === second.id)?.value,
+    ).toBe('B value');
     expect(stepProperties('redo')).toBe(true);
-    expect(activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === control.id)?.value).toBeNull();
-    expect(activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === second.id)?.value).toBe('B value');
+    expect(
+      activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === control.id)?.value,
+    ).toBeNull();
+    expect(
+      activeSession.getState().pages['value-page']!.controls?.find((item) => item.id === second.id)?.value,
+    ).toBe('B value');
     expect(editor.getText()).toContain('Newer prose.');
 
     expect(stepProperties('undo')).toBe(true);
@@ -277,7 +365,9 @@ describe('named text control history', () => {
     await activeSession.close();
     activeSession = null;
 
-    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), {
+      delayMs: 0,
+    });
     if (!reopened.ok) throw new Error(reopened.error);
     activeSession = reopened.value;
     setSession(activeSession);
@@ -297,22 +387,40 @@ describe('named text control history', () => {
     setSession(activeSession);
     clearPropertyHistory();
     const created = activeSession.execute({
-      type: 'page.create', id: 'delete-page', parentId: null, title: 'Delete', now: 1,
+      type: 'page.create',
+      id: 'delete-page',
+      parentId: null,
+      title: 'Delete',
+      now: 1,
     });
     if (!created.ok) throw new Error(created.error);
     const first: NamedControlDef = { ...control, id: 'first', name: 'First' };
-    const second: NamedControlDef = { id: 'second', name: 'Second', type: 'text', value: 'B', defaultValue: 'B' };
+    const second: NamedControlDef = {
+      id: 'second',
+      name: 'Second',
+      type: 'text',
+      value: 'B',
+      defaultValue: 'B',
+    };
     const body: DocNode = {
       type: 'doc',
-      content: [{
-        type: 'paragraph',
-        content: [
-          { type: 'text', text: 'Keep this prose. ' },
-          { type: 'namedControl', attrs: { controlId: first.id, pageId: 'delete-page', label: first.name, provisional: false } },
-          { type: 'text', text: ' and ' },
-          { type: 'namedControl', attrs: { controlId: second.id, pageId: 'delete-page', label: second.name, provisional: false } },
-        ],
-      }],
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'Keep this prose. ' },
+            {
+              type: 'namedControl',
+              attrs: { controlId: first.id, pageId: 'delete-page', label: first.name, provisional: false },
+            },
+            { type: 'text', text: ' and ' },
+            {
+              type: 'namedControl',
+              attrs: { controlId: second.id, pageId: 'delete-page', label: second.name, provisional: false },
+            },
+          ],
+        },
+      ],
     };
     const setup = activeSession.executeAll([
       { type: 'page.control.configure', id: 'delete-page', control: first, now: 2 },
@@ -346,7 +454,9 @@ describe('named text control history', () => {
     });
     const firstMarker = editor.state.doc.nodeAt(firstPosition);
     editor.view.dispatch(editor.state.tr.delete(firstPosition, firstPosition + firstMarker!.nodeSize));
-    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id)).toEqual([second.id]);
+    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id)).toEqual([
+      second.id,
+    ]);
     expect(JSON.stringify(activeSession.getState().docs['delete-page'])).not.toContain(first.id);
     expect(JSON.stringify(activeSession.getState().docs['delete-page'])).toContain(second.id);
     expect(peerEditor.getJSON()).toEqual(editor.getJSON());
@@ -354,17 +464,27 @@ describe('named text control history', () => {
     editor.view.dispatch(editor.state.tr.insertText(' Newer prose.').setMeta('addToHistory', false));
     expect(coordinator.commit()).toBe(true);
     expect(stepNamedControlHistory(editor, 'undo')).toBe(true);
-    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id).sort()).toEqual([first.id, second.id]);
+    expect(
+      activeSession
+        .getState()
+        .pages['delete-page']!.controls?.map((item) => item.id)
+        .sort(),
+    ).toEqual([first.id, second.id]);
     expect(editor.getText()).toContain('Newer prose.');
     expect(peerEditor.getJSON()).toEqual(editor.getJSON());
 
     expect(stepNamedControlHistory(editor, 'redo')).toBe(true);
-    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id)).toEqual([second.id]);
+    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id)).toEqual([
+      second.id,
+    ]);
     expect(editor.getText()).toContain('Newer prose.');
     expect(peerEditor.getJSON()).toEqual(editor.getJSON());
 
     await activeSession.flush();
-    const savedMarkdown = vault.paths().map((path) => vault.text(path) ?? '').join('\n');
+    const savedMarkdown = vault
+      .paths()
+      .map((path) => vault.text(path) ?? '')
+      .join('\n');
     expect(savedMarkdown).not.toContain(`data-morrow-control="${first.id}"`);
     expect(savedMarkdown).toContain(`data-morrow-control="${second.id}"`);
     expect(savedMarkdown).toContain('Newer prose.');
@@ -379,46 +499,164 @@ describe('named text control history', () => {
     editor = null;
     await activeSession.close();
     activeSession = null;
-    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), {
+      delayMs: 0,
+    });
     if (!reopened.ok) throw new Error(reopened.error);
     activeSession = reopened.value;
     setSession(activeSession);
-    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id)).toEqual([second.id]);
+    expect(activeSession.getState().pages['delete-page']!.controls?.map((item) => item.id)).toEqual([
+      second.id,
+    ]);
     expect(JSON.stringify(activeSession.getState().docs['delete-page'])).not.toContain(first.id);
     expect(JSON.stringify(activeSession.getState().docs['delete-page'])).toContain(second.id);
     expect(JSON.stringify(activeSession.getState().docs['delete-page'])).toContain('Newer prose.');
   });
 
   it('undoes reset by control ID without changing a neighboring value', async () => {
-    const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), { delayMs: 0 });
+    const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), {
+      delayMs: 0,
+    });
     if (!opened.ok) throw new Error(opened.error);
     activeSession = opened.value;
     setSession(activeSession);
     clearPropertyHistory();
     const created = activeSession.execute({
-      type: 'page.create', id: 'reset-page', parentId: null, title: 'Reset', now: 1,
+      type: 'page.create',
+      id: 'reset-page',
+      parentId: null,
+      title: 'Reset',
+      now: 1,
     });
     if (!created.ok) throw new Error(created.error);
     const first: NamedControlDef = { ...control, id: 'first', name: 'First', value: 'Current' };
-    const second: NamedControlDef = { id: 'second', name: 'Second', type: 'text', value: 'B', defaultValue: 'B' };
+    const second: NamedControlDef = {
+      id: 'second',
+      name: 'Second',
+      type: 'text',
+      value: 'B',
+      defaultValue: 'B',
+    };
     const configured = activeSession.executeAll([
       { type: 'page.control.configure', id: 'reset-page', control: first, now: 2 },
       { type: 'page.control.configure', id: 'reset-page', control: second, now: 2 },
     ]);
     if (!configured.ok) throw new Error(configured.error);
 
-    const edited = run({ type: 'page.control.setValue', id: 'reset-page', controlId: first.id, value: 'Typed', now: 3 });
+    const edited = run({
+      type: 'page.control.setValue',
+      id: 'reset-page',
+      controlId: first.id,
+      value: 'Typed',
+      now: 3,
+    });
     if (!edited.ok) throw new Error(edited.error);
     const reset = run({ type: 'page.control.reset', id: 'reset-page', controlId: first.id, now: 4 });
     if (!reset.ok) throw new Error(reset.error);
-    expect(activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === first.id)?.value).toBe('Default');
+    expect(
+      activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === first.id)?.value,
+    ).toBe('Default');
 
     expect(stepProperties('undo')).toBe(true);
-    expect(activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === first.id)?.value).toBe('Typed');
-    expect(activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === second.id)?.value).toBe('B');
+    expect(
+      activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === first.id)?.value,
+    ).toBe('Typed');
+    expect(
+      activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === second.id)?.value,
+    ).toBe('B');
     expect(stepProperties('redo')).toBe(true);
-    expect(activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === first.id)?.value).toBe('Default');
-    expect(activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === second.id)?.value).toBe('B');
+    expect(
+      activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === first.id)?.value,
+    ).toBe('Default');
+    expect(
+      activeSession.getState().pages['reset-page']!.controls?.find((item) => item.id === second.id)?.value,
+    ).toBe('B');
+  });
+
+  it('undoes and redoes typed scalar values without coercing zero, false, blank, or dates', async () => {
+    const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), {
+      delayMs: 0,
+    });
+    if (!opened.ok) throw new Error(opened.error);
+    activeSession = opened.value;
+    setSession(activeSession);
+    clearPropertyHistory();
+    const created = activeSession.execute({
+      type: 'page.create',
+      id: 'scalar-history-page',
+      parentId: null,
+      title: 'Scalar history',
+      now: 1,
+    });
+    if (!created.ok) throw new Error(created.error);
+    const controls: NamedControlDef[] = [
+      { id: 'text', name: 'Text', type: 'text', value: '', defaultValue: 'default' },
+      {
+        id: 'number',
+        name: 'Number',
+        type: 'number',
+        value: 0,
+        defaultValue: 2.5,
+        format: { min: 0, max: 10, step: 0.5 },
+      },
+      {
+        id: 'slider',
+        name: 'Slider',
+        type: 'slider',
+        value: 2,
+        defaultValue: 6,
+        format: { min: 2, max: 8, step: 2 },
+      },
+      { id: 'checkbox', name: 'Checkbox', type: 'checkbox', value: false, defaultValue: true },
+      { id: 'date', name: 'Date', type: 'date', value: null, defaultValue: '2026-12-07' },
+    ];
+    const configured = activeSession.executeAll(
+      controls.map((control) => ({
+        type: 'page.control.configure' as const,
+        id: 'scalar-history-page',
+        control,
+        now: 2,
+      })),
+    );
+    if (!configured.ok) throw new Error(configured.error);
+    const changed = runAll([
+      {
+        type: 'page.control.setValue',
+        id: 'scalar-history-page',
+        controlId: 'text',
+        value: 'current',
+        now: 3,
+      },
+      { type: 'page.control.setValue', id: 'scalar-history-page', controlId: 'number', value: 4.5, now: 3 },
+      { type: 'page.control.setValue', id: 'scalar-history-page', controlId: 'slider', value: 8, now: 3 },
+      {
+        type: 'page.control.setValue',
+        id: 'scalar-history-page',
+        controlId: 'checkbox',
+        value: true,
+        now: 3,
+      },
+      {
+        type: 'page.control.setValue',
+        id: 'scalar-history-page',
+        controlId: 'date',
+        value: '2026-12-08',
+        now: 3,
+      },
+    ]);
+    if (!changed.ok) throw new Error(changed.error);
+
+    expect(
+      activeSession.getState().pages['scalar-history-page']!.controls?.map((item) => item.value),
+    ).toEqual(['current', 4.5, 8, true, '2026-12-08']);
+    expect(stepProperties('undo')).toBe(true);
+    expect(
+      activeSession.getState().pages['scalar-history-page']!.controls?.map((item) => item.value),
+    ).toEqual(['', 0, 2, false, null]);
+    expect(stepProperties('redo')).toBe(true);
+    expect(
+      activeSession.getState().pages['scalar-history-page']!.controls?.map((item) => item.value),
+    ).toEqual(['current', 4.5, 8, true, '2026-12-08']);
   });
 
   it('keeps the recorded control change reachable after ProseMirror compacts and reuses its depth', async () => {
@@ -433,16 +671,24 @@ describe('named text control history', () => {
     const second: NamedControlDef = { ...control, id: 'second', name: 'Second' };
     const body: DocNode = {
       type: 'doc',
-      content: [{
-        type: 'paragraph',
-        content: [
-          { type: 'text', text: 'before ' },
-          { type: 'namedControl', attrs: { controlId: first.id, pageId: id, label: first.name, provisional: false } },
-          { type: 'text', text: ' between ' },
-          { type: 'namedControl', attrs: { controlId: second.id, pageId: id, label: second.name, provisional: false } },
-          { type: 'text', text: ' after' },
-        ],
-      }],
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'before ' },
+            {
+              type: 'namedControl',
+              attrs: { controlId: first.id, pageId: id, label: first.name, provisional: false },
+            },
+            { type: 'text', text: ' between ' },
+            {
+              type: 'namedControl',
+              attrs: { controlId: second.id, pageId: id, label: second.name, provisional: false },
+            },
+            { type: 'text', text: ' after' },
+          ],
+        },
+      ],
     };
     const setup = activeSession.executeAll([
       { type: 'page.create', id, parentId: null, title: 'Compacted history', now: 1 },
@@ -486,7 +732,12 @@ describe('named text control history', () => {
     const firstMarker = target.state.doc.nodeAt(firstPosition);
     target.view.dispatch(target.state.tr.delete(firstPosition, firstPosition + firstMarker!.nodeSize));
     expect(undoDepth(target.state)).toBe(120);
-    expect(activeSession.getState().pages[id]!.controls?.map((item) => item.id).sort()).toEqual([second.id]);
+    expect(
+      activeSession
+        .getState()
+        .pages[id]!.controls?.map((item) => item.id)
+        .sort(),
+    ).toEqual([second.id]);
 
     for (let index = 0; index < 21; index++)
       target.view.dispatch(closeHistory(target.state.tr.insertText('y', 1)));
@@ -502,7 +753,12 @@ describe('named text control history', () => {
     }
 
     expect(stepNamedControlHistory(target, 'undo')).toBe(true);
-    expect(activeSession.getState().pages[id]!.controls?.map((item) => item.id).sort()).toEqual([first.id, second.id]);
+    expect(
+      activeSession
+        .getState()
+        .pages[id]!.controls?.map((item) => item.id)
+        .sort(),
+    ).toEqual([first.id, second.id]);
     expect(position(first.id)).toBeGreaterThan(0);
     expect(stepNamedControlHistory(target, 'redo')).toBe(true);
     expect(activeSession.getState().pages[id]!.controls?.map((item) => item.id)).toEqual([second.id]);
@@ -522,7 +778,9 @@ describe('named text control history', () => {
     coordinator!.setEditable(true);
     expect(stepNamedControlHistory(editor!, 'undo')).toBe(true);
     expect(activeSession!.getState().pages[pageId]!.controls).toEqual([]);
-    const provisional = (editor!.getJSON() as DocNode).content?.[0]?.content?.find((item) => item.type === 'namedControl');
+    const provisional = (editor!.getJSON() as DocNode).content?.[0]?.content?.find(
+      (item) => item.type === 'namedControl',
+    );
     expect(provisional).toMatchObject({ attrs: { controlId: configured.id, provisional: true } });
 
     expect(stepNamedControlHistory(editor!, 'redo')).toBe(true);
@@ -552,7 +810,9 @@ describe('named text control history', () => {
     const beforeDoc = editor!.getJSON();
     expect(hasNamedControlHistory(editor!, 'undo')).toBe(true);
 
-    const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), { delayMs: 0 });
+    const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), {
+      delayMs: 0,
+    });
     if (!opened.ok) throw new Error(opened.error);
     const replacementSession = opened.value;
     setSession(replacementSession);
@@ -566,88 +826,101 @@ describe('named text control history', () => {
     await replacementSession.close();
   });
 
-  it.each(['review', '__proto__'])('keeps rename history live while Undo temporarily removes a Markdown alias (%s)', async (controlId) => {
-    const path = 'Two markers.md';
-    const original = [
-      '---',
-      'morrowControls:',
-      `  - id: ${controlId}`,
-      '    name: Before',
-      '    type: text',
-      '    value: now',
-      '    defaultValue: default',
-      '---',
-      `First <span data-morrow-control="${controlId}">Before</span> second <span data-morrow-control="${controlId}">Before</span>.`,
-      '',
-    ].join('\n');
-    const vault = new MemoryVault({ [path]: original });
-    const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
-    if (!opened.ok) throw new Error(opened.error);
-    const session = activeSession = opened.value;
-    setSession(session);
-    const pageId = Object.keys(session.getState().pages)[0]!;
-    expect(session.protectedReasons.has(pageId)).toBe(false);
-    expect(session.unreadable.has(pageId)).toBe(false);
-    const before = session.getState().pages[pageId]!.controls![0]!;
-    const after = { ...before, name: 'After' };
-    const body = session.getState().docs[pageId]!;
-    const peer = coordinator = registerPageEditorCoordinator(session, pageId, body, true, () => {});
-    const target = editor = new Editor({
-      element: document.createElement('div'),
-      extensions: [StarterKit, NamedControl.configure({ hostPageId: pageId, hostSession: session }), peer.extension],
-      content: body,
-      onUpdate: peer.handleUpdate,
-    });
-    peer.attach(target);
-    peer.ready();
-
-    const positions = () => {
-      const found: number[] = [];
-      target.state.doc.descendants((node, position) => {
-        if (node.type.name === 'namedControl' && node.attrs.controlId === before.id) found.push(position);
+  it.each(['review', '__proto__'])(
+    'keeps rename history live while Undo temporarily removes a Markdown alias (%s)',
+    async (controlId) => {
+      const path = 'Two markers.md';
+      const original = [
+        '---',
+        'morrowControls:',
+        `  - id: ${controlId}`,
+        '    name: Before',
+        '    type: text',
+        '    value: now',
+        '    defaultValue: default',
+        '---',
+        `First <span data-morrow-control="${controlId}">Before</span> second <span data-morrow-control="${controlId}">Before</span>.`,
+        '',
+      ].join('\n');
+      const vault = new MemoryVault({ [path]: original });
+      const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), {
+        delayMs: 0,
       });
-      return found;
-    };
-    const initialPositions = positions();
-    expect(initialPositions).toHaveLength(2);
-    const revision = capturePageEditorRevision(target, pageId)!;
-    let rename = closeHistory(target.state.tr).setMeta('addToHistory', true);
-    for (const position of initialPositions) {
-      rename = rename.setNodeMarkup(position, undefined, {
-        ...target.state.doc.nodeAt(position)!.attrs,
-        pageId,
-        label: after.name,
-      });
-    }
-    expect(commitPageEditorRevision(target, revision, rename, { type: 'configure', control: after }).ok).toBe(true);
-    recordNamedControlConfiguration(target, pageId, before.id, before, after);
+      if (!opened.ok) throw new Error(opened.error);
+      const session = (activeSession = opened.value);
+      setSession(session);
+      const pageId = Object.keys(session.getState().pages)[0]!;
+      expect(session.protectedReasons.has(pageId)).toBe(false);
+      expect(session.unreadable.has(pageId)).toBe(false);
+      const before = session.getState().pages[pageId]!.controls![0]!;
+      const after = { ...before, name: 'After' };
+      const body = session.getState().docs[pageId]!;
+      const peer = (coordinator = registerPageEditorCoordinator(session, pageId, body, true, () => {}));
+      const target = (editor = new Editor({
+        element: document.createElement('div'),
+        extensions: [
+          StarterKit,
+          NamedControl.configure({ hostPageId: pageId, hostSession: session }),
+          peer.extension,
+        ],
+        content: body,
+        onUpdate: peer.handleUpdate,
+      }));
+      peer.attach(target);
+      peer.ready();
 
-    target.view.dispatch(closeHistory(target.state.tr.delete(initialPositions[0]!, initialPositions[0]! + 1)));
-    expect(positions()).toHaveLength(1);
-    const undo = () => stepNamedControlHistory(target, 'undo') || target.commands.undo();
+      const positions = () => {
+        const found: number[] = [];
+        target.state.doc.descendants((node, position) => {
+          if (node.type.name === 'namedControl' && node.attrs.controlId === before.id) found.push(position);
+        });
+        return found;
+      };
+      const initialPositions = positions();
+      expect(initialPositions).toHaveLength(2);
+      const revision = capturePageEditorRevision(target, pageId)!;
+      let rename = closeHistory(target.state.tr).setMeta('addToHistory', true);
+      for (const position of initialPositions) {
+        rename = rename.setNodeMarkup(position, undefined, {
+          ...target.state.doc.nodeAt(position)!.attrs,
+          pageId,
+          label: after.name,
+        });
+      }
+      expect(
+        commitPageEditorRevision(target, revision, rename, { type: 'configure', control: after }).ok,
+      ).toBe(true);
+      recordNamedControlConfiguration(target, pageId, before.id, before, after);
 
-    expect(undo()).toBe(true);
-    expect(positions()).toHaveLength(2);
-    expect(session.getState().pages[pageId]!.controls).toEqual([after]);
-    expect(undo()).toBe(true);
-    expect(positions()).toHaveLength(2);
-    expect(session.getState().pages[pageId]!.controls).toEqual([before]);
-    expect(peer.commit()).toBe(true);
-    expect(await session.flush()).toBe(true);
-    expect((vault.text(path) ?? '').match(/>Before<\/span>/g)).toHaveLength(2);
+      target.view.dispatch(
+        closeHistory(target.state.tr.delete(initialPositions[0]!, initialPositions[0]! + 1)),
+      );
+      expect(positions()).toHaveLength(1);
+      const undo = () => stepNamedControlHistory(target, 'undo') || target.commands.undo();
 
-    expect(stepNamedControlHistory(target, 'redo')).toBe(true);
-    expect(session.getState().pages[pageId]!.controls).toEqual([after]);
-    expect(positions()).toHaveLength(2);
-    expect(target.commands.redo()).toBe(true);
-    expect(positions()).toHaveLength(1);
-    expect(session.getState().pages[pageId]!.controls).toEqual([after]);
-    expect(peer.commit()).toBe(true);
-    expect(await session.flush()).toBe(true);
-    const saved = vault.text(path)!;
-    expect(saved.match(/>After<\/span>/g)).toHaveLength(1);
-    expect(saved).not.toContain('>Before</span>');
-  });
+      expect(undo()).toBe(true);
+      expect(positions()).toHaveLength(2);
+      expect(session.getState().pages[pageId]!.controls).toEqual([after]);
+      expect(undo()).toBe(true);
+      expect(positions()).toHaveLength(2);
+      expect(session.getState().pages[pageId]!.controls).toEqual([before]);
+      expect(peer.commit()).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect((vault.text(path) ?? '').match(/>Before<\/span>/g)).toHaveLength(2);
+
+      expect(stepNamedControlHistory(target, 'redo')).toBe(true);
+      expect(session.getState().pages[pageId]!.controls).toEqual([after]);
+      expect(positions()).toHaveLength(2);
+      expect(target.commands.redo()).toBe(true);
+      expect(positions()).toHaveLength(1);
+      expect(session.getState().pages[pageId]!.controls).toEqual([after]);
+      expect(peer.commit()).toBe(true);
+      expect(await session.flush()).toBe(true);
+      const saved = vault.text(path)!;
+      expect(saved.match(/>After<\/span>/g)).toHaveLength(1);
+      expect(saved).not.toContain('>Before</span>');
+    },
+  );
 
   it('keeps default-only history available after Undo restores a temporarily removed alias', async () => {
     const { pageId, configured } = await setupConfiguredControlHistory('default-alias-page');
@@ -657,7 +930,9 @@ describe('named text control history', () => {
     const modified = changeControlDefault(pageId, configured);
     expect(controlPositions(configured.id)).toHaveLength(2);
 
-    editor!.view.dispatch(closeHistory(editor!.state.tr.delete(firstPosition, firstPosition + marker.nodeSize)));
+    editor!.view.dispatch(
+      closeHistory(editor!.state.tr.delete(firstPosition, firstPosition + marker.nodeSize)),
+    );
     expect(controlPositions(configured.id)).toHaveLength(1);
     expect(hasNamedControlHistory(editor!, 'undo')).toBe(false);
     expect(editor!.commands.undo()).toBe(true);

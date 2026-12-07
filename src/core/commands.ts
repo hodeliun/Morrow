@@ -19,7 +19,7 @@ import type { LegacyFormulaContextFactory } from './database';
 import { parseFormula } from './legacyFormula';
 import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
 import { displayTitle, emptyDoc, isCalculatedProperty, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
-import type { DatabaseDef, DocNode, FormulaReferenceBinding, NamedControlDef, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import type { DatabaseDef, DocNode, FormulaReferenceBinding, NamedControlDef, NamedControlValue, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { validateNumericConstraint } from './numberFormatting';
 import { namedControlValueError, normalizeNamedControls } from './controls';
 import { errorMessage, fail, ok } from './result';
@@ -79,7 +79,7 @@ export type Command =
       now: number;
     }
   | { type: 'page.control.configure'; id: PageId; control: NamedControlDef; now: number }
-  | { type: 'page.control.setValue'; id: PageId; controlId: string; value: string | null; now: number }
+  | { type: 'page.control.setValue'; id: PageId; controlId: string; value: NamedControlValue; now: number }
   | { type: 'page.control.reset'; id: PageId; controlId: string; now: number }
   | { type: 'page.control.delete'; id: PageId; controlId: string; now: number }
   | { type: 'database.set'; id: PageId; database: DatabaseDef; now: number }

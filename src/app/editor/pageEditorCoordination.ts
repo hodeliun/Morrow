@@ -1241,6 +1241,7 @@ function expectedControlDefinitionsSignature(
     type: string;
     options: unknown;
     textFormat: unknown;
+    format: NamedControlDef['format'] | null;
     defaultValue: unknown;
   }>;
   try {
@@ -1264,6 +1265,7 @@ function expectedControlDefinitionsSignature(
       type: normalized.type,
       options: normalized.options ?? null,
       textFormat: normalized.textFormat ?? null,
+      format: canonicalControlFormat(normalized.format),
       defaultValue: normalized.defaultValue,
     });
   }
@@ -1409,6 +1411,11 @@ function isCurrentPageEditorRevision(
   });
 }
 
+/** Checks whether a captured page/editor revision is still the live write target. */
+export function isPageEditorRevisionCurrent(editor: Editor, revision: PageEditorRevision): boolean {
+  return isCurrentPageEditorRevision(revision, editor);
+}
+
 function restorePageEditorStates(states: Array<{ peer: Peer; state: EditorState }>): string | null {
   let failure: string | null = null;
   for (const { peer, state } of [...states].reverse()) {
@@ -1508,10 +1515,22 @@ function controlDefinitionsSignature(page: { controls?: NamedControlDef[] }): st
         type: control.type,
         options: control.options ?? null,
         textFormat: control.textFormat ?? null,
+        format: canonicalControlFormat(control.format),
         defaultValue: control.defaultValue,
       }))
       .sort((first, second) => first.id.localeCompare(second.id)),
   );
+}
+
+function canonicalControlFormat(
+  format: NamedControlDef['format'],
+): NamedControlDef['format'] | null {
+  if (!format) return null;
+  const canonical: NonNullable<NamedControlDef['format']> = {};
+  if (format.min !== undefined) canonical.min = format.min;
+  if (format.max !== undefined) canonical.max = format.max;
+  if (format.step !== undefined) canonical.step = format.step;
+  return Object.keys(canonical).length > 0 ? canonical : null;
 }
 
 function hasProvisionalNamedControl(doc: DocNode): boolean {

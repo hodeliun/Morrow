@@ -24,7 +24,7 @@ import { isEffectivelyTrashed } from '../core/tree';
 import { isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
 import type { RowPropertyMapping } from '../core/rowMovePreview';
 import { displayTitle, isCalculatedProperty } from '../core/model';
-import type { PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
+import type { NamedControlValue, PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
 import type { TemplateBatchInput, WorkspaceSession } from '../storage/session';
@@ -510,8 +510,8 @@ type Snapshot = Array<{
 interface ControlValueChange {
   id: PageId;
   controlId: string;
-  before: string | null;
-  after: string | null;
+  before: NamedControlValue;
+  after: NamedControlValue;
 }
 interface WorkspaceHistoryStep {
   session: WorkspaceSession;

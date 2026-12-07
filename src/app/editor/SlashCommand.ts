@@ -45,7 +45,7 @@ import { renderSuggestion } from './SuggestionMenu';
 import { listItemAtCursor, turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
 import { columnAnchorPlacement } from './Structure';
-import type { PageId } from '../../core/model';
+import type { NamedControlType, PageId } from '../../core/model';
 import { requestNamedControlConfiguration } from './namedControlRequests';
 import { subscribeWorkspaceSession } from '../workspace';
 import {
@@ -95,6 +95,54 @@ const SAMPLE_DIAGRAM = `flowchart LR
   Review --> Done`;
 
 const chain = (editor: Editor, range: Range) => editor.chain().focus().deleteRange(range);
+
+const NAMED_CONTROL_ITEM_IDS = new Set([
+  'namedControl',
+  'namedControlNumber',
+  'namedControlSlider',
+  'namedControlCheckbox',
+  'namedControlDate',
+]);
+
+const namedControlNameKeys = {
+  text: 'controls.defaultName',
+  number: 'controls.numberName',
+  slider: 'controls.sliderName',
+  checkbox: 'controls.checkboxName',
+  date: 'controls.dateName',
+} as const satisfies Record<NamedControlType, TranslationKey>;
+
+function isNamedControlItem(item: Pick<MenuItem, 'id'>): boolean {
+  return NAMED_CONTROL_ITEM_IDS.has(item.id);
+}
+
+function namedControlItem(
+  id: string,
+  type: NamedControlType,
+  title: string,
+  description: string,
+  keywords: string,
+): BlockItem {
+  return {
+    id,
+    title,
+    description,
+    icon: Sigma,
+    keywords,
+    run: (editor, range, options) => {
+      const pageId = options.hostPageId;
+      if (!pageId || !options.canCreateNamedControl?.(editor, pageId)) return;
+      const controlId = newId();
+      requestNamedControlConfiguration(editor, pageId, controlId, { type });
+      chain(editor, range)
+        .insertContent({
+          type: 'namedControl',
+          attrs: { controlId, pageId, label: t(namedControlNameKeys[type]), provisional: true },
+        })
+        .run();
+    },
+  };
+}
 
 const insertColumns = (editor: Editor, range: Range, count: number): void => {
   const $from = editor.state.doc.resolve(range.from);
@@ -510,25 +558,41 @@ export const BLOCK_ITEMS: BlockItem[] = [
     keywords: 'mention reference wiki',
     run: (e, r) => chain(e, r).insertContent('[[').run(),
   },
-  {
-    id: 'namedControl',
-    title: 'Text control',
-    description: 'Insert a named text field',
-    icon: Sigma,
-    keywords: 'control named input field text value default clear reset',
-    run: (editor, range, options) => {
-      const pageId = options.hostPageId;
-      if (!pageId || !options.canCreateNamedControl?.(editor, pageId)) return;
-      const controlId = newId();
-      requestNamedControlConfiguration(editor, pageId, controlId, { type: 'text' });
-      chain(editor, range)
-        .insertContent({
-          type: 'namedControl',
-          attrs: { controlId, pageId, label: t('controls.defaultName'), provisional: true },
-        })
-        .run();
-    },
-  },
+  namedControlItem(
+    'namedControl',
+    'text',
+    'Text control',
+    'Insert a named text field',
+    'control named input field text value email default clear reset',
+  ),
+  namedControlItem(
+    'namedControlNumber',
+    'number',
+    'Number control',
+    'Insert a named number field',
+    'control number numeric amount min max step default clear reset',
+  ),
+  namedControlItem(
+    'namedControlSlider',
+    'slider',
+    'Slider control',
+    'Insert a named slider',
+    'control slider range number min max step default clear reset',
+  ),
+  namedControlItem(
+    'namedControlCheckbox',
+    'checkbox',
+    'Checkbox control',
+    'Insert a named checkbox',
+    'control checkbox boolean true false default clear reset',
+  ),
+  namedControlItem(
+    'namedControlDate',
+    'date',
+    'Date control',
+    'Insert a named date field',
+    'control date calendar day default clear reset',
+  ),
 ];
 
 export function getLocalizedBlocks(): BlockItem[] {
@@ -652,12 +716,10 @@ export function filterBlocks(query: string): BlockItem[] {
 
 export const slashItems = (query: string, canCreateNamedControl = true): MenuItem[] => {
   if (query.length > 40 || /^\s|\s{2}/.test(query)) return [];
-  const matches = filterBlocks(query).filter((item) => canCreateNamedControl || item.id !== 'namedControl');
+  const matches = filterBlocks(query).filter((item) => canCreateNamedControl || !isNamedControlItem(item));
   const visible = matches.slice(0, 40);
-  const namedControl = canCreateNamedControl ? matches.find((item) => item.id === 'namedControl') : undefined;
-  return namedControl && !visible.some((item) => item.id === 'namedControl')
-    ? [...visible, namedControl]
-    : visible;
+  const namedControl = canCreateNamedControl ? matches.find(isNamedControlItem) : undefined;
+  return namedControl && !visible.some(isNamedControlItem) ? [...visible, namedControl] : visible;
 };
 
 export function namedControlEligible(editor: Editor, pageId: PageId | undefined): boolean {
@@ -718,7 +780,7 @@ export const SlashCommand = Extension.create<SlashOptions>({
             { active?: boolean; range?: { from: number; to: number } } | undefined;
           if (!state?.active || !state.range || canCreateControl()) return false;
           const query = view.state.doc.textBetween(state.range.from + 1, state.range.to, ' ');
-          const includesNamedControl = slashItems(query, true).some((item) => item.id === 'namedControl');
+          const includesNamedControl = slashItems(query, true).some(isNamedControlItem);
           const hasOtherActions = slashItems(query, false).length > 0;
           if (!includesNamedControl || hasOtherActions) return false;
           exitSuggestion(view, pluginKey);
@@ -754,7 +816,7 @@ export const SlashCommand = Extension.create<SlashOptions>({
           return slashItems(query, canCreateControl());
         },
         command: ({ editor, range, props }) => {
-          if (props.id === 'namedControl' && !canCreateControl()) return;
+          if (isNamedControlItem(props) && !canCreateControl()) return;
           const item = BLOCK_ITEMS.find((candidate) => candidate.id === props.id);
           item?.run(editor, range, {
             ...options,
@@ -766,16 +828,16 @@ export const SlashCommand = Extension.create<SlashOptions>({
           () => t('slash.menu.noMatchingBlocks'),
           'insert',
           {
-            isItemCurrent: (item) => item.id !== 'namedControl' || canCreateControl(),
+            isItemCurrent: (item) => !isNamedControlItem(item) || canCreateControl(),
             subscribeToContextChanges,
             dismissSuggestion: (editor) => exitSuggestion(editor.view, pluginKey),
             shouldDismiss: (suggestion) =>
-              slashItems(suggestion.query, true).some((item) => item.id === 'namedControl') &&
+              slashItems(suggestion.query, true).some(isNamedControlItem) &&
               slashItems(suggestion.query, false).length === 0 &&
               !namedControlHostContextEligible(this.editor, options.hostPageId),
             refreshItemsForContext: (suggestion) => slashItems(suggestion.query, canCreateControl()),
             hideEmpty: (suggestion) =>
-              slashItems(suggestion.query, true).some((item) => item.id === 'namedControl') &&
+              slashItems(suggestion.query, true).some(isNamedControlItem) &&
               slashItems(suggestion.query, false).length === 0 &&
               !canCreateControl(),
           },

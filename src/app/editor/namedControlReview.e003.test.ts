@@ -12,6 +12,7 @@ import { NamedControl } from './NamedControl';
 import {
   capturePageEditorRevision,
   commitPageEditorRevision,
+  isPageEditorRevisionCurrent,
   registerPageEditorCoordinator,
 } from './pageEditorCoordination';
 import type { PageEditorCoordinator } from './pageEditorCoordination';
@@ -482,6 +483,75 @@ describe('named control atomic review regressions', () => {
 });
 
 describe('named control review post-acceptance regressions', () => {
+  it('rejects a stale format-only batch and preserves the newer bounds and editor draft', async () => {
+    const { active, pageId, view, put } = await openReviewPage();
+    const before: NamedControlDef = {
+      id: 'amount',
+      name: 'Amount',
+      type: 'number',
+      value: 12,
+      defaultValue: 10,
+      format: { min: 0, max: 50, step: 1 },
+    };
+    const configured = active.execute({
+      type: 'page.control.configure',
+      id: pageId,
+      control: before,
+      now: 3,
+    });
+    expect(configured.ok).toBe(true);
+    put(before.id, before.name);
+    view.commands.insertContentAt(1, 'local draft ');
+    const localDraft = view.getJSON();
+    const revision = capturePageEditorRevision(view, pageId)!;
+    let position: number | null = null;
+    view.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'namedControl' && node.attrs.controlId === before.id) position = pos;
+    });
+    if (position === null) throw new Error('Missing amount marker');
+    const marker = view.state.doc.nodeAt(position)!;
+    const transaction = view.state.tr.setNodeMarkup(position, undefined, {
+      ...marker.attrs,
+      label: 'Budget',
+      provisional: false,
+    });
+
+    const result = commitPageEditorRevision(
+      view,
+      revision,
+      transaction,
+      {
+        type: 'configure',
+        control: { ...before, name: 'Budget', format: { min: 0, max: 40, step: 1 } },
+      },
+      (ownedTransaction) => {
+        const remoteFormat = active.execute({
+          type: 'page.control.configure',
+          id: pageId,
+          control: { ...before, format: { min: 0, max: 45, step: 1 } },
+          now: 4,
+        });
+        expect(remoteFormat.ok).toBe(true);
+        view.view.dispatch(ownedTransaction);
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(active.getState().pages[pageId]!.controls).toEqual([
+      { ...before, format: { min: 0, max: 45, step: 1 } },
+    ]);
+    expect(view.getJSON()).toEqual(localDraft);
+    expect(view.getJSON()).toMatchObject({
+      content: expect.arrayContaining([
+        expect.objectContaining({
+          content: expect.arrayContaining([
+            expect.objectContaining({ attrs: expect.objectContaining({ controlId: before.id, label: 'Amount' }) }),
+          ]),
+        }),
+      ]),
+    });
+  });
+
   it('keeps an accepted batch when a later public session listener throws', async () => {
     const { vault, active, pageId, baseline, view, put, configured } = await openReviewPage();
     const second = openSecondReviewPeer(active, pageId, baseline);
@@ -507,6 +577,111 @@ describe('named control review post-acceptance regressions', () => {
     expect(active.getState().docs[pageId]).not.toEqual(baseline);
     expect(await active.flush()).toBe(true);
     expect(vault.text(vault.paths()[0]!)).not.toBe(beforeFile);
+  });
+
+  it('accepts a format-bearing configureMany batch after a later listener throws', async () => {
+    const { vault, active, pageId, view, put } = await openReviewPage();
+    const controls: NamedControlDef[] = [
+      {
+        id: 'amount',
+        name: 'Amount',
+        type: 'number',
+        value: 12.5,
+        defaultValue: null,
+        format: { min: 0, max: 50, step: 0.5 },
+      },
+      {
+        id: 'range',
+        name: 'Range',
+        type: 'slider',
+        value: 2.5,
+        defaultValue: null,
+        format: { min: 0, max: 10, step: 0.5 },
+      },
+    ];
+    for (const item of controls) put(item.id, item.name);
+    const revision = capturePageEditorRevision(view, pageId)!;
+    let transaction = view.state.tr;
+    for (const item of controls) {
+      let position: number | null = null;
+      view.state.doc.descendants((node, pos) => {
+        if (node.type.name === 'namedControl' && node.attrs.controlId === item.id) position = pos;
+      });
+      if (position === null) throw new Error(`Missing marker ${item.id}`);
+      const marker = view.state.doc.nodeAt(position)!;
+      transaction = transaction.setNodeMarkup(position, undefined, {
+        ...marker.attrs,
+        label: item.name,
+        provisional: false,
+      });
+    }
+    const acceptedEditorDoc = transaction.doc.toJSON();
+    const unsubscribe = active.subscribe(() => {
+      throw new Error('injected listener failure after format-bearing batch acceptance');
+    });
+
+    let result: ReturnType<typeof commitPageEditorRevision>;
+    try {
+      result = commitPageEditorRevision(view, revision, transaction, {
+        type: 'configureMany',
+        controls,
+      });
+    } finally {
+      unsubscribe();
+    }
+
+    expect(result!.ok).toBe(true);
+    expect(view.getJSON()).toEqual(acceptedEditorDoc);
+    expect(active.getState().pages[pageId]!.controls).toEqual(controls);
+    expect(await active.flush()).toBe(true);
+    expect(vault.text(vault.paths()[0]!)).toContain('step: 0.5');
+  });
+
+  it('keeps a captured revision current after only the control current value changes', async () => {
+    const { active, pageId, view, put } = await openReviewPage();
+    const before: NamedControlDef = {
+      id: 'amount',
+      name: 'Amount',
+      type: 'number',
+      value: 12,
+      defaultValue: 10,
+      format: { min: 0, max: 50, step: 0.5 },
+    };
+    const configured = active.execute({
+      type: 'page.control.configure',
+      id: pageId,
+      control: before,
+      now: 3,
+    });
+    expect(configured.ok).toBe(true);
+    put(before.id, before.name);
+    const revision = capturePageEditorRevision(view, pageId)!;
+    const updatedValue = active.execute({
+      type: 'page.control.setValue',
+      id: pageId,
+      controlId: before.id,
+      value: 12.5,
+      now: 4,
+    });
+    expect(updatedValue.ok).toBe(true);
+    expect(isPageEditorRevisionCurrent(view, revision)).toBe(true);
+
+    let position: number | null = null;
+    view.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'namedControl' && node.attrs.controlId === before.id) position = pos;
+    });
+    if (position === null) throw new Error('Missing amount marker');
+    const marker = view.state.doc.nodeAt(position)!;
+    const after = { ...before, name: 'Budget', value: 12.5 };
+    const transaction = view.state.tr.setNodeMarkup(position, undefined, {
+      ...marker.attrs,
+      label: after.name,
+      provisional: false,
+    });
+    const result = commitPageEditorRevision(view, revision, transaction, { type: 'configure', control: after });
+
+    expect(result.ok).toBe(true);
+    expect(active.getState().pages[pageId]!.controls).toEqual([after]);
   });
 
   it('allows a revision after its own autosave acknowledges the same provisional editor document', async () => {
