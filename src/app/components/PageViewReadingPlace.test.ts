@@ -9,18 +9,57 @@ import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import type { PageId } from '../../core/model';
 import { PageView } from './PageView';
-import { flushPlaces, readingPlace, setReadingVaultScope } from '../readingPlace';
-import { PaneContext, closeSide, openSide, readingPlaceIdentityForPane, showInMain } from '../tabs';
+import { flushPlaces, readingPlace, rememberPlace, setReadingVaultScope } from '../readingPlace';
+import {
+  PaneContext,
+  closeSide,
+  closeTab,
+  openSide,
+  openTab,
+  readingPlaceIdentityForPane,
+  routeHashForPane,
+  setActivePane,
+  showInMain,
+  targetPane,
+} from '../tabs';
 import { getWorkspaceSessionGeneration, setSession } from '../workspace';
 
 const STORE_KEY = 'morrow.readingPlaces.v2';
 const PAGE_ID = 'reading-place-test' as PageId;
+const BETA_PAGE_ID = 'reading-place-test-beta' as PageId;
 const PAGE_PATH = 'Reading Place.md';
+const BETA_PAGE_PATH = 'Beta.md';
 const PAGE_HASH = `#/page/${PAGE_ID}`;
+const BETA_PAGE_HASH = `#/page/${BETA_PAGE_ID}`;
 
 let seq = 0;
 const newId = () => `reading-place-ui-${++seq}`;
 const cleanups: Array<() => void> = [];
+
+function readingPanes(mainKey = 'main', mainId = PAGE_ID, sideId = PAGE_ID) {
+  return createElement(
+    'div',
+    null,
+    createElement(
+      'section',
+      { className: 'pane', 'data-pane': 'main' },
+      createElement(
+        PaneContext.Provider,
+        { value: 'main' },
+        createElement(PageView, { key: mainKey, id: mainId, find: null, anchor: null }),
+      ),
+    ),
+    createElement(
+      'section',
+      { className: 'pane', 'data-pane': 'side' },
+      createElement(
+        PaneContext.Provider,
+        { value: 'side' },
+        createElement(PageView, { key: 'side', id: sideId, find: null, anchor: null }),
+      ),
+    ),
+  );
+}
 
 afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
@@ -173,30 +212,7 @@ describe('PageView reading place capture', () => {
       void session.close();
     });
     await act(async () => {
-      root.render(
-        createElement(
-          'div',
-          null,
-          createElement(
-            'section',
-            { className: 'pane', 'data-pane': 'main' },
-            createElement(
-              PaneContext.Provider,
-              { value: 'main' },
-              createElement(PageView, { key: 'main', id: PAGE_ID, find: null, anchor: null }),
-            ),
-          ),
-          createElement(
-            'section',
-            { className: 'pane', 'data-pane': 'side' },
-            createElement(
-              PaneContext.Provider,
-              { value: 'side' },
-              createElement(PageView, { key: 'side', id: PAGE_ID, find: null, anchor: null }),
-            ),
-          ),
-        ),
-      );
+      root.render(readingPanes());
     });
     await waitForEditors(container, 2);
     await act(async () => new Promise((resolve) => setTimeout(resolve, 40)));
@@ -425,5 +441,238 @@ describe('PageView reading place capture', () => {
       await waitForCaptureFrames();
     });
     expect(readingPlace(PAGE_ID, context)?.scroll).toBe(8);
+  });
+
+  it('stops delayed scroll restoration when the route becomes an explicit anchor', async () => {
+    window.location.hash = PAGE_HASH;
+    const vaultPath = '/vault/reading-place-async';
+    const vault = new MemoryVault({
+      [PAGE_PATH]: '# Reading Place\n\nA paragraph to select.\n\n## Section\n\nMore text.',
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: { [PAGE_PATH]: { id: PAGE_ID, created: 1, order: 0 } },
+      }),
+      '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+    });
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    setReadingVaultScope(vaultPath, session, [PAGE_ID]);
+    openTab(PAGE_HASH);
+    const identity = readingPlaceIdentityForPane('main');
+    if (!identity) throw new Error('The primary tab has no reading identity.');
+    openSide(PAGE_HASH);
+    const sideIdentity = readingPlaceIdentityForPane('side');
+    if (!sideIdentity) throw new Error('The split side has no reading identity.');
+    const context = {
+      side: identity.side,
+      instance: {
+        sessionGeneration: getWorkspaceSessionGeneration(),
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    };
+    const sideContext = {
+      side: sideIdentity.side,
+      instance: {
+        sessionGeneration: getWorkspaceSessionGeneration(),
+        instanceId: sideIdentity.instanceId,
+        paneId: sideIdentity.paneId,
+      },
+    };
+    rememberPlace(PAGE_ID, { scroll: 500, from: 4, to: 4 }, context);
+    rememberPlace(PAGE_ID, { scroll: 150, from: 10, to: 10 }, sideContext);
+    expect(readingPlace(PAGE_ID, context)?.scroll).toBe(500);
+    expect(readingPlace(PAGE_ID, sideContext)?.scroll).toBe(150);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      container.remove();
+      closeTab(identity.tabId);
+      void session.close();
+    });
+    await act(async () => {
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(
+            'section',
+            { className: 'pane', 'data-pane': 'main' },
+            createElement(
+              PaneContext.Provider,
+              { value: 'main' },
+              createElement(PageView, { key: 'main', id: PAGE_ID, find: null, anchor: null }),
+            ),
+          ),
+          createElement(
+            'section',
+            { className: 'pane', 'data-pane': 'side' },
+            createElement(
+              PaneContext.Provider,
+              { value: 'side' },
+              createElement(PageView, { key: 'side', id: PAGE_ID, find: null, anchor: null }),
+            ),
+          ),
+        ),
+      );
+    });
+    const [mainScroller, sideScroller] = [...container.querySelectorAll<HTMLElement>('.page-scroll')];
+    if (!mainScroller || !sideScroller) throw new Error('Expected both page scrollers to mount.');
+    for (const scroller of [mainScroller, sideScroller]) {
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 100 });
+    }
+    await waitForEditors(container, 2);
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(mainScroller.scrollTop).toBe(500);
+    expect(sideScroller.scrollTop).toBe(150);
+    const mainEditor = mainScroller.querySelector('.ProseMirror') as (HTMLElement & { editor: Editor }) | null;
+    const sideEditor = sideScroller.querySelector('.ProseMirror') as (HTMLElement & { editor: Editor }) | null;
+    expect(mainEditor?.editor.state.selection.from).toBe(4);
+    expect(sideEditor?.editor.state.selection.from).toBe(10);
+
+    showInMain(`#/page/${PAGE_ID}?anchor=section`, true);
+    mainScroller.scrollTop = 45;
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+
+    expect(mainScroller.scrollTop).toBe(45);
+    expect(sideScroller.scrollTop).toBe(150);
+
+    showInMain(PAGE_HASH, true);
+    setActivePane('main');
+    await act(async () => root.render(readingPanes('main-focus-before-frame')));
+    const firstFrameMainScroller = container.querySelector<HTMLElement>('.page-scroll');
+    const firstFrameMainEditor = firstFrameMainScroller?.querySelector<HTMLElement>('.ProseMirror');
+    const firstFrameSideEditor = container.querySelectorAll<HTMLElement>('.ProseMirror')[1];
+    if (!firstFrameMainScroller || !firstFrameMainEditor || !firstFrameSideEditor)
+      throw new Error('Expected both editors before the first restore frame.');
+    (firstFrameMainEditor as HTMLElement & { editor: Editor }).editor.commands.setTextSelection(2);
+    firstFrameSideEditor.focus({ preventScroll: true });
+    expect(document.activeElement).toBe(firstFrameSideEditor);
+    expect(targetPane()).toBe('main');
+    firstFrameMainScroller.scrollTop = 60;
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(firstFrameMainScroller.scrollTop).toBe(60);
+    expect((firstFrameMainEditor as HTMLElement & { editor: Editor }).editor.state.selection.from).toBe(2);
+
+    showInMain(PAGE_HASH, true);
+    setActivePane('main');
+    await act(async () => root.render(readingPanes('main-focus-during-hold')));
+    await waitForEditors(container, 2);
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    const heldMainScroller = container.querySelector<HTMLElement>('.page-scroll');
+    const heldMainEditor = heldMainScroller?.querySelector<HTMLElement>('.ProseMirror');
+    const heldSideEditor = container.querySelectorAll<HTMLElement>('.ProseMirror')[1];
+    if (!heldMainScroller || !heldMainEditor || !heldSideEditor)
+      throw new Error('Expected both editors during the restore hold.');
+    expect(heldMainScroller.scrollTop).toBe(500);
+    heldMainEditor.focus({ preventScroll: true });
+    expect(document.activeElement).toBe(heldMainEditor);
+    heldMainScroller.scrollTop = 60;
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(heldMainScroller.scrollTop).toBe(60);
+
+    showInMain(PAGE_HASH, true);
+    setActivePane('main');
+    await act(async () => root.render(readingPanes('main-pane-during-hold')));
+    await waitForEditors(container, 2);
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    const paneHeldMainScroller = container.querySelector<HTMLElement>('.page-scroll');
+    if (!paneHeldMainScroller) throw new Error('Expected the main page to reopen.');
+    expect(paneHeldMainScroller.scrollTop).toBe(500);
+    setActivePane('side');
+    paneHeldMainScroller.scrollTop = 60;
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(paneHeldMainScroller.scrollTop).toBe(60);
+  });
+
+  it('waits for the primary tab route to catch up after sidebar navigation', async () => {
+    window.location.hash = PAGE_HASH;
+    const vaultPath = '/vault/reading-place-route-convergence';
+    const vault = new MemoryVault({
+      [PAGE_PATH]: '# Reading Place\n\nAlpha content.',
+      [BETA_PAGE_PATH]: '# Beta\n\nBeta content to restore.',
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: {
+          [PAGE_PATH]: { id: PAGE_ID, created: 1, order: 0 },
+          [BETA_PAGE_PATH]: { id: BETA_PAGE_ID, created: 2, order: 1 },
+        },
+      }),
+      '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+    });
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    setReadingVaultScope(vaultPath, session, [PAGE_ID, BETA_PAGE_ID]);
+    act(() => openTab(PAGE_HASH));
+    const identity = readingPlaceIdentityForPane('main');
+    if (!identity) throw new Error('The primary tab has no reading identity.');
+    act(() => openSide(PAGE_HASH));
+    const context = {
+      side: identity.side,
+      instance: {
+        sessionGeneration: getWorkspaceSessionGeneration(),
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    };
+    rememberPlace(BETA_PAGE_ID, { scroll: 540, from: 7, to: 7 }, context);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      container.remove();
+      closeTab(identity.tabId);
+      void session.close();
+    });
+    await act(async () => root.render(readingPanes('main-alpha', PAGE_ID, PAGE_ID)));
+    await waitForEditors(container, 2);
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(routeHashForPane('main')).toBe(PAGE_HASH);
+
+    // A real primary hashchange can render PageView for the new route before the tabs listener
+    // publishes that route to routeHashForPane. Keep the mismatch across the first RAF.
+    window.history.replaceState(null, '', BETA_PAGE_HASH);
+    await act(async () => root.render(readingPanes('main-beta-route-lag', BETA_PAGE_ID, PAGE_ID)));
+    await waitForEditors(container, 2);
+    const mainScroller = container.querySelector<HTMLElement>('[data-pane="main"] .page-scroll');
+    if (!mainScroller) throw new Error('Expected the primary page scroller to mount.');
+    Object.defineProperty(mainScroller, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(mainScroller, 'clientHeight', { configurable: true, value: 100 });
+
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(routeHashForPane('main')).toBe(PAGE_HASH);
+    expect(mainScroller.scrollTop).toBe(0);
+
+    act(() => showInMain(BETA_PAGE_HASH, true));
+    expect(routeHashForPane('main')).toBe(BETA_PAGE_HASH);
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(mainScroller.scrollTop).toBe(540);
+    const mainEditor = mainScroller.querySelector('.ProseMirror') as (HTMLElement & { editor: Editor }) | null;
+    expect(mainEditor?.editor.state.selection.from).toBe(7);
+
+    rememberPlace(PAGE_ID, { scroll: 500, from: 7, to: 7 }, context);
+    window.history.replaceState(null, '', PAGE_HASH);
+    await act(async () => root.render(readingPanes('main-alpha-focus-lag', PAGE_ID, PAGE_ID)));
+    await waitForEditors(container, 2);
+    const alphaScroller = container.querySelector<HTMLElement>('[data-pane="main"] .page-scroll');
+    const sideEditor = container.querySelector<HTMLElement>('[data-pane="side"] .ProseMirror');
+    if (!alphaScroller || !sideEditor) throw new Error('Expected both panes after returning to Alpha.');
+    Object.defineProperty(alphaScroller, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(alphaScroller, 'clientHeight', { configurable: true, value: 100 });
+    sideEditor.focus({ preventScroll: true });
+    act(() => showInMain(PAGE_HASH, true));
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(routeHashForPane('main')).toBe(PAGE_HASH);
+    expect(alphaScroller.scrollTop).toBe(0);
   });
 });
