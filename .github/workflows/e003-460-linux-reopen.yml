@@ -52,10 +52,23 @@ jobs:
           unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY WAYLAND_SOCKET MORROW_USER_DATA || true
           export GDK_BACKEND=x11
           vault="$scratch/SyntheticVault"
+          notes_hash="$evidence/notes-before.sha256"
+          if [[ "$3" == fresh-vault ]]; then
+            mkdir -p "$scratch/new-cohort/SyntheticVault"
+            cp -a "$RUNNER_TEMP/morrow-460-download/DemoVault/." "$scratch/new-cohort/SyntheticVault/"
+            cp -a "$XDG_CONFIG_HOME" "$scratch/new-cohort/config"
+            cp -a "$XDG_DATA_HOME" "$scratch/new-cohort/data"
+            cp -a "$XDG_CACHE_HOME" "$scratch/new-cohort/cache"
+            cp -a "$XDG_STATE_HOME" "$scratch/new-cohort/state"
+            export XDG_CONFIG_HOME="$scratch/new-cohort/config" XDG_DATA_HOME="$scratch/new-cohort/data"
+            export XDG_CACHE_HOME="$scratch/new-cohort/cache" XDG_STATE_HOME="$scratch/new-cohort/state"
+            vault="$scratch/new-cohort/SyntheticVault"
+            notes_hash="$evidence/fresh-vault-before.sha256"
+          fi
           mkdir -p "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
-          if [[ "$3" == first-launch ]]; then
+          if [[ "$3" == first-launch || "$3" == fresh-vault ]]; then
           printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$vault" "$vault" > "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate/vaults.json"
-          (cd "$vault" && sha256sum ./*.md) > "$evidence/notes-before.sha256"
+          (cd "$vault" && sha256sum ./*.md) > "$notes_hash"
           fi
           printf '%s\n' "$DISPLAY" > "$evidence/$3-display.txt"
           cat /etc/os-release > "$evidence/runner-os.txt"
@@ -113,7 +126,7 @@ jobs:
             wait "$pid"
             pid=''
             test ! -e "/proc/$pid_window/exe"
-            (cd "$vault" && sha256sum -c "$evidence/notes-before.sha256")
+            (cd "$vault" && sha256sum -c "$notes_hash")
           }
           capture "$3"
           REOPEN
@@ -121,6 +134,8 @@ jobs:
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" first-launch
           xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" second-launch
+          xvfb-run --server-num=142 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" fresh-vault
           (cd "$RUNNER_TEMP/morrow-460-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
       - uses: actions/upload-artifact@v4
         if: always()
