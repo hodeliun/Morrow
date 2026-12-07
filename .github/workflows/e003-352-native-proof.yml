@@ -1,0 +1,167 @@
+name: E003 352 Linux native restoration evidence
+on:
+  push:
+    branches: [e003/validation-g55-352-native]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  proof:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - name: Download exact candidate and verify Debian bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/morrow-352-package"
+          mkdir -p "$pkg" "$RUNNER_TEMP/morrow-352-evidence"
+          gh run download 47788273092 --repo hodeliun/Morrow --name morrow-candidate-linux-x64-47788273092 --dir "$pkg"
+          printf '%s  %s\n' 'b214266e5f01910597cd7c3241b90451f8b0a3f5f06648f981cd420ca97bf409' "$pkg/Installers/Morrow Candidate_2.3.0_amd64.deb" | sha256sum -c -
+          cp "$pkg/CANDIDATE-MANIFEST.json" "$RUNNER_TEMP/morrow-352-evidence/"
+      - name: Install only runner display resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libsecret-1-0 xvfb xauth x11-apps x11-utils xdotool netpbm dbus-x11 strace locales
+          sudo locale-gen en_US.UTF-8
+      - name: Record direct window and storage across same-vault reopen
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/morrow-352-native.sh" <<'MORROW352NATIVE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pkg="$1"; e="$2"
+          export LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8 GDK_BACKEND=x11
+          unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS MORROW_USER_DATA
+          d=$(mktemp -d "$RUNNER_TEMP/morrow-352.XXXXXX")
+          mkdir -p "$d"/{config,data,cache,state,runtime,package,VaultA,VaultB} "$e"
+          export XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data"
+          export XDG_CACHE_HOME="$d/cache" XDG_STATE_HOME="$d/state" XDG_RUNTIME_DIR="$d/runtime"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          deb="$pkg/Installers/Morrow Candidate_2.3.0_amd64.deb"
+          dpkg-deb -x "$deb" "$d/package"
+          app="$d/package/usr/bin/morrow"
+          sha256sum "$deb" "$app" > "$e/pins.sha256"
+          cat /etc/os-release > "$e/os-release.txt"
+          for v in VaultA VaultB; do
+            root="$d/$v"
+            cp -a "$pkg/DemoVault/." "$root/"
+            echo "# Synthetic reading positions for $v" > "$root/Welcome.md"
+            for n in $(seq -w 1 180); do
+              printf '\nReading marker %s in %s. Synthetic note.\n' "$n" "$v" >> "$root/Welcome.md"
+            done
+            mkdir -p "$root/.morrow"
+            printf '{"version":1,"pages":{"Welcome.md":{"id":"identical-welcome","created":1,"order":1}}}\n' > "$root/.morrow/workspace.json"
+          done
+          sha256sum "$d"/Vault?/Welcome.md > "$e/notes.sha256"
+          registry="$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
+          mkdir -p "$registry"
+          select_vault() {
+            printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$1" "$1" > "$registry/vaults.json"
+          }
+          pid=''; wid=''
+          trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
+          launch() {
+            local label="$1" vault="$2"
+            timeout --kill-after=2s 110s dbus-run-session -- strace -f -y -e trace=openat,openat2 \
+              -o "$d/$label-strace.log" "$app" > "$e/$label-app.log" 2>&1 &
+            pid=$!
+            for _ in $(seq 1 65); do
+              wid=$(xdotool search --onlyvisible --name '^Morrow Candidate$' | head -1 || true)
+              if [[ "$wid" =~ ^[0-9]+$ ]] && grep -F "$vault/Welcome.md" "$d/$label-strace.log" >/dev/null; then break; fi
+              kill -0 "$pid"; sleep 0.35
+            done
+            [[ "$wid" =~ ^[0-9]+$ ]]
+            grep -F "$vault/Welcome.md" "$d/$label-strace.log" > "$e/$label-vault-read.txt"
+            window_pid=$(xdotool getwindowpid "$wid")
+            readlink "/proc/$window_pid/exe" | grep -Fx "$app"
+            printf '%s\n' "$window_pid" > "$e/$label.pid"
+            xwininfo -id "$wid" > "$e/$label-window.txt"
+            sleep 4
+          }
+          snap() {
+            xwd -id "$wid" -silent -out "$d/$1.xwd"
+            xwdtopnm "$d/$1.xwd" | pnmtopng > "$e/$1.png"
+          }
+          snapshot() {
+            /usr/bin/python3 - "$XDG_DATA_HOME/app.morrow.desktop.candidate/localstorage/tauri_localhost_0.localstorage" "$1" <<'PY'
+          import json, sqlite3, sys
+          db, label = sys.argv[1:]
+          with sqlite3.connect("file:"+db+"?mode=ro", uri=True) as conn:
+              data = {}
+              for key, value in conn.execute("select key,value from ItemTable"):
+                  if ("readingPlaces" in key or key == "morrow.tabs"
+                          or key == "morrow.preferences"):
+                      value = value.decode("utf-16-le") if isinstance(value, bytes) else value
+                      data[key] = json.loads(value)
+              print(json.dumps({"stage": label, "storage": data}))
+          PY
+          }
+          close() {
+            local x y w
+            read -r x y w < <(xdotool getwindowgeometry --shell "$wid" |
+              awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+            [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
+            xdotool mousemove "$(( x + w - 23 ))" "$(( y + 23 ))" click 1
+            for _ in $(seq 1 50); do
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 0.20
+            done
+            if kill -0 "$pid" 2>/dev/null; then return 1; fi
+            wait "$pid"; pid=''
+          }
+          click() { xdotool mousemove "$1" "$2" click 1; sleep 0.75; }
+          wheel() { xdotool mousemove "$1" "$2" click --repeat "$3" --delay 130 5; sleep 2; }
+          
+          select_vault "$d/VaultA"
+          launch initial "$d/VaultA"
+          click 879 114
+          click 90 473
+          snap before-scroll
+          wheel 507 505 4
+          snap main-after-wheel
+          snapshot main-after-wheel > "$e/main-after-wheel.json"
+          xdotool mousemove 340 30 click 3; sleep 0.55
+          click 466 145
+          snap split-created
+          click 310 350
+          wheel 505 505 5
+          click 840 350
+          wheel 955 505 3
+          snap split-before
+          snapshot split-before > "$e/split-before.json"
+          click 310 240; click 79 414; click 90 473
+          snap left-return
+          snapshot left-return > "$e/left-return.json"
+          click 840 240; click 79 414; click 90 473
+          snap right-return
+          snapshot right-return > "$e/right-return.json"
+          close
+          launch relaunch-a "$d/VaultA"
+          snap after-restart
+          click 90 473
+          snap after-restart-welcome
+          snapshot after-restart-welcome > "$e/after-restart-welcome.json"
+          close
+          select_vault "$d/VaultB"
+          launch relaunch-b "$d/VaultB"
+          click 90 473
+          snap vault-b-welcome
+          snapshot vault-b-welcome > "$e/vault-b-welcome.json"
+          close
+          sha256sum -c "$e/notes.sha256"
+          (cd "$e" && sha256sum ./*.png ./*.json > capture.sha256)
+          MORROW352NATIVE
+          xvfb-run --server-num=140 -s '-screen 0 1320x850x24 -nolisten tcp' bash "$RUNNER_TEMP/morrow-352-native.sh" "$RUNNER_TEMP/morrow-352-package" "$RUNNER_TEMP/morrow-352-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e003-352-native-restore-${{ github.run_id }}
+          path: ${{ runner.temp }}/morrow-352-evidence
+          if-no-files-found: warn
+          retention-days: 14
