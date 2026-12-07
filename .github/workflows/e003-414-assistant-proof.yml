@@ -58,7 +58,7 @@ jobs:
                   if not 0<n<=100_000: return self.answer({"error":"unexpected size"},400)
                   payload=json.loads(self.rfile.read(n))
                   prompts=[m.get("content") for m in payload.get("messages",[]) if m.get("role")=="user"]
-                  ok=payload.get("model")==model and bool(prompts) and prompts[-1]==sentinel and self.headers.get("Authorization") is None
+                  ok=payload.get("model")==model and bool(prompts) and isinstance(prompts[-1],str) and prompts[-1].split("\n\n",1)[0]==sentinel and self.headers.get("Authorization") is None
                   append({"request":"chat","client":self.client_address[0],"matched_prompt_and_model":ok,"authorization_absent":self.headers.get("Authorization") is None,"reply_sha256":hashlib.sha256(reply.encode()).hexdigest()})
                   if not ok: return self.answer({"error":"expected synthetic request"},400)
                   self.answer({"id":"synthetic","choices":[{"message":{"role":"assistant","content":reply},"finish_reason":"stop"}]})
