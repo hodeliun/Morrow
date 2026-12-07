@@ -175,10 +175,8 @@ export function ensureToday(date = new Date()): PageId | null {
   if (existing) {
     // a note still titled with its date as another language writes it takes the app's language
     const title = dailyTitle(date, dateLocale());
-    const automatic = [undefined, 'en', 'es', 'pt', ...(navigator.languages ?? [])].map((locale) =>
-      dailyTitle(date, locale),
-    );
-    if (existing.title !== title && automatic.includes(existing.title))
+    const automatic = automaticDailyTitles(date);
+    if (existing.title !== title && automatic.has(existing.title))
       run({ type: 'page.rename', id: existing.id, title, now: Date.now() });
     return existing.id;
   }
@@ -261,6 +259,26 @@ export function ensureToday(date = new Date()): PageId | null {
   if (!result.ok) return null;
   expandPage(journalId);
   return id;
+}
+
+function automaticDailyTitles(date: Date): Set<string> {
+  const titles = new Set<string>();
+  const locales: Array<string | undefined> = [undefined, 'en', 'es', 'pt', ...(navigator.languages ?? [])];
+  for (const locale of locales) {
+    if (locale === undefined) {
+      titles.add(dailyTitle(date));
+      continue;
+    }
+    let canonicalLocale: string;
+    try {
+      canonicalLocale = Intl.getCanonicalLocales(locale)[0]!;
+    } catch (error) {
+      if (error instanceof RangeError) continue;
+      throw error;
+    }
+    titles.add(dailyTitle(date, canonicalLocale));
+  }
+  return titles;
 }
 
 export function openToday(date = new Date()): void {
