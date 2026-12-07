@@ -53,6 +53,11 @@ jobs:
           export GDK_BACKEND=x11
           vault="$scratch/SyntheticVault"
           notes_hash="$evidence/notes-before.sha256"
+          if [[ "$3" == without-workspace || "$3" == without-recent ]]; then
+            target="${3#without-}"
+            test -f "$vault/.morrow/$target.json"
+            mv -- "$vault/.morrow/$target.json" "$scratch/withheld-$target.json"
+          fi
           if [[ "$3" == fresh-vault ]]; then
             mkdir -p "$scratch/new-cohort/SyntheticVault"
             cp -a "$RUNNER_TEMP/morrow-460-download/DemoVault/." "$scratch/new-cohort/SyntheticVault/"
@@ -132,10 +137,27 @@ jobs:
           REOPEN
           xvfb-run --server-num=140 -s '-screen 0 1320x850x24 -nolisten tcp' \
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" first-launch
+          cp -a "$scratch/SyntheticVault" "$scratch/persisted-vault-copy"
+          mkdir "$scratch/persisted-profile"
+          cp -a "$scratch"/{config,data,cache,state} "$scratch/persisted-profile/"
+          restore_snapshot() {
+            local label="$1" part
+            mkdir "$scratch/before-$label"
+            for part in SyntheticVault config data cache state; do
+              mv -- "$scratch/$part" "$scratch/before-$label/$part"
+            done
+            cp -a "$scratch/persisted-vault-copy" "$scratch/SyntheticVault"
+            cp -a "$scratch/persisted-profile/." "$scratch/"
+          }
+          (cd "$scratch/persisted-vault-copy" && find . -type f -print | LC_ALL=C sort) > "$RUNNER_TEMP/morrow-460-evidence/persisted-vault-files.txt"
           xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" second-launch
+          restore_snapshot workspace
           xvfb-run --server-num=142 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" fresh-vault
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-workspace
+          restore_snapshot recent
+          xvfb-run --server-num=143 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-recent
           (cd "$RUNNER_TEMP/morrow-460-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
       - uses: actions/upload-artifact@v4
         if: always()
