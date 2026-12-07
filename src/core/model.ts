@@ -222,27 +222,36 @@ export function canStoreFormulaForProperty(property: Pick<PropDef, 'type'>): boo
 
 /** Whether a property computes a value rather than reading one from a row. */
 export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'>): boolean {
-  return property.type === 'formula' ||
-    (property.fillMode === 'calculated' && (property.type === 'relation' || isCalculatedScalarType(property.type)));
+  return (
+    property.type === 'formula' ||
+    (property.fillMode === 'calculated' &&
+      (property.type === 'relation' || isCalculatedScalarType(property.type)))
+  );
 }
 
 export type NamedControlType =
   | 'text'
   | 'number'
   | 'slider'
+  | 'scale'
+  | 'progress'
   | 'checkbox'
   | 'date'
+  | 'dateRange'
   | 'select'
   | 'multiSelect'
   | 'relation';
 
 export type NamedControlValue = string | number | boolean | string[] | null;
 
-/** The scalar constraints supported by the original named-control format. */
+/** Numeric and display settings supported by named controls. */
 export interface NamedControlFormat {
   min?: number;
   max?: number;
   step?: number;
+  scaleIcon?: 'star' | 'number';
+  color?: ColorName;
+  showValue?: boolean;
 }
 
 /** A page-scoped input referenced by an inline Markdown marker. */

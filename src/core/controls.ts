@@ -1,6 +1,7 @@
 import { isValidCivilDate } from './dateTimeDuration';
 import { isRecord } from './doc';
 import type {
+  ColorName,
   NamedControlDef,
   NamedControlFormat,
   NamedControlType,
@@ -17,8 +18,11 @@ const CONTROL_TYPES = new Set<NamedControlType>([
   'text',
   'number',
   'slider',
+  'scale',
+  'progress',
   'checkbox',
   'date',
+  'dateRange',
   'select',
   'multiSelect',
   'relation',
@@ -27,6 +31,39 @@ const MAX_CONTROLS = 100;
 const MAX_VALUE_LENGTH = 20_000;
 const MAX_OPTIONS = 100;
 const MAX_RELATION_ROWS = 500;
+const CONTROL_STEP_TOLERANCE = 1e-8;
+
+export type BoundedNumericNamedControlType = Extract<NamedControlType, 'scale' | 'progress'>;
+
+export function defaultBoundedNumericControlFormat(type: BoundedNumericNamedControlType): NamedControlFormat {
+  return type === 'scale'
+    ? { min: 1, max: 5, step: 1, scaleIcon: 'star', color: 'blue', showValue: true }
+    : { min: 0, max: 100, step: 1, color: 'blue', showValue: true };
+}
+
+export function boundedNumericControlFormatError(
+  type: BoundedNumericNamedControlType,
+  format: NamedControlFormat | undefined,
+): string | null {
+  const { min, max, step } = format ?? {};
+  if (
+    typeof min !== 'number' ||
+    !Number.isFinite(min) ||
+    typeof max !== 'number' ||
+    !Number.isFinite(max) ||
+    typeof step !== 'number' ||
+    !Number.isFinite(step) ||
+    step <= 0
+  )
+    return 'Scale and progress controls need explicit finite minimum, maximum, and positive step values.';
+  if (max <= min) return 'The numeric control maximum must be greater than its minimum.';
+  if (type === 'scale' && ![min, max, step].every(Number.isInteger))
+    return 'Scale minimum, maximum, and step must be whole numbers.';
+  const stepCount = (max - min) / step;
+  if (!Number.isFinite(stepCount) || Math.abs(stepCount - Math.round(stepCount)) > CONTROL_STEP_TOLERANCE)
+    return 'The numeric control step must divide its configured range.';
+  return null;
+}
 
 export function namedControlValueError(control: NamedControlDef, value: unknown): string | null {
   const configurationError = namedControlConfigurationError(control);
@@ -40,14 +77,20 @@ export function namedControlValueError(control: NamedControlDef, value: unknown)
         return 'Enter a valid email address.';
       return null;
     case 'number':
-    case 'slider': {
+    case 'slider':
+    case 'scale':
+    case 'progress': {
       if (typeof value !== 'number' || !Number.isFinite(value))
         return 'Numeric controls need a finite number.';
       const format = control.format ?? {};
       const bounds =
         control.type === 'slider'
           ? { min: format.min ?? 0, max: format.max ?? 100, step: format.step }
-          : format;
+          : control.type === 'scale'
+            ? { min: format.min ?? 1, max: format.max ?? 5, step: format.step ?? 1 }
+            : control.type === 'progress'
+              ? { min: format.min ?? 0, max: format.max ?? 100, step: format.step ?? 1 }
+              : format;
       return validateNumericConstraint({ name: control.name, ...bounds }, value)?.message ?? null;
     }
     case 'checkbox':
@@ -56,6 +99,13 @@ export function namedControlValueError(control: NamedControlDef, value: unknown)
       return typeof value === 'string' && (value === '' || isValidCivilDate(value))
         ? null
         : 'Date controls need a real date.';
+    case 'dateRange':
+      return Array.isArray(value) &&
+        value.length === 2 &&
+        value.every((date) => typeof date === 'string' && isValidCivilDate(date)) &&
+        value[0]! <= value[1]!
+        ? null
+        : 'Date range controls need two ordered real dates.';
     case 'select':
       return typeof value === 'string' && (control.options ?? []).some((option) => option.id === value)
         ? null
@@ -101,8 +151,19 @@ export function namedControlConfigurationError(control: NamedControlDef): string
   } else if (control.relation !== undefined) {
     return 'Only relation controls can have a target database.';
   }
-  if (control.type !== 'number' && control.type !== 'slider' && control.format !== undefined)
+  const numericType = ['number', 'slider', 'scale', 'progress'].includes(control.type);
+  if (!numericType && control.format !== undefined)
     return 'Only numeric controls can have numeric format constraints.';
+  if (control.type !== 'scale' && control.format?.scaleIcon !== undefined)
+    return 'Only scale controls can configure a scale icon.';
+  if (
+    control.type !== 'scale' &&
+    control.type !== 'progress' &&
+    (control.format?.color !== undefined || control.format?.showValue !== undefined)
+  )
+    return 'Only scale and progress controls can configure their display.';
+  if (control.type === 'scale' || control.type === 'progress')
+    return boundedNumericControlFormatError(control.type, control.format);
   if (control.type !== 'slider') return null;
   const min = control.format?.min ?? 0;
   const max = control.format?.max ?? 100;
@@ -183,10 +244,9 @@ export function normalizeNamedControls(raw: unknown): NamedControlDef[] | null {
       return null;
     const options = item.options === undefined ? undefined : normalizeNamedControlOptions(item.options);
     if (item.options !== undefined && options === null) return null;
-    const format = normalizeNamedControlFormat(item.format);
+    const format = normalizeNamedControlFormat(item.format, type);
     if (item.format !== undefined && format === null) return null;
-    const relation =
-      item.relation === undefined ? undefined : normalizeNamedControlRelation(item.relation);
+    const relation = item.relation === undefined ? undefined : normalizeNamedControlRelation(item.relation);
     if (type === 'relation' && relation === undefined) return null;
     if (item.relation !== undefined && relation === undefined) return null;
     const value = normalizeNamedControlValue(type, item.value);
@@ -222,11 +282,17 @@ function normalizeNamedControlValue(type: NamedControlType, value: unknown): Nam
       return typeof value === 'string' && value.length <= MAX_VALUE_LENGTH ? value : undefined;
     case 'number':
     case 'slider':
+    case 'scale':
+    case 'progress':
       return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
     case 'checkbox':
       return typeof value === 'boolean' ? value : undefined;
     case 'date':
       return typeof value === 'string' ? value : undefined;
+    case 'dateRange':
+      return Array.isArray(value) && value.length === 2 && value.every((date) => typeof date === 'string')
+        ? [value[0]!, value[1]!]
+        : undefined;
     case 'select':
       return typeof value === 'string' && ID_PATTERN.test(value) ? value : undefined;
     case 'multiSelect':
@@ -291,9 +357,25 @@ function normalizeNamedControlRelation(raw: unknown): NamedControlDef['relation'
   return { targetDatabaseId: raw.targetDatabaseId as string | null, multiple: raw.multiple };
 }
 
-function normalizeNamedControlFormat(raw: unknown): NamedControlFormat | null {
+function normalizeNamedControlFormat(raw: unknown, type: NamedControlType): NamedControlFormat | null {
   if (raw === undefined) return null;
-  if (!isRecord(raw) || Object.keys(raw).some((key) => !['min', 'max', 'step'].includes(key))) return null;
+  const allowedKeys = ['min', 'max', 'step', 'scaleIcon', 'color', 'showValue'];
+  if (!isRecord(raw) || Object.keys(raw).some((key) => !allowedKeys.includes(key))) return null;
+  if (
+    raw.scaleIcon !== undefined &&
+    (type !== 'scale' || (raw.scaleIcon !== 'star' && raw.scaleIcon !== 'number'))
+  )
+    return null;
+  if (
+    raw.color !== undefined &&
+    ((type !== 'scale' && type !== 'progress') || !COLORS.includes(raw.color as ColorName))
+  )
+    return null;
+  if (
+    raw.showValue !== undefined &&
+    ((type !== 'scale' && type !== 'progress') || typeof raw.showValue !== 'boolean')
+  )
+    return null;
   const format: NamedControlFormat = {};
   for (const key of ['min', 'max', 'step'] as const) {
     const value = raw[key];
@@ -302,6 +384,9 @@ function normalizeNamedControlFormat(raw: unknown): NamedControlFormat | null {
     if (key === 'step' ? value < 1e-9 || value > 1e12 : value < -1e12 || value > 1e12) return null;
     format[key] = value;
   }
+  if (raw.scaleIcon !== undefined) format.scaleIcon = raw.scaleIcon;
+  if (raw.color !== undefined) format.color = raw.color as ColorName;
+  if (raw.showValue !== undefined) format.showValue = raw.showValue;
   if (format.min !== undefined && format.max !== undefined && format.min > format.max) return null;
   return format;
 }

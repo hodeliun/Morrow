@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
 import { act, createElement } from 'react';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import { EditorContent } from '@tiptap/react';
 import type { DocNode, NamedControlDef } from '../../core/model';
 import type { Command } from '../../core/commands';
+import { dateRangeForPreset } from '../../core/dateRanges';
 import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
@@ -44,6 +45,7 @@ afterEach(async () => {
   clearPropertyHistory();
   if (activeSession) await activeSession.close();
   activeSession = null;
+  vi.useRealTimers();
   document.body.innerHTML = '';
 });
 
@@ -498,7 +500,8 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   await act(async () => nativeSelectValue(select, ''));
   expect(controlValue('status')).toBeNull();
   expect(
-    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'status')?.defaultValue,
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'status')
+      ?.defaultValue,
   ).toBe('ready-id');
 
   const labelA = [...host.querySelectorAll<HTMLLabelElement>('.named-control-current-choices label')].find(
@@ -545,9 +548,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   });
   const labelsPopover = host.querySelector<HTMLElement>('.named-control-popover');
   if (!labelsPopover) throw new Error('The multi-select settings did not open.');
-  const defaultLabelB = [...labelsPopover.querySelectorAll<HTMLLabelElement>('.named-control-choice-list label')].find(
-    (candidate) => candidate.textContent?.includes('Label B'),
-  );
+  const defaultLabelB = [
+    ...labelsPopover.querySelectorAll<HTMLLabelElement>('.named-control-choice-list label'),
+  ].find((candidate) => candidate.textContent?.includes('Label B'));
   const defaultLabelBCheckbox = defaultLabelB?.querySelector<HTMLInputElement>('input[type="checkbox"]');
   if (!defaultLabelBCheckbox) throw new Error('The multi-select default option did not render.');
   await act(async () => defaultLabelBCheckbox.click());
@@ -556,7 +559,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
       .find((button) => button.textContent === t('controls.save'))
       ?.click();
   });
-  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels'),
+  ).toMatchObject({
     value: ['label-a-id'],
     defaultValue: ['label-a-id', 'label-b-id'],
   });
@@ -565,7 +570,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
     settingsUndo = stepNamedControlHistory(activeEditor!, 'undo');
   });
   expect(settingsUndo).toBe(true);
-  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels'),
+  ).toMatchObject({
     value: ['label-a-id'],
     defaultValue: ['label-a-id'],
   });
@@ -574,7 +581,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
     settingsRedo = stepNamedControlHistory(activeEditor!, 'redo');
   });
   expect(settingsRedo).toBe(true);
-  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels'),
+  ).toMatchObject({
     value: ['label-a-id'],
     defaultValue: ['label-a-id', 'label-b-id'],
   });
@@ -604,7 +613,8 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   const resolveDefault = removalPopover.querySelector<HTMLSelectElement>(
     `.named-control-option-resolution select[aria-label="${t('controls.defaultValue')}"]`,
   );
-  if (!resolveCurrent || !resolveDefault) throw new Error('Separate current and default resolutions did not render.');
+  if (!resolveCurrent || !resolveDefault)
+    throw new Error('Separate current and default resolutions did not render.');
   await act(async () => nativeSelectValue(resolveCurrent, 'label-b-id'));
   await act(async () => nativeSelectValue(resolveDefault, '$clear'));
   await act(async () => {
@@ -612,9 +622,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
       .find((button) => button.textContent === t('controls.save'))
       ?.click();
   });
-  const resolvedLabels = activeSession.getState().pages[PAGE_ID]!.controls?.find(
-    (control) => control.id === 'labels',
-  );
+  const resolvedLabels = activeSession
+    .getState()
+    .pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels');
   expect(resolvedLabels).toMatchObject({ value: ['label-b-id'], defaultValue: null });
   expect(resolvedLabels?.options).toEqual([{ id: 'label-b-id', name: 'Label B', color: 'orange' }]);
   let removalUndo = false;
@@ -622,7 +632,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
     removalUndo = stepNamedControlHistory(activeEditor!, 'undo');
   });
   expect(removalUndo).toBe(true);
-  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels'),
+  ).toMatchObject({
     value: ['label-a-id'],
     defaultValue: ['label-a-id', 'label-b-id'],
     options: [
@@ -635,7 +647,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
     removalRedo = stepNamedControlHistory(activeEditor!, 'redo');
   });
   expect(removalRedo).toBe(true);
-  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels'),
+  ).toMatchObject({
     value: ['label-b-id'],
     defaultValue: null,
     options: [{ id: 'label-b-id', name: 'Label B' }],
@@ -651,10 +665,12 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   );
   if (!relationSettings || !tablePicker) throw new Error('The relation table picker did not open.');
   expect(tablePicker.value).toBe('target-table');
-  expect([...tablePicker.options].find((option) => option.value === 'target-table')?.textContent)
-    .toContain('target-table');
-  expect([...tablePicker.options].find((option) => option.value === 'target-table-homonym')?.textContent)
-    .toContain('target-table-homonym');
+  expect([...tablePicker.options].find((option) => option.value === 'target-table')?.textContent).toContain(
+    'target-table',
+  );
+  expect(
+    [...tablePicker.options].find((option) => option.value === 'target-table-homonym')?.textContent,
+  ).toContain('target-table-homonym');
   await act(async () => {
     [...relationSettings.querySelectorAll<HTMLButtonElement>('button')]
       .find((button) => button.textContent === t('controls.cancel'))
@@ -666,7 +682,8 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   await act(async () => nativeSelectValue(singleRelation, ''));
   expect(controlValue('related-one')).toBeNull();
   expect(
-    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'related-one')?.defaultValue,
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'related-one')
+      ?.defaultValue,
   ).toBe('target-row-a');
 
   const relatedChecks = host.querySelectorAll<HTMLInputElement>(
@@ -708,15 +725,18 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   const relationGroupAfterTrash = host.querySelector<HTMLElement>(
     '.named-control-current-choices[aria-label="Related records"]',
   );
-  const unavailableRowLabel = [...(relationGroupAfterTrash?.querySelectorAll<HTMLLabelElement>('label') ?? [])].find(
-    (candidate) => candidate.textContent?.includes('target-row-a'),
-  );
-  const unavailableRowCheckbox = unavailableRowLabel?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  const unavailableRowLabel = [
+    ...(relationGroupAfterTrash?.querySelectorAll<HTMLLabelElement>('label') ?? []),
+  ].find((candidate) => candidate.textContent?.includes('target-row-a'));
+  const unavailableRowCheckbox =
+    unavailableRowLabel?.querySelector<HTMLInputElement>('input[type="checkbox"]');
   if (!unavailableRowCheckbox) throw new Error('The trashed relation row was not shown as unavailable.');
   await act(async () => unavailableRowCheckbox.click());
   expect(controlValue('related-many')).toEqual(['target-row-b']);
-  const remainingRowCheckbox = relationGroupAfterTrash?.querySelector<HTMLInputElement>('input[type="checkbox"]');
-  if (!remainingRowCheckbox) throw new Error('The available relation row disappeared after clearing the trashed ID.');
+  const remainingRowCheckbox =
+    relationGroupAfterTrash?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!remainingRowCheckbox)
+    throw new Error('The available relation row disappeared after clearing the trashed ID.');
   remainingRowCheckbox.focus();
   expect(document.activeElement).toBe(remainingRowCheckbox);
   const normalRestore = run({
@@ -739,9 +759,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   });
   const popover = host.querySelector<HTMLElement>('.named-control-popover');
   if (!popover) throw new Error('The choice settings did not open.');
-  const savedBeforeRemoval = activeSession.getState().pages[PAGE_ID]!.controls?.find(
-    (control) => control.id === 'status',
-  );
+  const savedBeforeRemoval = activeSession
+    .getState()
+    .pages[PAGE_ID]!.controls?.find((control) => control.id === 'status');
   const removeReady = popover.querySelector<HTMLButtonElement>(
     `button[aria-label="${t('controls.removeOption', { name: 'Ready' })}"]`,
   );
@@ -766,9 +786,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
       .find((button) => button.textContent === t('controls.save'))
       ?.click();
   });
-  const resolvedStatus = activeSession.getState().pages[PAGE_ID]!.controls?.find(
-    (control) => control.id === 'status',
-  );
+  const resolvedStatus = activeSession
+    .getState()
+    .pages[PAGE_ID]!.controls?.find((control) => control.id === 'status');
   expect(resolvedStatus).toMatchObject({ value: null, defaultValue: 'later-id' });
   expect(resolvedStatus?.options).toEqual([{ id: 'later-id', name: 'Later', color: 'blue' }]);
 
@@ -780,9 +800,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
   });
   const optionPopover = host.querySelector<HTMLElement>('.named-control-popover');
   if (!optionPopover) throw new Error('The choice settings did not reopen.');
-  const laterName = [...optionPopover.querySelectorAll<HTMLInputElement>('.named-control-option-row input')].find(
-    (candidate) => candidate.value === 'Later',
-  );
+  const laterName = [
+    ...optionPopover.querySelectorAll<HTMLInputElement>('.named-control-option-row input'),
+  ].find((candidate) => candidate.value === 'Later');
   if (!laterName) throw new Error('The remapped option identity did not reopen.');
   await act(async () => nativeInputValue(laterName, 'Ready'));
   await act(async () => {
@@ -790,7 +810,9 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
       .find((button) => button.textContent === t('controls.addOption'))
       ?.click();
   });
-  const addedOptionName = [...optionPopover.querySelectorAll<HTMLInputElement>('.named-control-option-row input')].at(-1);
+  const addedOptionName = [
+    ...optionPopover.querySelectorAll<HTMLInputElement>('.named-control-option-row input'),
+  ].at(-1);
   if (!addedOptionName) throw new Error('The new choice did not render.');
   await act(async () => nativeInputValue(addedOptionName, 'On hold'));
   await act(async () => {
@@ -798,11 +820,477 @@ it('keeps option and relation IDs stable across edits, defaults, clear, reset, u
       .find((button) => button.textContent === t('controls.save'))
       ?.click();
   });
-  const savedOptionsControl = activeSession.getState().pages[PAGE_ID]!.controls?.find(
-    (control) => control.id === 'status',
-  );
+  const savedOptionsControl = activeSession
+    .getState()
+    .pages[PAGE_ID]!.controls?.find((control) => control.id === 'status');
   expect(savedOptionsControl?.options?.[0]).toEqual({ id: 'later-id', name: 'Ready', color: 'blue' });
   expect(savedOptionsControl?.options?.[1]).toMatchObject({ name: 'On hold', color: 'gray' });
   expect(savedOptionsControl?.options?.[1]?.id).not.toBe('ready-id');
   expect(savedOptionsControl).toMatchObject({ value: null, defaultValue: 'later-id' });
+});
+
+it('edits scale and progress controls and reopens an applied date preset with frozen ISO bounds', async () => {
+  const vault = new MemoryVault();
+  const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+  if (!opened.ok) throw new Error(opened.error);
+  activeSession = opened.value;
+  setSession(activeSession);
+  clearPropertyHistory();
+  const controls: NamedControlDef[] = [
+    {
+      id: 'rating',
+      name: 'Rating',
+      type: 'scale',
+      value: 4,
+      defaultValue: 2,
+      format: { min: 1, max: 5, step: 1, scaleIcon: 'star', color: 'blue', showValue: true },
+    },
+    {
+      id: 'completion',
+      name: 'Completion',
+      type: 'progress',
+      value: 0,
+      defaultValue: 10,
+      format: { min: 0, max: 100, step: 1, color: 'green', showValue: true },
+    },
+    {
+      id: 'hidden-rating',
+      name: 'Hidden rating',
+      type: 'scale',
+      value: 3,
+      defaultValue: 1,
+      format: { min: 1, max: 5, step: 1, scaleIcon: 'number', color: 'blue', showValue: false },
+    },
+    {
+      id: 'hidden-progress',
+      name: 'Hidden progress',
+      type: 'progress',
+      value: 25,
+      defaultValue: 0,
+      format: { min: 0, max: 100, step: 5, color: 'purple', showValue: false },
+    },
+    {
+      id: 'window',
+      name: 'Window',
+      type: 'dateRange',
+      value: ['2026-10-01', '2026-10-07'],
+      defaultValue: ['2026-11-01', '2026-11-30'],
+    },
+  ];
+  const markers: DocNode[] = controls.map((control) => ({
+    type: 'namedControl',
+    attrs: { controlId: control.id, pageId: PAGE_ID, label: control.name, provisional: false },
+  }));
+  const setup = activeSession.executeAll([
+    { type: 'page.create', id: PAGE_ID, parentId: null, title: 'Bounded controls', now: 1 },
+    ...controls.map((control) => ({ type: 'page.control.configure' as const, id: PAGE_ID, control, now: 2 })),
+    {
+      type: 'page.setDoc',
+      id: PAGE_ID,
+      doc: { type: 'doc', content: [{ type: 'paragraph', content: markers }] },
+      now: 2,
+    },
+  ]);
+  if (!setup.ok) throw new Error(setup.error);
+  coordinator = registerPageEditorCoordinator(
+    activeSession,
+    PAGE_ID,
+    activeSession.getState().docs[PAGE_ID]!,
+    true,
+    () => {},
+  );
+  activeEditor = new Editor({
+    element: document.createElement('div'),
+    content: activeSession.getState().docs[PAGE_ID],
+    extensions: [
+      StarterKit,
+      NamedControl.configure({ hostPageId: PAGE_ID, hostSession: activeSession }),
+      coordinator.extension,
+    ],
+    onUpdate: coordinator.handleUpdate,
+  });
+  coordinator.attach(activeEditor);
+  coordinator.ready();
+  const host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  await act(async () => root!.render(createElement(EditorContent, { editor: activeEditor! })));
+
+  expect(input(host, 'Rating').type).toBe('range');
+  expect(input(host, 'Rating').getAttribute('aria-valuetext')).toContain('4');
+  expect(host.querySelector('.named-control-scale-display')?.textContent).toContain('4');
+  expect(input(host, 'Completion').type).toBe('range');
+  expect(host.querySelector('.named-control-progress-display progress')).not.toBeNull();
+  const scaleLegend = host.querySelector<HTMLElement>('.named-control-scale .named-control-range-legend');
+  expect(scaleLegend?.textContent).toContain(t('controls.minimum'));
+  expect(scaleLegend?.textContent).toContain('1');
+  expect(scaleLegend?.textContent).toContain(t('controls.maximum'));
+  expect(scaleLegend?.textContent).toContain('5');
+  expect(scaleLegend?.getAttribute('aria-hidden')).not.toBe('true');
+  const progressLegend = host.querySelector<HTMLElement>(
+    '.named-control-progress .named-control-range-legend',
+  );
+  expect(progressLegend?.textContent).toContain(t('controls.minimum'));
+  expect(progressLegend?.textContent).toContain('0');
+  expect(progressLegend?.textContent).toContain(t('controls.maximum'));
+  expect(progressLegend?.textContent).toContain('100');
+  expect(host.querySelectorAll('.named-control-date-range input[type="date"]')).toHaveLength(2);
+  const hiddenRatingLine = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find(
+    (line) => line.querySelector('.named-control-name')?.textContent === 'Hidden rating',
+  );
+  const hiddenProgressLine = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find(
+    (line) => line.querySelector('.named-control-name')?.textContent === 'Hidden progress',
+  );
+  if (!hiddenRatingLine || !hiddenProgressLine) throw new Error('The hidden-value controls did not render.');
+  const hiddenRatingEditButton = hiddenRatingLine.querySelector<HTMLButtonElement>(
+    '.named-control-bounded-edit',
+  );
+  const hiddenProgressEditButton = hiddenProgressLine.querySelector<HTMLButtonElement>(
+    '.named-control-bounded-edit',
+  );
+  if (!hiddenRatingEditButton || !hiddenProgressEditButton)
+    throw new Error('The on-demand numeric editing actions did not render.');
+  expect(hiddenRatingLine.querySelector('.named-control-numeric-value')).toBeNull();
+  expect(hiddenProgressLine.querySelector('.named-control-numeric-value')).toBeNull();
+  expect(hiddenRatingLine.querySelector('.named-control-scale-display')?.textContent).toBe('');
+  expect(hiddenRatingLine.querySelector('.named-control-scale-display')?.getAttribute('title')).toBeNull();
+  expect(hiddenProgressLine.querySelector('.named-control-progress-display')?.textContent).toBe('');
+  expect(hiddenRatingEditButton.getAttribute('aria-label')).toBe(
+    t('controls.editValueForControl', { name: 'Hidden rating' }),
+  );
+  expect(hiddenProgressEditButton.getAttribute('aria-label')).toBe(
+    t('controls.editValueForControl', { name: 'Hidden progress' }),
+  );
+  expect(hiddenRatingEditButton.getAttribute('aria-label')).not.toBe(
+    hiddenProgressEditButton.getAttribute('aria-label'),
+  );
+
+  await act(async () => hiddenRatingEditButton.click());
+  let hiddenRatingValueInput = hiddenRatingLine.querySelector<HTMLInputElement>(
+    '.named-control-numeric-value',
+  );
+  if (!hiddenRatingValueInput) throw new Error('The hidden scale editor did not open.');
+  expect(hiddenRatingValueInput.getAttribute('aria-label')).toBe(
+    t('controls.valueForControl', { name: 'Hidden rating' }),
+  );
+  await act(async () => {
+    [...hiddenRatingLine.querySelectorAll<HTMLButtonElement>('.named-control-history')]
+      .find((button) => button.textContent === t('controls.clear'))
+      ?.click();
+  });
+  expect(controlValue('hidden-rating')).toBeNull();
+  hiddenRatingValueInput = hiddenRatingLine.querySelector<HTMLInputElement>('.named-control-numeric-value');
+  if (!hiddenRatingValueInput) throw new Error('The hidden scale editor closed after clearing.');
+  await act(async () => nativeInputValue(hiddenRatingValueInput, '1'));
+  expect(controlValue('hidden-rating')).toBe(1);
+  await act(async () =>
+    hiddenRatingLine.querySelector<HTMLButtonElement>('.named-control-bounded-edit')?.click(),
+  );
+  expect(hiddenRatingLine.querySelector('.named-control-numeric-value')).toBeNull();
+
+  await act(async () => hiddenProgressEditButton.click());
+  let hiddenProgressValueInput = hiddenProgressLine.querySelector<HTMLInputElement>(
+    '.named-control-numeric-value',
+  );
+  if (!hiddenProgressValueInput) throw new Error('The hidden progress editor did not open.');
+  expect(hiddenProgressValueInput.getAttribute('aria-label')).toBe(
+    t('controls.valueForControl', { name: 'Hidden progress' }),
+  );
+  await act(async () => {
+    [...hiddenProgressLine.querySelectorAll<HTMLButtonElement>('.named-control-history')]
+      .find((button) => button.textContent === t('controls.clear'))
+      ?.click();
+  });
+  expect(controlValue('hidden-progress')).toBeNull();
+  hiddenProgressValueInput = hiddenProgressLine.querySelector<HTMLInputElement>(
+    '.named-control-numeric-value',
+  );
+  if (!hiddenProgressValueInput) throw new Error('The hidden progress editor closed after clearing.');
+  await act(async () => nativeInputValue(hiddenProgressValueInput, '0'));
+  expect(controlValue('hidden-progress')).toBe(0);
+  await act(async () =>
+    hiddenProgressLine.querySelector<HTMLButtonElement>('.named-control-bounded-edit')?.click(),
+  );
+  expect(hiddenProgressLine.querySelector('.named-control-numeric-value')).toBeNull();
+
+  await act(async () => {
+    input(host, 'Rating')
+      .closest('.named-control-line')
+      ?.querySelector<HTMLButtonElement>('.named-control-action')
+      ?.click();
+  });
+  const ratingSettings = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!ratingSettings) throw new Error('The scale settings did not open.');
+  const scaleMax = [...ratingSettings.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(
+    (field) => field.closest('label')?.textContent?.includes(t('controls.maximum')),
+  );
+  const scaleDefault = [...ratingSettings.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(
+    (field) => field.closest('label')?.textContent?.includes(t('controls.defaultValue')),
+  );
+  const scaleIcon = [...ratingSettings.querySelectorAll<HTMLSelectElement>('select')].find((field) =>
+    field.closest('label')?.textContent?.includes(t('controls.scaleIcon')),
+  );
+  const scaleColor = [...ratingSettings.querySelectorAll<HTMLSelectElement>('select')].find((field) =>
+    field.closest('label')?.textContent?.includes(t('controls.color')),
+  );
+  if (!scaleMax || !scaleDefault || !scaleIcon || !scaleColor)
+    throw new Error('The scale configuration fields did not render.');
+  await act(async () => {
+    nativeInputValue(scaleMax, '10');
+    nativeInputValue(scaleDefault, '3');
+    nativeSelectValue(scaleIcon, 'number');
+    nativeSelectValue(scaleColor, 'purple');
+  });
+  await act(async () => {
+    [...ratingSettings.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((item) => item.id === 'rating'),
+  ).toMatchObject({
+    value: 4,
+    defaultValue: 3,
+    format: { min: 1, max: 10, step: 1, scaleIcon: 'number', color: 'purple' },
+  });
+  const ratingLine = input(host, 'Rating').closest('.named-control-line');
+  await act(async () => {
+    [...(ratingLine?.querySelectorAll<HTMLButtonElement>('.named-control-history') ?? [])]
+      .find((button) => button.textContent === t('controls.clear'))
+      ?.click();
+  });
+  expect(controlValue('rating')).toBeNull();
+  const ratingValueInput = ratingLine?.querySelector<HTMLInputElement>('.named-control-numeric-value');
+  if (!ratingValueInput) throw new Error('The scale numeric value input did not render.');
+  await act(async () => nativeInputValue(ratingValueInput, '1'));
+  expect(controlValue('rating')).toBe(1);
+
+  await act(async () => {
+    input(host, 'Completion')
+      .closest('.named-control-line')
+      ?.querySelector<HTMLButtonElement>('.named-control-action')
+      ?.click();
+  });
+  const progressSettings = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!progressSettings) throw new Error('The progress settings did not open.');
+  const progressMax = [...progressSettings.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(
+    (field) => field.closest('label')?.textContent?.includes(t('controls.maximum')),
+  );
+  const progressStep = [...progressSettings.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(
+    (field) => field.closest('label')?.textContent?.includes(t('controls.step')),
+  );
+  const progressColor = [...progressSettings.querySelectorAll<HTMLSelectElement>('select')].find((field) =>
+    field.closest('label')?.textContent?.includes(t('controls.color')),
+  );
+  if (!progressMax || !progressStep || !progressColor)
+    throw new Error('The progress configuration fields did not render.');
+  await act(async () => {
+    nativeInputValue(progressMax, '200');
+    nativeInputValue(progressStep, '2');
+    nativeSelectValue(progressColor, 'purple');
+  });
+  await act(async () => {
+    [...progressSettings.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((item) => item.id === 'completion'),
+  ).toMatchObject({
+    value: 0,
+    defaultValue: 10,
+    format: { min: 0, max: 200, step: 2, color: 'purple' },
+  });
+
+  await act(async () => nativeInputValue(input(host, 'Completion'), '40'));
+  expect(controlValue('completion')).toBe(40);
+  const completionLine = input(host, 'Completion').closest('.named-control-line');
+  await act(async () => {
+    [...(completionLine?.querySelectorAll<HTMLButtonElement>('.named-control-history') ?? [])]
+      .find((button) => button.textContent === t('controls.reset'))
+      ?.click();
+  });
+  expect(controlValue('completion')).toBe(10);
+  await act(async () => {
+    [...(completionLine?.querySelectorAll<HTMLButtonElement>('.named-control-history') ?? [])]
+      .find((button) => button.textContent === t('controls.clear'))
+      ?.click();
+  });
+  expect(controlValue('completion')).toBeNull();
+  const completionValueInput = completionLine?.querySelector<HTMLInputElement>(
+    '.named-control-numeric-value',
+  );
+  if (!completionValueInput) throw new Error('The progress numeric value input did not render.');
+  await act(async () => nativeInputValue(completionValueInput, '0'));
+  expect(controlValue('completion')).toBe(0);
+
+  await act(async () => {
+    input(host, t('controls.startDate'))
+      .closest('.named-control-line')
+      ?.querySelector<HTMLButtonElement>('.named-control-action')
+      ?.click();
+  });
+  const dateRangeSettings = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!dateRangeSettings) throw new Error('The date range settings did not open.');
+  const defaultRangeStart = dateRangeSettings.querySelector<HTMLInputElement>(
+    `input[aria-label="${t('controls.startDate')}"]`,
+  );
+  const defaultRangeEnd = dateRangeSettings.querySelector<HTMLInputElement>(
+    `input[aria-label="${t('controls.endDate')}"]`,
+  );
+  if (!defaultRangeStart || !defaultRangeEnd)
+    throw new Error('The default date range fields did not render.');
+  await act(async () => {
+    nativeInputValue(defaultRangeStart, '2026-11-03');
+    nativeInputValue(defaultRangeEnd, '2026-11-27');
+  });
+  await act(async () => {
+    [...dateRangeSettings.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((item) => item.id === 'window'),
+  ).toMatchObject({
+    value: ['2026-10-01', '2026-10-07'],
+    defaultValue: ['2026-11-03', '2026-11-27'],
+  });
+
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2026, 11, 7, 12));
+  const rangePreset = host.querySelector<HTMLSelectElement>(
+    `.named-control-date-range select[aria-label="${t('controls.dateRangePreset')}"]`,
+  );
+  if (!rangePreset) throw new Error('The date range preset picker did not render.');
+  const expectedTodayAtA = dateRangeForPreset('today', new Date(2026, 11, 7, 12));
+  await act(async () => nativeSelectValue(rangePreset, 'today'));
+  expect(controlValue('window')).toEqual(expectedTodayAtA);
+  expect(rangePreset.value).toBe('custom');
+  vi.setSystemTime(new Date(2026, 11, 8, 12));
+  const expectedTodayAtB = dateRangeForPreset('today', new Date(2026, 11, 8, 12));
+  await act(async () => nativeSelectValue(rangePreset, 'today'));
+  expect(controlValue('window')).toEqual(expectedTodayAtB);
+  expect(rangePreset.value).toBe('custom');
+  const expected = dateRangeForPreset('lastSevenDays', new Date(2026, 11, 8, 12));
+  await act(async () => nativeSelectValue(rangePreset, 'lastSevenDays'));
+  expect(controlValue('window')).toEqual(expected);
+  expect(input(host, t('controls.startDate')).value).toBe(expected?.[0]);
+  expect(input(host, t('controls.endDate')).value).toBe(expected?.[1]);
+  expect(await activeSession.flush()).toBe(true);
+  const pagePath = activeSession.pathOf(PAGE_ID);
+  if (!pagePath) throw new Error('The synthetic note has no vault path.');
+  const savedText = vault.text(pagePath);
+
+  vi.setSystemTime(new Date(2027, 0, 15, 12));
+  await act(async () => root!.unmount());
+  root = null;
+  coordinator?.dispose();
+  coordinator = null;
+  activeEditor?.destroy();
+  activeEditor = null;
+  await activeSession.close();
+  activeSession = null;
+
+  const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), { delayMs: 0 });
+  if (!reopened.ok) throw new Error(reopened.error);
+  activeSession = reopened.value;
+  setSession(activeSession);
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((item) => item.id === 'window')?.value,
+  ).toEqual(expected);
+  expect(await activeSession.flush()).toBe(true);
+  expect(vault.text(pagePath)).toBe(savedText);
+
+  coordinator = registerPageEditorCoordinator(
+    activeSession,
+    PAGE_ID,
+    activeSession.getState().docs[PAGE_ID]!,
+    true,
+    () => {},
+  );
+  activeEditor = new Editor({
+    element: document.createElement('div'),
+    content: activeSession.getState().docs[PAGE_ID],
+    extensions: [
+      StarterKit,
+      NamedControl.configure({ hostPageId: PAGE_ID, hostSession: activeSession }),
+      coordinator.extension,
+    ],
+    onUpdate: coordinator.handleUpdate,
+  });
+  coordinator.attach(activeEditor);
+  coordinator.ready();
+  const reopenedHost = document.body.appendChild(document.createElement('div'));
+  root = createRoot(reopenedHost);
+  await act(async () => root!.render(createElement(EditorContent, { editor: activeEditor! })));
+  expect(input(reopenedHost, t('controls.startDate')).value).toBe(expected?.[0]);
+  expect(input(reopenedHost, t('controls.endDate')).value).toBe(expected?.[1]);
+  const windowLine = [...reopenedHost.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('.named-control-date-range'),
+  );
+  await act(async () => {
+    [...(windowLine?.querySelectorAll<HTMLButtonElement>('.named-control-history') ?? [])]
+      .find((button) => button.textContent === t('controls.reset'))
+      ?.click();
+  });
+  expect(controlValue('window')).toEqual(['2026-11-03', '2026-11-27']);
+  await act(async () => root!.unmount());
+  root = null;
+  coordinator?.dispose();
+  coordinator = null;
+  activeEditor?.destroy();
+  activeEditor = null;
+  coordinator = registerPageEditorCoordinator(
+    activeSession,
+    PAGE_ID,
+    activeSession.getState().docs[PAGE_ID]!,
+    false,
+    () => {},
+  );
+  activeEditor = new Editor({
+    element: document.createElement('div'),
+    content: activeSession.getState().docs[PAGE_ID],
+    editable: false,
+    extensions: [
+      StarterKit,
+      NamedControl.configure({ hostPageId: PAGE_ID, hostSession: activeSession }),
+      coordinator.extension,
+    ],
+    onUpdate: coordinator.handleUpdate,
+  });
+  coordinator.attach(activeEditor);
+  coordinator.ready();
+  const readOnlyHost = document.body.appendChild(document.createElement('div'));
+  root = createRoot(readOnlyHost);
+  await act(async () => root!.render(createElement(EditorContent, { editor: activeEditor! })));
+  const reopenedHiddenRatingLine = [
+    ...readOnlyHost.querySelectorAll<HTMLElement>('.named-control-line'),
+  ].find((line) => line.querySelector('.named-control-name')?.textContent === 'Hidden rating');
+  const reopenedHiddenProgressLine = [
+    ...readOnlyHost.querySelectorAll<HTMLElement>('.named-control-line'),
+  ].find((line) => line.querySelector('.named-control-name')?.textContent === 'Hidden progress');
+  if (!reopenedHiddenRatingLine || !reopenedHiddenProgressLine)
+    throw new Error('The hidden-value controls did not reopen.');
+  expect(reopenedHiddenRatingLine.querySelector('.named-control-numeric-value')).toBeNull();
+  expect(reopenedHiddenRatingLine.querySelector('input[type="range"]')).toBeNull();
+  expect(reopenedHiddenRatingLine.querySelector('.named-control-bounded-edit')).toBeNull();
+  expect(reopenedHiddenRatingLine.querySelector('.named-control-scale-display')?.textContent).toBe('');
+  expect(
+    reopenedHiddenRatingLine.querySelector('.named-control-scale-display')?.getAttribute('title'),
+  ).toBeNull();
+  const reopenedHiddenRatingLegend = reopenedHiddenRatingLine.querySelector('.named-control-range-legend');
+  expect(reopenedHiddenRatingLegend?.textContent).toContain(t('controls.minimum'));
+  expect(reopenedHiddenRatingLegend?.textContent).toContain('1');
+  expect(reopenedHiddenRatingLegend?.textContent).toContain(t('controls.maximum'));
+  expect(reopenedHiddenRatingLegend?.textContent).toContain('5');
+  expect(reopenedHiddenProgressLine.querySelector('.named-control-numeric-value')).toBeNull();
+  expect(reopenedHiddenProgressLine.querySelector('input[type="range"]')).toBeNull();
+  expect(reopenedHiddenProgressLine.querySelector('.named-control-bounded-edit')).toBeNull();
+  expect(reopenedHiddenProgressLine.querySelector('.named-control-progress-display')?.textContent).toBe('');
+  const reopenedHiddenProgressLegend = reopenedHiddenProgressLine.querySelector(
+    '.named-control-range-legend',
+  );
+  expect(reopenedHiddenProgressLegend?.textContent).toContain(t('controls.minimum'));
+  expect(reopenedHiddenProgressLegend?.textContent).toContain('0');
+  expect(reopenedHiddenProgressLegend?.textContent).toContain(t('controls.maximum'));
+  expect(reopenedHiddenProgressLegend?.textContent).toContain('100');
 });

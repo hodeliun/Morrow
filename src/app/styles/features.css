@@ -5890,6 +5890,87 @@ button.calendar-chip {
 .named-control-number-format label {
   min-width: 0;
 }
+.named-control-bounded,
+.named-control-scale-display,
+.named-control-progress-display {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.named-control-range-input {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.named-control-range-input .named-control-value[type='range'] {
+  width: 100%;
+}
+.named-control-range-legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-faint);
+  font-size: 0.72em;
+  line-height: 1.2;
+}
+.named-control-range-legend > span {
+  display: inline-flex;
+  gap: 3px;
+}
+.named-control-bounded-value {
+  display: grid;
+  gap: 2px;
+  color: var(--text-faint);
+  font-size: 0.72em;
+}
+.named-control-bounded-value .named-control-value {
+  width: 72px;
+  min-width: 72px;
+  max-width: 84px;
+  font-size: 1.25em;
+}
+.named-control-scale-display {
+  white-space: nowrap;
+}
+.named-control-scale-display small,
+.named-control-progress-display small {
+  color: var(--text-faint);
+  font-size: 0.8em;
+}
+.named-control-progress-display progress {
+  width: 76px;
+  accent-color: var(--accent);
+}
+.named-control-date-range {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 4px;
+}
+.named-control-date-range label {
+  display: grid;
+  gap: 2px;
+  color: var(--text-faint);
+  font-size: 0.72em;
+}
+.named-control-date-range .named-control-value {
+  min-width: 0;
+  width: 128px;
+  font-size: 0.9em;
+}
+.named-control-date-range-default {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.named-control-date-range-default > legend {
+  padding-inline: 3px;
+  color: var(--text-faint);
+  font-size: 0.85em;
+}
 .named-control-actions {
   justify-content: flex-end;
 }

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NodeViewProps } from '@tiptap/react';
 import { NodeViewWrapper } from '@tiptap/react';
 import { closeHistory } from '@tiptap/pm/history';
-import { COLORS, displayTitle } from '../../core/model';
+import { COLORS, displayTitle, TEXT_HEX } from '../../core/model';
 import type {
+  ColorName,
   NamedControlDef,
+  NamedControlFormat,
   NamedControlType,
   NamedControlValue,
   PageId,
@@ -12,7 +14,11 @@ import type {
   SelectOption,
   WorkspaceState,
 } from '../../core/model';
+import { dateRangeForPreset } from '../../core/dateRanges';
+import type { DateRangePair, DateRangePreset } from '../../core/dateRanges';
+import { progressBarMetrics, scaleMetrics as numericScaleMetrics } from '../../core/numberFormatting';
 import {
+  defaultBoundedNumericControlFormat,
   namedControlConfigurationError,
   namedControlValueError,
   namedControlValueErrorInState,
@@ -123,6 +129,22 @@ interface ControlValueDraft extends ControlValueEditContext {
   value: string;
 }
 
+interface DateRangeInputDraft {
+  start: string;
+  end: string;
+}
+
+interface CurrentDateRangeDraft extends DateRangeInputDraft {
+  controlId: string;
+  sourceValue: string;
+}
+
+interface DateRangePresetDraft {
+  controlId: string;
+  sourceValue: string;
+  preset: DateRangePreset | 'custom';
+}
+
 function configurationSignature(control: NamedControlDef): string {
   return JSON.stringify([
     control.id,
@@ -144,10 +166,16 @@ function typeDefaultName(type: NamedControlType): string {
       return t('controls.numberName');
     case 'slider':
       return t('controls.sliderName');
+    case 'scale':
+      return t('controls.scaleName');
+    case 'progress':
+      return t('controls.progressName');
     case 'checkbox':
       return t('controls.checkboxName');
     case 'date':
       return t('controls.dateName');
+    case 'dateRange':
+      return t('controls.dateRangeName');
     case 'select':
       return t('controls.selectName');
     case 'multiSelect':
@@ -164,16 +192,37 @@ function initialDefaultValue(type: NamedControlType): NamedControlValue {
     case 'number':
     case 'slider':
       return 0;
+    case 'scale':
+      return 1;
+    case 'progress':
+      return 0;
     case 'checkbox':
       return false;
     case 'date':
       return null;
     case 'select':
     case 'relation':
+    case 'dateRange':
       return null;
     case 'multiSelect':
       return [];
   }
+}
+
+function dateRangeDraftInput(value: NamedControlValue | undefined): DateRangeInputDraft {
+  return Array.isArray(value) && value.length === 2 && value.every((item) => typeof item === 'string')
+    ? { start: value[0]!, end: value[1]! }
+    : { start: '', end: '' };
+}
+
+function dateRangeValueSignature(value: unknown): string {
+  return JSON.stringify(value ?? null);
+}
+
+function boundedValueText(value: number | null, min: number, max: number): string {
+  return value === null
+    ? t('controls.blank')
+    : t('controls.valueOfRange', { value: String(value), min: String(min), max: String(max) });
 }
 
 function selectedIds(value: NamedControlValue): string[] | null {
@@ -184,7 +233,12 @@ function selectedIds(value: NamedControlValue): string[] | null {
 
 function relationRows(state: WorkspaceState, databaseId: PageId | null | undefined) {
   const database = databaseId ? state.pages[databaseId] : undefined;
-  if (!database || database.kind !== 'database' || !database.database || isEffectivelyTrashed(state.pages, database.id))
+  if (
+    !database ||
+    database.kind !== 'database' ||
+    !database.database ||
+    isEffectivelyTrashed(state.pages, database.id)
+  )
     return [];
   const rows = childrenOf(state.pages, database.id)
     .filter((row) => !isEffectivelyTrashed(state.pages, row.id))
@@ -237,7 +291,7 @@ function parseNumberDraft(value: string): number | null {
 function controlValueDraftError(control: NamedControlDef, raw: string): string | null {
   if (control.type === 'select' || control.type === 'multiSelect' || control.type === 'relation')
     return t('controls.invalidValue');
-  if (control.type === 'number') {
+  if (control.type === 'number' || control.type === 'scale' || control.type === 'progress') {
     const parsed = parseNumberDraft(raw);
     if (parsed === null) return t('controls.invalidNumber');
     if (namedControlValueError(control, parsed)) return t('controls.invalidValue');
@@ -324,8 +378,22 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
   const [typeDraft, setTypeDraft] = useState<NamedControlType>('text');
   const [formatDraft, setFormatDraft] = useState<'plain' | 'email'>('plain');
   const [formatChanged, setFormatChanged] = useState(false);
-  const [numericFormatDraft, setNumericFormatDraft] = useState({ min: '', max: '', step: '' });
+  const [numericFormatDraft, setNumericFormatDraft] = useState({
+    min: '',
+    max: '',
+    step: '',
+    scaleIcon: 'star' as NonNullable<NamedControlFormat['scaleIcon']>,
+    color: 'blue' as ColorName,
+    showValue: true,
+  });
   const [numericFormatChanged, setNumericFormatChanged] = useState(false);
+  const [editingBoundedValueControlId, setEditingBoundedValueControlId] = useState<string | null>(null);
+  const [defaultDateRangeDraft, setDefaultDateRangeDraft] = useState<DateRangeInputDraft>({
+    start: '',
+    end: '',
+  });
+  const [dateRangeValueDraft, setDateRangeValueDraft] = useState<CurrentDateRangeDraft | null>(null);
+  const [dateRangePresetDraft, setDateRangePresetDraft] = useState<DateRangePresetDraft | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [valueActionError, setValueActionError] = useState<string | null>(null);
   const editSession = useRef<EditSession | null>(null);
@@ -348,6 +416,28 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       : null;
   const activeValueDraftError =
     activeValueDraft && control ? controlValueDraftError(control, activeValueDraft.value) : null;
+  const persistedDateRangeSignature =
+    control?.type === 'dateRange' ? dateRangeValueSignature(control.value) : '';
+  const currentDateRangeDraft =
+    control?.type === 'dateRange' &&
+    dateRangeValueDraft?.controlId === controlId &&
+    dateRangeValueDraft.sourceValue === persistedDateRangeSignature
+      ? dateRangeValueDraft
+      : dateRangeDraftInput(control?.type === 'dateRange' ? control.value : undefined);
+  const currentDateRangeError =
+    control?.type === 'dateRange' &&
+    (Boolean(currentDateRangeDraft.start) !== Boolean(currentDateRangeDraft.end) ||
+      (currentDateRangeDraft.start &&
+        currentDateRangeDraft.end &&
+        currentDateRangeDraft.start > currentDateRangeDraft.end))
+      ? t('controls.invalidDateRange')
+      : null;
+  const currentDateRangePreset =
+    control?.type === 'dateRange' &&
+    dateRangePresetDraft?.controlId === controlId &&
+    dateRangePresetDraft.sourceValue === persistedDateRangeSignature
+      ? dateRangePresetDraft.preset
+      : 'custom';
 
   useEffect(() => {
     if (!currentValueDraft) return;
@@ -404,11 +494,16 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       setOptionResolutions({ current: '', defaultValue: '' });
       setTypeDraft(nextType);
       setNameDraft(liveControl?.name ?? String(node.attrs.label || typeDefaultName(nextType)));
-      setDefaultDraft(typeof initialDefault === 'string' || typeof initialDefault === 'number' ? String(initialDefault) : '');
-      setDefaultSelectedIdsDraft(selectedIds(initialDefault));
-      setDefaultCheckedDraft(
-        initialDefault === true,
+      setDefaultDraft(
+        typeof initialDefault === 'string' || typeof initialDefault === 'number'
+          ? String(initialDefault)
+          : '',
       );
+      setDefaultDateRangeDraft(dateRangeDraftInput(initialDefault));
+      setDefaultSelectedIdsDraft(
+        nextType === 'multiSelect' || nextType === 'relation' ? selectedIds(initialDefault) : null,
+      );
+      setDefaultCheckedDraft(initialDefault === true);
       setDefaultChanged(false);
       setOptionsDraft((liveControl?.options ?? []).map((option) => ({ ...option })));
       setRelationDraft(
@@ -420,22 +515,24 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       );
       setFormatDraft(liveControl?.textFormat ?? 'plain');
       setFormatChanged(false);
+      const initialFormat =
+        liveControl?.format ??
+        (nextType === 'slider'
+          ? { min: 0, max: 100 }
+          : nextType === 'scale' || nextType === 'progress'
+            ? defaultBoundedNumericControlFormat(nextType)
+            : undefined);
       setNumericFormatDraft({
-        min:
-          liveControl?.format?.min === undefined
-            ? nextType === 'slider'
-              ? '0'
-              : ''
-            : String(liveControl.format.min),
-        max:
-          liveControl?.format?.max === undefined
-            ? nextType === 'slider'
-              ? '100'
-              : ''
-            : String(liveControl.format.max),
-        step: liveControl?.format?.step === undefined ? '' : String(liveControl.format.step),
+        min: initialFormat?.min === undefined ? '' : String(initialFormat.min),
+        max: initialFormat?.max === undefined ? '' : String(initialFormat.max),
+        step: initialFormat?.step === undefined ? '' : String(initialFormat.step),
+        scaleIcon: initialFormat?.scaleIcon ?? 'star',
+        color: initialFormat?.color ?? 'blue',
+        showValue: initialFormat?.showValue ?? true,
       });
       setNumericFormatChanged(false);
+      setDateRangeValueDraft(null);
+      setDateRangePresetDraft(null);
       setEditing(true);
     },
     [
@@ -450,6 +547,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       setDefaultChanged,
       setDefaultCheckedDraft,
       setDefaultDraft,
+      setDefaultDateRangeDraft,
       setDefaultSelectedIdsDraft,
       setEditing,
       setFormatChanged,
@@ -459,6 +557,8 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       setRelationDraft,
       setNumericFormatChanged,
       setNumericFormatDraft,
+      setDateRangePresetDraft,
+      setDateRangeValueDraft,
       setSaveError,
       setValueActionError,
       setOptionResolutions,
@@ -555,10 +655,10 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
   };
 
   const updateValueInput = (raw: string) => {
-    if (!control || (control.type !== 'text' && control.type !== 'number' && control.type !== 'date')) return;
+    if (!control || !['text', 'number', 'scale', 'progress', 'date'].includes(control.type)) return;
     const context = resolveValueEditContext(control);
     if (!context) return;
-    if (control.type === 'number') {
+    if (control.type === 'number' || control.type === 'scale' || control.type === 'progress') {
       if (raw === '') {
         persistControlValue(context, null);
         return;
@@ -593,6 +693,50 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
     if (context) persistControlValue(context, value);
   };
 
+  const updateDateRangeField = (field: keyof DateRangeInputDraft, raw: string) => {
+    if (!control || control.type !== 'dateRange') return;
+    const sourceValue = dateRangeValueSignature(control.value);
+    const current =
+      dateRangeValueDraft?.controlId === controlId && dateRangeValueDraft.sourceValue === sourceValue
+        ? dateRangeValueDraft
+        : dateRangeDraftInput(control.value);
+    const next = { ...current, [field]: raw };
+    setDateRangeValueDraft({ controlId, sourceValue, ...next });
+    setDateRangePresetDraft({ controlId, sourceValue, preset: 'custom' });
+    if (next.start === '' && next.end === '') {
+      const emptySignature = dateRangeValueSignature(null);
+      setDateRangeValueDraft({ controlId, sourceValue: emptySignature, ...next });
+      setDateRangePresetDraft({ controlId, sourceValue: emptySignature, preset: 'custom' });
+      setValue(null);
+      return;
+    }
+    const pair: DateRangePair = [next.start, next.end];
+    if (!namedControlValueError(control, pair)) {
+      const signature = dateRangeValueSignature(pair);
+      setDateRangeValueDraft({ controlId, sourceValue: signature, ...next });
+      setDateRangePresetDraft({ controlId, sourceValue: signature, preset: 'custom' });
+      setValue(pair);
+    }
+  };
+
+  const applyDateRangePreset = (preset: DateRangePreset | 'custom') => {
+    if (!control || control.type !== 'dateRange') return;
+    if (preset === 'custom') {
+      setDateRangePresetDraft({
+        controlId,
+        sourceValue: dateRangeValueSignature(control.value),
+        preset,
+      });
+      return;
+    }
+    const range = dateRangeForPreset(preset, new Date());
+    if (!range) return;
+    const signature = dateRangeValueSignature(range);
+    setDateRangeValueDraft({ controlId, sourceValue: signature, start: range[0], end: range[1] });
+    setDateRangePresetDraft({ controlId, sourceValue: signature, preset: 'custom' });
+    setValue(range);
+  };
+
   const resetValue = () => {
     if (!belongsToHost || !markerIsCurrent(editor, getPos, hostPageId, controlId)) return;
     const writable = currentWritablePage(
@@ -606,6 +750,10 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
     if (namedControlValueErrorInState(liveControl, liveControl.defaultValue, writable.state)) {
       setValueActionError(t('controls.resetUnavailable'));
       return;
+    }
+    if (liveControl.type === 'dateRange') {
+      setDateRangeValueDraft(null);
+      setDateRangePresetDraft(null);
     }
     setValueActionError(null);
     const context = resolveValueEditContext(liveControl);
@@ -662,7 +810,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
     const type = before?.type ?? typeDraft;
     let draftedDefaultValue: NamedControlValue;
     if (type === 'checkbox') draftedDefaultValue = defaultCheckedDraft;
-    else if (type === 'number' || type === 'slider') {
+    else if (type === 'number' || type === 'slider' || type === 'scale' || type === 'progress') {
       if (defaultDraft.trim() === '') draftedDefaultValue = null;
       else {
         const parsed = Number(defaultDraft);
@@ -683,6 +831,11 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
             : defaultDraft === ''
               ? null
               : defaultDraft;
+    } else if (type === 'dateRange') {
+      draftedDefaultValue =
+        defaultDateRangeDraft.start === '' && defaultDateRangeDraft.end === ''
+          ? null
+          : [defaultDateRangeDraft.start, defaultDateRangeDraft.end];
     } else draftedDefaultValue = defaultDraft;
     const requestedDefaultValue = defaultChanged
       ? draftedDefaultValue
@@ -691,8 +844,14 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
         : initialDefaultValue(type);
     const textFormat =
       type === 'text' ? (formatChanged ? formatDraft : (before?.textFormat ?? formatDraft)) : undefined;
-    let numericFormat = before?.format ?? (type === 'slider' ? { min: 0, max: 100 } : undefined);
-    if (numericFormatChanged && (type === 'number' || type === 'slider')) {
+    let numericFormat: NamedControlFormat | undefined =
+      before?.format ??
+      (type === 'slider'
+        ? { min: 0, max: 100 }
+        : type === 'scale' || type === 'progress'
+          ? defaultBoundedNumericControlFormat(type)
+          : undefined);
+    if (numericFormatChanged && ['number', 'slider', 'scale', 'progress'].includes(type)) {
       const parsed: { min?: number; max?: number; step?: number } = {};
       for (const key of ['min', 'max', 'step'] as const) {
         const raw = numericFormatDraft[key].trim();
@@ -711,16 +870,32 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
         setSaveError(t('controls.invalidFormat'));
         return;
       }
-      numericFormat = parsed;
+      numericFormat = {
+        ...parsed,
+        ...(type === 'scale' || type === 'progress'
+          ? {
+              ...(type === 'scale' ? { scaleIcon: numericFormatDraft.scaleIcon } : {}),
+              color: numericFormatDraft.color,
+              showValue: numericFormatDraft.showValue,
+            }
+          : {}),
+      };
     }
     let defaultValue = requestedDefaultValue;
+    if (!before && !defaultChanged && (type === 'scale' || type === 'progress'))
+      defaultValue = numericFormat?.min ?? (type === 'scale' ? 1 : 0);
     let value = before ? before.value : defaultValue;
     const options =
       type === 'select' || type === 'multiSelect'
         ? optionsDraft.map((option) => ({ ...option }))
         : before?.options;
     if (type === 'select' || type === 'multiSelect') {
-      const currentResolution = resolveRemovedOptionValue(value, type, options ?? [], optionResolutions.current);
+      const currentResolution = resolveRemovedOptionValue(
+        value,
+        type,
+        options ?? [],
+        optionResolutions.current,
+      );
       const defaultResolution = resolveRemovedOptionValue(
         defaultValue,
         type,
@@ -729,7 +904,8 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       );
       const unresolvedId = currentResolution.missingIds[0] ?? defaultResolution.missingIds[0];
       if (unresolvedId) {
-        const unresolvedName = before?.options?.find((option) => option.id === unresolvedId)?.name ?? unresolvedId;
+        const unresolvedName =
+          before?.options?.find((option) => option.id === unresolvedId)?.name ?? unresolvedId;
         setSaveError(t('controls.optionResolutionRequired', { name: unresolvedName }));
         return;
       }
@@ -737,9 +913,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       defaultValue = defaultResolution.value;
     }
     const relation =
-      type === 'relation'
-        ? relationDraft ?? { targetDatabaseId: null, multiple: false }
-        : undefined;
+      type === 'relation' ? (relationDraft ?? { targetDatabaseId: null, multiple: false }) : undefined;
     const next: NamedControlDef = {
       id: controlId || newId(),
       name,
@@ -888,25 +1062,56 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
   }
   const relationTableLabel = (table: PageMeta) => {
     const title = displayTitle(table);
-    return relationTableTitleCounts.get(title.toLocaleLowerCase())! > 1
-      ? `${title} · ${table.id}`
-      : title;
+    return relationTableTitleCounts.get(title.toLocaleLowerCase())! > 1 ? `${title} · ${table.id}` : title;
   };
   const defaultRelationRows = relationRows(state, relationDraft?.targetDatabaseId);
   const currentRelationRows = relationRows(state, control?.relation?.targetDatabaseId);
   const defaultRelationIds = defaultSelectedIdsDraft ?? [];
-  const currentRelationIds = control ? (selectedIds(control.value) ?? []) : [];
-  const defaultOptionValue: NamedControlValue = typeDraft === 'select'
-    ? defaultDraft === '' ? null : defaultDraft
-    : typeDraft === 'multiSelect'
-      ? defaultSelectedIdsDraft
+  const currentRelationIds =
+    control && (control.type === 'multiSelect' || control.type === 'relation')
+      ? (selectedIds(control.value) ?? [])
+      : [];
+  const boundedNumericRange =
+    control?.type === 'scale' || control?.type === 'progress'
+      ? {
+          min: control.format?.min ?? (control.type === 'scale' ? 1 : 0),
+          max: control.format?.max ?? (control.type === 'scale' ? 5 : 100),
+          step: control.format?.step ?? 1,
+        }
       : null;
-  const currentOptionMissingIds = (typeDraft === 'select' || typeDraft === 'multiSelect') && control
-    ? [...optionIdsUsedBy([control.value])].filter((id) => !optionsDraft.some((option) => option.id === id))
-    : [];
-  const defaultOptionMissingIds = (typeDraft === 'select' || typeDraft === 'multiSelect')
-    ? [...optionIdsUsedBy([defaultOptionValue])].filter((id) => !optionsDraft.some((option) => option.id === id))
-    : [];
+  const boundedNumericValue = typeof control?.value === 'number' ? control.value : null;
+  const boundedNumericValueIsShown = control?.format?.showValue !== false;
+  const boundedNumericValueEditorIsOpen = Boolean(control) && editingBoundedValueControlId === control?.id;
+  const boundedNumericEditIsAllowed = editor.isEditable && controlsEditable;
+  const boundedNumericValueText = boundedNumericRange
+    ? boundedValueText(boundedNumericValue, boundedNumericRange.min, boundedNumericRange.max)
+    : '';
+  const currentScaleMetrics =
+    control?.type === 'scale' && boundedNumericRange && boundedNumericValue !== null
+      ? numericScaleMetrics(boundedNumericValue, boundedNumericRange.min, boundedNumericRange.max)
+      : null;
+  const currentProgressMetrics =
+    control?.type === 'progress' && boundedNumericRange && boundedNumericValue !== null
+      ? progressBarMetrics(boundedNumericValue, boundedNumericRange.min, boundedNumericRange.max)
+      : null;
+  const defaultOptionValue: NamedControlValue =
+    typeDraft === 'select'
+      ? defaultDraft === ''
+        ? null
+        : defaultDraft
+      : typeDraft === 'multiSelect'
+        ? defaultSelectedIdsDraft
+        : null;
+  const currentOptionMissingIds =
+    (typeDraft === 'select' || typeDraft === 'multiSelect') && control
+      ? [...optionIdsUsedBy([control.value])].filter((id) => !optionsDraft.some((option) => option.id === id))
+      : [];
+  const defaultOptionMissingIds =
+    typeDraft === 'select' || typeDraft === 'multiSelect'
+      ? [...optionIdsUsedBy([defaultOptionValue])].filter(
+          (id) => !optionsDraft.some((option) => option.id === id),
+        )
+      : [];
   const label = String(node.attrs.label ?? t('controls.defaultName'));
   const settings = (
     <span
@@ -985,9 +1190,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
                 onChange={(event) => {
                   setDefaultSelectedIdsDraft((current) => {
                     const ids = current === null ? [] : [...current];
-                    return event.target.checked
-                      ? [...ids, option.id]
-                      : ids.filter((id) => id !== option.id);
+                    return event.target.checked ? [...ids, option.id] : ids.filter((id) => id !== option.id);
                   });
                   setDefaultChanged(true);
                 }}
@@ -995,19 +1198,21 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               <span className={`chip color-${option.color}`}>{option.name}</span>
             </label>
           ))}
-          {defaultSelectedIdsDraft?.filter((id) => !optionsDraft.some((option) => option.id === id)).map((id) => (
-            <label key={id}>
-              <input
-                type="checkbox"
-                checked
-                onChange={() => {
-                  setDefaultSelectedIdsDraft((current) => current?.filter((item) => item !== id) ?? []);
-                  setDefaultChanged(true);
-                }}
-              />
-              {t('controls.unavailableOption', { id })}
-            </label>
-          ))}
+          {defaultSelectedIdsDraft
+            ?.filter((id) => !optionsDraft.some((option) => option.id === id))
+            .map((id) => (
+              <label key={id}>
+                <input
+                  type="checkbox"
+                  checked
+                  onChange={() => {
+                    setDefaultSelectedIdsDraft((current) => current?.filter((item) => item !== id) ?? []);
+                    setDefaultChanged(true);
+                  }}
+                />
+                {t('controls.unavailableOption', { id })}
+              </label>
+            ))}
         </fieldset>
       ) : typeDraft === 'relation' ? (
         <>
@@ -1024,11 +1229,12 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               }
             >
               <option value="">{t('controls.chooseTable')}</option>
-              {relationDraft?.targetDatabaseId && !relationTables.some((table) => table.id === relationDraft.targetDatabaseId) && (
-                <option value={relationDraft.targetDatabaseId}>
-                  {t('controls.unavailableTable', { id: relationDraft.targetDatabaseId })}
-                </option>
-              )}
+              {relationDraft?.targetDatabaseId &&
+                !relationTables.some((table) => table.id === relationDraft.targetDatabaseId) && (
+                  <option value={relationDraft.targetDatabaseId}>
+                    {t('controls.unavailableTable', { id: relationDraft.targetDatabaseId })}
+                  </option>
+                )}
               {relationTables.map((table) => (
                 <option key={table.id} value={table.id}>
                   {relationTableLabel(table)}
@@ -1060,9 +1266,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
                     onChange={(event) => {
                       setDefaultSelectedIdsDraft((current) => {
                         const ids = current === null ? [] : [...current];
-                        return event.target.checked
-                          ? [...ids, row.id]
-                          : ids.filter((id) => id !== row.id);
+                        return event.target.checked ? [...ids, row.id] : ids.filter((id) => id !== row.id);
                       });
                       setDefaultChanged(true);
                     }}
@@ -1070,19 +1274,21 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
                   {row.name}
                 </label>
               ))}
-              {defaultRelationIds.filter((id) => !defaultRelationRows.some((row) => row.id === id)).map((id) => (
-                <label key={id}>
-                  <input
-                    type="checkbox"
-                    checked
-                    onChange={() => {
-                      setDefaultSelectedIdsDraft((current) => current?.filter((item) => item !== id) ?? []);
-                      setDefaultChanged(true);
-                    }}
-                  />
-                  {t('controls.unavailableRecord', { id })}
-                </label>
-              ))}
+              {defaultRelationIds
+                .filter((id) => !defaultRelationRows.some((row) => row.id === id))
+                .map((id) => (
+                  <label key={id}>
+                    <input
+                      type="checkbox"
+                      checked
+                      onChange={() => {
+                        setDefaultSelectedIdsDraft((current) => current?.filter((item) => item !== id) ?? []);
+                        setDefaultChanged(true);
+                      }}
+                    />
+                    {t('controls.unavailableRecord', { id })}
+                  </label>
+                ))}
             </fieldset>
           ) : (
             <label>
@@ -1096,11 +1302,13 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
                 }}
               >
                 <option value="">{t('controls.blank')}</option>
-                {defaultSelectedIdsDraft?.filter((id) => !defaultRelationRows.some((row) => row.id === id)).map((id) => (
-                  <option key={id} value={id}>
-                    {t('controls.unavailableRecord', { id })}
-                  </option>
-                ))}
+                {defaultSelectedIdsDraft
+                  ?.filter((id) => !defaultRelationRows.some((row) => row.id === id))
+                  .map((id) => (
+                    <option key={id} value={id}>
+                      {t('controls.unavailableRecord', { id })}
+                    </option>
+                  ))}
                 {defaultRelationRows.map((row) => (
                   <option key={row.id} value={row.id}>
                     {row.name}
@@ -1110,6 +1318,34 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
             </label>
           )}
         </>
+      ) : typeDraft === 'dateRange' ? (
+        <fieldset className="named-control-date-range-default">
+          <legend>{t('controls.defaultValue')}</legend>
+          <label>
+            {t('controls.startDate')}
+            <input
+              type="date"
+              aria-label={t('controls.startDate')}
+              value={defaultDateRangeDraft.start}
+              onChange={(event) => {
+                setDefaultDateRangeDraft((current) => ({ ...current, start: event.target.value }));
+                setDefaultChanged(true);
+              }}
+            />
+          </label>
+          <label>
+            {t('controls.endDate')}
+            <input
+              type="date"
+              aria-label={t('controls.endDate')}
+              value={defaultDateRangeDraft.end}
+              onChange={(event) => {
+                setDefaultDateRangeDraft((current) => ({ ...current, end: event.target.value }));
+                setDefaultChanged(true);
+              }}
+            />
+          </label>
+        </fieldset>
       ) : (
         <label>
           {t('controls.defaultValue')}
@@ -1124,7 +1360,14 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
                   : 'number'
             }
             maxLength={typeDraft === 'text' ? 20_000 : undefined}
-            step={typeDraft === 'number' || typeDraft === 'slider' ? 'any' : undefined}
+            step={
+              typeDraft === 'number' ||
+              typeDraft === 'slider' ||
+              typeDraft === 'scale' ||
+              typeDraft === 'progress'
+                ? 'any'
+                : undefined
+            }
             value={defaultDraft}
             onChange={(event) => {
               setDefaultDraft(event.target.value);
@@ -1188,7 +1431,9 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
           ))}
           <button
             type="button"
-            onClick={() => setOptionsDraft((current) => [...current, { id: newId(), name: '', color: 'gray' }])}
+            onClick={() =>
+              setOptionsDraft((current) => [...current, { id: newId(), name: '', color: 'gray' }])
+            }
           >
             {t('controls.addOption')}
           </button>
@@ -1236,13 +1481,13 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
           </select>
         </label>
       )}
-      {(typeDraft === 'number' || typeDraft === 'slider') && (
+      {(['number', 'slider', 'scale', 'progress'] as NamedControlType[]).includes(typeDraft) && (
         <div className="named-control-number-format">
           <label>
             {t('controls.minimum')}
             <input
               type="number"
-              step="any"
+              step={typeDraft === 'scale' ? 1 : 'any'}
               value={numericFormatDraft.min}
               onChange={(event) => {
                 setNumericFormatDraft((current) => ({ ...current, min: event.target.value }));
@@ -1254,7 +1499,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
             {t('controls.maximum')}
             <input
               type="number"
-              step="any"
+              step={typeDraft === 'scale' ? 1 : 'any'}
               value={numericFormatDraft.max}
               onChange={(event) => {
                 setNumericFormatDraft((current) => ({ ...current, max: event.target.value }));
@@ -1267,7 +1512,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
             <input
               type="number"
               min="0"
-              step="any"
+              step={typeDraft === 'scale' ? 1 : 'any'}
               value={numericFormatDraft.step}
               onChange={(event) => {
                 setNumericFormatDraft((current) => ({ ...current, step: event.target.value }));
@@ -1275,6 +1520,58 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               }}
             />
           </label>
+          {(typeDraft === 'scale' || typeDraft === 'progress') && (
+            <>
+              {typeDraft === 'scale' && (
+                <label>
+                  {t('controls.scaleIcon')}
+                  <select
+                    value={numericFormatDraft.scaleIcon}
+                    onChange={(event) => {
+                      setNumericFormatDraft((current) => ({
+                        ...current,
+                        scaleIcon: event.target.value as NonNullable<NamedControlFormat['scaleIcon']>,
+                      }));
+                      setNumericFormatChanged(true);
+                    }}
+                  >
+                    <option value="star">{t('controls.scaleIcons.star')}</option>
+                    <option value="number">{t('controls.scaleIcons.number')}</option>
+                  </select>
+                </label>
+              )}
+              <label>
+                {t('controls.color')}
+                <select
+                  value={numericFormatDraft.color}
+                  onChange={(event) => {
+                    setNumericFormatDraft((current) => ({
+                      ...current,
+                      color: event.target.value as ColorName,
+                    }));
+                    setNumericFormatChanged(true);
+                  }}
+                >
+                  {COLORS.map((color) => (
+                    <option key={color} value={color}>
+                      {t(`colors.${color}` as never)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="named-control-default-check">
+                <input
+                  type="checkbox"
+                  checked={numericFormatDraft.showValue}
+                  onChange={(event) => {
+                    setNumericFormatDraft((current) => ({ ...current, showValue: event.target.checked }));
+                    setNumericFormatChanged(true);
+                  }}
+                />
+                {t('controls.showValue')}
+              </label>
+            </>
+          )}
         </div>
       )}
       {saveError && (
@@ -1371,6 +1668,115 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               onChange={(event) => setValue(Number(event.target.value))}
             />
           )}
+          {(control.type === 'scale' || control.type === 'progress') && boundedNumericRange && (
+            <span className={`named-control-bounded named-control-${control.type}`}>
+              {control.type === 'scale' && (
+                <span
+                  className={`named-control-scale-display icon-${control.format?.scaleIcon ?? 'star'}`}
+                  aria-hidden="true"
+                  title={boundedNumericValueIsShown ? boundedNumericValueText : undefined}
+                  style={{ color: TEXT_HEX[control.format?.color ?? 'blue'] }}
+                >
+                  {control.format?.scaleIcon === 'number'
+                    ? boundedNumericValueIsShown
+                      ? boundedNumericValue === null
+                        ? '—'
+                        : String(boundedNumericValue)
+                      : null
+                    : `${'★'.repeat(Math.round((currentScaleMetrics?.fraction ?? 0) * 5))}${'☆'.repeat(
+                        5 - Math.round((currentScaleMetrics?.fraction ?? 0) * 5),
+                      )}`}
+                  {boundedNumericValueIsShown && (
+                    <small>
+                      {boundedNumericValue === null ? t('controls.blank') : String(boundedNumericValue)}
+                    </small>
+                  )}
+                </span>
+              )}
+              {control.type === 'progress' && (
+                <span className="named-control-progress-display">
+                  <progress
+                    max={boundedNumericRange.max - boundedNumericRange.min}
+                    value={
+                      currentProgressMetrics?.fraction === undefined
+                        ? undefined
+                        : currentProgressMetrics.fraction *
+                          (boundedNumericRange.max - boundedNumericRange.min)
+                    }
+                    aria-hidden="true"
+                    style={{ accentColor: TEXT_HEX[control.format?.color ?? 'blue'] }}
+                  />
+                  {boundedNumericValueIsShown && (
+                    <small>
+                      {boundedNumericValue === null ? t('controls.blank') : String(boundedNumericValue)}
+                    </small>
+                  )}
+                </span>
+              )}
+              <span className="named-control-range-input">
+                {(boundedNumericValueIsShown || boundedNumericEditIsAllowed) && (
+                  <input
+                    className="named-control-value"
+                    disabled={!boundedNumericEditIsAllowed}
+                    aria-label={control.name}
+                    aria-valuetext={boundedNumericValueText}
+                    type="range"
+                    min={boundedNumericRange.min}
+                    max={boundedNumericRange.max}
+                    step={boundedNumericRange.step}
+                    value={boundedNumericValue ?? boundedNumericRange.min}
+                    onChange={(event) => setValue(Number(event.target.value))}
+                    style={{ accentColor: TEXT_HEX[control.format?.color ?? 'blue'] }}
+                  />
+                )}
+                <span className="named-control-range-legend">
+                  <span>
+                    {t('controls.minimum')} <small>{boundedNumericRange.min}</small>
+                  </span>
+                  <span>
+                    {t('controls.maximum')} <small>{boundedNumericRange.max}</small>
+                  </span>
+                </span>
+              </span>
+              {(boundedNumericValueIsShown ||
+                (boundedNumericEditIsAllowed && boundedNumericValueEditorIsOpen)) && (
+                <label className="named-control-bounded-value">
+                  {t('controls.value')}
+                  <input
+                    className="named-control-value named-control-numeric-value"
+                    disabled={!boundedNumericEditIsAllowed}
+                    aria-label={t('controls.valueForControl', { name: control.name })}
+                    aria-invalid={Boolean(activeValueDraftError)}
+                    type="text"
+                    inputMode="decimal"
+                    value={
+                      activeValueDraft?.value ??
+                      (typeof control.value === 'number' ? String(control.value) : '')
+                    }
+                    onChange={(event) => updateValueInput(event.target.value)}
+                  />
+                </label>
+              )}
+              {control.format?.showValue === false && boundedNumericEditIsAllowed && (
+                <button
+                  type="button"
+                  className="named-control-action named-control-bounded-edit"
+                  aria-expanded={boundedNumericValueEditorIsOpen}
+                  aria-label={t(
+                    boundedNumericValueEditorIsOpen
+                      ? 'controls.closeValueEditorForControl'
+                      : 'controls.editValueForControl',
+                    { name: control.name },
+                  )}
+                  onClick={() =>
+                    setEditingBoundedValueControlId((current) => (current === control.id ? null : control.id))
+                  }
+                >
+                  {t(boundedNumericValueEditorIsOpen ? 'controls.closeValueEditor' : 'controls.editValue')}
+                </button>
+              )}
+            </span>
+          )}
           {control.type === 'checkbox' && (
             <input
               className="named-control-value"
@@ -1392,6 +1798,55 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               onChange={(event) => updateValueInput(event.target.value)}
             />
           )}
+          {control.type === 'dateRange' && (
+            <span className="named-control-date-range" role="group" aria-label={control.name}>
+              <label>
+                {t('controls.startDate')}
+                <input
+                  className="named-control-value"
+                  disabled={!editor.isEditable || !controlsEditable}
+                  type="date"
+                  aria-label={t('controls.startDate')}
+                  value={currentDateRangeDraft.start}
+                  aria-invalid={Boolean(currentDateRangeError)}
+                  onChange={(event) => updateDateRangeField('start', event.target.value)}
+                />
+              </label>
+              <label>
+                {t('controls.endDate')}
+                <input
+                  className="named-control-value"
+                  disabled={!editor.isEditable || !controlsEditable}
+                  type="date"
+                  aria-label={t('controls.endDate')}
+                  value={currentDateRangeDraft.end}
+                  aria-invalid={Boolean(currentDateRangeError)}
+                  onChange={(event) => updateDateRangeField('end', event.target.value)}
+                />
+              </label>
+              <label>
+                {t('controls.dateRangePreset')}
+                <select
+                  className="named-control-value"
+                  aria-label={t('controls.dateRangePreset')}
+                  disabled={!editor.isEditable || !controlsEditable}
+                  value={currentDateRangePreset}
+                  onChange={(event) => applyDateRangePreset(event.target.value as DateRangePreset | 'custom')}
+                >
+                  <option value="custom">{t('controls.dateRangeCustom')}</option>
+                  <option value="today">{t('controls.dateRangeToday')}</option>
+                  <option value="lastSevenDays">{t('controls.dateRangeLastSevenDays')}</option>
+                  <option value="currentMonth">{t('controls.dateRangeCurrentMonth')}</option>
+                  <option value="nextSevenDays">{t('controls.dateRangeNextSevenDays')}</option>
+                </select>
+              </label>
+              {currentDateRangeError && (
+                <span className="named-control-error" role="alert">
+                  {currentDateRangeError}
+                </span>
+              )}
+            </span>
+          )}
           {control.type === 'select' && (
             <select
               className="named-control-value"
@@ -1403,7 +1858,9 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               <option value="">{t('controls.blank')}</option>
               {typeof control.value === 'string' &&
                 !control.options?.some((option) => option.id === control.value) && (
-                  <option value={control.value}>{t('controls.unavailableOption', { id: control.value })}</option>
+                  <option value={control.value}>
+                    {t('controls.unavailableOption', { id: control.value })}
+                  </option>
                 )}
               {(control.options ?? []).map((option) => (
                 <option key={option.id} value={option.id}>
@@ -1520,7 +1977,13 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
               <button
                 type="button"
                 className="named-control-action named-control-history"
-                onClick={() => setValue(null)}
+                onClick={() => {
+                  if (control.type === 'dateRange') {
+                    setDateRangeValueDraft(null);
+                    setDateRangePresetDraft(null);
+                  }
+                  setValue(null);
+                }}
               >
                 {t('controls.clear')}
               </button>

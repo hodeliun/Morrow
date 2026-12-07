@@ -258,7 +258,12 @@ describe('named text control vault roundtrip (#452)', () => {
       { type: 'page.create', id: 'target-row-a', parentId: 'target-table', title: 'Same title', now: 1 },
       { type: 'page.create', id: 'target-row-b', parentId: 'target-table', title: 'Same title', now: 1 },
       { type: 'page.create', id: 'control-page', parentId: null, title: 'Controls', now: 1 },
-      ...controls.map((control) => ({ type: 'page.control.configure' as const, id: 'control-page', control, now: 2 })),
+      ...controls.map((control) => ({
+        type: 'page.control.configure' as const,
+        id: 'control-page',
+        control,
+        now: 2,
+      })),
       {
         type: 'page.setDoc',
         id: 'control-page',
@@ -276,14 +281,16 @@ describe('named text control vault roundtrip (#452)', () => {
 
     await activeSession.close();
     activeSession = null;
-    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), { delayMs: 0 });
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), {
+      delayMs: 0,
+    });
     if (!reopened.ok) throw new Error(reopened.error);
     activeSession = reopened.value;
     expect(activeSession.protectedReasons.has('control-page')).toBe(false);
     expect(activeSession.getState().pages['control-page']!.controls).toEqual(controls);
-    const originalLabels = activeSession.getState().pages['control-page']!.controls!.find(
-      (control) => control.id === 'labels',
-    )!;
+    const originalLabels = activeSession
+      .getState()
+      .pages['control-page']!.controls!.find((control) => control.id === 'labels')!;
     const resolved = activeSession.execute({
       type: 'page.control.configure',
       id: 'control-page',
@@ -303,14 +310,17 @@ describe('named text control vault roundtrip (#452)', () => {
     expect(resolvedBytes).not.toContain('label-a-id');
     await activeSession.close();
     activeSession = null;
-    const reopenedAfterResolution = await WorkspaceSession.open(new VaultRepository(vault, () => 'resolved'), {
-      delayMs: 0,
-    });
+    const reopenedAfterResolution = await WorkspaceSession.open(
+      new VaultRepository(vault, () => 'resolved'),
+      {
+        delayMs: 0,
+      },
+    );
     if (!reopenedAfterResolution.ok) throw new Error(reopenedAfterResolution.error);
     activeSession = reopenedAfterResolution.value;
-    expect(activeSession.getState().pages['control-page']!.controls!.find(
-      (control) => control.id === 'labels',
-    )).toMatchObject({
+    expect(
+      activeSession.getState().pages['control-page']!.controls!.find((control) => control.id === 'labels'),
+    ).toMatchObject({
       options: [{ id: 'label-b-id', name: 'Other label', color: 'orange' }],
       value: ['label-b-id'],
       defaultValue: null,
@@ -404,5 +414,83 @@ describe('named text control vault roundtrip (#452)', () => {
     expect(await activeSession.flush()).toBe(true);
     expect(vault.text('Invalid slider minimum.md')).toBe(minimumFixture);
     expect(vault.text('Invalid slider maximum.md')).toBe(maximumFixture);
+  });
+
+  it('round-trips scale, progress, and materialized date-range controls in a synthetic note', async () => {
+    const vault = new MemoryVault();
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    activeSession = opened.value;
+    const controls: NamedControlDef[] = [
+      {
+        id: 'rating',
+        name: 'Rating',
+        type: 'scale',
+        value: 4,
+        defaultValue: 2,
+        format: { min: 1, max: 5, step: 1, scaleIcon: 'star', color: 'purple', showValue: true },
+      },
+      {
+        id: 'completion',
+        name: 'Completion',
+        type: 'progress',
+        value: 0,
+        defaultValue: 10,
+        format: { min: 0, max: 100, step: 1, color: 'green', showValue: true },
+      },
+      {
+        id: 'window',
+        name: 'Window',
+        type: 'dateRange',
+        value: ['2026-12-01', '2026-12-07'],
+        defaultValue: ['2026-11-01', '2026-11-30'],
+      },
+    ];
+    const created = activeSession.execute({
+      type: 'page.create',
+      id: 'bounded-controls',
+      parentId: null,
+      title: 'Bounded controls',
+      now: 1,
+    });
+    if (!created.ok) throw new Error(created.error);
+    const markerContent = controls.map((control) => ({
+      type: 'namedControl',
+      attrs: { controlId: control.id, pageId: 'bounded-controls', label: control.name, provisional: false },
+    }));
+    const configured = activeSession.executeAll([
+      ...controls.map((control) => ({
+        type: 'page.control.configure' as const,
+        id: 'bounded-controls',
+        control,
+        now: 2,
+      })),
+      {
+        type: 'page.setDoc',
+        id: 'bounded-controls',
+        doc: { type: 'doc', content: [{ type: 'paragraph', content: markerContent }] },
+        now: 2,
+      },
+    ]);
+    if (!configured.ok) throw new Error(configured.error);
+    expect(await activeSession.flush()).toBe(true);
+    const pagePath = activeSession.pathOf('bounded-controls');
+    if (!pagePath) throw new Error('The synthetic note has no vault path.');
+    const savedText = vault.text(pagePath);
+    expect(savedText).toContain('value: 0');
+    expect(savedText).toContain('value:\n');
+    expect(savedText).toContain('2026-12-01');
+    expect(savedText).toContain('2026-12-07');
+
+    await activeSession.close();
+    activeSession = null;
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), {
+      delayMs: 0,
+    });
+    if (!reopened.ok) throw new Error(reopened.error);
+    activeSession = reopened.value;
+    expect(activeSession.getState().pages['bounded-controls']?.controls).toEqual(controls);
+    expect(await activeSession.flush()).toBe(true);
+    expect(vault.text(pagePath)).toBe(savedText);
   });
 });

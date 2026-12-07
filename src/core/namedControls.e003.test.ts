@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { applyCommand, createNamedControlHistoryReplayCommand } from './commands';
-import { namedControlValueError, namedControlValueErrorInState, normalizeNamedControls } from './controls';
+import {
+  defaultBoundedNumericControlFormat,
+  namedControlValueError,
+  namedControlValueErrorInState,
+  normalizeNamedControls,
+} from './controls';
+import { dateRangeForPreset } from './dateRanges';
 import { emptyDoc, newPageMeta } from './model';
 import type { NamedControlDef, WorkspaceState } from './model';
 import { markdownToDoc } from './markdown/parse';
@@ -373,11 +379,19 @@ describe('named option and relation controls (#384)', () => {
     });
 
     state = apply(state, {
-      type: 'page.control.setValue', id: 'page-1', controlId: choice.id, value: ['p1'], now: 4,
+      type: 'page.control.setValue',
+      id: 'page-1',
+      controlId: choice.id,
+      value: ['p1'],
+      now: 4,
     });
     expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.value).toEqual(['p1']);
     state = apply(state, {
-      type: 'page.control.setValue', id: 'page-1', controlId: choice.id, value: null, now: 5,
+      type: 'page.control.setValue',
+      id: 'page-1',
+      controlId: choice.id,
+      value: null,
+      now: 5,
     });
     expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.value).toBeNull();
     state = apply(state, { type: 'page.control.reset', id: 'page-1', controlId: choice.id, now: 6 });
@@ -393,13 +407,16 @@ describe('named option and relation controls (#384)', () => {
       now: 7,
     });
     expect(droppedInUseOption.ok).toBe(false);
-    expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.options?.map((item) => item.id)).toEqual([
-      'p2', 'p1',
-    ]);
+    expect(
+      state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.options?.map((item) => item.id),
+    ).toEqual(['p2', 'p1']);
   });
 
   it('resolves relations by database and row identity, never by labels', () => {
-    const page = { ...newPageMeta({ id: 'note', parentId: null, title: 'Note', createdAt: 1 }), controls: [] };
+    const page = {
+      ...newPageMeta({ id: 'note', parentId: null, title: 'Note', createdAt: 1 }),
+      controls: [],
+    };
     const firstTable = {
       ...newPageMeta({ id: 'table-a', parentId: null, title: 'Customers A', createdAt: 1 }),
       kind: 'database' as const,
@@ -411,7 +428,12 @@ describe('named option and relation controls (#384)', () => {
       database: { properties: [], views: [] },
     };
     const firstRow = newPageMeta({ id: 'row-a', parentId: firstTable.id, title: 'Same label', createdAt: 1 });
-    const secondRow = newPageMeta({ id: 'row-b', parentId: secondTable.id, title: 'Same label', createdAt: 1 });
+    const secondRow = newPageMeta({
+      id: 'row-b',
+      parentId: secondTable.id,
+      title: 'Same label',
+      createdAt: 1,
+    });
     const relation: NamedControlDef = {
       id: 'customer',
       name: 'Customer',
@@ -449,8 +471,18 @@ describe('named option and relation controls (#384)', () => {
     });
     const targetTable = table('target-table', 'Target');
     const otherTable = table('other-table', 'Other');
-    const currentRow = newPageMeta({ id: 'current-row', parentId: targetTable.id, title: 'Current', createdAt: 1 });
-    const trashedRow = newPageMeta({ id: 'trashed-row', parentId: targetTable.id, title: 'Trashed', createdAt: 1 });
+    const currentRow = newPageMeta({
+      id: 'current-row',
+      parentId: targetTable.id,
+      title: 'Current',
+      createdAt: 1,
+    });
+    const trashedRow = newPageMeta({
+      id: 'trashed-row',
+      parentId: targetTable.id,
+      title: 'Trashed',
+      createdAt: 1,
+    });
     const otherRow = newPageMeta({ id: 'other-row', parentId: otherTable.id, title: 'Other', createdAt: 1 });
     const relation: NamedControlDef = {
       id: 'related',
@@ -514,7 +546,10 @@ describe('named option and relation controls (#384)', () => {
       database: { properties: [], views: [] },
     };
     const row = newPageMeta({ id: 'target-row', parentId: table.id, title: 'Target row', createdAt: 1 });
-    const page = { ...newPageMeta({ id: 'writer', parentId: null, title: 'Writer', createdAt: 1 }), controls: [multi] };
+    const page = {
+      ...newPageMeta({ id: 'writer', parentId: null, title: 'Writer', createdAt: 1 }),
+      controls: [multi],
+    };
     const state: WorkspaceState = {
       pages: { [page.id]: page, [table.id]: table, [row.id]: row },
       docs: { [page.id]: emptyDoc() },
@@ -540,5 +575,140 @@ describe('named option and relation controls (#384)', () => {
       ['target-row'],
     );
     expect(applyCommand(state, replay).ok).toBe(false);
+  });
+});
+
+describe('scale, progress, and date-range controls (#393)', () => {
+  it('normalizes named numeric controls and ordered ISO date ranges without changing raw values', () => {
+    const scaleFormat = defaultBoundedNumericControlFormat('scale');
+    const progressFormat = defaultBoundedNumericControlFormat('progress');
+    const controls = normalizeNamedControls([
+      {
+        id: 'rating',
+        name: 'Rating',
+        type: 'scale',
+        value: 4,
+        defaultValue: 0,
+        format: {
+          ...scaleFormat,
+          min: 0,
+          max: 5,
+          step: 1,
+          scaleIcon: 'number',
+          color: 'purple',
+          showValue: false,
+        },
+      },
+      {
+        id: 'completion',
+        name: 'Completion',
+        type: 'progress',
+        value: 0,
+        defaultValue: 12.5,
+        format: { ...progressFormat, min: 0, max: 100, step: 0.5 },
+      },
+      {
+        id: 'window',
+        name: 'Window',
+        type: 'dateRange',
+        value: ['2026-12-01', '2026-12-07'],
+        defaultValue: ['2026-11-01', '2026-11-30'],
+      },
+      {
+        id: 'blank-window',
+        name: 'Blank window',
+        type: 'dateRange',
+        value: null,
+        defaultValue: null,
+      },
+    ]);
+
+    expect(controls).toMatchObject([
+      {
+        id: 'rating',
+        type: 'scale',
+        value: 4,
+        defaultValue: 0,
+        format: { scaleIcon: 'number', color: 'purple', showValue: false },
+      },
+      { id: 'completion', type: 'progress', value: 0, defaultValue: 12.5 },
+      {
+        id: 'window',
+        type: 'dateRange',
+        value: ['2026-12-01', '2026-12-07'],
+        defaultValue: ['2026-11-01', '2026-11-30'],
+      },
+      { id: 'blank-window', type: 'dateRange', value: null, defaultValue: null },
+    ]);
+    expect(
+      normalizeNamedControls([
+        {
+          id: 'bad-scale',
+          name: 'Scale',
+          type: 'scale',
+          value: 2,
+          defaultValue: 1,
+          format: { min: 1, max: 5, step: 1.5 },
+        },
+      ]),
+    ).toBeNull();
+    expect(
+      normalizeNamedControls([
+        {
+          id: 'bad-progress',
+          name: 'Progress',
+          type: 'progress',
+          value: 2,
+          defaultValue: 1,
+          format: { min: 0, max: 100, step: 3 },
+        },
+      ]),
+    ).toBeNull();
+    expect(
+      normalizeNamedControls([
+        {
+          id: 'reversed',
+          name: 'Reversed',
+          type: 'dateRange',
+          value: ['2026-12-08', '2026-12-07'],
+          defaultValue: null,
+        },
+      ]),
+    ).toBeNull();
+    expect(
+      normalizeNamedControls([
+        {
+          id: 'invalid-date',
+          name: 'Invalid date',
+          type: 'dateRange',
+          value: ['2026-02-30', '2026-03-01'],
+          defaultValue: null,
+        },
+      ]),
+    ).toBeNull();
+  });
+
+  it('resets a date range to its stored default and calculates local-calendar presets once', () => {
+    const window: NamedControlDef = {
+      id: 'window',
+      name: 'Window',
+      type: 'dateRange',
+      value: ['2026-12-01', '2026-12-07'],
+      defaultValue: ['2026-11-01', '2026-11-30'],
+    };
+    const page = {
+      ...newPageMeta({ id: 'preset-page', parentId: null, title: 'Date ranges', createdAt: 1 }),
+      controls: [window],
+    };
+    let state: WorkspaceState = { pages: { [page.id]: page }, docs: { [page.id]: emptyDoc() } };
+    state = apply(state, { type: 'page.control.reset', id: page.id, controlId: window.id, now: 2 });
+    expect(state.pages[page.id]!.controls?.[0]?.value).toEqual(['2026-11-01', '2026-11-30']);
+
+    const monthEnd = new Date(2024, 1, 29, 23, 45);
+    expect(dateRangeForPreset('today', monthEnd)).toEqual(['2024-02-29', '2024-02-29']);
+    expect(dateRangeForPreset('lastSevenDays', monthEnd)).toEqual(['2024-02-23', '2024-02-29']);
+    expect(dateRangeForPreset('currentMonth', monthEnd)).toEqual(['2024-02-01', '2024-02-29']);
+    expect(dateRangeForPreset('nextSevenDays', monthEnd)).toEqual(['2024-02-29', '2024-03-06']);
+    expect(dateRangeForPreset('today', new Date(Number.NaN))).toBeNull();
   });
 });
