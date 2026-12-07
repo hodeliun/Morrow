@@ -4,15 +4,25 @@ use crate::paths::{millis, normalize};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use cap_fs_ext::{ambient_authority, DirExt};
+#[cfg(windows)]
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::Dir as CapabilityDir;
+#[cfg(windows)]
+use cap_std::fs::OpenOptionsExt as CapabilityOpenOptionsExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 use std::ffi::OsString;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
+#[cfg(windows)]
+use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
 
 const MAX_PAGE_SIZE: usize = 200;
 const DEFAULT_PAGE_SIZE: usize = 100;
@@ -46,6 +56,34 @@ pub struct VaultFilePage {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VaultFileAction {
+    Open,
+    Reveal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VaultFileActionStatus {
+    Opened,
+    Revealed,
+    NotFound,
+    Blocked,
+    InvalidResource,
+    Stale,
+    NoAssociation,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileActionResult {
+    pub generation: u64,
+    pub status: VaultFileActionStatus,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FilePageStatus {
@@ -71,6 +109,21 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) real_root: PathBuf,
     pub(crate) generation: u64,
     pub(crate) metadata_root: Option<CapabilityDir>,
+}
+
+struct ActionTarget {
+    path: PathBuf,
+    // Keep path components and the file pinned through the synchronous opener call. This makes
+    // the path resolve to the checked capability target at handoff; an arbitrary app may reopen
+    // that path after the opener returns, which this path-based API cannot bind to our handle.
+    #[cfg(windows)]
+    _pin: WindowsActionPin,
+}
+
+#[cfg(windows)]
+struct WindowsActionPin {
+    _directories: Vec<CapabilityDir>,
+    _file: cap_std::fs::File,
 }
 
 // Walk to the canonical root without following aliases in any of its path components.
@@ -495,6 +548,296 @@ pub(crate) fn list_page(
     page
 }
 
+fn action_target(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+) -> Result<ActionTarget, VaultFileActionStatus> {
+    let Some(absolute) = relative_path(&snapshot.real_root, requested) else {
+        return Err(VaultFileActionStatus::Blocked);
+    };
+    if to_relative(&snapshot.real_root, &absolute) != requested
+        || requested.split('/').any(is_protected_name)
+    {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+
+    let name = requested
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(VaultFileActionStatus::InvalidResource)?;
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "docx" | "psd") {
+        return Err(VaultFileActionStatus::InvalidResource);
+    }
+
+    #[cfg(windows)]
+    {
+        let pin = pin_windows_action_target(snapshot, requested)?;
+        return Ok(ActionTarget {
+            path: absolute,
+            _pin: pin,
+        });
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (absolute, name);
+        Err(VaultFileActionStatus::Unavailable)
+    }
+}
+
+#[cfg(windows)]
+fn action_io_status(error: &io::Error) -> VaultFileActionStatus {
+    match error.kind() {
+        io::ErrorKind::NotFound => VaultFileActionStatus::NotFound,
+        io::ErrorKind::PermissionDenied => VaultFileActionStatus::Blocked,
+        _ => VaultFileActionStatus::Failed,
+    }
+}
+
+#[cfg(windows)]
+fn action_page_status(status: FilePageStatus) -> VaultFileActionStatus {
+    match status {
+        FilePageStatus::NotFound => VaultFileActionStatus::NotFound,
+        FilePageStatus::Blocked => VaultFileActionStatus::Blocked,
+        FilePageStatus::IoError => VaultFileActionStatus::Failed,
+        FilePageStatus::Unavailable => VaultFileActionStatus::Unavailable,
+        FilePageStatus::Stale => VaultFileActionStatus::Stale,
+        FilePageStatus::Ready | FilePageStatus::Empty => VaultFileActionStatus::Failed,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WindowsFileIdentity {
+    volume_serial_number: u64,
+    file_id: [u8; 16],
+}
+
+#[cfg(windows)]
+fn windows_file_identity(handle: HANDLE) -> io::Result<WindowsFileIdentity> {
+    let mut info = FILE_ID_INFO::default();
+    // Require FileIdInfo. In particular, do not fall back to the legacy 64-bit file index,
+    // which Microsoft documents as not guaranteed unique on ReFS.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+
+    Ok(WindowsFileIdentity {
+        volume_serial_number: info.VolumeSerialNumber,
+        file_id: info.FileId.Identifier,
+    })
+}
+
+#[cfg(windows)]
+fn compare_windows_file_id_results(
+    left: io::Result<WindowsFileIdentity>,
+    right: io::Result<WindowsFileIdentity>,
+) -> io::Result<bool> {
+    Ok(left? == right?)
+}
+
+#[cfg(windows)]
+fn same_windows_file_identity(left: &CapabilityDir, right: &CapabilityDir) -> io::Result<bool> {
+    compare_windows_file_id_results(
+        windows_file_identity(HANDLE(left.as_raw_handle())),
+        windows_file_identity(HANDLE(right.as_raw_handle())),
+    )
+}
+
+#[cfg(windows)]
+fn pin_windows_root_path(
+    root: &Path,
+    capability_root: &CapabilityDir,
+) -> Result<Vec<CapabilityDir>, VaultFileActionStatus> {
+    let mut components = root.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(VaultFileActionStatus::Blocked);
+    };
+    let anchor = PathBuf::from(format!("{}\\", prefix.as_os_str().to_string_lossy()));
+    let mut current = CapabilityDir::open_ambient_dir(&anchor, ambient_authority())
+        .map_err(|error| action_io_status(&error))?;
+    let mut directories = vec![current
+        .try_clone()
+        .map_err(|error| action_io_status(&error))?];
+
+    for component in components {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                let next = current
+                    .open_dir_nofollow(name)
+                    .map_err(|error| action_io_status(&error))?;
+                directories.push(next.try_clone().map_err(|error| action_io_status(&error))?);
+                current = next;
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(VaultFileActionStatus::Blocked);
+            }
+        }
+    }
+
+    let opened_root = current
+        .dir_metadata()
+        .map_err(|error| action_io_status(&error))?;
+    if is_alias(&opened_root) || has_hidden_attribute(&opened_root) || !opened_root.is_dir() {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+    if !same_windows_file_identity(&current, capability_root)
+        .map_err(|error| action_io_status(&error))?
+    {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+
+    Ok(directories)
+}
+
+#[cfg(windows)]
+fn pin_windows_action_target(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+) -> Result<WindowsActionPin, VaultFileActionStatus> {
+    let capability_root = snapshot
+        .metadata_root
+        .as_ref()
+        .ok_or(VaultFileActionStatus::Unavailable)?;
+    let mut directories = pin_windows_root_path(&snapshot.real_root, capability_root)?;
+    let mut current = capability_root
+        .try_clone()
+        .map_err(|error| action_io_status(&error))?;
+    directories.push(
+        current
+            .try_clone()
+            .map_err(|error| action_io_status(&error))?,
+    );
+
+    let name = requested
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(VaultFileActionStatus::InvalidResource)?;
+    let directory = requested
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .unwrap_or_default();
+    if !directory.is_empty() {
+        for part in directory.split('/') {
+            let file_name = canonical_child_name(&current, part).map_err(action_page_status)?;
+            let metadata = current
+                .symlink_metadata(&file_name)
+                .map_err(|error| action_io_status(&error))?;
+            if is_alias(&metadata) || has_hidden_attribute(&metadata) || !metadata.is_dir() {
+                return Err(VaultFileActionStatus::Blocked);
+            }
+            let next = current
+                .open_dir_nofollow(&file_name)
+                .map_err(|error| action_io_status(&error))?;
+            directories.push(next.try_clone().map_err(|error| action_io_status(&error))?);
+            current = next;
+        }
+    }
+
+    let file_name = canonical_child_name(&current, name).map_err(action_page_status)?;
+    let metadata = current
+        .symlink_metadata(&file_name)
+        .map_err(|error| action_io_status(&error))?;
+    if is_alias(&metadata) || has_hidden_attribute(&metadata) {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+    if !metadata.is_file() {
+        return Err(VaultFileActionStatus::InvalidResource);
+    }
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    options.follow(FollowSymlinks::No);
+    // FILE_SHARE_READ | FILE_SHARE_WRITE; deliberately omit FILE_SHARE_DELETE so
+    // the exact file object cannot be renamed or replaced before the opener handoff.
+    options.share_mode(0x1 | 0x2);
+    let file = match current.open_with(&file_name, &options) {
+        Ok(file) => file,
+        Err(error) => {
+            if current
+                .symlink_metadata(&file_name)
+                .is_ok_and(|metadata| is_alias(&metadata) || has_hidden_attribute(&metadata))
+            {
+                return Err(VaultFileActionStatus::Blocked);
+            }
+            return Err(action_io_status(&error));
+        }
+    };
+    let opened_file = file.metadata().map_err(|error| action_io_status(&error))?;
+    if is_alias(&opened_file) || has_hidden_attribute(&opened_file) {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+    if !opened_file.is_file() {
+        return Err(VaultFileActionStatus::InvalidResource);
+    }
+
+    Ok(WindowsActionPin {
+        _directories: directories,
+        _file: file,
+    })
+}
+
+fn is_no_association(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ShellExecuteEx reports ERROR_NO_ASSOCIATION when Windows has no handler for an extension.
+        error.raw_os_error() == Some(1155)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+pub(crate) fn act_on_file(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+    action: VaultFileAction,
+    launch: impl FnOnce(&Path, VaultFileAction) -> io::Result<()>,
+) -> VaultFileActionResult {
+    let generation = snapshot.generation;
+    let result = |status| VaultFileActionResult { generation, status };
+    let target = match action_target(snapshot, requested) {
+        Ok(target) => target,
+        Err(status) => return result(status),
+    };
+
+    match launch(&target.path, action) {
+        Ok(()) => result(match action {
+            VaultFileAction::Open => VaultFileActionStatus::Opened,
+            VaultFileAction::Reveal => VaultFileActionStatus::Revealed,
+        }),
+        Err(error) if is_no_association(&error) => result(VaultFileActionStatus::NoAssociation),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Distinguish a missing file from a launcher that has no registered file handler.
+            match action_target(snapshot, requested) {
+                Err(VaultFileActionStatus::NotFound) => result(VaultFileActionStatus::NotFound),
+                Err(status) => result(status),
+                Ok(_) => result(VaultFileActionStatus::NoAssociation),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            result(VaultFileActionStatus::Blocked)
+        }
+        Err(_) => result(VaultFileActionStatus::Failed),
+    }
+}
+
 type Result<T, E = FilePageStatus> = std::result::Result<T, E>;
 
 #[cfg(test)]
@@ -663,6 +1006,285 @@ mod tests {
         drop(next_generation);
         drop(snapshot);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_actions_validate_regular_docx_and_psd_before_calling_the_injected_launcher() {
+        let root = test_root("file-actions");
+        let outside = test_root("file-actions-outside");
+        fs::write(root.join("Manual.DOCX"), b"synthetic docx").unwrap();
+        fs::write(root.join("Artwork.PSD"), b"synthetic psd").unwrap();
+        fs::create_dir(root.join("Folder.PSD")).unwrap();
+        fs::write(root.join("archive.zip"), b"not an allowed type").unwrap();
+        fs::write(outside.join("outside.docx"), b"outside the vault").unwrap();
+        let alias = root.join("Alias.docx");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("outside.docx"), &alias).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(outside.join("outside.docx"), &alias).unwrap();
+
+        let snapshot = snapshot_for(&root, 117);
+        let mut launches = Vec::new();
+        let opened = act_on_file(
+            &snapshot,
+            "Manual.DOCX",
+            VaultFileAction::Open,
+            |path, action| {
+                launches.push((path.to_path_buf(), action));
+                Ok(())
+            },
+        );
+        assert_eq!(opened.status, VaultFileActionStatus::Opened);
+        assert_eq!(opened.generation, 117);
+        assert_eq!(
+            launches,
+            vec![(root.join("Manual.DOCX"), VaultFileAction::Open)]
+        );
+
+        let revealed = act_on_file(
+            &snapshot,
+            "Artwork.PSD",
+            VaultFileAction::Reveal,
+            |path, action| {
+                launches.push((path.to_path_buf(), action));
+                Ok(())
+            },
+        );
+        assert_eq!(revealed.status, VaultFileActionStatus::Revealed);
+        assert_eq!(
+            launches[1],
+            (root.join("Artwork.PSD"), VaultFileAction::Reveal)
+        );
+
+        let blocked_paths = [
+            ("archive.zip", VaultFileActionStatus::InvalidResource),
+            ("Folder.PSD", VaultFileActionStatus::InvalidResource),
+            ("Alias.docx", VaultFileActionStatus::Blocked),
+            ("manual.docx", VaultFileActionStatus::Blocked),
+            ("../outside/outside.docx", VaultFileActionStatus::Blocked),
+            (".hidden.docx", VaultFileActionStatus::Blocked),
+            ("missing.docx", VaultFileActionStatus::NotFound),
+        ];
+        for (path, status) in blocked_paths {
+            let result = act_on_file(&snapshot, path, VaultFileAction::Open, |_, _| {
+                launches.push((PathBuf::new(), VaultFileAction::Open));
+                Ok(())
+            });
+            assert_eq!(result.status, status, "unexpected action result for {path}");
+        }
+        assert_eq!(launches.len(), 2, "invalid paths never reach the launcher");
+
+        #[cfg(windows)]
+        let no_association =
+            act_on_file(&snapshot, "Manual.DOCX", VaultFileAction::Open, |_, _| {
+                Err(io::Error::from_raw_os_error(1155))
+            });
+        assert_eq!(no_association.status, VaultFileActionStatus::NoAssociation);
+        assert_eq!(
+            serde_json::to_value(&no_association).unwrap(),
+            serde_json::json!({ "generation": 117, "status": "noAssociation" })
+        );
+
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn file_actions_fail_closed_without_native_path_identity_guards() {
+        let root = test_root("file-actions-no-native-guard");
+        fs::write(root.join("Manual.DOCX"), b"synthetic docx").unwrap();
+        let snapshot = snapshot_for(&root, 117);
+        let mut launches = 0;
+        let result = act_on_file(&snapshot, "Manual.DOCX", VaultFileAction::Open, |_, _| {
+            launches += 1;
+            Ok(())
+        });
+        assert_eq!(result.status, VaultFileActionStatus::Unavailable);
+        assert_eq!(launches, 0);
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_id_comparison_uses_all_128_bits_and_propagates_errors() {
+        let first = WindowsFileIdentity {
+            volume_serial_number: 7,
+            file_id: [0; 16],
+        };
+        let mut different_high_half = [0; 16];
+        different_high_half[15] = 1;
+        let second = WindowsFileIdentity {
+            volume_serial_number: 7,
+            file_id: different_high_half,
+        };
+
+        assert!(compare_windows_file_id_results(Ok(first), Ok(first)).unwrap());
+        assert!(!compare_windows_file_id_results(Ok(first), Ok(second)).unwrap());
+        assert!(!compare_windows_file_id_results(
+            Ok(first),
+            Ok(WindowsFileIdentity {
+                volume_serial_number: 8,
+                file_id: first.file_id,
+            })
+        )
+        .unwrap());
+        let error = compare_windows_file_id_results(
+            Ok(first),
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synthetic FileIdInfo failure",
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_id_info_reads_stable_ids_from_temp_ntfs_handles() {
+        let root = test_root("file-id-info-ntfs");
+        fs::write(root.join("first.docx"), b"synthetic first file").unwrap();
+        fs::write(root.join("second.docx"), b"synthetic second file").unwrap();
+        let real_root = dunce::canonicalize(&root).unwrap();
+        let directory = open_root(&real_root).unwrap();
+        let first = directory.open("first.docx").unwrap();
+        let first_again = directory.open("first.docx").unwrap();
+        let second = directory.open("second.docx").unwrap();
+        let first_id = windows_file_identity(HANDLE(first.as_raw_handle())).unwrap();
+        let first_again_id = windows_file_identity(HANDLE(first_again.as_raw_handle())).unwrap();
+        let second_id = windows_file_identity(HANDLE(second.as_raw_handle())).unwrap();
+
+        assert_eq!(first_id, first_again_id);
+        assert_ne!(first_id, second_id);
+        drop((first, first_again, second, directory));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_receives_the_capability_pinned_file_and_refusals_never_launch() {
+        fn identity(path: &Path) -> WindowsFileIdentity {
+            let parent =
+                CapabilityDir::open_ambient_dir(path.parent().unwrap(), ambient_authority())
+                    .unwrap();
+            let file = parent.open(path.file_name().unwrap()).unwrap();
+            windows_file_identity(HANDLE(file.as_raw_handle())).unwrap()
+        }
+
+        let parent = test_root("windows-action-binding");
+        let outside = test_root("windows-action-binding-outside");
+        let changed_parent = test_root("windows-action-binding-changed");
+        let root_a = parent.join("vault-a");
+        let root_b = parent.join("vault-b");
+        fs::create_dir(&root_a).unwrap();
+        fs::create_dir(&root_b).unwrap();
+        let file_a = root_a.join("Manual.DOCX");
+        let file_b = root_b.join("Manual.DOCX");
+        fs::write(&file_a, b"synthetic vault A document").unwrap();
+        fs::write(&file_b, b"synthetic vault B document").unwrap();
+        fs::write(outside.join("outside.docx"), b"outside capability").unwrap();
+        std::os::windows::fs::symlink_file(outside.join("outside.docx"), root_a.join("Alias.docx"))
+            .unwrap();
+
+        let snapshot_a = snapshot_for(&root_a, 445);
+        let snapshot_b = snapshot_for(&root_b, 446);
+        let changed_root = changed_parent.join("vault-c");
+        fs::create_dir(&changed_root).unwrap();
+        fs::write(
+            changed_root.join("Manual.DOCX"),
+            b"original capability root",
+        )
+        .unwrap();
+        let mut snapshot_changed = snapshot_for(&changed_root, 447);
+        let replacement_root = changed_parent.join("replacement").join("vault-c");
+        fs::create_dir_all(&replacement_root).unwrap();
+        fs::write(
+            replacement_root.join("Manual.DOCX"),
+            b"replacement at old path",
+        )
+        .unwrap();
+        // Model a redirected lexical root while retaining the capability captured before it.
+        snapshot_changed.real_root = dunce::canonicalize(&replacement_root).unwrap();
+        let identity_a = identity(&file_a);
+        let identity_b = identity(&file_b);
+        assert_ne!(identity_a, identity_b);
+        let parent_moved = parent.with_file_name(format!(
+            "{}-moved",
+            parent.file_name().unwrap().to_string_lossy()
+        ));
+        let mut launches = Vec::new();
+
+        let opened_a = act_on_file(
+            &snapshot_a,
+            "Manual.DOCX",
+            VaultFileAction::Open,
+            |path, action| {
+                launches.push(path.to_path_buf());
+                assert_eq!(action, VaultFileAction::Open);
+                assert_eq!(path, file_a);
+                assert_eq!(identity(path), identity_a);
+                assert_eq!(fs::read(path)?, b"synthetic vault A document");
+                assert!(fs::rename(path, root_a.join("moved.docx")).is_err());
+                assert!(fs::rename(&parent, &parent_moved).is_err());
+                Ok(())
+            },
+        );
+        assert_eq!(opened_a.status, VaultFileActionStatus::Opened);
+
+        let opened_b = act_on_file(
+            &snapshot_b,
+            "Manual.DOCX",
+            VaultFileAction::Open,
+            |path, action| {
+                launches.push(path.to_path_buf());
+                assert_eq!(action, VaultFileAction::Open);
+                assert_eq!(path, file_b);
+                assert_eq!(identity(path), identity_b);
+                assert_eq!(fs::read(path)?, b"synthetic vault B document");
+                Ok(())
+            },
+        );
+        assert_eq!(opened_b.status, VaultFileActionStatus::Opened);
+
+        let launched_before_refusals = launches.len();
+        for (path, expected) in [
+            ("Alias.docx", VaultFileActionStatus::Blocked),
+            ("missing.docx", VaultFileActionStatus::NotFound),
+        ] {
+            let result = act_on_file(&snapshot_a, path, VaultFileAction::Open, |target, _| {
+                launches.push(target.to_path_buf());
+                Ok(())
+            });
+            assert_eq!(result.status, expected);
+        }
+        assert_eq!(launches, vec![file_a, file_b]);
+        assert_eq!(launches.len(), launched_before_refusals);
+
+        let changed_namespace = act_on_file(
+            &snapshot_changed,
+            "Manual.DOCX",
+            VaultFileAction::Open,
+            |target, _| {
+                launches.push(target.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(changed_namespace.status, VaultFileActionStatus::Blocked);
+        assert_eq!(
+            launches,
+            vec![root_a.join("Manual.DOCX"), root_b.join("Manual.DOCX")]
+        );
+
+        drop(snapshot_a);
+        drop(snapshot_b);
+        drop(snapshot_changed);
+        fs::remove_dir_all(parent).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+        fs::remove_dir_all(changed_parent).unwrap();
     }
 
     #[cfg(windows)]

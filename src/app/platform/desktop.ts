@@ -30,6 +30,24 @@ export interface VaultFilePage {
   error: string | null;
 }
 
+export type VaultFileAction = 'open' | 'reveal';
+
+export type VaultFileActionStatus =
+  | 'opened'
+  | 'revealed'
+  | 'notFound'
+  | 'blocked'
+  | 'invalidResource'
+  | 'stale'
+  | 'noAssociation'
+  | 'unavailable'
+  | 'failed';
+
+export interface VaultFileActionResult {
+  generation: number;
+  status: VaultFileActionStatus;
+}
+
 export interface DesktopVaultApi {
   state(): Promise<{
     current: string | null;
@@ -57,6 +75,8 @@ export interface DesktopVaultApi {
   list(path: string): Promise<Array<{ path: string; size: number; mtime: number }>>;
   // One bounded page of immediate metadata entries in the active vault session.
   listFilesPage(directory: string, cursor?: string | null, limit?: number): Promise<VaultFilePage>;
+  // Opens or reveals one regular DOCX/PSD file from the active vault generation.
+  actOnFile(path: string, generation: number, action: VaultFileAction): Promise<VaultFileActionResult>;
   reveal(path?: string): Promise<void>;
   openFile(path: string): Promise<boolean>;
   openLink?(href: string, pagePath: string | null): Promise<boolean>;

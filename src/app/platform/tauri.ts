@@ -3,7 +3,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { BackgroundSettings, DesktopBridge, VaultFilePage } from './desktop';
+import type {
+  BackgroundSettings,
+  DesktopBridge,
+  VaultFileActionResult,
+  VaultFilePage,
+} from './desktop';
 import { createVaultFilePageSession } from './vaultCatalogBridge';
 
 interface NativeInfo {
@@ -86,13 +91,20 @@ export function tauriBridge(): DesktopBridge | null {
   };
   const listeners = new Set<Listener>();
   const zoomListeners = new Set<(percent: number) => void>();
-  const vaultFilePages = createVaultFilePageSession((request) =>
-    invoke<VaultFilePage>('vault_files_page', {
-      directory: request.directory,
-      generation: request.generation,
-      cursor: request.cursor,
-      limit: request.limit,
-    }),
+  const vaultFilePages = createVaultFilePageSession(
+    (request) =>
+      invoke<VaultFilePage>('vault_files_page', {
+        directory: request.directory,
+        generation: request.generation,
+        cursor: request.cursor,
+        limit: request.limit,
+      }),
+    (request) =>
+      invoke<VaultFileActionResult>('vault_catalog_file_action', {
+        path: request.path,
+        generation: request.generation,
+        action: request.action,
+      }),
   );
   const run = (id: string) =>
     Promise.all([...listeners].map((listener) => Promise.resolve(listener(id)).catch(() => undefined)));
@@ -309,6 +321,7 @@ export function tauriBridge(): DesktopBridge | null {
       list: (path) => invoke('vault_list', { path }),
       listFilesPage: (directory, cursor = null, limit = 100) =>
         vaultFilePages.listFilesPage(directory, cursor, limit),
+      actOnFile: (path, generation, action) => vaultFilePages.actOnFile(path, generation, action),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing
       reveal: (path) =>
         invoke<void>('vault_reveal', { path: path ?? null }).catch(async (error: unknown) => {

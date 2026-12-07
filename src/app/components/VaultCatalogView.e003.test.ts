@@ -7,7 +7,12 @@ import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import { setSession } from '../workspace';
-import type { VaultFileMetadata, VaultFilePage } from '../platform/desktop';
+import type {
+  VaultFileAction,
+  VaultFileActionResult,
+  VaultFileMetadata,
+  VaultFilePage,
+} from '../platform/desktop';
 import { VaultCatalogView } from './VaultCatalogView';
 import type { VaultCatalogBridge } from './VaultCatalogView';
 
@@ -330,5 +335,74 @@ describe('integrated vault catalog view', () => {
       ),
     ).toEqual(['keep-current-a.pdf']);
     expect(firstA.listFilesPage).toHaveBeenCalledOnce();
+  });
+
+  it('offers DOCX/PSD actions only and reports a missing system association', async () => {
+    const actOnFile = vi.fn(
+      async (
+        _path: string,
+        generation: number,
+        _action: VaultFileAction,
+      ): Promise<VaultFileActionResult> => ({ generation, status: 'noAssociation' }),
+    );
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-action', name: 'Test vault' }),
+      listFilesPage: async () =>
+        page(55, [
+          entry('Media/Manual.DOCX'),
+          entry('Media/Artwork.PSD'),
+          entry('Media/Preview.pdf'),
+          entry('Media/Folder', 'folder'),
+        ]),
+      actOnFile,
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-open-file"]')).toHaveLength(2);
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-reveal-file"]')).toHaveLength(2);
+    expect(view.container.querySelector('[data-file-path="Media/Preview.pdf"] button')).toBeNull();
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+    expect(actOnFile).toHaveBeenCalledWith('Media/Manual.DOCX', 55, 'open');
+    expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.getAttribute('data-action-status'))
+      .toBe('noAssociation');
+  });
+
+  it('refreshes the active identity after a stale file action', async () => {
+    let pageAttempt = 0;
+    const identity = vi.fn(async () => ({ id: 'catalog-vault-stale', name: 'Test vault' }));
+    const vault: VaultCatalogBridge = {
+      identity,
+      listFilesPage: async () => {
+        pageAttempt += 1;
+        return page(pageAttempt === 1 ? 56 : 57, [entry(pageAttempt === 1 ? 'Old.psd' : 'Current.psd')]);
+      },
+      actOnFile: async (_path, generation) => ({ generation: generation + 1, status: 'stale' }),
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+    expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.getAttribute('data-action-status'))
+      .toBe('stale');
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-refresh-file-action"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(identity).toHaveBeenCalledTimes(2);
+    expect(view.container.querySelector('[data-testid="vault-catalog-entry"]')?.getAttribute('data-file-path'))
+      .toBe('Current.psd');
   });
 });

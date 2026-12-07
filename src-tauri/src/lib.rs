@@ -1023,6 +1023,29 @@ async fn vault_files_page(
 }
 
 #[tauri::command]
+async fn vault_catalog_file_action(
+    generation: u64,
+    path: String,
+    action: vault::VaultFileAction,
+) -> Res<vault::VaultFileActionResult> {
+    blocking(move || {
+        vault::act_on_catalog_file(generation, &path, action, |target, action| {
+            let result = match action {
+                vault::VaultFileAction::Open => {
+                    tauri_plugin_opener::open_path(target, None::<&str>)
+                }
+                vault::VaultFileAction::Reveal => tauri_plugin_opener::reveal_item_in_dir(target),
+            };
+            result.map_err(|error| match error {
+                tauri_plugin_opener::Error::Io(error) => error,
+                error => std::io::Error::new(std::io::ErrorKind::Other, error.to_string()),
+            })
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 async fn vault_reveal<R: Runtime>(app: AppHandle<R>, path: Option<String>) -> Res<()> {
     let target = match path.filter(|path| !path.is_empty()) {
         Some(path) => vault::resolve(&path)?,
@@ -1806,6 +1829,7 @@ pub fn run() {
             vault_exists,
             vault_list,
             vault_files_page,
+            vault_catalog_file_action,
             vault_reveal,
             vault_open_file,
             vault_open_link,

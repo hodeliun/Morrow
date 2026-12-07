@@ -1361,6 +1361,12 @@ button.crumb:hover {
   font-size: var(--text-sm);
 }
 
+.vault-catalog-entry-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 @media (max-width: 760px) {
   .vault-catalog-controls {
     grid-template-columns: 1fr 1fr;

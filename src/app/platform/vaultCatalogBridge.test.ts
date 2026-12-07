@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { VaultFilePage } from './desktop';
+import type { VaultFileActionResult, VaultFilePage } from './desktop';
 import { createVaultFilePageSession, type VaultFilePageRequest } from './vaultCatalogBridge';
 
 function deferred<T>() {
@@ -66,5 +66,57 @@ describe('vault metadata page session', () => {
 
     await session.listFilesPage('');
     expect(requests[0]?.generation).toBe(52);
+  });
+
+  it('binds file actions to the current generation and discards a delayed A→B→A action', async () => {
+    const delayedAction = deferred<VaultFileActionResult>();
+    const actionRequests: Array<{ path: string; generation: number; action: 'open' | 'reveal' }> = [];
+    const session = createVaultFilePageSession(
+      (request) => Promise.resolve(page(request.generation, 'unused')),
+      (request) => {
+        actionRequests.push(request);
+        return actionRequests.length === 1
+          ? delayedAction.promise
+          : Promise.resolve({ generation: request.generation, status: 'revealed' });
+      },
+    );
+
+    const firstOpen = session.beginTransition();
+    session.acceptTransition(firstOpen, { generation: 61, sessionGeneration: 61 });
+    const delayed = session.actOnFile('Manual.docx', 61, 'open');
+    expect(actionRequests).toEqual([{ path: 'Manual.docx', generation: 61, action: 'open' }]);
+
+    const secondOpen = session.beginTransition();
+    session.acceptTransition(secondOpen, { generation: 62, sessionGeneration: 62 });
+    const thirdOpen = session.beginTransition();
+    session.acceptTransition(thirdOpen, { generation: 63, sessionGeneration: 63 });
+
+    delayedAction.resolve({ generation: 61, status: 'opened' });
+    await expect(delayed).resolves.toEqual({ generation: 63, status: 'stale' });
+    await expect(session.actOnFile('Artwork.psd', 63, 'reveal')).resolves.toEqual({
+      generation: 63,
+      status: 'revealed',
+    });
+    await expect(session.actOnFile('Manual.docx', 61, 'open')).resolves.toEqual({
+      generation: 63,
+      status: 'stale',
+    });
+    expect(actionRequests).toEqual([
+      { path: 'Manual.docx', generation: 61, action: 'open' },
+      { path: 'Artwork.psd', generation: 63, action: 'reveal' },
+    ]);
+  });
+
+  it('reports file actions unavailable when the active session has no action command', async () => {
+    const session = createVaultFilePageSession((request) =>
+      Promise.resolve(page(request.generation, 'unused')),
+    );
+    const open = session.beginTransition();
+    session.acceptTransition(open, { generation: 71, sessionGeneration: 71 });
+
+    await expect(session.actOnFile('Manual.docx', 71, 'open')).resolves.toEqual({
+      generation: 71,
+      status: 'unavailable',
+    });
   });
 });

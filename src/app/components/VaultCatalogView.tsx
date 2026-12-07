@@ -1,16 +1,21 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { t } from '../i18n';
 import { desktop } from '../platform/desktop';
-import type { DesktopVaultApi, VaultFileMetadata } from '../platform/desktop';
+import type {
+  DesktopVaultApi,
+  VaultFileAction,
+  VaultFileActionStatus,
+  VaultFileMetadata,
+} from '../platform/desktop';
 import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
 import { TopBar } from './TopBar';
 
-// Keep the catalog surface deliberately narrow: it can identify the active vault and list metadata,
-// but it cannot open or reveal files through the host bridge.
-export type VaultCatalogBridge = Pick<DesktopVaultApi, 'identity' | 'listFilesPage'>;
+// The catalog acts on listed files only through the generation-bound host capability.
+export type VaultCatalogBridge = Pick<DesktopVaultApi, 'identity' | 'listFilesPage'> &
+  Partial<Pick<DesktopVaultApi, 'actOnFile'>>;
 
 export interface VaultCatalogViewProps {
-  // Tests and embedded callers can provide the same two read-only operations as the desktop bridge.
+  // Tests and embedded callers can provide listing operations without a native file-action command.
   vault?: VaultCatalogBridge | null;
 }
 
@@ -20,6 +25,14 @@ type IdentityState = {
   status: 'loading' | 'ready' | 'error';
   id: string | null;
   error: string | null;
+};
+
+type FileActionState = {
+  path: string;
+  action: VaultFileAction;
+  status: VaultFileActionStatus | 'running';
+  identity: string;
+  generation: number;
 };
 
 function extensionOf(path: string): string {
@@ -35,6 +48,34 @@ function parentFolder(folder: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : t('vaultCatalog.identityError');
+}
+
+function supportsFileActions(entry: VaultFileMetadata): boolean {
+  return entry.kind === 'file' && ['docx', 'psd'].includes(extensionOf(entry.path));
+}
+
+function actionStatusText(status: FileActionState['status']): string {
+  switch (status) {
+    case 'running':
+      return t('vaultCatalog.actionRunning');
+    case 'notFound':
+      return t('vaultCatalog.fileMissing');
+    case 'blocked':
+      return t('vaultCatalog.actionBlocked');
+    case 'invalidResource':
+      return t('vaultCatalog.invalidResource');
+    case 'stale':
+      return t('vaultCatalog.actionStale');
+    case 'noAssociation':
+      return t('vaultCatalog.noAssociation');
+    case 'unavailable':
+      return t('vaultCatalog.actionUnavailable');
+    case 'failed':
+      return t('vaultCatalog.actionFailed');
+    case 'opened':
+    case 'revealed':
+      return '';
+  }
 }
 
 export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
@@ -58,6 +99,8 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
     id: null,
     error: null,
   });
+  const [fileAction, setFileAction] = useState<FileActionState | null>(null);
+  const fileActionToken = useRef(0);
 
   useEffect(() => {
     let current = true;
@@ -109,6 +152,19 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
   const status = visibleCatalog?.status ?? identityStatus;
   const busy = identityStatus === 'loading' || visibleCatalog?.status === 'loading';
 
+  useEffect(() => {
+    fileActionToken.current += 1;
+    return () => {
+      fileActionToken.current += 1;
+    };
+  }, [bridge, activeIdentity?.id, visibleCatalog?.generation]);
+  const currentFileAction =
+    fileAction &&
+    fileAction.identity === activeIdentity?.id &&
+    fileAction.generation === visibleCatalog?.generation
+      ? fileAction
+      : null;
+
   const extensions = useMemo(() => {
     if (!visibleCatalog) return [];
     const values = new Set(
@@ -156,9 +212,49 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
   const retryIdentity = () => setIdentityAttempt((attempt) => attempt + 1);
   const retryPage = () => void model.retry();
   const refreshCatalog = () => {
-    if (!activeIdentity?.id) return;
-    model.activateVault(activeIdentity.id);
-    void model.loadNextPage();
+    fileActionToken.current += 1;
+    setFileAction(null);
+    retryIdentity();
+  };
+
+  const runFileAction = async (path: string, action: VaultFileAction) => {
+    const generation = visibleCatalog?.generation;
+    const entry = visibleCatalog?.availableEntries.find((candidate) => candidate.path === path);
+    const identityId = activeIdentity?.id;
+    const act = bridge?.actOnFile;
+    if (
+      !act ||
+      !identityId ||
+      generation === null ||
+      generation === undefined ||
+      !entry ||
+      !supportsFileActions(entry)
+    ) {
+      setFileAction({
+        path,
+        action,
+        status: 'unavailable',
+        identity: identityId ?? '',
+        generation: generation ?? -1,
+      });
+      return;
+    }
+
+    const token = ++fileActionToken.current;
+    setFileAction({ path, action, status: 'running', identity: identityId, generation });
+    let result: Awaited<ReturnType<NonNullable<VaultCatalogBridge['actOnFile']>>>;
+    try {
+      result = await act(path, generation, action);
+    } catch {
+      result = { generation, status: 'failed' };
+    }
+    if (token !== fileActionToken.current) return;
+    if (result.generation !== generation) result = { generation: result.generation, status: 'stale' };
+    if (result.status === 'opened' || result.status === 'revealed') {
+      setFileAction(null);
+      return;
+    }
+    setFileAction({ path, action, status: result.status, identity: identityId, generation });
   };
 
   return (
@@ -288,6 +384,31 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                   <p>{t('vaultCatalog.empty')}</p>
                 </div>
               )}
+              {currentFileAction && (
+                <div
+                  className="vault-catalog-error"
+                  role={currentFileAction.status === 'running' ? 'status' : 'alert'}
+                  data-testid="vault-catalog-file-action-status"
+                  data-action-status={currentFileAction.status}
+                >
+                  <p>
+                    {currentFileAction.path.slice(currentFileAction.path.lastIndexOf('/') + 1)}:{' '}
+                    {actionStatusText(currentFileAction.status)}
+                  </p>
+                  {(currentFileAction.status === 'notFound' ||
+                    currentFileAction.status === 'invalidResource' ||
+                    currentFileAction.status === 'stale') && (
+                    <button
+                      type="button"
+                      className="button small"
+                      data-testid="vault-catalog-refresh-file-action"
+                      onClick={refreshCatalog}
+                    >
+                      {t('vaultCatalog.refreshing')}
+                    </button>
+                  )}
+                </div>
+              )}
               {visibleCatalog.status === 'ready' && visibleCatalog.entries.length === 0 && (
                 <div className="empty-state compact" data-testid="vault-catalog-no-matches">
                   <p>{t('vaultCatalog.noMatches')}</p>
@@ -313,6 +434,30 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                       <span className="muted small vault-catalog-entry-path">{entry.path}</span>
                       {entry.kind === 'folder' && (
                         <span className="vault-catalog-entry-kind">{t('vaultCatalog.folder')}</span>
+                      )}
+                      {supportsFileActions(entry) && (
+                        <span className="vault-catalog-entry-actions">
+                          <button
+                            type="button"
+                            className="button small"
+                            data-testid="vault-catalog-open-file"
+                            aria-label={`${t('vaultCatalog.openFile')}: ${entry.name}`}
+                            disabled={currentFileAction?.status === 'running'}
+                            onClick={() => void runFileAction(entry.path, 'open')}
+                          >
+                            {t('vaultCatalog.openFile')}
+                          </button>
+                          <button
+                            type="button"
+                            className="button small"
+                            data-testid="vault-catalog-reveal-file"
+                            aria-label={`${t('vaultCatalog.revealFile')}: ${entry.name}`}
+                            disabled={currentFileAction?.status === 'running'}
+                            onClick={() => void runFileAction(entry.path, 'reveal')}
+                          >
+                            {t('vaultCatalog.revealFile')}
+                          </button>
+                        </span>
                       )}
                     </li>
                   ))}

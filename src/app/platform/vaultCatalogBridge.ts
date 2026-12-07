@@ -1,4 +1,8 @@
-import type { VaultFilePage } from './desktop';
+import type {
+  VaultFileAction,
+  VaultFileActionResult,
+  VaultFilePage,
+} from './desktop';
 
 export interface VaultFilePageRequest {
   directory: string;
@@ -7,12 +11,19 @@ export interface VaultFilePageRequest {
   limit: number;
 }
 
+export interface VaultFileActionRequest {
+  path: string;
+  generation: number;
+  action: VaultFileAction;
+}
+
 export interface VaultSessionTransition {
   generation?: unknown;
   sessionGeneration?: unknown;
 }
 
 type InvokeVaultFilePage = (request: VaultFilePageRequest) => Promise<VaultFilePage>;
+type InvokeVaultFileAction = (request: VaultFileActionRequest) => Promise<VaultFileActionResult>;
 
 const stalePage = (generation: number): VaultFilePage => ({
   generation,
@@ -27,7 +38,10 @@ const isSafeGeneration = (value: unknown): value is number =>
 
 // A page may finish after another vault has opened. Keep the native generation and local transition
 // epoch together so A→B→A cannot make a delayed result from the first A look current again.
-export function createVaultFilePageSession(invokePage: InvokeVaultFilePage) {
+export function createVaultFilePageSession(
+  invokePage: InvokeVaultFilePage,
+  invokeAction?: InvokeVaultFileAction,
+) {
   let epoch = 0;
   let generationFloor = 0;
   let generation: number | null = null;
@@ -76,5 +90,42 @@ export function createVaultFilePageSession(invokePage: InvokeVaultFilePage) {
     return result;
   }
 
-  return { beginTransition, acceptTransition, listFilesPage };
+  async function actOnFile(
+    path: string,
+    requestedGeneration: number,
+    action: VaultFileAction,
+  ): Promise<VaultFileActionResult> {
+    const requestEpoch = epoch;
+    const requestGeneration = generation;
+    if (
+      requestGeneration === null ||
+      requestedGeneration !== requestGeneration ||
+      !isSafeGeneration(requestedGeneration)
+    ) {
+      return { generation: requestGeneration ?? generationFloor, status: 'stale' };
+    }
+    if (!invokeAction) return { generation: requestGeneration, status: 'unavailable' };
+
+    let result: VaultFileActionResult;
+    try {
+      result = await invokeAction({ path, generation: requestGeneration, action });
+    } catch {
+      if (epoch !== requestEpoch || generation !== requestGeneration) {
+        return { generation: generation ?? generationFloor, status: 'stale' };
+      }
+      return { generation: requestGeneration, status: 'failed' };
+    }
+
+    if (
+      epoch !== requestEpoch ||
+      generation !== requestGeneration ||
+      !isSafeGeneration(result.generation) ||
+      result.generation !== requestGeneration
+    ) {
+      return { generation: generation ?? Math.max(generationFloor, result.generation), status: 'stale' };
+    }
+    return result;
+  }
+
+  return { beginTransition, acceptTransition, listFilesPage, actOnFile };
 }

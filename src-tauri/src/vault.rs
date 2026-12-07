@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -35,7 +36,9 @@ static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
 type HashCache = HashMap<PathBuf, (u64, f64, String)>;
 static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 
-pub use crate::vault_catalog::{FilePageStatus, VaultFilePage};
+pub use crate::vault_catalog::{
+    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFileActionStatus, VaultFilePage,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -340,6 +343,43 @@ pub fn list_metadata_page(
         page
     } else {
         vault_catalog::file_page(actual_generation, FilePageStatus::Stale, None)
+    }
+}
+
+pub fn act_on_catalog_file(
+    generation: u64,
+    relative: &str,
+    action: VaultFileAction,
+    launch: impl FnOnce(&Path, VaultFileAction) -> io::Result<()>,
+) -> VaultFileActionResult {
+    let actual_generation = session_generation();
+    let stale = |generation| VaultFileActionResult {
+        generation,
+        status: vault_catalog::VaultFileActionStatus::Stale,
+    };
+    let failed = |generation| VaultFileActionResult {
+        generation,
+        status: vault_catalog::VaultFileActionStatus::Failed,
+    };
+    let _transition = match SESSION_TRANSITION.lock() {
+        Ok(guard) => guard,
+        Err(_) => return failed(actual_generation),
+    };
+    let actual_generation = session_generation();
+    if actual_generation != generation {
+        return stale(actual_generation);
+    }
+    let snapshot = match metadata_snapshot(generation) {
+        Ok(snapshot) => snapshot,
+        Err(FilePageStatus::Stale) => return stale(session_generation()),
+        Err(_) => return failed(session_generation()),
+    };
+    let result = vault_catalog::act_on_file(&snapshot, relative, action, launch);
+    let actual_generation = session_generation();
+    if actual_generation == generation {
+        result
+    } else {
+        stale(actual_generation)
     }
 }
 
@@ -1517,6 +1557,66 @@ mod tests {
         );
         let third_page = list_metadata_page(third_generation, "", None, None);
         assert_eq!(third_page.entries[0].name, "a-1.bin");
+
+        close();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn catalog_file_action_rejects_a_to_b_to_a_generation_and_uses_the_injected_launcher() {
+        let _session = session_guard();
+        let parent = std::env::temp_dir().join(format!(
+            "morrow-catalog-action-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let first_root = parent.join("vault-a");
+        let second_root = parent.join("vault-b");
+        fs::create_dir_all(&first_root).unwrap();
+        fs::create_dir_all(&second_root).unwrap();
+        fs::write(first_root.join("Manual.docx"), b"synthetic document").unwrap();
+        fs::write(second_root.join("Manual.docx"), b"synthetic other document").unwrap();
+
+        let first_generation = open(&first_root.to_string_lossy(), |_| {}).unwrap();
+        let mut launched = Vec::new();
+        let first_action = act_on_catalog_file(
+            first_generation,
+            "Manual.docx",
+            VaultFileAction::Open,
+            |path, action| {
+                launched.push((path.to_path_buf(), action));
+                Ok(())
+            },
+        );
+        assert_eq!(first_action.status, VaultFileActionStatus::Opened);
+        assert_eq!(launched.len(), 1);
+
+        let second_generation = open(&second_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(first_generation, second_generation);
+        let stale_on_b = act_on_catalog_file(
+            first_generation,
+            "Manual.docx",
+            VaultFileAction::Open,
+            |_, _| {
+                launched.push((PathBuf::new(), VaultFileAction::Open));
+                Ok(())
+            },
+        );
+        assert_eq!(stale_on_b.status, VaultFileActionStatus::Stale);
+
+        let third_generation = open(&first_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(first_generation, third_generation);
+        assert_ne!(second_generation, third_generation);
+        let stale_after_return_to_a = act_on_catalog_file(
+            first_generation,
+            "Manual.docx",
+            VaultFileAction::Open,
+            |_, _| {
+                launched.push((PathBuf::new(), VaultFileAction::Open));
+                Ok(())
+            },
+        );
+        assert_eq!(stale_after_return_to_a.status, VaultFileActionStatus::Stale);
+        assert_eq!(launched.len(), 1, "stale requests never reach the launcher");
 
         close();
         fs::remove_dir_all(parent).unwrap();
