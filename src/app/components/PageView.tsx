@@ -121,6 +121,7 @@ function openFirstLine(editor: Editor, text: string) {
 
 const pendingScrollIntentInvalidators = new WeakMap<HTMLElement, () => void>();
 const READING_WHEEL_INTENT_MS = 250;
+const READING_WHEEL_FRAME_IDLE_MS = 120;
 
 function invalidatePendingScrollIntents(scroller: HTMLElement | null): void {
   if (scroller) pendingScrollIntentInvalidators.get(scroller)?.();
@@ -198,9 +199,12 @@ const STOP_RESTORING = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as cons
 interface ReadingWheelIntent {
   readonly event: WheelEvent;
   readonly target: Element;
-  readonly before: number;
   readonly direction: number;
   readonly context: ReadingPlaceContext;
+  readonly expiresAt: number;
+  lastPosition: number;
+  lastScrollTime: number | null;
+  hasCapturedFrame: boolean;
   timer: number | null;
 }
 
@@ -372,6 +376,11 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
       const index = pendingIntents.indexOf(intent);
       if (index >= 0) pendingIntents.splice(index, 1);
     };
+    const armIntentExpiry = (intent: ReadingWheelIntent, delay: number) => {
+      if (intent.timer !== null) window.clearTimeout(intent.timer);
+      const remaining = Math.max(0, intent.expiresAt - performance.now());
+      intent.timer = window.setTimeout(() => removeIntent(intent), Math.min(delay, remaining));
+    };
     const clearPendingIntents = () => {
       for (const intent of [...pendingIntents]) removeIntent(intent);
     };
@@ -398,15 +407,21 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
         return;
       }
 
+      // A newer eligible wheel is an observable input boundary, even if it is later canceled.
+      clearPendingIntents();
+
       const intent: ReadingWheelIntent = {
         event,
         target,
-        before: scroller.scrollTop,
         direction,
         context,
+        expiresAt: performance.now() + READING_WHEEL_INTENT_MS,
+        lastPosition: scroller.scrollTop,
+        lastScrollTime: null,
+        hasCapturedFrame: false,
         timer: null,
       };
-      intent.timer = window.setTimeout(() => removeIntent(intent), READING_WHEEL_INTENT_MS);
+      armIntentExpiry(intent, READING_WHEEL_INTENT_MS);
       pendingIntents.push(intent);
       if (pendingIntents.length > 8) removeIntent(pendingIntents[0]!);
       // Native capture runs before downstream handlers can cancel the wheel.
@@ -431,26 +446,59 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
 
       const position = scroller.scrollTop;
       const scrollTime = event.timeStamp;
+      // Scroll events have no origin metadata. Keep follow-on positions only while directionally
+      // continuous and within a short quiet window, still capped from the original wheel event.
       for (const candidate of [...pendingIntents]) {
+        const sinceWheel = scrollTime - candidate.event.timeStamp;
+        const sinceScroll =
+          candidate.lastScrollTime === null ? null : scrollTime - candidate.lastScrollTime;
+        const delta = position - candidate.lastPosition;
         if (
           candidate.event.defaultPrevented ||
           !candidate.target.isConnected ||
           !scroller.contains(candidate.target) ||
           !isAvailableForReadingInput(candidate.target) ||
-          scrollTime - candidate.event.timeStamp > READING_WHEEL_INTENT_MS
+          performance.now() >= candidate.expiresAt
+        ) {
+          removeIntent(candidate);
+          continue;
+        }
+        // A delayed scroll event from before this wheel is unrelated and must not consume its intent.
+        if (sinceWheel < 0 || (sinceScroll !== null && sinceScroll < 0)) continue;
+        if (
+          sinceWheel > READING_WHEEL_INTENT_MS ||
+          (sinceScroll !== null && sinceScroll > READING_WHEEL_FRAME_IDLE_MS) ||
+          (candidate.hasCapturedFrame && delta !== 0 && Math.sign(delta) !== candidate.direction)
         )
           removeIntent(candidate);
+        else if (!candidate.hasCapturedFrame && delta !== 0 && Math.sign(delta) !== candidate.direction) {
+          // A new wheel can arrive while the previous gesture still has a residual scroll frame.
+          // Observe that position without consuming the new intent; its first compatible frame follows.
+          candidate.lastPosition = position;
+        }
       }
       const intent = pendingIntents.find((candidate) => {
-        if (scrollTime < candidate.event.timeStamp) return false;
-        const delta = position - candidate.before;
+        const sinceWheel = scrollTime - candidate.event.timeStamp;
+        const sinceScroll =
+          candidate.lastScrollTime === null ? sinceWheel : scrollTime - candidate.lastScrollTime;
+        const delta = position - candidate.lastPosition;
+        const maximumGap =
+          candidate.lastScrollTime === null && !candidate.hasCapturedFrame
+            ? READING_WHEEL_INTENT_MS
+            : READING_WHEEL_FRAME_IDLE_MS;
+        if (sinceWheel < 0 || sinceWheel > READING_WHEEL_INTENT_MS || sinceScroll < 0 || sinceScroll > maximumGap)
+          return false;
         return delta !== 0 && Math.sign(delta) === candidate.direction;
       });
       if (!intent) return;
 
       rememberPlace(id, { scroll: position }, intent.context);
+      intent.lastPosition = position;
+      intent.lastScrollTime = scrollTime;
+      intent.hasCapturedFrame = true;
+      armIntentExpiry(intent, READING_WHEEL_FRAME_IDLE_MS);
       for (const candidate of [...pendingIntents]) {
-        if (candidate.event.timeStamp <= scrollTime) removeIntent(candidate);
+        if (candidate !== intent && candidate.event.timeStamp <= scrollTime) removeIntent(candidate);
       }
     };
     const invalidateOnUserGesture = (event: Event) => {

@@ -25,14 +25,23 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
   closeSide();
+  flushPlaces();
   window.localStorage.clear();
 });
 
-function trustedWheel(deltaY: number): WheelEvent {
+function trustedWheel(deltaY: number, timeStamp?: number): WheelEvent {
   const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY });
   // happy-dom cannot create browser-trusted input; the browser harness covers the physical wheel path.
   Object.defineProperty(event, 'isTrusted', { configurable: true, value: true });
+  if (timeStamp !== undefined) Object.defineProperty(event, 'timeStamp', { configurable: true, value: timeStamp });
   return event;
+}
+
+function scrollAt(scroller: HTMLElement, position: number, timeStamp: number): void {
+  scroller.scrollTop = position;
+  const event = new Event('scroll');
+  Object.defineProperty(event, 'timeStamp', { configurable: true, value: timeStamp });
+  scroller.dispatchEvent(event);
 }
 
 function trustedKey(key: string): KeyboardEvent {
@@ -52,6 +61,64 @@ async function waitForEditors(container: HTMLElement, count: number): Promise<vo
 async function waitForCaptureFrames(): Promise<void> {
   for (let frame = 0; frame < 3; frame++)
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+async function mountMainCapturePage() {
+  window.location.hash = PAGE_HASH;
+  showInMain(PAGE_HASH, true);
+  const vault = new MemoryVault({
+    [PAGE_PATH]: '# Reading Place\n\nA paragraph to select.',
+    '.morrow/workspace.json': JSON.stringify({
+      version: 1,
+      pages: { [PAGE_PATH]: { id: PAGE_ID, created: 1, order: 0 } },
+    }),
+    '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+  });
+  const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+  if (!opened.ok) throw new Error(opened.error);
+  const session = opened.value;
+  setSession(session);
+  const location = `/vault/${newId()}`;
+  setReadingVaultScope(location, session, [PAGE_ID]);
+
+  const identity = readingPlaceIdentityForPane('main');
+  if (!identity) throw new Error('The primary tab has no reading identity.');
+  const context = {
+    side: identity.side,
+    instance: {
+      sessionGeneration: getWorkspaceSessionGeneration(),
+      instanceId: identity.instanceId,
+      paneId: identity.paneId,
+    },
+  };
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  cleanups.push(() => {
+    act(() => root.unmount());
+    container.remove();
+    void session.close();
+  });
+  await act(async () => {
+    root.render(
+      createElement(
+        'section',
+        { className: 'pane', 'data-pane': 'main' },
+        createElement(
+          PaneContext.Provider,
+          { value: 'main' },
+          createElement(PageView, { key: 'main', id: PAGE_ID, find: null, anchor: null }),
+        ),
+      ),
+    );
+  });
+  await waitForEditors(container, 1);
+  const scroller = container.querySelector<HTMLElement>('.page-scroll');
+  if (!scroller) throw new Error('Expected the main page scroller to mount.');
+  Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+  Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 100 });
+  return { scroller, context, location };
 }
 
 describe('PageView reading place capture', () => {
@@ -159,6 +226,54 @@ describe('PageView reading place capture', () => {
     });
     expect(readingPlace(PAGE_ID, mainContext)?.scroll).toBe(125);
 
+    // WebKitGTK can emit more scroll frames for the same wheel after the first frame.
+    await act(async () => {
+      mainScroller.scrollTop = 160;
+      mainScroller.dispatchEvent(new Event('scroll'));
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, mainContext)?.scroll).toBe(160);
+    expect(readingPlace(PAGE_ID, sideContext)).toBeNull();
+    flushPlaces();
+    expect(JSON.parse(window.localStorage.getItem(STORE_KEY) ?? 'null').entries).toEqual([
+      [JSON.stringify(['/vault/reading-place-test', PAGE_ID]), { scroll: 160, from: 2, to: 2 }],
+    ]);
+
+    // An opposite-direction frame breaks continuity; later script scrolls cannot reuse the wheel.
+    await act(async () => {
+      mainScroller.scrollTop = 150;
+      mainScroller.dispatchEvent(new Event('scroll'));
+      mainScroller.scrollTop = 170;
+      mainScroller.dispatchEvent(new Event('scroll'));
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, mainContext)?.scroll).toBe(160);
+
+    // The quiet window is short even when the original 250 ms first-frame deadline has not elapsed.
+    await act(async () => {
+      mainScroller.dispatchEvent(trustedWheel(10));
+      mainScroller.scrollTop = 190;
+      mainScroller.dispatchEvent(new Event('scroll'));
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, mainContext)?.scroll).toBe(190);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 140)));
+    await act(async () => {
+      mainScroller.scrollTop = 210;
+      mainScroller.dispatchEvent(new Event('scroll'));
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, mainContext)?.scroll).toBe(190);
+
+    // Start a new, opposite-direction gesture so the remaining guards keep their original baseline.
+    await act(async () => {
+      mainScroller.dispatchEvent(trustedWheel(-10));
+      mainScroller.scrollTop = 125;
+      mainScroller.dispatchEvent(new Event('scroll'));
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, mainContext)?.scroll).toBe(125);
+
     await act(async () => {
       sideScroller.dispatchEvent(trustedWheel(10));
       sideScroller.scrollTop = 215;
@@ -260,5 +375,55 @@ describe('PageView reading place capture', () => {
     expect(saved.entries).toEqual([
       [JSON.stringify(['/vault/reading-place-test', PAGE_ID]), { scroll: 125, from: 2, to: 2 }],
     ]);
+  });
+
+  it('continues from the newest genuine wheel through its final frame', async () => {
+    const { scroller, context, location } = await mountMainCapturePage();
+    await act(async () => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(trustedWheel(10, 0));
+      scrollAt(scroller, 10, 16);
+      scroller.dispatchEvent(trustedWheel(10, 100));
+      scrollAt(scroller, 12, 90);
+      scrollAt(scroller, 20, 110);
+      scrollAt(scroller, 30, 220);
+      scrollAt(scroller, 40, 260);
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, context)?.scroll).toBe(40);
+    flushPlaces();
+    expect(JSON.parse(window.localStorage.getItem(STORE_KEY) ?? 'null').entries).toContainEqual([
+      JSON.stringify([location, PAGE_ID]),
+      { scroll: 40, from: 0, to: 0 },
+    ]);
+  });
+
+  it('does not reuse an earlier wheel after a newer wheel is canceled', async () => {
+    const { scroller, context } = await mountMainCapturePage();
+    await act(async () => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(trustedWheel(10, 0));
+      scrollAt(scroller, 10, 16);
+      document.body.addEventListener('wheel', (event) => event.preventDefault(), { once: true });
+      scroller.dispatchEvent(trustedWheel(10, 30));
+      scrollAt(scroller, 50, 46);
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, context)?.scroll).toBe(10);
+  });
+
+  it('allows a new wheel first frame after residual motion in the prior direction', async () => {
+    const { scroller, context } = await mountMainCapturePage();
+    await act(async () => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(trustedWheel(10, 0));
+      scrollAt(scroller, 10, 16);
+      scroller.dispatchEvent(trustedWheel(-10, 30));
+      scrollAt(scroller, 12, 34);
+      expect(readingPlace(PAGE_ID, context)?.scroll).toBe(10);
+      scrollAt(scroller, 8, 170);
+      await waitForCaptureFrames();
+    });
+    expect(readingPlace(PAGE_ID, context)?.scroll).toBe(8);
   });
 });
