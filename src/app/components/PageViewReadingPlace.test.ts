@@ -36,7 +36,13 @@ let seq = 0;
 const newId = () => `reading-place-ui-${++seq}`;
 const cleanups: Array<() => void> = [];
 
-function readingPanes(mainKey = 'main', mainId = PAGE_ID, sideId = PAGE_ID) {
+function readingPanes(
+  mainKey = 'main',
+  mainId = PAGE_ID,
+  sideId = PAGE_ID,
+  mainFind: string | null = null,
+  mainAnchor: string | null = null,
+) {
   return createElement(
     'div',
     null,
@@ -46,7 +52,7 @@ function readingPanes(mainKey = 'main', mainId = PAGE_ID, sideId = PAGE_ID) {
       createElement(
         PaneContext.Provider,
         { value: 'main' },
-        createElement(PageView, { key: mainKey, id: mainId, find: null, anchor: null }),
+        createElement(PageView, { key: mainKey, id: mainId, find: mainFind, anchor: mainAnchor }),
       ),
     ),
     createElement(
@@ -674,5 +680,82 @@ describe('PageView reading place capture', () => {
     await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
     expect(routeHashForPane('main')).toBe(PAGE_HASH);
     expect(alphaScroller.scrollTop).toBe(0);
+  });
+
+  it('stops a pending restore when anchor props change before the route settles', async () => {
+    window.location.hash = BETA_PAGE_HASH;
+    const vaultPath = '/vault/reading-place-anchor-during-hold';
+    const vault = new MemoryVault({
+      [BETA_PAGE_PATH]: '# Beta\n\nFirst paragraph.\n\n## Section\n\nSection content.',
+      '.morrow/workspace.json': JSON.stringify({
+        version: 1,
+        pages: { [BETA_PAGE_PATH]: { id: BETA_PAGE_ID, created: 1, order: 0 } },
+      }),
+      '.morrow/recent.json': JSON.stringify({ version: 1, opened: {}, activity: {} }),
+    });
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    setReadingVaultScope(vaultPath, session, [BETA_PAGE_ID]);
+    openTab(BETA_PAGE_HASH);
+    const identity = readingPlaceIdentityForPane('main');
+    if (!identity) throw new Error('The primary tab has no reading identity.');
+    openSide(BETA_PAGE_HASH);
+    const context = {
+      side: identity.side,
+      instance: {
+        sessionGeneration: getWorkspaceSessionGeneration(),
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    };
+    rememberPlace(BETA_PAGE_ID, { scroll: 540, from: 7, to: 7 }, context);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      container.remove();
+      closeTab(identity.tabId);
+      void session.close();
+    });
+    await act(async () => root.render(readingPanes('same-beta-page', BETA_PAGE_ID, BETA_PAGE_ID)));
+    await waitForEditors(container, 2);
+    const mainScroller = container.querySelector<HTMLElement>('[data-pane="main"] .page-scroll');
+    if (!mainScroller) throw new Error('Expected the primary page scroller to mount.');
+    const mainEditorBefore = mainScroller.querySelector('.ProseMirror') as
+      | (HTMLElement & { editor: Editor })
+      | null;
+    if (!mainEditorBefore?.editor) throw new Error('Expected the primary editor to mount.');
+    Object.defineProperty(mainScroller, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(mainScroller, 'clientHeight', { configurable: true, value: 100 });
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(mainScroller.scrollTop).toBe(540);
+
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const originalAnimate = HTMLElement.prototype.animate;
+    HTMLElement.prototype.scrollIntoView = () => undefined;
+    HTMLElement.prototype.animate = (() => ({ cancel() {} }) as unknown as Animation);
+    cleanups.unshift(() => {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+      HTMLElement.prototype.animate = originalAnimate;
+    });
+
+    window.history.replaceState(null, '', `${BETA_PAGE_HASH}?anchor=section`);
+    await act(async () =>
+      root.render(readingPanes('same-beta-page', BETA_PAGE_ID, BETA_PAGE_ID, null, 'section')),
+    );
+    expect(routeHashForPane('main')).toBe(BETA_PAGE_HASH);
+    const mainEditorAfter = mainScroller.querySelector('.ProseMirror') as
+      | (HTMLElement & { editor: Editor })
+      | null;
+    expect(mainEditorAfter?.editor).toBe(mainEditorBefore.editor);
+    window.history.replaceState(null, '', `${BETA_PAGE_HASH}?anchor=section`);
+    mainScroller.scrollTop = 45;
+    await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+
+    expect(mainScroller.scrollTop).toBe(45);
   });
 });

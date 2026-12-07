@@ -382,6 +382,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const ui = useUi();
 
   const currentReadingView = () => {
+    if (find || anchor) return false;
     const scroller = scrollRef.current;
     const expected = placeIdentity;
     if (
