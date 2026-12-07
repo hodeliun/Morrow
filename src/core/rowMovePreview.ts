@@ -1,5 +1,6 @@
 import { applyCommand } from './commands';
 import { databaseRowLabel, rowsOf } from './database';
+import { findUnknownTypes, walk } from './doc';
 import {
   type DatabaseDef,
   type PageId,
@@ -11,7 +12,7 @@ import {
 import { relationTargets } from './relations';
 import { fail, ok } from './result';
 import type { Result } from './result';
-import { isDescendantOf, isEffectivelyTrashed } from './tree';
+import { descendantsOf, isDescendantOf, isEffectivelyTrashed } from './tree';
 import { joinFrontmatter, splitFrontmatter } from './vault/frontmatter';
 import {
   readProperty,
@@ -74,6 +75,69 @@ export interface RowMovePreviewPlan {
   readonly rows: readonly RowMovePreviewRow[];
   readonly issues: readonly string[];
   readonly compatible: boolean;
+}
+
+/** The first durable move slice only carries one Markdown leaf without links needing retargeting. */
+export function isSimpleRowMovePreview(state: WorkspaceState, plan: RowMovePreviewPlan): boolean {
+  if (!plan.compatible || plan.rowIds.length !== 1 || plan.rows.length !== 1) return false;
+  const rowId = plan.rowIds[0]!;
+  const row = state.pages[rowId];
+  if (
+    !row ||
+    plan.rows[0]?.id !== rowId ||
+    row.parentId !== plan.sourceDatabaseId ||
+    row.kind === 'database' ||
+    row.database ||
+    row.kind === 'canvas' ||
+    descendantsOf(state.pages, rowId).length > 0
+  )
+    return false;
+
+  const involvedDatabases = new Set([plan.sourceDatabaseId, plan.destinationDatabaseId]);
+  if (
+    Object.values(state.pages).some(
+      (page) =>
+        page.kind === 'database' &&
+        page.database?.properties.some(
+          (property) => property.type === 'relation' && involvedDatabases.has(property.relation ?? ''),
+        ),
+    )
+  )
+    return false;
+
+  for (const [pageId, doc] of Object.entries(state.docs)) {
+    if (findUnknownTypes(doc).length > 0) return false;
+    let unsupported = false;
+    walk(doc, (node) => {
+      if (pageId === rowId) {
+        if (
+          node.type === 'pageLink' ||
+          node.type === 'image' ||
+          node.type === 'fileAttachment' ||
+          node.type === 'polarisDadosView' ||
+          node.type === 'canvas' ||
+          (node.marks ?? []).some((mark) => mark.type === 'link')
+        )
+          unsupported = true;
+      } else if (
+        (node.type === 'pageLink' && node.attrs?.id === rowId) ||
+        (node.type === 'canvas' &&
+          Array.isArray(node.attrs?.nodes) &&
+          node.attrs.nodes.some(
+            (item) =>
+              typeof item === 'object' &&
+              item !== null &&
+              'pageId' in item &&
+              item.pageId === rowId,
+          ))
+      ) {
+        unsupported = true;
+      }
+      return !unsupported;
+    });
+    if (unsupported) return false;
+  }
+  return true;
 }
 
 function isDerived(property: PropDef): boolean {

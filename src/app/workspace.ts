@@ -20,6 +20,8 @@ import {
   type LegacyTableProjectionScope,
 } from '../core/legacyTableProjection';
 import { isEffectivelyTrashed } from '../core/tree';
+import { isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
+import type { RowPropertyMapping } from '../core/rowMovePreview';
 import { displayTitle } from '../core/model';
 import type { PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
@@ -321,6 +323,68 @@ export function runRowCommands(commands: Command[]): Result<WorkspaceState> {
   }
   runAutomations(prior, result.value, commands);
   return { ok: true, value: getState() };
+}
+
+/** Revalidates a compatible preview and moves one simple row through the durable session path. */
+export async function confirmSimpleRowMove(input: {
+  session: WorkspaceSession;
+  generation: number;
+  expectedState: WorkspaceState;
+  sourceDatabaseId: PageId;
+  destinationDatabaseId: PageId;
+  rowId: PageId;
+  mappings: RowPropertyMapping;
+  isEditable: () => boolean;
+}): Promise<Result<WorkspaceState>> {
+  const current = () =>
+    input.isEditable() && isCurrentWorkspaceSession(input.session, input.generation) && !input.session.isClosed;
+  if (!current()) return { ok: false, error: 'The row move is no longer available in this workspace.' };
+  if (!input.session.supportsSimpleRowMoveRecovery)
+    return { ok: false, error: 'This storage cannot recover a row move after the vault is reopened.' };
+  if (input.session.getState() !== input.expectedState)
+    return { ok: false, error: 'The workspace changed after this preview. Reopen the preview.' };
+
+  const flushed = await input.session.flush();
+  if (!current()) return { ok: false, error: 'The workspace changed while the preview was open.' };
+  if (!flushed)
+    return {
+      ok: false,
+      error: input.session.saveStatus.error ?? 'Pending changes could not be saved before moving the row.',
+    };
+  const state = input.session.getState();
+  if (state !== input.expectedState)
+    return { ok: false, error: 'The workspace changed while pending saves finished. Reopen the preview.' };
+  if (input.session.unreadable.size > 0 || input.session.protectedReasons.size > 0)
+    return { ok: false, error: 'A protected page prevents checking all references to this row.' };
+  if (!input.session.pathOf(input.rowId)?.toLocaleLowerCase().endsWith('.md'))
+    return { ok: false, error: 'Only a Markdown row can use this recovery step.' };
+
+  const protectedIds = new Set(input.session.protectedReasons.keys());
+  for (const id of input.session.unreadable) protectedIds.add(id);
+  const planned = planRowMovePreview(
+    state,
+    input.sourceDatabaseId,
+    input.destinationDatabaseId,
+    [input.rowId],
+    input.mappings,
+    protectedIds,
+  );
+  if (!planned.ok) return planned;
+  if (!planned.value.compatible || !isSimpleRowMovePreview(state, planned.value))
+    return { ok: false, error: 'This preview is outside the supported single-row move case.' };
+  const row = planned.value.rows[0];
+  if (!row) return { ok: false, error: 'The row is no longer available.' };
+
+  return input.session.moveSimpleDatabaseRow({
+    expectedState: state,
+    rowId: row.id,
+    sourceDatabaseId: input.sourceDatabaseId,
+    destinationDatabaseId: input.destinationDatabaseId,
+    mappings: input.mappings,
+    properties: row.properties,
+    extra: row.extra,
+    isCurrent: current,
+  });
 }
 
 /** Create a sequenced row through the session's durable reservation path. */

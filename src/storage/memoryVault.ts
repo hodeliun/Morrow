@@ -1,7 +1,7 @@
 // an in memory vault with the same rules as the desktop shell, used by tests
 import type { VaultScan } from '../core/vault/load';
 import { dirname, isHiddenPath, isPageFile, MORROW_DIR } from '../core/vault/paths';
-import type { VaultOp, VaultOpResult } from '../core/vault/plan';
+import type { VaultOp, VaultOpGuard, VaultOpResult } from '../core/vault/plan';
 import type { VaultBridge, VaultChange, VaultFileInfo } from './vaultBridge';
 
 export class MemoryVault implements VaultBridge {
@@ -104,6 +104,8 @@ export class MemoryVault implements VaultBridge {
         return { ok: true };
       }
       case 'write': {
+        const guarded = this.checkGuards(op.guards);
+        if (guarded) return guarded;
         if (op.expect !== undefined) {
           const current = this.text(op.path) ?? null;
           if (current !== op.expect)
@@ -114,6 +116,8 @@ export class MemoryVault implements VaultBridge {
         return { ok: true };
       }
       case 'rename': {
+        const guarded = this.checkGuards(op.guards);
+        if (guarded) return guarded;
         const isFile = this.files.has(op.from);
         const isDir = this.dirs.has(op.from);
         if (!isFile && !isDir)
@@ -152,6 +156,10 @@ export class MemoryVault implements VaultBridge {
         }
         return { ok: true };
       case 'delete':
+        {
+          const guarded = this.checkGuards(op.guards);
+          if (guarded) return guarded;
+        }
         this.files.delete(op.path);
         this.modifiedAt.delete(op.path);
         return { ok: true };
@@ -161,6 +169,15 @@ export class MemoryVault implements VaultBridge {
         return { ok: true };
       }
     }
+  }
+
+  private checkGuards(guards?: readonly VaultOpGuard[]): VaultOpResult | null {
+    for (const guard of guards ?? []) {
+      const current = this.text(guard.path) ?? null;
+      if (current !== guard.expect)
+        return { ok: false, code: 'conflict', message: `${guard.path} changed on disk`, current };
+    }
+    return null;
   }
 
   async readText(path: string): Promise<string | null> {

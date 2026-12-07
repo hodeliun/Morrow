@@ -3,19 +3,24 @@ import type { PageId } from '../model';
 import type { Layout, Placement } from './layout';
 import { basename, dirname, joinPath } from './paths';
 
+export interface VaultOpGuard {
+  path: string;
+  expect: string | null;
+}
+
 export type VaultOp =
   // non-mutating compare-and-check, used to put checks ahead of a multi-file save
   | { op: 'check'; path: string; expect: string | null; id?: PageId }
   // expect is the text the file must still have, null when it must not exist yet, absent to skip the check
-  | { op: 'write'; path: string; text: string; expect?: string | null; id?: PageId }
+  | { op: 'write'; path: string; text: string; expect?: string | null; id?: PageId; guards?: VaultOpGuard[] }
   // optional renames are skipped when the source is missing, used for folders that may not exist
-  | { op: 'rename'; from: string; to: string; optional?: boolean }
+  | { op: 'rename'; from: string; to: string; optional?: boolean; guards?: VaultOpGuard[] }
   // moves the file to the system trash rather than deleting it
   | { op: 'remove'; path: string }
   // removes a folder only when it is empty
   | { op: 'rmdir'; path: string }
   // deletes one of morrow's own files for good, used for history that must not outlive encryption
-  | { op: 'delete'; path: string };
+  | { op: 'delete'; path: string; guards?: VaultOpGuard[] };
 
 export type VaultOpResult =
   | { ok: true }

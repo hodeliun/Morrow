@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DatabaseDef, PageId, PageMeta, PropDef, WorkspaceState } from './model';
 import { emptyWorkspace, newPageMeta } from './model';
 import {
+  isSimpleRowMovePreview,
   planRowMovePreview,
   PRESERVE_ROW_PROPERTY,
   rowMoveValueKind,
@@ -50,6 +51,43 @@ function mustPreview(result: ReturnType<typeof planRowMovePreview>) {
 }
 
 describe('E003-G66 #437 row move preview', () => {
+  it('limits the durable move slice to a single compatible leaf without inbound or outbound links', () => {
+    const source = database('source', [{ id: 'score', name: 'Score', type: 'number', options: [] }]);
+    const destination = database('destination', [{ id: 'score', name: 'Score', type: 'number', options: [] }]);
+    const state = baseState(source, destination, [row('r1', 'source', { score: 1 })]);
+    const plan = mustPreview(
+      planRowMovePreview(state, 'source', 'destination', ['r1'], { score: 'score' }),
+    );
+    expect(isSimpleRowMovePreview(state, plan)).toBe(true);
+
+    const linked = {
+      ...state,
+      docs: {
+        ...state.docs,
+        other: {
+          type: 'doc',
+          content: [{ type: 'paragraph', content: [{ type: 'pageLink', attrs: { id: 'r1' } }] }],
+        },
+      },
+    };
+    expect(isSimpleRowMovePreview(linked, plan)).toBe(false);
+
+    const outgoing = {
+      ...state,
+      docs: {
+        ...state.docs,
+        r1: {
+          type: 'doc',
+          content: [{ type: 'paragraph', content: [{ type: 'pageLink', attrs: { id: 'destination' } }] }],
+        },
+      },
+    };
+    expect(isSimpleRowMovePreview(outgoing, plan)).toBe(false);
+
+    const withChild = { ...state, pages: { ...state.pages, child: row('child', 'r1', {}) } };
+    expect(isSimpleRowMovePreview(withChild, plan)).toBe(false);
+  });
+
   it('suggests identity and unique compatible name mappings, preserving unmatched stored values explicitly', () => {
     const source = database('source', [
       { id: 'score', name: 'Score', type: 'number', options: [] },

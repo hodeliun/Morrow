@@ -468,6 +468,15 @@ fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultOpGuard {
+    pub path: String,
+    // Missing is invalid; null expects the guarded path to be absent.
+    #[serde(default, deserialize_with = "some")]
+    pub expect: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum VaultOp {
     Check {
@@ -482,12 +491,17 @@ pub enum VaultOp {
         // missing means write whatever is there, null means only when there is no file yet
         #[serde(default, deserialize_with = "some")]
         expect: Option<Option<String>>,
+        // Row-move recovery rechecks these at the mutation boundary. Missing leaves other writes unchanged.
+        #[serde(default)]
+        guards: Option<Vec<VaultOpGuard>>,
     },
     Rename {
         from: String,
         to: String,
         #[serde(default)]
         optional: bool,
+        #[serde(default)]
+        guards: Option<Vec<VaultOpGuard>>,
     },
     Remove {
         path: String,
@@ -497,6 +511,8 @@ pub enum VaultOp {
     },
     Delete {
         path: String,
+        #[serde(default)]
+        guards: Option<Vec<VaultOpGuard>>,
     },
 }
 
@@ -512,8 +528,16 @@ fn apply_one(op: VaultOp) -> Result<Value> {
                 expect.ok_or_else(|| "Check operations need expected contents.".to_string())?;
             return check_path(&path, &absolute, expect);
         }
-        VaultOp::Write { path, text, expect } => {
+        VaultOp::Write {
+            path,
+            text,
+            expect,
+            guards,
+        } => {
             let absolute = resolve(&path)?;
+            if let Some(conflict) = check_mutation_guards(guards.as_deref(), &[&path])? {
+                return Ok(conflict);
+            }
             if let Some(expect) = expect {
                 let current = read_text_or_none(&absolute)?;
                 if current != expect {
@@ -531,9 +555,15 @@ fn apply_one(op: VaultOp) -> Result<Value> {
             from: from_rel,
             to: to_rel,
             optional,
+            guards,
         } => {
             let from = resolve(&from_rel)?;
             let to = resolve(&to_rel)?;
+            if let Some(conflict) =
+                check_mutation_guards(guards.as_deref(), &[&from_rel, &to_rel])?
+            {
+                return Ok(conflict);
+            }
             if !exists(&from) {
                 return Ok(if optional {
                     json!({ "ok": true })
@@ -576,10 +606,13 @@ fn apply_one(op: VaultOp) -> Result<Value> {
                 fs::rename(&absolute, &keep).map_err(err)?;
             }
         }
-        VaultOp::Delete { path } => {
+        VaultOp::Delete { path, guards } => {
             // only morrow's own bookkeeping is ever deleted outright, pages always go to the trash
             if !path.starts_with(".morrow/") {
                 return Ok(failed("error", "Only Morrow files can be deleted."));
+            }
+            if let Some(conflict) = check_mutation_guards(guards.as_deref(), &[&path])? {
+                return Ok(conflict);
             }
             let absolute = resolve(&path)?;
             match fs::remove_file(&absolute) {
@@ -595,6 +628,59 @@ fn apply_one(op: VaultOp) -> Result<Value> {
         }
     }
     Ok(json!({ "ok": true }))
+}
+
+/// Guarded row-move operations reject internal aliases as well as links outside the vault.
+/// Other operations omit guards and keep their existing path behavior.
+fn check_guarded_real_path(relative: &str) -> Result<()> {
+    let (root, real_root) = roots()?;
+    let absolute = resolve_in(&root, relative)?;
+    let mut existing = absolute.clone();
+    while fs::symlink_metadata(&existing).is_err() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| "Invalid guarded path.".to_string())?
+            .to_path_buf();
+    }
+    let actual = dunce::canonicalize(&existing).map_err(err)?;
+    let relative_existing = existing
+        .strip_prefix(&root)
+        .map_err(|_| "A guarded path is outside the vault.".to_string())?;
+    let expected = normalize(&real_root.join(relative_existing));
+    if actual != expected {
+        return Err("A guarded row-move path resolves through an internal link or alias.".into());
+    }
+    Ok(())
+}
+
+fn check_mutation_guards(
+    guards: Option<&[VaultOpGuard]>,
+    affected_paths: &[&str],
+) -> Result<Option<Value>> {
+    let Some(guards) = guards else {
+        return Ok(None);
+    };
+    for path in affected_paths {
+        check_guarded_real_path(path)?;
+    }
+    for guard in guards {
+        let expect = guard
+            .expect
+            .as_ref()
+            .ok_or_else(|| "Guarded operations need expected contents.".to_string())?;
+        check_guarded_real_path(&guard.path)?;
+        let absolute = resolve(&guard.path)?;
+        let current = read_text_or_none(&absolute)?;
+        if &current != expect {
+            return Ok(Some(json!({
+                "ok": false,
+                "code": "conflict",
+                "message": format!("{} changed on disk.", guard.path),
+                "current": current,
+            })));
+        }
+    }
+    Ok(None)
 }
 
 fn check_path(relative: &str, absolute: &Path, expect: Option<String>) -> Result<Value> {
@@ -1240,6 +1326,75 @@ mod tests {
 
         assert_eq!(fs::read(&existing).unwrap(), before);
         assert!(!missing.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn guarded_write_rechecks_database_at_the_mutation_boundary_and_stops_later_ops() {
+        let root = std::env::temp_dir().join(format!("morrow-guard-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join(".morrow")).unwrap();
+        fs::create_dir_all(root.join("Destination")).unwrap();
+        let row = root.join("Destination/Row.md");
+        let database = root.join("Destination.md");
+        let registry = root.join(".morrow/workspace.json");
+        fs::write(&row, "row-before").unwrap();
+        fs::write(&database, "database-external").unwrap();
+        fs::write(&registry, "registry-before").unwrap();
+
+        let real_root = dunce::canonicalize(&root).unwrap();
+        let prior = OPEN.lock().unwrap().take();
+        *OPEN.lock().unwrap() = Some(Open {
+            root: root.clone(),
+            real_root,
+            _watcher: None,
+        });
+        let results = apply(json!([
+            {
+                "op": "write",
+                "path": "Destination/Row.md",
+                "text": "row-after",
+                "expect": "row-before",
+                "guards": [
+                    { "path": "Destination.md", "expect": "database-before" },
+                    { "path": "Destination/Row.md", "expect": "row-before" }
+                ]
+            },
+            {
+                "op": "write",
+                "path": ".morrow/workspace.json",
+                "text": "registry-after",
+                "expect": "registry-before"
+            }
+        ]));
+        let row_after = fs::read_to_string(&row).unwrap();
+        let registry_after = fs::read_to_string(&registry).unwrap();
+        close();
+        *OPEN.lock().unwrap() = prior;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["code"], "conflict");
+        assert_eq!(row_after, "row-before");
+        assert_eq!(registry_after, "registry-before");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_paths_reject_windows_trailing_dot_aliases() {
+        let root = std::env::temp_dir().join(format!("morrow-path-guard-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("Source")).unwrap();
+        let real_root = dunce::canonicalize(&root).unwrap();
+        let prior = OPEN.lock().unwrap().take();
+        *OPEN.lock().unwrap() = Some(Open {
+            root: root.clone(),
+            real_root,
+            _watcher: None,
+        });
+        let result = check_guarded_real_path("Source./Row.md");
+        close();
+        *OPEN.lock().unwrap() = prior;
+
+        assert!(result.is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

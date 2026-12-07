@@ -53,6 +53,7 @@ export class SaveQueue {
   private readonly quietDelayMs: number;
   private retryBlocked = false;
   private disposed = false;
+  private rowMoveRecovery: WriteBatch['rowMoveRecovery'] | null = null;
 
   constructor(
     private readonly writer: { write(batch: WriteBatch): Promise<void> },
@@ -107,7 +108,12 @@ export class SaveQueue {
 
   // a quiet change, like a page being opened, is written with the next real save or after a while, and the
   // save status never shows it, opening pages is not editing them
-  enqueue(changes: Changes, quiet = false, checkPages: PageId[] = []): void {
+  enqueue(
+    changes: Changes,
+    quiet = false,
+    checkPages: PageId[] = [],
+    rowMoveRecovery?: WriteBatch['rowMoveRecovery'],
+  ): void {
     if (this.disposed) return;
     if (quiet) {
       let added = false;
@@ -122,6 +128,7 @@ export class SaveQueue {
       return;
     }
     this.retryBlocked = false;
+    if (rowMoveRecovery) this.rowMoveRecovery = rowMoveRecovery;
     for (const id of checkPages) this.checkPages.add(id);
     for (const id of [...changes.pages, ...changes.docs, ...changes.removed]) this.quiet.delete(id);
     for (const id of changes.pages) this.dirtyPages.add(id);
@@ -158,6 +165,8 @@ export class SaveQueue {
     const docs = [...this.dirtyDocs];
     const removed = [...this.removed];
     const checkPages = [...this.checkPages];
+    const rowMoveRecovery = this.rowMoveRecovery;
+    this.rowMoveRecovery = null;
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
     this.removed.clear();
@@ -181,6 +190,7 @@ export class SaveQueue {
           removed: [],
           quietPageIds: [...quietPages].filter((id) => state.pages[id]),
           ...(checkPages.length > 0 ? { checkPages } : {}),
+          ...(rowMoveRecovery ? { rowMoveRecovery } : {}),
           state,
         };
         for (const id of pages) {
@@ -220,6 +230,7 @@ export class SaveQueue {
     } catch (error) {
       // put the ids back so the next attempt writes the latest version of each record
       for (const id of checkPages) this.checkPages.add(id);
+      if (rowMoveRecovery) this.rowMoveRecovery ??= rowMoveRecovery;
       for (const id of docs) if (!this.removed.has(id)) this.dirtyDocs.add(id);
       for (const id of removed) this.removed.add(id);
       for (const id of pages) {

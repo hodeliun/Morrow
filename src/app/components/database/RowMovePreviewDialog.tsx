@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { RowMoveValueKind } from '../../../core/rowMovePreview';
 import {
+  isSimpleRowMovePreview,
   isRowMovePreviewDatabaseAvailable,
   planRowMovePreview,
   PRESERVE_ROW_PROPERTY,
@@ -30,6 +31,8 @@ export function RowMovePreviewDialog({
   rowIds,
   protectedIds,
   stale,
+  canConfirm,
+  onConfirm,
   onClose,
 }: {
   state: WorkspaceState;
@@ -37,6 +40,8 @@ export function RowMovePreviewDialog({
   rowIds: readonly PageId[];
   protectedIds: ReadonlySet<PageId>;
   stale: boolean;
+  canConfirm: boolean;
+  onConfirm: (destinationDatabaseId: PageId, mappings: RowPropertyMapping) => Promise<boolean>;
   onClose: () => void;
 }) {
   const source = state.pages[sourceDatabaseId];
@@ -53,6 +58,7 @@ export function RowMovePreviewDialog({
   );
   const [destinationDatabaseId, setDestinationDatabaseId] = useState(() => destinations[0]?.id ?? '');
   const [manualMappings, setManualMappings] = useState<RowPropertyMapping>({});
+  const [confirming, setConfirming] = useState(false);
   const suggestedMappings = useMemo(
     () =>
       destinationDatabaseId
@@ -69,6 +75,18 @@ export function RowMovePreviewDialog({
       ? planRowMovePreview(state, sourceDatabaseId, destinationDatabaseId, rowIds, mappings, protectedIds)
       : null;
   const plan = planned?.ok ? planned.value : null;
+  const simpleMoveSupported = Boolean(!stale && canConfirm && plan && isSimpleRowMovePreview(state, plan));
+  const simpleMoveEnabled = simpleMoveSupported && !confirming;
+
+  const confirmMove = async () => {
+    if (!simpleMoveEnabled || !destinationDatabaseId) return;
+    setConfirming(true);
+    try {
+      if (await onConfirm(destinationDatabaseId, mappings)) onClose();
+    } finally {
+      setConfirming(false);
+    }
+  };
 
   const updateMapping = (propertyId: PageId, value: string) => {
     setManualMappings((current) => ({ ...current, [propertyId]: value }));
@@ -81,13 +99,24 @@ export function RowMovePreviewDialog({
       size="large"
       className="row-move-preview-dialog"
       footer={
-        <button type="button" className="button" onClick={onClose}>
-          {t('common.close')}
-        </button>
+        <>
+          <button type="button" className="button" onClick={onClose} disabled={confirming}>
+            {t('common.close')}
+          </button>
+          <button
+            type="button"
+            className="button primary"
+            data-testid="row-move-confirm"
+            onClick={() => void confirmMove()}
+            disabled={!simpleMoveEnabled}
+          >
+            {confirming ? t('database.rowMoveConfirming') : t('database.rowMoveConfirm')}
+          </button>
+        </>
       }
     >
       <p className="dialog-hint" data-testid="row-move-preview-only">
-        {t('database.rowMovePreviewOnly')}
+        {simpleMoveSupported ? t('database.rowMoveSimpleOnly') : t('database.rowMovePreviewOnly')}
       </p>
       <label className="field">
         <span>{t('database.rowMovePreviewDestination')}</span>

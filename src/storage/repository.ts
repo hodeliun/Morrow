@@ -17,6 +17,13 @@ export interface WriteBatch {
   quietPageIds?: PageId[];
   /** Pages that must remain unchanged on disk while applying related row edits. */
   checkPages?: PageId[];
+  /** One simple cross-database row move that requires a durable replay journal. */
+  rowMoveRecovery?: {
+    rowId: PageId;
+    sourceDatabaseId: PageId;
+    destinationDatabaseId: PageId;
+    mappings: Record<string, string>;
+  };
   snapshots?: Snapshot[];
   // the whole workspace at the time of the write, file based storage lays out pages from it
   state?: WorkspaceState;
@@ -78,6 +85,8 @@ export interface WorkspaceRepository {
   onExternalChange?(listener: (patch: ExternalPatch) => PageId[]): () => void;
   // a name for the storage location, shown in settings
   readonly location?: string;
+  /** Set only by storage that can journal and replay a row move before scanning the vault. */
+  readonly supportsRowMoveRecovery?: boolean;
   // gives storage the live workspace, to read outside edits against unsaved changes
   attachState?(getState: () => WorkspaceState): void;
   // where a page's file lives, relative to the storage location

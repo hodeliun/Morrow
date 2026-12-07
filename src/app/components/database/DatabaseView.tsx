@@ -96,6 +96,7 @@ import {
   getState,
   getWorkspaceSessionGeneration,
   isCurrentWorkspaceSession,
+  confirmSimpleRowMove,
   run,
   runRowCommands,
   stepProperties,
@@ -258,6 +259,10 @@ export function DatabaseView({
 }) {
   useTranslation();
   const state = useWorkspace();
+  const editableRef = useRef(editable);
+  useEffect(() => {
+    editableRef.current = editable;
+  }, [editable]);
   const database = useMemo(() => page.database ?? { properties: [], views: [] }, [page.database]);
   const [viewId, setViewId] = useState<string | null>(() => readViewChoice(page.id));
   const view =
@@ -990,6 +995,47 @@ export function DatabaseView({
           rowIds={movePreview.rowIds}
           protectedIds={protectedRowIds(movePreview.session)}
           stale={movePreviewStale}
+          canConfirm={
+            movePreview.session.supportsSimpleRowMoveRecovery &&
+            movePreview.session.unreadable.size === 0 &&
+            movePreview.session.protectedReasons.size === 0 &&
+            Boolean(movePreview.session.pathOf(movePreview.rowIds[0] ?? '')?.toLocaleLowerCase().endsWith('.md'))
+          }
+          onConfirm={async (destinationDatabaseId, mappings) => {
+            if (!hasRenderedRows(movePreview.rowIds)) {
+              toast(t('database.rowActionStale'), { tone: 'error' });
+              return false;
+            }
+            const problem = rowActionProblem(
+              editableRef.current,
+              movePreview.session,
+              movePreview.generation,
+              page.id,
+              movePreview.rowIds,
+            );
+            if (problem) {
+              toast(problem, { tone: 'error' });
+              return false;
+            }
+            const result = await confirmSimpleRowMove({
+              session: movePreview.session,
+              generation: movePreview.generation,
+              expectedState: movePreview.state,
+              sourceDatabaseId: page.id,
+              destinationDatabaseId,
+              rowId: movePreview.rowIds[0]!,
+              mappings,
+              isEditable: () => editableRef.current,
+            });
+            if (!result.ok) {
+              toast(result.error, { tone: 'error' });
+              return false;
+            }
+            toast(t('database.rowMoveComplete'));
+            clearSelection();
+            setMovePreview(null);
+            return true;
+          }}
           onClose={() => setMovePreview(null)}
         />
       )}

@@ -17,7 +17,7 @@ import { isValidNoteStyleInput, mergeNoteStyleExtra, noteStyleValue, projectNote
 import type { NoteStyle } from '../core/noteStyle';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
-import { childrenOf, isEffectivelyTrashed } from '../core/tree';
+import { childrenOf, descendantsOf, isEffectivelyTrashed } from '../core/tree';
 import { isPilotDataHistoryBatch, PilotDataHistory } from './pilotDataHistory';
 import type {
   PilotDataHistoryCellChange,
@@ -156,6 +156,10 @@ export class WorkspaceSession {
 
   get supportsEncryption(): boolean {
     return this.repository.unlockPage !== undefined;
+  }
+
+  get supportsSimpleRowMoveRecovery(): boolean {
+    return this.repository.supportsRowMoveRecovery === true;
   }
 
   async unlockPage(id: PageId, password: string): Promise<Result<WorkspaceState>> {
@@ -1532,13 +1536,128 @@ export class WorkspaceSession {
     return this.executeBatch(commands);
   }
 
+  /** Moves one previewed row through the normal save queue, fenced until its durable journal completes. */
+  async moveSimpleDatabaseRow(input: {
+    expectedState: WorkspaceState;
+    rowId: PageId;
+    sourceDatabaseId: PageId;
+    destinationDatabaseId: PageId;
+    mappings: Record<string, string>;
+    properties: Record<string, PropValue>;
+    extra: Record<string, unknown>;
+    isCurrent?: () => boolean;
+  }): Promise<Result<WorkspaceState>> {
+    if (this.closed) return fail('The workspace session is closed.');
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (!this.supportsSimpleRowMoveRecovery)
+      return fail('This storage cannot safely recover a row move after the vault is reopened.');
+    if (input.sourceDatabaseId === input.destinationDatabaseId)
+      return fail('Choose a different destination table.');
+    if (this.state !== input.expectedState)
+      return fail('The workspace changed after this preview. Reopen it and review the row move.');
+
+    this.setMutationFenced(true);
+    let staged = false;
+    try {
+      if (!(await this.queue.flush())) {
+        this.setMutationFenced(false);
+        return fail(this.queue.status.error ?? 'Pending changes could not be saved before the row move.');
+      }
+      if (input.isCurrent && !input.isCurrent()) {
+        this.setMutationFenced(false);
+        return fail('The workspace changed while pending saves finished. Reopen the preview.');
+      }
+      if (this.state !== input.expectedState) {
+        this.setMutationFenced(false);
+        return fail('The workspace changed while pending saves finished. Reopen the preview.');
+      }
+      if (this.queue.status.errorCode === 'save-conflict') {
+        this.setMutationFenced(false);
+        return fail(this.queue.status.error ?? 'The vault changed outside Morrow. Reopen it before moving rows.');
+      }
+      const source = ownPage(this.state.pages, input.sourceDatabaseId);
+      const destination = ownPage(this.state.pages, input.destinationDatabaseId);
+      const row = ownPage(this.state.pages, input.rowId);
+      const blocked = (id: PageId) =>
+        this.unreadable.has(id) || this.protectedReasons.has(id) || this.state.pages[id]?.encrypted === true;
+      if (
+        !source || source.kind !== 'database' || !source.database ||
+        !destination || destination.kind !== 'database' || !destination.database ||
+        !row || row.parentId !== source.id || row.trashedAt !== null || row.kind === 'database' || row.database ||
+        isEffectivelyTrashed(this.state.pages, row.id) || isEffectivelyTrashed(this.state.pages, source.id) ||
+        isEffectivelyTrashed(this.state.pages, destination.id) || blocked(source.id) || blocked(destination.id) ||
+        blocked(row.id) || descendantsOf(this.state.pages, row.id).length > 0 ||
+        !this.pathOf(row.id)?.toLocaleLowerCase().endsWith('.md')
+      ) {
+        this.setMutationFenced(false);
+        return fail('This row is no longer eligible for the simple, recoverable move.');
+      }
+      if (this.unreadable.size > 0 || this.protectedReasons.size > 0) {
+        this.setMutationFenced(false);
+        return fail('A protected page prevents checking all references to this row.');
+      }
+
+      const commands: Command[] = [
+        {
+          type: 'page.move',
+          id: input.rowId,
+          parentId: input.destinationDatabaseId,
+          index: childrenOf(this.state.pages, input.destinationDatabaseId).length,
+        },
+        {
+          type: 'page.setFields',
+          id: input.rowId,
+          properties: input.properties,
+          extra: input.extra,
+          now: Date.now(),
+        },
+      ];
+      const stagedResult = this.executeBatch(
+        commands,
+        undefined,
+        undefined,
+        {
+          rowId: input.rowId,
+          sourceDatabaseId: input.sourceDatabaseId,
+          destinationDatabaseId: input.destinationDatabaseId,
+          mappings: input.mappings,
+        },
+        [
+          input.rowId,
+          ...Object.values(this.state.pages)
+            .filter((page) => page.kind === 'database')
+            .map((page) => page.id),
+        ],
+        true,
+      );
+      if (!stagedResult.ok) {
+        this.setMutationFenced(false);
+        return stagedResult;
+      }
+      staged = true;
+      if (!(await this.queue.flush()))
+        return fail(
+          this.queue.status.error ??
+            'The row move needs vault recovery. Reopen the vault before making more changes.',
+        );
+      this.setMutationFenced(false);
+      return ok(this.state);
+    } catch (error) {
+      if (!staged) this.setMutationFenced(false);
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   private executeBatch(
     commands: Command[],
     pilotDataDatabaseId?: PageId,
     beforeQueue?: () => void,
+    rowMoveRecovery?: NonNullable<WriteBatch['rowMoveRecovery']>,
+    checkPages: PageId[] = [],
+    allowWhenFenced = false,
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
-    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (this.isMutationFenced && !allowWhenFenced) return fail(MUTATION_FENCE_MESSAGE);
     if (commands.some((command) => command.type === 'page.setNoteStyle'))
       return fail('Note styles must be changed through the typed note-style operation.');
     let draft = this.state;
@@ -1585,7 +1704,14 @@ export class WorkspaceSession {
     this.queue.enqueue(
       all,
       false,
-      [...new Set([...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []), ...defaultSources])],
+      [
+        ...new Set([
+          ...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []),
+          ...defaultSources,
+          ...checkPages,
+        ]),
+      ],
+      rowMoveRecovery,
     );
     for (const listener of this.listeners) listener();
     return ok(draft);
