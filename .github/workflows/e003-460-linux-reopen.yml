@@ -28,7 +28,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-0 libgtk-3-0 libsecret-1-0 xvfb xauth x11-apps x11-utils \
-            xdotool netpbm dbus-x11 strace
+            xdotool netpbm dbus-x11 strace python3-gi gir1.2-webkit2-4.1 locales
+          sudo locale-gen en_US.UTF-8
       - name: Run and reopen the package against the same synthetic vault and profile
         shell: bash
         run: |
@@ -51,6 +52,10 @@ jobs:
           export XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/runtime"
           unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY WAYLAND_SOCKET MORROW_USER_DATA || true
           export GDK_BACKEND=x11
+          if [[ "$3" == locale-us ]]; then
+            export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 LANGUAGE=en_US:en
+          fi
+          locale > "$evidence/$3-locale.txt"
           vault="$scratch/SyntheticVault"
           notes_hash="$evidence/notes-before.sha256"
           if [[ "$3" == clean-plus-daily || "$3" == persisted-other-date || "$3" == persisted-with-content ]]; then
@@ -189,15 +194,41 @@ jobs:
           (cd "$scratch/persisted-vault-copy" && find . -type f -print | LC_ALL=C sort) > "$RUNNER_TEMP/morrow-460-evidence/persisted-vault-files.txt"
           xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" second-launch
-          restore_snapshot daily
+          restore_snapshot locale-us
           xvfb-run --server-num=142 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" clean-plus-daily
-          restore_snapshot historical
-          xvfb-run --server-num=143 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" persisted-other-date
-          restore_snapshot body
-          xvfb-run --server-num=144 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" persisted-with-content
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" locale-us
+
+          cat > "$scratch/languages.py" <<'PY'
+          import gi, json
+          gi.require_version("Gtk", "3.0")
+          gi.require_version("WebKit2", "4.1")
+          from gi.repository import Gtk, GLib, WebKit2
+          window = Gtk.Window()
+          web = WebKit2.WebView()
+          window.add(web)
+          window.show_all()
+          check = """JSON.stringify({language:navigator.language,languages:navigator.languages,labels:[undefined,'en','es','pt',...navigator.languages].map(l=>{try{return new Date().toLocaleDateString(l,{ weekday:'long',day:'numeric',month:'long',year:'numeric' })}catch(e){return {locale:l,error:String(e)}}})})"""
+          def done(view, result, *_):
+              try:
+                  value = view.evaluate_javascript_finish(result)
+                  print(value.to_string(), flush=True)
+              finally:
+                  Gtk.main_quit()
+          def load(view, event):
+              if event == WebKit2.LoadEvent.FINISHED:
+                  view.evaluate_javascript(check, -1, None, None, None, done, None)
+          web.connect("load-changed", load)
+          GLib.timeout_add_seconds(15, lambda: (Gtk.main_quit(), False)[1])
+          web.load_html("<!doctype html><title>Synthetic locale probe</title>", None)
+          Gtk.main()
+          PY
+          xvfb-run --server-num=150 -s '-screen 0 800x600x24 -nolisten tcp' dbus-run-session -- \
+            /usr/bin/python3 "$scratch/languages.py" > "$RUNNER_TEMP/morrow-460-evidence/webkit-default.json"
+          xvfb-run --server-num=151 -s '-screen 0 800x600x24 -nolisten tcp' dbus-run-session -- \
+            env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 LANGUAGE=en_US:en \
+            /usr/bin/python3 "$scratch/languages.py" > "$RUNNER_TEMP/morrow-460-evidence/webkit-en-us.json"
+          python3 -m json.tool "$RUNNER_TEMP/morrow-460-evidence/webkit-default.json"
+          python3 -m json.tool "$RUNNER_TEMP/morrow-460-evidence/webkit-en-us.json"
           (cd "$RUNNER_TEMP/morrow-460-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
       - uses: actions/upload-artifact@v4
         if: always()
