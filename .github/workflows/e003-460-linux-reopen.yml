@@ -1,0 +1,111 @@
+name: E003 460 Linux candidate reopen
+on:
+  push:
+    branches: [e003/validation-g90-460]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reopen:
+    name: Same packaged Tauri binary, two launches
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - name: Retrieve the exact accepted Linux package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/morrow-460-download" "$RUNNER_TEMP/morrow-460-evidence"
+          gh run download 47753445321 --repo hodeliun/Morrow \
+            --name morrow-candidate-linux-x64-47753445321 --dir "$RUNNER_TEMP/morrow-460-download"
+          deb="$RUNNER_TEMP/morrow-460-download/Installers/Morrow Candidate_2.3.0_amd64.deb"
+          printf '%s  %s\n' '6cf4126a4d355316293adac536cb06b8225f042ce4c7ee81bba03d710a5332be' "$deb" | sha256sum -c -
+      - name: Install only hosted runner display libraries
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-0 libgtk-3-0 libsecret-1-0 xvfb xauth x11-apps x11-utils \
+            xdotool netpbm dbus-x11 strace
+      - name: Run and reopen the package against the same synthetic vault and profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/morrow-460-reopen.XXXXXX")
+          mkdir -p "$scratch/package" "$scratch/SyntheticVault" "$scratch"/{config,data,cache,state,runtime}
+          chmod 700 "$scratch/runtime"
+          cp -a "$RUNNER_TEMP/morrow-460-download/DemoVault/." "$scratch/SyntheticVault/"
+          deb="$RUNNER_TEMP/morrow-460-download/Installers/Morrow Candidate_2.3.0_amd64.deb"
+          app="$scratch/package/usr/bin/morrow"
+          dpkg-deb -x "$deb" "$scratch/package"
+          printf '%s  %s\n' '8c021cdec8f117f4e782e8e7128a68cc4a21c163fbf621c5831d1cd81761b536d' "$app" | sha256sum -c -
+          cat > "$scratch/reopen.sh" <<'REOPEN'
+          set -euo pipefail
+          scratch="$1"
+          evidence="$2"
+          app="$scratch/package/usr/bin/morrow"
+          test -x "$app"
+          export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+          export XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/runtime"
+          unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY WAYLAND_SOCKET MORROW_USER_DATA || true
+          export GDK_BACKEND=x11
+          vault="$scratch/SyntheticVault"
+          mkdir -p "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
+          printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$vault" "$vault" > "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate/vaults.json"
+          (cd "$vault" && sha256sum ./*.md) > "$evidence/notes-before.sha256"
+          cat /etc/os-release > "$evidence/runner-os.txt"
+          pid=''
+          trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
+          capture() {
+            local step="$1" wid='' pid_window x y w
+            timeout --kill-after=2s 75s dbus-run-session -- strace -f -y -e trace=openat,openat2 \
+              -o "$scratch/$step-strace.log" "$app" >"$evidence/$step-app.log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 50); do
+              mapfile -t ids < <(xdotool search --onlyvisible --name '^Morrow Candidate$' 2>/dev/null || true)
+              if [[ ${#ids[@]} -eq 1 ]] && grep -Fq "$vault/Welcome.md" "$scratch/$step-strace.log" 2>/dev/null; then
+                wid="${ids[0]}"
+                break
+              fi
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 0.35
+            done
+            [[ "$wid" =~ ^[0-9]+$ ]]
+            xwininfo -id "$wid" > "$evidence/$step-window.txt"
+            grep -F 'Map State: IsViewable' "$evidence/$step-window.txt"
+            pid_window=$(xdotool getwindowpid "$wid")
+            [[ "$pid_window" =~ ^[0-9]+$ ]]
+            test "$(readlink "/proc/$pid_window/exe")" = "$app"
+            sha256sum "/proc/$pid_window/exe" > "$evidence/$step-bin.sha256"
+            grep -F "/SyntheticVault/" "$scratch/$step-strace.log" > "$evidence/$step-vault-reads.log"
+            sleep 5
+            xwd -id "$wid" -silent -out "$evidence/$step-client.xwd"
+            xwdtopnm "$evidence/$step-client.xwd" | pnmtopng > "$evidence/$step-client.png"
+            read -r x y w < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+            [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
+            xdotool mousemove "$(( x + w - 23 ))" "$(( y + 23 ))" click 1
+            for i in $(seq 1 40); do
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 0.25
+            done
+            if kill -0 "$pid" 2>/dev/null; then printf 'Failed to close %s with close control\n' "$step" >&2; return 1; fi
+            wait "$pid"
+            pid=''
+            test ! -e "/proc/$pid_window/exe"
+            (cd "$vault" && sha256sum -c "$evidence/notes-before.sha256")
+          }
+          capture first-launch
+          capture second-launch
+          (cd "$evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
+          REOPEN
+          xvfb-run -a -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e003-460-reopen-linux-${{ github.run_id }}
+          path: ${{ runner.temp }}/morrow-460-evidence
+          if-no-files-found: warn
+          retention-days: 14
