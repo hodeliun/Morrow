@@ -93,6 +93,12 @@ jobs:
             fi
             xwd -id "$wid" -silent -out "$evidence/$step-client.xwd"
             xwdtopnm "$evidence/$step-client.xwd" | pnmtopng > "$evidence/$step-client.png"
+            if [[ "$step" == clone-no-preferences ]]; then
+              read -r left top width < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+              [[ "$left" =~ ^[0-9]+$ && "$top" =~ ^[0-9]+$ && "$width" == 1280 ]]
+              xdotool mousemove "$(( left + 879 ))" "$(( top + 114 ))" click 1
+              sleep 0.8
+            fi
             read -r x y w < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
             [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
             xdotool mousemove "$(( x + w - 23 ))" "$(( y + 23 ))" click 1
@@ -108,6 +114,34 @@ jobs:
           }
           capture first-launch
           capture second-launch
+          original_config="$XDG_CONFIG_HOME"; original_data="$XDG_DATA_HOME"
+          original_cache="$XDG_CACHE_HOME"; original_state="$XDG_STATE_HOME"
+          for test in clone-control clone-no-preferences; do
+            fresh="$scratch/$test"
+            mkdir "$fresh"
+            cp -a "$original_config" "$fresh/config"
+            cp -a "$original_data" "$fresh/data"
+            cp -a "$original_cache" "$fresh/cache"
+            cp -a "$original_state" "$fresh/state"
+            export XDG_CONFIG_HOME="$fresh/config" XDG_DATA_HOME="$fresh/data"
+            export XDG_CACHE_HOME="$fresh/cache" XDG_STATE_HOME="$fresh/state"
+            database="$XDG_DATA_HOME/app.morrow.desktop.candidate/localstorage/tauri_localhost_0.localstorage"
+            test -f "$database"
+            python3 - "$database" "$test" <<'PY'
+          import sqlite3, sys
+          filename, phase = sys.argv[1:]
+          with sqlite3.connect(filename) as db:
+              assert db.execute("pragma integrity_check").fetchone() == ("ok",)
+              before = [row[0] for row in db.execute("select key from ItemTable order by key")]
+              assert "morrow.preferences" in before and all(key.startswith("morrow.") for key in before), before
+              if phase == "clone-no-preferences":
+                  result = db.execute("delete from ItemTable where key = ?", ("morrow.preferences",))
+                  assert result.rowcount == 1
+              after = [row[0] for row in db.execute("select key from ItemTable order by key")]
+              print(phase, before, after)
+          PY
+            capture "$test"
+          done
           (cd "$evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
           REOPEN
           xvfb-run -a -s '-screen 0 1320x850x24 -nolisten tcp' \
