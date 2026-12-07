@@ -734,6 +734,215 @@ describe('column pointer resizing', () => {
     expect(docToMarkdown(reopened)).toBe(markdown);
   });
 
+  it('keeps before, between and after drop indicators visible while moving a rich column', async () => {
+    const scenarios = [
+      { from: 1, target: 0, x: 10, side: 'before', expected: ['Rich sourceColumn 2', 'Column 1', 'Column 3'] },
+      { from: 2, target: 1, x: 210, side: 'before', expected: ['Column 1', 'Rich sourceColumn 3', 'Column 2'] },
+      { from: 0, target: 2, x: 590, side: 'after', expected: ['Column 2', 'Column 3', 'Rich sourceColumn 1'] },
+    ] as const;
+
+    for (const scenario of scenarios) {
+      const { editor } = createEditor(3, null);
+      editors.push(editor);
+      const columnsNode = editor.state.doc.firstChild;
+      if (!columnsNode) throw new Error('The synthetic columns group was not created.');
+      const schema = editor.schema;
+      const richText = schema.text('Rich source', [schema.marks.bold!.create()]);
+      const richBlock = schema.nodes.blockquote!.create(
+        null,
+        schema.nodes.paragraph!.create(null, [richText]),
+      );
+      const richColumn = schema.nodes.column!.create(null, [richBlock, columnsNode.child(scenario.from).child(0)]);
+      const children = Array.from({ length: columnsNode.childCount }, (_unused, index) =>
+        index === scenario.from ? richColumn : columnsNode.child(index),
+      );
+      const withRichBlock = schema.nodes.columns!.create(columnsNode.attrs, children);
+      editor.view.dispatch(editor.state.tr.replaceWith(0, columnsNode.nodeSize, withRichBlock));
+
+      const grid = setColumnLayoutRects(editor, 600);
+      const liveColumns = Array.from(grid.children).filter(
+        (child): child is HTMLElement => child instanceof HTMLElement && child.classList.contains('column'),
+      );
+      liveColumns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+      const sourceText = liveColumns[scenario.from]!.querySelector('p');
+      if (!sourceText) throw new Error('The rich column did not render its text.');
+      sourceText.dispatchEvent(mouseMove(scenario.from * 200 + 10, 20));
+
+      const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+      if (!grip?.classList.contains('is-visible')) throw new Error('ColumnGrip did not target the source column.');
+      grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 61, clientX: 20 }));
+      window.dispatchEvent(pointerEvent('pointermove', { pointerId: 61, clientX: scenario.x }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      const indicator = Array.from(document.querySelectorAll<HTMLElement>('.column-drop-indicator')).at(-1);
+      expect(indicator?.dataset.side).toBe(scenario.side);
+      expect(indicator?.dataset.target).toBe(String(scenario.target));
+      expect(indicator?.style.display).toBe('block');
+      expect(indicator?.style.pointerEvents).toBe('none');
+      expect(liveColumns.every((item) => item.isConnected)).toBe(true);
+
+      window.dispatchEvent(pointerEvent('pointerup', { pointerId: 61, clientX: scenario.x }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const movedGroup = editor.state.doc.firstChild!;
+      expect(Array.from({ length: movedGroup.childCount }, (_unused, index) => movedGroup.child(index).textContent)).toEqual(
+        scenario.expected,
+      );
+    }
+  });
+  it('clears the column drag overlay when the editor is destroyed', () => {
+    const { editor } = createEditor(2, null);
+    editors.push(editor);
+    const grid = setColumnLayoutRects(editor, 400);
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    columns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+    columns[0]!.querySelector('p')!.dispatchEvent(mouseMove(10, 20));
+    const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+    if (!grip) throw new Error('ColumnGrip was not mounted.');
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 61, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 61, clientX: 390 }));
+    const indicator = document.querySelector<HTMLElement>('.column-drop-indicator');
+    expect(indicator?.style.display).toBe('block');
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(true);
+
+    editor.destroy();
+    editors.splice(editors.indexOf(editor), 1);
+
+    expect(document.querySelector('.column-drop-indicator')).toBeNull();
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+  });
+  it.each(['escape', 'pointercancel'] as const)('cancels the column drag on %s without a later reorder', async (action) => {
+    const { editor } = createEditor(3, null);
+    editors.push(editor);
+    const grid = setColumnLayoutRects(editor, 600);
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    columns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+    const before = editor.state.doc.toJSON();
+    columns[0]!.querySelector('p')!.dispatchEvent(mouseMove(10, 20));
+    const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+    if (!grip) throw new Error('ColumnGrip was not mounted.');
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 61, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 61, clientX: 590 }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const indicator = document.querySelector<HTMLElement>('.column-drop-indicator');
+    expect(indicator?.style.display).toBe('block');
+
+    if (action === 'escape')
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    else window.dispatchEvent(pointerEvent('pointercancel', { pointerId: 61, clientX: 590 }));
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 61, clientX: 590 }));
+
+    expect(indicator?.style.display).toBe('none');
+    expect(indicator?.dataset.side).toBeUndefined();
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+    expect(editor.state.doc.toJSON()).toEqual(before);
+  });
+  it('ignores another pointer and resolves the release position from its coordinates', async () => {
+    const { editor } = createEditor(3, null);
+    editors.push(editor);
+    const grid = setColumnLayoutRects(editor, 600);
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    columns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+    columns[0]!.querySelector('p')!.dispatchEvent(mouseMove(10, 20));
+    const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+    if (!grip) throw new Error('ColumnGrip was not mounted.');
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 71, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 71, clientX: 10 }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const indicator = document.querySelector<HTMLElement>('.column-drop-indicator');
+    expect(indicator?.dataset.target).toBe('0');
+    expect(indicator?.dataset.side).toBe('before');
+
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 72, clientX: 590 }));
+    expect(indicator?.style.display).toBe('block');
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(true);
+    expect(Array.from({ length: editor.state.doc.firstChild!.childCount }, (_unused, index) =>
+      editor.state.doc.firstChild!.child(index).textContent,
+    )).toEqual(['Column 1', 'Column 2', 'Column 3']);
+
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 71, clientX: 590 }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const movedGroup = editor.state.doc.firstChild!;
+    expect(Array.from({ length: movedGroup.childCount }, (_unused, index) => movedGroup.child(index).textContent)).toEqual(
+      ['Column 2', 'Column 3', 'Column 1'],
+    );
+    expect(indicator?.style.display).toBe('none');
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+  });
+  it('keeps the original pointer in control when another presses the column grip', async () => {
+    const { editor } = createEditor(3, null);
+    editors.push(editor);
+    const grid = setColumnLayoutRects(editor, 600);
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    columns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+    const before = editor.state.doc.toJSON();
+    columns[0]!.querySelector('p')!.dispatchEvent(mouseMove(10, 20));
+    const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+    if (!grip) throw new Error('ColumnGrip was not mounted.');
+
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 101, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 101, clientX: 10 }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const indicator = document.querySelector<HTMLElement>('.column-drop-indicator');
+    expect(indicator?.dataset.target).toBe('0');
+    expect(indicator?.dataset.side).toBe('before');
+
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 102, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 102, clientX: 590 }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(editor.state.doc.toJSON()).toEqual(before);
+    expect(indicator?.style.display).toBe('block');
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(true);
+
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 101, clientX: 590 }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const movedGroup = editor.state.doc.firstChild!;
+    expect(Array.from({ length: movedGroup.childCount }, (_unused, index) => movedGroup.child(index).textContent)).toEqual(
+      ['Column 2', 'Column 3', 'Column 1'],
+    );
+  });
+  it('cancels when the columns disappear during a drag', () => {
+    const { editor } = createEditor(3, null);
+    editors.push(editor);
+    const grid = setColumnLayoutRects(editor, 600);
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    columns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+    columns[0]!.querySelector('p')!.dispatchEvent(mouseMove(10, 20));
+    const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+    if (!grip) throw new Error('ColumnGrip was not mounted.');
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 81, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 81, clientX: 590 }));
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(true);
+
+    const group = editor.state.doc.firstChild!;
+    const replacement = editor.schema.nodes.paragraph!.create(null, editor.schema.text('Replacement'));
+    editor.view.dispatch(editor.state.tr.replaceWith(0, group.nodeSize, replacement));
+    const afterReplacement = editor.state.doc.toJSON();
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+    expect(document.querySelector<HTMLElement>('.column-drop-indicator')?.style.display).toBe('none');
+
+    expect(() => window.dispatchEvent(pointerEvent('pointerup', { pointerId: 81, clientX: 590 }))).not.toThrow();
+    expect(editor.state.doc.toJSON()).toEqual(afterReplacement);
+  });
+  it('cancels a column drag if the editor becomes read-only before release', () => {
+    const { editor } = createEditor(3, null);
+    editors.push(editor);
+    const grid = setColumnLayoutRects(editor, 600);
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    columns.forEach((column, index) => setRect(column, index * 200, 0, 180, 100));
+    const before = editor.state.doc.toJSON();
+    columns[0]!.querySelector('p')!.dispatchEvent(mouseMove(10, 20));
+    const grip = editor.view.dom.parentElement?.querySelector<HTMLButtonElement>('.column-grip');
+    if (!grip) throw new Error('ColumnGrip was not mounted.');
+    grip.dispatchEvent(pointerEvent('pointerdown', { pointerId: 91, clientX: 20 }));
+    window.dispatchEvent(pointerEvent('pointermove', { pointerId: 91, clientX: 590 }));
+    editor.setEditable(false);
+    window.dispatchEvent(pointerEvent('pointerup', { pointerId: 91, clientX: 590 }));
+
+    expect(editor.state.doc.toJSON()).toEqual(before);
+    expect(document.querySelector<HTMLElement>('.column-drop-indicator')?.style.display).toBe('none');
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+  });
   it('leaves unrepresentable saved widths untouched and disables resize controls', () => {
     const source = '100, future-weight';
     const { editor } = createEditor(2, source);

@@ -1092,11 +1092,13 @@ html.is-dragging-blocks * {
   background: var(--hover);
   color: var(--text-muted);
 }
-.prose .column.is-column-drop-before {
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.prose .column.is-column-drop-after {
-  box-shadow: inset -3px 0 0 var(--accent);
+.column-drop-indicator {
+  position: fixed;
+  z-index: 200;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
 }
 @media (pointer: coarse) {
   .column-grip {

@@ -44,6 +44,23 @@ export function moveColumn(
   return true;
 }
 
+function columnDropPosition(
+  columns: HTMLElement[],
+  clientX: number,
+): { target: number; before: boolean } | null {
+  if (!columns.length) return null;
+  let target = columns.length - 1;
+  for (let index = 0; index < columns.length; index++) {
+    const box = columns[index]!.getBoundingClientRect();
+    if (clientX < box.left + box.width / 2) {
+      target = index;
+      break;
+    }
+  }
+  const box = columns[target]!.getBoundingClientRect();
+  return { target, before: clientX < box.left + box.width / 2 };
+}
+
 const GRIP = `<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><g fill="currentColor"><circle cx="3" cy="5" r="1.2"/><circle cx="7" cy="5" r="1.2"/><circle cx="11" cy="5" r="1.2"/><circle cx="3" cy="9" r="1.2"/><circle cx="7" cy="9" r="1.2"/><circle cx="11" cy="9" r="1.2"/></g></svg>`;
 
 // a grip on top of the column under the pointer. dragging it left or right puts the column in another
@@ -61,8 +78,23 @@ function gripPlugin() {
       grip.title = t('editor.dragColumn');
       grip.innerHTML = GRIP;
       host?.appendChild(grip);
+      const indicator = document.createElement('div');
+      indicator.className = 'column-drop-indicator';
+      indicator.setAttribute('aria-hidden', 'true');
+      indicator.style.pointerEvents = 'none';
+      indicator.style.display = 'none';
+      document.body.appendChild(indicator);
       let column: HTMLElement | null = null;
-      let drag: { from: number; target: number; columns: HTMLElement[] } | null = null;
+      let drag: {
+        from: number;
+        x: number;
+        columns: HTMLElement[];
+        grid: HTMLElement;
+        source: HTMLElement;
+        sourceDoc: EditorState['doc'];
+        sourceSelection: EditorState['selection'];
+        pointerId: number;
+      } | null = null;
 
       const place = () => {
         if (!column || !host) return;
@@ -86,70 +118,134 @@ function gripPlugin() {
           place();
         } else hide();
       };
-      const clearMarks = () =>
-        drag?.columns.forEach((item) =>
-          item.classList.remove('is-column-drop-before', 'is-column-drop-after'),
-        );
+      const placeIndicator = (clientX: number) => {
+        if (!drag) return;
+        const position = columnDropPosition(drag.columns, clientX);
+        if (!position) return;
+        const box = drag.columns[position.target]!.getBoundingClientRect();
+        indicator.dataset.side = position.before ? 'before' : 'after';
+        indicator.dataset.target = String(position.target);
+        indicator.style.left = `${position.before ? box.left - 1 : box.right - 2}px`;
+        indicator.style.top = `${box.top}px`;
+        indicator.style.height = `${box.height}px`;
+        indicator.style.display = 'block';
+      };
       const onPointerMove = (event: PointerEvent) => {
-        if (!drag) return;
-        clearMarks();
-        let target = drag.columns.length - 1;
-        for (let index = 0; index < drag.columns.length; index++) {
-          const box = drag.columns[index]!.getBoundingClientRect();
-          if (event.clientX < box.left + box.width / 2) {
-            target = index;
-            break;
-          }
-        }
-        drag.target = target;
-        const mark = drag.columns[target]!;
-        mark.classList.add(
-          event.clientX < mark.getBoundingClientRect().left + mark.getBoundingClientRect().width / 2
-            ? 'is-column-drop-before'
-            : 'is-column-drop-after',
-        );
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        drag.x = event.clientX;
+        placeIndicator(drag.x);
       };
-      const finish = (event: PointerEvent) => {
-        if (!drag) return;
-        const state = drag;
-        clearMarks();
-        drag = null;
-        window.removeEventListener('pointermove', onPointerMove, true);
-        window.removeEventListener('pointerup', finish, true);
-        document.documentElement.classList.remove('is-dragging-blocks');
-        const box = state.columns[state.target]!.getBoundingClientRect();
-        const before = event.clientX < box.left + box.width / 2;
-        // the place among the others once the column is taken out of its own
-        let to = before ? state.target : state.target + 1;
-        if (to > state.from) to -= 1;
-        const first = column ? view.posAtDOM(column, 0) : null;
-        if (first !== null && to !== state.from) moveColumn(view.state, view.dispatch, first - 1, to);
-        hide();
+      const onViewportChange = () => {
+        if (drag) placeIndicator(drag.x);
       };
-      const onPointerDown = (event: PointerEvent) => {
-        if (event.button !== 0 || !column) return;
-        event.preventDefault();
-        const columns = Array.from(column.parentElement?.children ?? []).filter(
+      const currentDrag = (state: NonNullable<typeof drag>) => {
+        const columns = Array.from(state.grid.children).filter(
           (item): item is HTMLElement => item instanceof HTMLElement && item.classList.contains('column'),
         );
-        drag = { from: columns.indexOf(column), target: columns.indexOf(column), columns };
+        return (
+          view.editable &&
+          view.dom.isConnected &&
+          view.dom.contains(state.grid) &&
+          state.source.parentElement === state.grid &&
+          state.source === state.columns[state.from] &&
+          state.columns.every((item) => item.isConnected && item.parentElement === state.grid) &&
+          columns.length === state.columns.length &&
+          columns.every((item, index) => item === state.columns[index]) &&
+          view.state.doc === state.sourceDoc &&
+          view.state.selection.eq(state.sourceSelection)
+        );
+      };
+      const clearDrag = () => {
+        if (!drag) return;
+        drag = null;
+        indicator.style.display = 'none';
+        delete indicator.dataset.side;
+        delete indicator.dataset.target;
+        window.removeEventListener('pointermove', onPointerMove, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', onPointerCancel, true);
+        window.removeEventListener('keydown', onDragKey, true);
+        window.removeEventListener('scroll', onViewportChange, true);
+        window.removeEventListener('resize', onViewportChange);
+        document.documentElement.classList.remove('is-dragging-blocks');
+      };
+      const cancel = () => {
+        clearDrag();
+        hide();
+      };
+      const finish = (event: PointerEvent) => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        const state = drag;
+        const valid = currentDrag(state);
+        const position = valid ? columnDropPosition(state.columns, event.clientX) : null;
+        clearDrag();
+        if (!valid || !position) {
+          hide();
+          return;
+        }
+        // the place among the others once the column is taken out of its own
+        let to = position.before ? position.target : position.target + 1;
+        if (to > state.from) to -= 1;
+        const first = view.posAtDOM(state.source, 0);
+        if (first !== null && first > 0 && to !== state.from)
+          moveColumn(view.state, view.dispatch, first - 1, to);
+        hide();
+      };
+      const onPointerCancel = (event: PointerEvent) => {
+        if (drag?.pointerId === event.pointerId) cancel();
+      };
+      const onDragKey = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape' || !drag) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      };
+      const onPointerDown = (event: PointerEvent) => {
+        if (event.button !== 0 || !column || drag || !view.editable) return;
+        event.preventDefault();
+        const grid = column.parentElement;
+        if (!(grid instanceof HTMLElement)) return;
+        const columns = Array.from(grid.children).filter(
+          (item): item is HTMLElement => item instanceof HTMLElement && item.classList.contains('column'),
+        );
+        const from = columns.indexOf(column);
+        if (from < 0) return;
+        drag = {
+          from,
+          x: event.clientX,
+          columns,
+          grid,
+          source: column,
+          sourceDoc: view.state.doc,
+          sourceSelection: view.state.selection,
+          pointerId: event.pointerId,
+        };
         document.documentElement.classList.add('is-dragging-blocks');
         window.addEventListener('pointermove', onPointerMove, true);
         window.addEventListener('pointerup', finish, true);
+        window.addEventListener('pointercancel', onPointerCancel, true);
+        window.addEventListener('keydown', onDragKey, true);
+        window.addEventListener('scroll', onViewportChange, true);
+        window.addEventListener('resize', onViewportChange);
       };
       host?.addEventListener('mousemove', onMove);
       host?.addEventListener('mouseleave', hide);
       grip.addEventListener('pointerdown', onPointerDown);
       return {
         update() {
+          if (drag && !currentDrag(drag)) cancel();
           if (column && !column.isConnected) hide();
         },
         destroy() {
+          clearDrag();
           host?.removeEventListener('mousemove', onMove);
           host?.removeEventListener('mouseleave', hide);
           window.removeEventListener('pointermove', onPointerMove, true);
           window.removeEventListener('pointerup', finish, true);
+          window.removeEventListener('scroll', onViewportChange, true);
+          window.removeEventListener('resize', onViewportChange);
           grip.remove();
+          indicator.remove();
         },
       };
     },
