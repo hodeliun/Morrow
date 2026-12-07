@@ -1,0 +1,179 @@
+name: E003 414 synthetic assistant smoke
+on:
+  push:
+    branches: [e003/validation-g81-414-assistant]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  synthetic-api:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify the exact packaged candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/morrow-414-package" "$RUNNER_TEMP/morrow-414-evidence"
+          gh run download 47789303381 --repo hodeliun/Morrow --name e003-461-linux-reopen-47789303381 --dir "$RUNNER_TEMP/morrow-414-package"
+          printf '%s  %s\n' 'a242fa490bc64078fa3ae7f65e1e6e92267582656028c03f6f3c766c032e1138' "$RUNNER_TEMP/morrow-414-package/Morrow Candidate_2.3.0_amd64.deb" | sha256sum -c -
+      - name: Install only the hosted display and namespace dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libsecret-1-0 xvfb xauth x11-apps x11-utils xdotool netpbm dbus-x11 strace iproute2 util-linux
+      - name: Start no-route loopback test as the unprivileged runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/morrow-414-mock.py" <<'MOCK'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import hashlib, json, pathlib, sys
+          dest=pathlib.Path(sys.argv[1])
+          model="morrow-e003-mock-414"
+          sentinel="Polaris E003 synthetic prompt 414"
+          reply="MORROW LOCAL MOCK 414 OK"
+          def append(entry):
+              with dest.open("a") as f: f.write(json.dumps(entry,sort_keys=True)+"\n")
+          class Mock(BaseHTTPRequestHandler):
+              def log_message(self,*args): pass
+              def answer(self,data,status=200):
+                  body=json.dumps(data).encode()
+                  self.send_response(status)
+                  self.send_header("Content-Type","application/json")
+                  self.send_header("Content-Length",str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def do_GET(self):
+                  if self.path=="/health": return self.answer({"ok":True})
+                  if self.path!="/v1/models": return self.answer({"error":"synthetic endpoint only"},404)
+                  append({"request":"models","client":self.client_address[0],"has_authorization":self.headers.get("Authorization") is not None})
+                  self.answer({"object":"list","data":[{"id":model,"object":"model"}]})
+              def do_POST(self):
+                  if self.path!="/v1/chat/completions": return self.answer({"error":"synthetic endpoint only"},404)
+                  n=int(self.headers.get("Content-Length","0"))
+                  if not 0<n<=100_000: return self.answer({"error":"unexpected size"},400)
+                  payload=json.loads(self.rfile.read(n))
+                  prompts=[m.get("content") for m in payload.get("messages",[]) if m.get("role")=="user"]
+                  ok=payload.get("model")==model and bool(prompts) and prompts[-1]==sentinel and self.headers.get("Authorization") is None
+                  append({"request":"chat","client":self.client_address[0],"matched_prompt_and_model":ok,"authorization_absent":self.headers.get("Authorization") is None,"reply_sha256":hashlib.sha256(reply.encode()).hexdigest()})
+                  if not ok: return self.answer({"error":"expected synthetic request"},400)
+                  self.answer({"id":"synthetic","choices":[{"message":{"role":"assistant","content":reply},"finish_reason":"stop"}]})
+          ThreadingHTTPServer(("127.0.0.1",4614),Mock).serve_forever()
+          MOCK
+          cat > "$RUNNER_TEMP/morrow-414-proof.sh" <<'PROOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pkg="$1"; runner="$2"; e="$3"
+          export LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE= GDK_BACKEND=x11
+          unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS MORROW_USER_DATA HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+          d=$(mktemp -d "$RUNNER_TEMP/morrow-414-assistant.XXXXXX")
+          mkdir -p "$d"/{config,data,cache,state,runtime,package,Vault} "$e"
+          export XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data"
+          export XDG_CACHE_HOME="$d/cache" XDG_STATE_HOME="$d/state" XDG_RUNTIME_DIR="$d/runtime"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show default)"
+          ip -br address > "$e/network.txt"
+          ip route show >> "$e/network.txt"
+          deb="$pkg/Morrow Candidate_2.3.0_amd64.deb"
+          dpkg-deb -x "$deb" "$d/package"
+          app="$d/package/usr/bin/morrow"
+          sha256sum "$deb" "$app" > "$e/package.sha256"
+          printf '%s  %s\n' '041d8222807a72c18a996ae72b498febf5d6f4f06bae604c7482dc2f5828acbc' "$app" | sha256sum -c -
+          vault="$d/Vault"
+          printf '# Synthetic note\n\nNo user data.\n' > "$vault/Welcome.md"
+          registry="$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
+          mkdir -p "$registry"
+          printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$vault" "$vault" > "$registry/vaults.json"
+          printf '{"provider":"custom","model":"morrow-e003-mock-414","baseUrl":"http://127.0.0.1:4614/v1"}\n' > "$registry/assistant.json"
+          sha256sum "$vault/Welcome.md" > "$e/markdown.sha256"
+          /usr/bin/python3 "$runner" "$e/mock-events.jsonl" > "$e/mock.log" 2>&1 &
+          mock=$!; pid=''; wid=''
+          trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; kill "$mock" 2>/dev/null || true; wait "$mock" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4614/health >/dev/null; then break; fi
+            kill -0 "$mock"; sleep 0.2
+          done
+          launch() {
+            local label="$1"
+            timeout --kill-after=2s 90s dbus-run-session -- strace -f -y -e trace=openat,openat2 \
+              -o "$d/$label-strace.log" "$app" > "$e/$label-app.log" 2>&1 &
+            pid=$!
+            for _ in $(seq 1 60); do
+              wid=$(xdotool search --onlyvisible --name '^Morrow Candidate$' | head -1 || true)
+              if [[ "$wid" =~ ^[0-9]+$ ]] && grep -F "$vault/Welcome.md" "$d/$label-strace.log" >/dev/null; then break; fi
+              kill -0 "$pid"; sleep 0.35
+            done
+            [[ "$wid" =~ ^[0-9]+$ ]]
+            grep -F "$vault/Welcome.md" "$d/$label-strace.log" > "$e/$label-note-read.txt"
+            local winpid
+            winpid=$(xdotool getwindowpid "$wid")
+            readlink "/proc/$winpid/exe" | grep -Fx "$app"
+            printf '%s\n' "$winpid" > "$e/$label.pid"
+            sleep 4
+          }
+          snap() { xwd -id "$wid" -silent -out "$d/$1.xwd"; xwdtopnm "$d/$1.xwd" | pnmtopng > "$e/$1.png"; }
+          close_app() {
+            local x y w
+            read -r x y w < <(xdotool getwindowgeometry --shell "$wid" |
+              awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+            [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
+            xdotool mousemove "$(( x+w-23 ))" "$(( y+23 ))" click 1
+            for _ in $(seq 1 50); do if ! kill -0 "$pid" 2>/dev/null; then break; fi; sleep 0.2; done
+            if kill -0 "$pid" 2>/dev/null; then return 1; fi
+            wait "$pid"; pid=''
+          }
+          launch disabled
+          xdotool mousemove 879 114 click 1
+          sleep 1
+          snap disabled
+          test ! -s "$e/mock-events.jsonl"
+          close_app
+          /usr/bin/python3 - "$XDG_DATA_HOME/app.morrow.desktop.candidate/localstorage/tauri_localhost_0.localstorage" "$e" <<'PREF'
+          import json, sqlite3, sys
+          from pathlib import Path
+          conn=sqlite3.connect(sys.argv[1])
+          raw=conn.execute("select value from ItemTable where key='morrow.preferences'").fetchone()[0]
+          decode=raw.decode("utf-16-le") if isinstance(raw,bytes) else raw
+          p=json.loads(decode)
+          assert p.get("assistant") in (False,None)
+          p.update(assistant=True,assistantOpen=True,assistantEngine="api",onboarded=True)
+          new=json.dumps(p,ensure_ascii=False,separators=(",",":"))
+          conn.execute("update ItemTable set value=? where key='morrow.preferences'",(new.encode("utf-16-le") if isinstance(raw,bytes) else new,))
+          conn.commit()
+          (Path(sys.argv[2])/"explicit-profile-opt-in.json").write_text(json.dumps({"assistant":True,"assistantOpen":True,"assistantEngine":"api"}))
+          PREF
+          launch enabled
+          snap enabled-before-message
+          xdotool mousemove 1020 747 click 1
+          xdotool type --delay 45 'Polaris E003 synthetic prompt 414'
+          snap enabled-typed
+          xdotool key Return
+          for _ in $(seq 1 25); do
+            if grep -q '"matched_prompt_and_model": true' "$e/mock-events.jsonl" 2>/dev/null; then break; fi
+            sleep 0.35
+          done
+          sleep 1
+          snap enabled-after-message
+          grep -F '"matched_prompt_and_model": true' "$e/mock-events.jsonl"
+          close_app
+          sha256sum -c "$e/markdown.sha256"
+          (cd "$e" && sha256sum ./*.png ./mock-events.jsonl > capture.sha256)
+          PROOF
+          sudo unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec runuser -u "$1" -- env RUNNER_TEMP="$2" xvfb-run --server-num=140 -s "-screen 0 1320x850x24 -nolisten tcp" bash "$2/morrow-414-proof.sh" "$2/morrow-414-package" "$2/morrow-414-mock.py" "$2/morrow-414-evidence"
+          ' bash "$USER" "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e003-414-synthetic-assistant-${{ github.run_id }}
+          path: ${{ runner.temp }}/morrow-414-evidence
+          if-no-files-found: warn
+          retention-days: 14
