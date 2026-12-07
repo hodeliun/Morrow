@@ -12,6 +12,10 @@ describe('legacy column proportions', () => {
     for (const value of examples) expect(parseLegacyColumnWidths(value)).not.toBeNull();
     expect(parseLegacyColumnWidths('020.00, 080.00', 2)).toEqual([20, 80]);
     expect(legacyColumnGridTemplate('50.05,49.95', 2)).toBe('minmax(0, 50.05fr) minmax(0, 49.95fr)');
+    expect(legacyColumnGridTemplate('0.10,0.20', 2)).toBe(
+      'minmax(0, 0.3333333333333333fr) minmax(0, 0.6666666666666666fr)',
+    );
+    expect(legacyColumnGridTemplate('2,3', 2)).toBe('minmax(0, 2fr) minmax(0, 3fr)');
   });
 
   it('rejects malformed widths and invalid counts', () => {

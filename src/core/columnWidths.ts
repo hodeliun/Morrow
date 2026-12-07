@@ -111,7 +111,13 @@ export function parseColumnLayoutTag(
   return { kind: 'columns', widths: widths[0]!.value };
 }
 
+export function columnGridTemplate(widths: readonly number[]): string {
+  const total = widths.reduce((sum, width) => sum + width, 0);
+  const divisor = total > 0 && total < 1 ? total : 1;
+  return widths.map((width) => `minmax(0, ${width / divisor}fr)`).join(' ');
+}
+
 export function legacyColumnGridTemplate(value: unknown, expectedCount: number): string | null {
   const widths = parseLegacyColumnWidths(value, expectedCount);
-  return widths ? widths.map((width) => `minmax(0, ${width}fr)`).join(' ') : null;
+  return widths ? columnGridTemplate(widths) : null;
 }

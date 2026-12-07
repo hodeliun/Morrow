@@ -858,11 +858,13 @@ interface Heading {
 // a heading the outline lists: one on the page itself, in a column, or a toggle heading and what is open
 // inside a toggle. headings inside lists, quotes, callouts and tables are left out, as notion does
 const HEADING = ':is(h1, h2, h3, h4, h5, h6, summary[data-level])';
-function outlined(element: HTMLElement, prose: Element): boolean {
+export function outlined(element: HTMLElement, prose: Element): boolean {
   if (!element.textContent?.trim() || element.getClientRects().length === 0) return false;
   for (let parent = element.parentElement; parent && parent !== prose; parent = parent.parentElement) {
     const kept =
-      parent.matches('[data-columns], [data-column], [data-type="details"], [data-type="detailsContent"]') ||
+      parent.matches(
+        '.columns-editor, [data-columns], [data-column], [data-type="details"], [data-type="detailsContent"]',
+      ) ||
       parent.parentElement?.matches('[data-type="details"]');
     if (!kept) return false;
   }

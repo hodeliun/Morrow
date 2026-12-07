@@ -17,7 +17,32 @@ import { renderSuggestion } from './SuggestionMenu';
 import { dateLocale, t } from '../i18n';
 import { getPreferences } from '../platform/preferences';
 import type { DateFormat } from '../platform/preferences';
-import { legacyColumnGridTemplate, parseLegacyColumnWidths } from '../../core/columnWidths';
+import {
+  columnGridTemplate,
+  legacyColumnGridTemplate,
+  parseLegacyColumnWidths,
+} from '../../core/columnWidths';
+import {
+  columnPairPercentageBounds,
+  closeColumnWidthResizeHistory,
+  createColumnWidthsTransaction,
+  hasColumnWidthChange,
+  resizeColumnPairByPointer,
+  resizeColumnPairByPercentagePoints,
+  resizeColumnPairToLimit,
+  serializeColumnWidthResize,
+  startingColumnWidths,
+} from './columnResize';
+import { setFocusedEditor } from './commits';
+
+const COLUMN_GAP = 28;
+const KEYBOARD_COLUMN_STEP_PERCENTAGE_POINTS = 2;
+
+function minColumnWidthFor(count: number): number {
+  if (count >= 6) return 50;
+  if (count >= 4) return 80;
+  return 120;
+}
 
 declare module '@tiptap/core' {
   interface Commands<ReturnType> {
@@ -118,6 +143,552 @@ export const Columns = Node.create({
       }),
       0,
     ];
+  },
+
+  addNodeView() {
+    return ({ node, view, getPos, editor }) => {
+      let currentNode = node;
+      let previewWidths: number[] | null = null;
+      let drag: {
+        pointerId: number;
+        pairIndex: number;
+        startX: number;
+        startWidths: number[];
+        sourceWidths: string | null;
+        availableWidth: number;
+        position: number;
+        sourceNode: typeof node;
+        sourceDoc: typeof view.state.doc;
+        handle: HTMLDivElement;
+        pane: HTMLElement | null;
+      } | null = null;
+      const dom = document.createElement('div');
+      dom.className = 'columns-editor';
+      const contentDOM = document.createElement('div');
+      contentDOM.className = 'columns';
+      contentDOM.setAttribute('data-columns', '');
+      dom.append(contentDOM);
+
+      const handles: HTMLDivElement[] = [];
+      const restoreButton = document.createElement('button');
+      restoreButton.type = 'button';
+      restoreButton.className = 'column-width-reset';
+      restoreButton.contentEditable = 'false';
+      restoreButton.hidden = true;
+      restoreButton.addEventListener('focus', () => setFocusedEditor(editor));
+      restoreButton.addEventListener('click', () => restoreEqualWidths(handles[0] ?? null));
+      let observedPane: HTMLElement | null = null;
+      let paneObserver: MutationObserver | null = null;
+
+      const positionOfCurrentNode = (): number | null => {
+        try {
+          const position = getPos();
+          return typeof position === 'number' ? position : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const committedWidthsAttribute = (): string | null => {
+        const value = currentNode.attrs.widths;
+        return typeof value === 'string' && parseLegacyColumnWidths(value, currentNode.childCount) ? value : null;
+      };
+
+      const availableWidth = (): number | null => {
+        const width = contentDOM.getBoundingClientRect().width;
+        const available = width - COLUMN_GAP * (currentNode.childCount - 1);
+        return Number.isFinite(available) && available > 0 ? available : null;
+      };
+
+      const viewportIsNarrow = (): boolean => {
+        const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+        const mediaNarrow =
+          typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 720px)').matches;
+        return mediaNarrow || (viewportWidth > 0 && viewportWidth <= 720);
+      };
+
+      const canResize = (): boolean => {
+        if (!view.editable || viewportIsNarrow() || dom.closest<HTMLElement>('.pane')?.dataset.size === 'narrow')
+          return false;
+        const widths = startingColumnWidths(currentNode.attrs.widths, currentNode.childCount);
+        const position = positionOfCurrentNode();
+        return (
+          widths !== null &&
+          currentNode.childCount >= 2 &&
+          currentNode.childCount <= 7 &&
+          position !== null &&
+          view.state.doc.nodeAt(position) === currentNode &&
+          availableWidth() !== null
+        );
+      };
+
+      const trackTemplate = columnGridTemplate;
+
+      const focusControl = (control: HTMLElement) => {
+        try {
+          control.focus({ preventScroll: true });
+        } catch {
+          control.focus();
+        }
+      };
+
+      const paint = () => {
+        observeCurrentPane();
+        const count = currentNode.childCount;
+        const committedWidths = committedWidthsAttribute();
+        if (committedWidths === null) {
+          contentDOM.removeAttribute('data-widths');
+        } else if (contentDOM.getAttribute('data-widths') !== committedWidths) {
+          contentDOM.setAttribute('data-widths', committedWidths);
+        }
+        const widths = previewWidths ?? startingColumnWidths(currentNode.attrs.widths, count);
+        const visualWidths = widths ?? Array.from({ length: count }, () => 100);
+        const template =
+          previewWidths !== null
+            ? trackTemplate(previewWidths)
+            : legacyColumnGridTemplate(currentNode.attrs.widths, count) ??
+              `repeat(${count}, minmax(0, 1fr))`;
+        contentDOM.style.setProperty('--columns', String(count));
+        contentDOM.style.setProperty('--column-grid-template', template);
+
+        const active = canResize();
+        const contentRect = contentDOM.getBoundingClientRect();
+        const rootRect = dom.getBoundingClientRect();
+        const available = availableWidth();
+        restoreButton.hidden = !active || committedWidths === null;
+        restoreButton.tabIndex = restoreButton.hidden ? -1 : 0;
+        restoreButton.textContent = t('editor.restoreEqualColumnWidths');
+        restoreButton.setAttribute('aria-label', t('editor.restoreEqualColumnWidths'));
+        if (!active && document.activeElement === restoreButton) restoreButton.blur();
+        const total = visualWidths.reduce((sum, width) => sum + width, 0);
+        const usableWidth = Math.max(0, contentRect.width - COLUMN_GAP * (count - 1));
+        let leftShare = 0;
+        for (let index = 0; index < handles.length; index++) {
+          leftShare += visualWidths[index]!;
+          const handle = handles[index]!;
+          const boundary =
+            total > 0
+              ? (leftShare / total) * usableWidth + COLUMN_GAP * index + COLUMN_GAP / 2
+              : 0;
+          const offset = contentRect.width > 0 ? contentRect.left - rootRect.left + boundary : 0;
+          handle.style.left = contentRect.width > 0 ? `${offset}px` : `${(leftShare / total) * 100}%`;
+          handle.hidden = !active;
+          handle.tabIndex = active ? 0 : -1;
+          handle.setAttribute('aria-label', t('editor.resizeColumnPair', { left: index + 1, right: index + 2 }));
+          const bounds =
+            available === null
+              ? null
+              : columnPairPercentageBounds(
+                  visualWidths,
+                  index,
+                  available,
+                  minColumnWidthFor(count),
+                );
+          const formatPercentage = (value: number | undefined): string =>
+            value === undefined ? '0' : String(Number(value.toFixed(2)));
+          handle.setAttribute('aria-valuemin', formatPercentage(bounds?.minimum));
+          handle.setAttribute('aria-valuemax', formatPercentage(bounds?.maximum ?? 100));
+          handle.setAttribute('aria-valuenow', formatPercentage(bounds?.current));
+          handle.setAttribute(
+            'aria-valuetext',
+            t('editor.columnPairValueText', {
+              left: index + 1,
+              right: index + 2,
+              value: formatPercentage(bounds?.current),
+            }),
+          );
+          handle.setAttribute(
+            'aria-keyshortcuts',
+            'ArrowLeft ArrowDown ArrowRight ArrowUp Home End R',
+          );
+        }
+        if (
+          !active &&
+          document.activeElement instanceof HTMLElement &&
+          handles.includes(document.activeElement as HTMLDivElement)
+        ) {
+          document.activeElement.blur();
+        }
+        dom.classList.toggle('is-resizing', drag !== null);
+      };
+
+      const removeWindowListeners = () => {
+        window.removeEventListener('pointermove', moveDrag, true);
+        window.removeEventListener('pointerup', endDrag, true);
+        window.removeEventListener('pointercancel', onPointerCancel, true);
+        window.removeEventListener('keydown', onWindowKeyDown, true);
+        window.removeEventListener('focusin', onWindowFocusIn, true);
+      };
+
+      const releasePointerCapture = (state: NonNullable<typeof drag>) => {
+        try {
+          if (
+            typeof state.handle.hasPointerCapture === 'function' &&
+            state.handle.hasPointerCapture(state.pointerId)
+          ) {
+            state.handle.releasePointerCapture(state.pointerId);
+          }
+        } catch {
+          // Pointer capture may be unavailable in synthetic or embedded browsers.
+        }
+      };
+
+      const cancelDrag = (pointerId?: number, repaint = true) => {
+        if (!drag || (pointerId !== undefined && drag.pointerId !== pointerId)) return;
+        const state = drag;
+        drag = null;
+        previewWidths = null;
+        removeWindowListeners();
+        releasePointerCapture(state);
+        dom.classList.remove('is-resizing');
+        if (repaint) paint();
+      };
+
+      function commitWidths(widths: string | null, focusTarget: HTMLElement | null): boolean {
+        if (drag !== null || !canResize()) return false;
+        const position = positionOfCurrentNode();
+        if (position === null || view.state.doc.nodeAt(position) !== currentNode) return false;
+        const transaction = createColumnWidthsTransaction(view.state.tr, position, currentNode, widths);
+        if (!transaction) return false;
+        view.dispatch(transaction);
+        view.dispatch(closeColumnWidthResizeHistory(view.state.tr));
+        if (!view.isDestroyed) {
+          if (focusTarget) focusControl(focusTarget);
+          else view.focus();
+        }
+        return true;
+      }
+
+      function restoreEqualWidths(focusTarget: HTMLElement | null): boolean {
+        if (drag !== null) return false;
+        return commitWidths(null, focusTarget);
+      }
+
+      const changePairFromKeyboard = (
+        pairIndex: number,
+        action: 'decrease' | 'increase' | 'minimum' | 'maximum',
+        handle: HTMLDivElement,
+      ) => {
+        if (drag !== null || !canResize()) return;
+        const widths = startingColumnWidths(currentNode.attrs.widths, currentNode.childCount);
+        const available = availableWidth();
+        if (widths === null || available === null) return;
+        const after =
+          action === 'minimum' || action === 'maximum'
+            ? resizeColumnPairToLimit(
+                widths,
+                pairIndex,
+                action === 'minimum' ? 'minimum' : 'maximum',
+                available,
+                minColumnWidthFor(currentNode.childCount),
+              )
+            : resizeColumnPairByPercentagePoints(
+                widths,
+                pairIndex,
+                action === 'decrease'
+                  ? -KEYBOARD_COLUMN_STEP_PERCENTAGE_POINTS
+                  : KEYBOARD_COLUMN_STEP_PERCENTAGE_POINTS,
+                available,
+                minColumnWidthFor(currentNode.childCount),
+              );
+        if (after === null || !hasColumnWidthChange(widths, after)) return;
+        const encoded = serializeColumnWidthResize(
+          typeof currentNode.attrs.widths === 'string' ? currentNode.attrs.widths : null,
+          currentNode.childCount,
+          widths,
+          after,
+          pairIndex,
+        );
+        if (encoded !== null) commitWidths(encoded, handle);
+      };
+
+      const dragIsCurrent = (state: NonNullable<typeof drag>): boolean => {
+        const position = positionOfCurrentNode();
+        const width = availableWidth();
+        const activeElement = document.activeElement;
+        const activePane = activeElement instanceof HTMLElement ? activeElement.closest('.pane') : null;
+        const activeEditor = activeElement instanceof HTMLElement
+          ? activeElement.closest('.ProseMirror')
+          : null;
+        const currentPane = dom.closest<HTMLElement>('.pane');
+        return (
+          drag === state &&
+          view.editable &&
+          !viewportIsNarrow() &&
+          currentPane?.dataset.size !== 'narrow' &&
+          state.pane === currentPane &&
+          (state.pane === null || (state.pane.classList.contains('is-active') && activePane === state.pane)) &&
+          activeEditor === view.dom &&
+          view.state.doc === state.sourceDoc &&
+          currentNode === state.sourceNode &&
+          position === state.position &&
+          position !== null &&
+          view.state.doc.nodeAt(position) === state.sourceNode &&
+          width !== null &&
+          Math.abs(width - state.availableWidth) < 0.5
+        );
+      };
+
+      function onWindowKeyDown(event: KeyboardEvent): void {
+        if (event.key !== 'Escape' || !drag) return;
+        const state = drag;
+        const target =
+          event.target instanceof HTMLElement
+            ? event.target
+            : document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+        const belongsToEditor =
+          target?.closest('.ProseMirror') === view.dom && target?.closest('.pane') === state.pane;
+        const consume = belongsToEditor && dragIsCurrent(state);
+        cancelDrag(state.pointerId);
+        if (consume) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }
+
+      function onWindowFocusIn(): void {
+        if (drag && !dragIsCurrent(drag)) cancelDrag(drag.pointerId);
+      }
+
+      const updatePreview = (event: PointerEvent) => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        const state = drag;
+        if (!dragIsCurrent(state)) {
+          cancelDrag();
+          return;
+        }
+        const next = resizeColumnPairByPointer(
+          state.startWidths,
+          state.pairIndex,
+          event.clientX - state.startX,
+          state.availableWidth,
+          minColumnWidthFor(currentNode.childCount),
+        );
+        if (next === null) {
+          cancelDrag();
+          return;
+        }
+        previewWidths = next;
+        paint();
+      };
+
+      function moveDrag(event: PointerEvent): void {
+        updatePreview(event);
+      }
+
+      function endDrag(event: PointerEvent): void {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        updatePreview(event);
+        if (!drag) return;
+        const state = drag;
+        const after = previewWidths;
+        const changed = after !== null && hasColumnWidthChange(state.startWidths, after);
+        cancelDrag(undefined, false);
+        if (!changed || after === null) {
+          paint();
+          return;
+        }
+        const encoded = serializeColumnWidthResize(
+          state.sourceWidths,
+          state.sourceNode.childCount,
+          state.startWidths,
+          after,
+          state.pairIndex,
+        );
+        if (encoded === null) {
+          paint();
+          return;
+        }
+        const transaction = createColumnWidthsTransaction(
+          view.state.tr,
+          state.position,
+          state.sourceNode,
+          encoded,
+        );
+        if (transaction) commitWidths(encoded, null);
+        else paint();
+      }
+
+      function onPointerCancel(event: PointerEvent): void {
+        cancelDrag(event.pointerId);
+      }
+
+      const startDrag = (pairIndex: number, handle: HTMLDivElement, event: PointerEvent) => {
+        if (
+          drag ||
+          event.button !== 0 ||
+          event.isPrimary === false ||
+          !canResize()
+        ) {
+          return;
+        }
+        const position = positionOfCurrentNode();
+        const startWidths = startingColumnWidths(currentNode.attrs.widths, currentNode.childCount);
+        const width = availableWidth();
+        if (
+          position === null ||
+          startWidths === null ||
+          width === null ||
+          view.state.doc.nodeAt(position) !== currentNode
+        ) {
+          return;
+        }
+        event.preventDefault();
+        try {
+          handle.focus({ preventScroll: true });
+        } catch {
+          handle.focus();
+        }
+        drag = {
+          pointerId: event.pointerId,
+          pairIndex,
+          startX: event.clientX,
+          startWidths,
+          sourceWidths: typeof currentNode.attrs.widths === 'string' ? currentNode.attrs.widths : null,
+          availableWidth: width,
+          position,
+          sourceNode: currentNode,
+          sourceDoc: view.state.doc,
+          handle,
+          pane: dom.closest<HTMLElement>('.pane'),
+        };
+        try {
+          handle.setPointerCapture(event.pointerId);
+        } catch {
+          // Window listeners still follow the pointer if capture is unsupported.
+        }
+        window.addEventListener('pointermove', moveDrag, true);
+        window.addEventListener('pointerup', endDrag, true);
+        window.addEventListener('pointercancel', onPointerCancel, true);
+        window.addEventListener('keydown', onWindowKeyDown, true);
+        window.addEventListener('focusin', onWindowFocusIn, true);
+        paint();
+      };
+
+      const onLayoutChange = () => {
+        if (drag && !dragIsCurrent(drag)) cancelDrag();
+        paint();
+      };
+
+      function observeCurrentPane(): void {
+        const pane = dom.closest<HTMLElement>('.pane');
+        if (pane === observedPane) return;
+        paneObserver?.disconnect();
+        paneObserver = null;
+        observedPane = pane;
+        if (pane && typeof MutationObserver !== 'undefined') {
+          paneObserver = new MutationObserver(onLayoutChange);
+          paneObserver.observe(pane, { attributes: true, attributeFilter: ['class', 'data-size'] });
+        }
+      }
+
+      for (let index = 0; index < node.childCount - 1; index++) {
+        const handle = document.createElement('div');
+        handle.className = 'column-layout-resize-handle';
+        handle.dataset.columnPair = `${index + 1}-${index + 2}`;
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-orientation', 'vertical');
+        handle.tabIndex = -1;
+        handle.contentEditable = 'false';
+        handle.hidden = true;
+        handle.addEventListener('focus', () => setFocusedEditor(editor));
+        handle.addEventListener('pointerdown', (event) => startDrag(index, handle, event));
+        handle.addEventListener('keydown', (event) => {
+          if (drag !== null) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.key === 'Escape') cancelDrag(drag.pointerId);
+            return;
+          }
+          if (
+            !canResize() ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            (event.shiftKey && event.key.toLowerCase() !== 'r')
+          )
+            return;
+          const action =
+            event.key === 'ArrowLeft' || event.key === 'ArrowDown'
+              ? 'decrease'
+              : event.key === 'ArrowRight' || event.key === 'ArrowUp'
+                ? 'increase'
+                : event.key === 'Home'
+                  ? 'minimum'
+                  : event.key === 'End'
+                    ? 'maximum'
+                    : event.key.toLowerCase() === 'r'
+                      ? 'restore'
+                      : null;
+          if (action === null) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (action === 'restore') restoreEqualWidths(handle);
+          else changePairFromKeyboard(index, action, handle);
+        });
+        handle.addEventListener('lostpointercapture', (event) => {
+          cancelDrag((event as PointerEvent).pointerId);
+        });
+        handles.push(handle);
+      }
+      restoreButton.addEventListener('keydown', (event) => {
+        if (drag === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Escape') cancelDrag(drag.pointerId);
+      });
+      dom.append(...handles, restoreButton);
+
+      paint();
+      const resizeObserver =
+        typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(onLayoutChange);
+      resizeObserver?.observe(contentDOM);
+      const editabilityObserver =
+        typeof MutationObserver === 'undefined' ? null : new MutationObserver(onLayoutChange);
+      editabilityObserver?.observe(view.dom, {
+        attributes: true,
+        attributeFilter: ['contenteditable'],
+        subtree: true,
+      });
+      window.addEventListener('resize', onLayoutChange);
+
+      return {
+        dom,
+        contentDOM,
+        update(updated) {
+          if (updated.type !== currentNode.type || updated.childCount !== handles.length + 1) return false;
+          if (updated !== currentNode) cancelDrag();
+          currentNode = updated;
+          previewWidths = null;
+          paint();
+          return true;
+        },
+        stopEvent: (event) => !(event.target instanceof HTMLElement && contentDOM.contains(event.target)),
+        ignoreMutation: (mutation) => {
+          if (mutation.type === 'selection') return false;
+          if (
+            mutation.type === 'attributes' &&
+            mutation.target === contentDOM &&
+            (mutation.attributeName === 'style' ||
+              (mutation.attributeName === 'data-widths' &&
+                contentDOM.getAttribute('data-widths') === committedWidthsAttribute()))
+          ) {
+            return true;
+          }
+          return !(mutation.target instanceof HTMLElement && contentDOM.contains(mutation.target));
+        },
+        destroy() {
+          cancelDrag(undefined, false);
+          resizeObserver?.disconnect();
+          editabilityObserver?.disconnect();
+          paneObserver?.disconnect();
+          window.removeEventListener('resize', onLayoutChange);
+          previewWidths = null;
+        },
+      };
+    };
   },
 
   addCommands() {

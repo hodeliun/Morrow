@@ -8,7 +8,7 @@ import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import { E003_FUTURE_MARKER, E003_FUTURE_MARKER_PATH } from '../../storage/fixtures/e003-fork-compatibility';
 import { setSession } from '../workspace';
-import { PageView } from './PageView';
+import { outlined, PageView } from './PageView';
 
 let seq = 0;
 const newId = () => `ui-id-${++seq}`;
@@ -19,6 +19,35 @@ afterEach(() => {
 });
 
 describe('PageView protected read-only fallback', () => {
+  it('keeps a heading in the seventh editor column visible to the page outline', () => {
+    const prose = document.createElement('div');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'columns-editor';
+    const grid = document.createElement('div');
+    grid.className = 'columns';
+    grid.setAttribute('data-columns', '');
+    wrapper.append(grid);
+    let seventhHeading: HTMLHeadingElement | null = null;
+    for (let index = 0; index < 7; index++) {
+      const column = document.createElement('div');
+      column.className = 'column';
+      column.setAttribute('data-column', '');
+      if (index === 6) {
+        seventhHeading = document.createElement('h2');
+        seventhHeading.textContent = 'Seventh column heading';
+        Object.defineProperty(seventhHeading, 'getClientRects', { value: () => [{}] });
+        column.append(seventhHeading);
+      }
+      grid.append(column);
+    }
+    prose.append(wrapper);
+
+    expect(wrapper.hasAttribute('data-columns')).toBe(false);
+    expect(grid.hasAttribute('data-columns')).toBe(true);
+    expect(seventhHeading).not.toBeNull();
+    expect(outlined(seventhHeading!, prose)).toBe(true);
+  });
+
   it('renders protected reason banner and raw read-only source without an active editor', async () => {
     const vault = new MemoryVault({
       [E003_FUTURE_MARKER_PATH]: E003_FUTURE_MARKER,
