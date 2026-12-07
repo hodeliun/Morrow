@@ -35,6 +35,7 @@ export class WorkspaceWriteError extends Error {
     readonly code: string,
     message: string,
     readonly retryable: boolean,
+    readonly beforeMutation = false,
   ) {
     super(message);
     this.name = 'WorkspaceWriteError';

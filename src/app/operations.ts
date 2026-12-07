@@ -46,6 +46,7 @@ import {
   workspaceMarkdownFiles,
 } from '../core/portability';
 import { inspectDatabaseDependencies } from '../core/databaseDependencies';
+import { inspectInverseRelation, planRelationBatchUpdate, relationTargets } from '../core/relations';
 import { normalizeExtra } from '../core/vault/frontmatter';
 import { sameValue } from '../core/vault/pageFile';
 import type { BackupFile } from '../core/portability';
@@ -783,12 +784,52 @@ export function trashPage(id: PageId): void {
   executeTrash();
 }
 
-export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: string; run: () => void } | undefined {
+export function rowCreationUndoAction(
+  parentId: PageId,
+  id: PageId,
+  explicitPropertyIds: readonly string[] = [],
+): { label: string; run: () => Promise<void> } | undefined {
   const session = getSession();
   const generation = getWorkspaceSessionGeneration();
   const createdState = session.getState();
   const createdPage = createdState.pages[id];
   if (!createdPage || createdPage.parentId !== parentId) return undefined;
+  const explicit = new Set(explicitPropertyIds);
+  const sourceDatabase = createdState.pages[parentId]?.database;
+  const defaultRelations = (sourceDatabase?.properties ?? [])
+    .filter(
+      (property) =>
+        property.type === 'relation' && property.fillMode === 'default' &&
+        (property.defaultRelationRowIds?.length ?? 0) > 0 && !explicit.has(property.id) &&
+        relationTargets(createdPage.properties[property.id] ?? null).length > 0,
+    )
+    .map((property) => {
+      if (property.type !== 'relation') return null;
+      const inverse = inspectInverseRelation(createdState, parentId, property.id);
+      const targetRows = inverse.status === 'valid' && inverse.targetProp
+        ? (property.defaultRelationRowIds ?? [])
+            .map((targetId) => createdState.pages[targetId])
+            .filter((target): target is PageMeta => Boolean(target && relationTargets(createdPage.properties[property.id] ?? null)
+              .some((title) => title.trim().toLowerCase() === displayTitle(target).trim().toLowerCase())))
+            .map((target) => ({
+              id: target.id,
+              parentId: target.parentId,
+              inversePropertyId: inverse.targetProp!.id,
+              inverseValue: target.properties[inverse.targetProp!.id] ?? null,
+              requiresBacklink: relationTargets(target.properties[inverse.targetProp!.id] ?? null)
+                .some((title) => title.trim().toLowerCase() === displayTitle(createdPage).trim().toLowerCase()),
+            }))
+        : [];
+      return {
+        propertyId: property.id,
+        sourceProperty: property,
+        inverseStatus: inverse.status,
+        inverseDatabaseId: inverse.targetDb?.id,
+        inverseProperty: inverse.targetProp,
+        targetRows,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
   const stablePage = (page: PageMeta) => {
     const { lastOpenedAt: _lastOpenedAt, ...content } = page;
     return content;
@@ -796,7 +837,7 @@ export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: st
   const createdSignature = JSON.stringify({ page: stablePage(createdPage), doc: createdState.docs[id] });
   return {
     label: t('toasts.undo'),
-    run: () => {
+    run: async () => {
       if (generation !== getWorkspaceSessionGeneration()) return;
       try {
         if (getSession() !== session) return;
@@ -813,6 +854,91 @@ export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: st
       const currentSignature = JSON.stringify({ page: stablePage(page), doc: current.docs[id] });
       if (currentSignature !== createdSignature) {
         toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+        return;
+      }
+      if (defaultRelations.length > 0) {
+        const currentDatabase = current.pages[parentId];
+        if (currentDatabase?.kind !== 'database' || !currentDatabase.database) {
+          toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+          return;
+        }
+        const protectedIds = new Set<PageId>([
+          ...session.unreadable,
+          ...session.protectedReasons.keys(),
+        ]);
+        const updates: Array<{ rowId: PageId; propId: string; value: null }> = [];
+        for (const relation of defaultRelations) {
+          const sourceProp = currentDatabase.database.properties.find(
+            (property) => property.id === relation.propertyId,
+          );
+          const inverse = inspectInverseRelation(current, parentId, relation.propertyId);
+          if (
+            !sourceProp || !sameValue(sourceProp, relation.sourceProperty) ||
+            inverse.status !== relation.inverseStatus ||
+            (inverse.targetDb?.id ?? undefined) !== relation.inverseDatabaseId ||
+            !sameValue(inverse.targetProp ?? null, relation.inverseProperty ?? null)
+          ) {
+            toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+            return;
+          }
+          for (const target of relation.targetRows) {
+            const currentTarget = current.pages[target.id];
+            if (
+              !currentTarget || currentTarget.parentId !== target.parentId || currentTarget.trashedAt !== null ||
+              !sameValue(currentTarget.properties[target.inversePropertyId] ?? null, target.inverseValue)
+            ) {
+              toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+              return;
+            }
+          }
+          updates.push({ rowId: id, propId: relation.propertyId, value: null });
+        }
+        const plan = planRelationBatchUpdate(current, updates, { protectedIds, now: Date.now() });
+        if (!plan.ok) {
+          toast(plan.reason, { tone: 'error' });
+          return;
+        }
+        const touched = new Set(plan.touchedCells.map((cell) => `${cell.rowId}\0${cell.propertyId}`));
+        if (
+          defaultRelations.some((relation) =>
+            relation.targetRows.some(
+              (target) =>
+                target.requiresBacklink && !touched.has(`${target.id}\0${target.inversePropertyId}`),
+            ),
+          )
+        ) {
+          toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+          return;
+        }
+        const undoCheckPages = new Set<PageId>([id, parentId]);
+        for (const relation of defaultRelations) {
+          if (relation.sourceProperty.relation) undoCheckPages.add(relation.sourceProperty.relation);
+          if (relation.inverseDatabaseId) undoCheckPages.add(relation.inverseDatabaseId);
+          for (const targetId of relation.sourceProperty.defaultRelationRowIds ?? []) {
+            undoCheckPages.add(targetId);
+            const target = createdState.pages[targetId];
+            if (target?.parentId) undoCheckPages.add(target.parentId);
+          }
+          for (const target of relation.targetRows) {
+            undoCheckPages.add(target.id);
+            if (target.parentId) undoCheckPages.add(target.parentId);
+          }
+        }
+        const trashed = await session.applyDefaultRelationBatch(id, [
+          ...plan.commands,
+          { type: 'page.trash', id, now: Date.now() },
+        ], current, [...undoCheckPages]);
+        if (!trashed.ok) {
+          toast(trashed.error, { tone: 'error' });
+          return;
+        }
+        if (generation !== getWorkspaceSessionGeneration()) return;
+        try {
+          if (getSession() !== session) return;
+        } catch {
+          return;
+        }
+        toast(t('toasts.movedToTrash', { title: displayTitle(page) }));
         return;
       }
       trashPage(id);

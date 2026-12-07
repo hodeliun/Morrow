@@ -150,6 +150,8 @@ export interface PropDef {
   // manual values are the default; defaults are materialized once when a row is created
   fillMode?: 'manual' | 'default' | 'calculated';
   defaultValue?: PropValue;
+  /** Stable row identities for relation defaults; cells still store current unique display titles. */
+  defaultRelationRowIds?: PageId[];
   /** A numeric default assigned monotonically as rows are created, independent of format.step. */
   defaultSequence?: { start: number; increment: number };
   /** Persisted high-water mark so deletes, undo and restores never reuse assigned values. */

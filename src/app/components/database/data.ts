@@ -30,6 +30,39 @@ import {
   runAll,
 } from '../../workspace';
 import { rowInsertionIndex } from '../../../core/rowOperations';
+import type { WorkspaceSession } from '../../../storage/session';
+
+interface PendingDefaultRowCreation {
+  readonly id: PageId;
+  readonly requestSignature: string;
+  readonly pageSignature: string;
+}
+
+const pendingDefaultRowCreations = new WeakMap<WorkspaceSession, Map<string, PendingDefaultRowCreation>>();
+
+function pendingCreationsFor(session: WorkspaceSession): Map<string, PendingDefaultRowCreation> {
+  let pending = pendingDefaultRowCreations.get(session);
+  if (!pending) {
+    pending = new Map();
+    pendingDefaultRowCreations.set(session, pending);
+  }
+  return pending;
+}
+
+function createdRowSignature(session: WorkspaceSession, id: PageId): string | null {
+  const state = session.getState();
+  const page = state.pages[id];
+  if (!page) return null;
+  const { lastOpenedAt: _lastOpenedAt, ...stablePage } = page;
+  return JSON.stringify({ page: stablePage, doc: state.docs[id] });
+}
+
+function notifyDefaultRowSaveFailure(session: WorkspaceSession): void {
+  toast(
+    session.saveStatus.error ?? 'The row could not be saved. Retry the same create action before closing the workspace.',
+    { tone: 'error' },
+  );
+}
 
 export function databaseOf(id: PageId): DatabaseDef | null {
   return getState().pages[id]?.database ?? null;
@@ -155,10 +188,58 @@ export async function createRowAsync(
     isAnchorVisible?: () => boolean;
   },
 ): Promise<PageId | null> {
-  const id = requestedId ?? newId();
-  const capturedSession = position ? getSession() : null;
-  const sessionGeneration = position ? getWorkspaceSessionGeneration() : null;
-  const currentState = getState();
+  const capturedSession = getSession();
+  const sessionGeneration = getWorkspaceSessionGeneration();
+  const currentState = capturedSession.getState();
+  const positionKey = position ? [position.anchorRowId, position.placement] : null;
+  const requestSignature = JSON.stringify([dbId, title, values, positionKey]);
+  const requestKey = requestedId ? `id:${requestedId}` : `request:${requestSignature}`;
+  const pending = pendingCreationsFor(capturedSession);
+  const previous = pending.get(requestKey);
+  const id = requestedId ?? previous?.id ?? newId();
+  const sourceDatabase = currentState.pages[dbId]?.database;
+  const defaultRelationProperties = sourceDatabase?.properties.filter(
+    (property) =>
+      property.type === 'relation' && property.fillMode === 'default' &&
+      (property.defaultRelationRowIds?.length ?? 0) > 0 && !Object.hasOwn(values, property.id),
+  ) ?? [];
+  const requiresDurableDefaultSave = defaultRelationProperties.length > 0;
+
+  if (!previous && currentState.pages[id]) {
+    toast('That row ID is already in use. Retry with a new create action.', { tone: 'error' });
+    return null;
+  }
+
+  if (previous) {
+    if (previous.requestSignature !== requestSignature) {
+      toast('The pending row changed. Retry its original values before creating another row.', { tone: 'error' });
+      return null;
+    }
+    if (createdRowSignature(capturedSession, previous.id) !== previous.pageSignature) {
+      toast('The pending row changed and cannot be retried safely.', { tone: 'error' });
+      return null;
+    }
+    if (!(await capturedSession.flush())) {
+      notifyDefaultRowSaveFailure(capturedSession);
+      return null;
+    }
+    capturedSession.clearDefaultRowCreationPending(previous.id);
+    pending.delete(requestKey);
+    return isCurrentWorkspaceSession(capturedSession, sessionGeneration) ? previous.id : null;
+  }
+
+  // A prior defaulted row can be retried by the autosave timer, but it remains guarded until an
+  // explicit create action confirms the pending write. Do not stack another create on that state.
+  if (capturedSession.pendingDefaultRowCreationIds.length > 0) {
+    if (!(await capturedSession.flush())) {
+      notifyDefaultRowSaveFailure(capturedSession);
+      return null;
+    }
+    capturedSession.clearAllDefaultRowCreationsPending();
+    pending.clear();
+  }
+  if (!isCurrentWorkspaceSession(capturedSession, sessionGeneration)) return null;
+
   const index = position
     ? rowInsertionIndex(currentState, dbId, position.anchorRowId, position.placement)
     : null;
@@ -176,8 +257,9 @@ export async function createRowAsync(
     properties: values,
     ...(index !== null ? { index } : {}),
   };
-  if (databaseHasSequenceDefaults(databaseOf(dbId))) {
-    const resolveIndex = position && capturedSession && sessionGeneration !== null
+  if (databaseHasSequenceDefaults(sourceDatabase)) {
+    if (requiresDurableDefaultSave) capturedSession.beginDefaultRowCreation(id);
+    const resolveIndex = position
       ? (state: ReturnType<typeof getState>) => {
           if (
             !isCurrentWorkspaceSession(capturedSession, sessionGeneration) ||
@@ -202,10 +284,48 @@ export async function createRowAsync(
         }
       : undefined;
     const result = await createSequencedDatabaseRow(command, resolveIndex);
-    return result.ok ? result.value : null;
+    if (!requiresDurableDefaultSave && !result.ok) return null;
+    if (!result.ok && !capturedSession.getState().pages[id]) {
+      if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
+      return null;
+    }
+    if (!result.ok && capturedSession.getState().pages[id]?.parentId !== dbId) {
+      if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
+      return null;
+    }
+    if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
+  } else {
+    if (requiresDurableDefaultSave) {
+      const result = await capturedSession.applyDefaultRelationBatch(id, [command], currentState);
+      if (!result.ok) {
+        if (result.staged) {
+          const pageSignature = createdRowSignature(capturedSession, id);
+          if (pageSignature) pending.set(requestKey, { id, requestSignature, pageSignature });
+        }
+        toast(result.error, { tone: 'error' });
+        return null;
+      }
+      return isCurrentWorkspaceSession(capturedSession, sessionGeneration) ? id : null;
+    }
+    const result = run(command);
+    if (!result.ok) return null;
   }
-  const result = run(command);
-  return result.ok ? id : null;
+
+  if (!requiresDurableDefaultSave) return id;
+  capturedSession.markDefaultRowCreationPending(id);
+  const pageSignature = createdRowSignature(capturedSession, id);
+  if (!pageSignature) {
+    capturedSession.clearDefaultRowCreationPending(id);
+    return null;
+  }
+  pending.set(requestKey, { id, requestSignature, pageSignature });
+  if (!(await capturedSession.flush())) {
+    notifyDefaultRowSaveFailure(capturedSession);
+    return null;
+  }
+  capturedSession.clearDefaultRowCreationPending(id);
+  pending.delete(requestKey);
+  return isCurrentWorkspaceSession(capturedSession, sessionGeneration) ? id : null;
 }
 
 export function titleLabelConflicts(database: DatabaseDef, label: string): boolean {

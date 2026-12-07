@@ -451,7 +451,8 @@ export interface DesktopBridge {
   platform: string;
   version: string;
   dataPath: string;
-  onCommand(listener: (id: string) => void): () => void;
+  onCommand(listener: (id: string, attempt?: number) => void | boolean | Promise<void | boolean>): () => void;
+  vetoClose?(attempt: number): Promise<void>;
   onZoom?(listener: (percent: number) => void): () => void;
   // the colour of the page, for the window behind it
   setTheme(theme: 'light' | 'dark', color?: string): void;

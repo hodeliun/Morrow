@@ -122,7 +122,7 @@ describe('row defaults through vault persistence', () => {
     if (!undo) throw new Error('The row undo action was not available.');
     const beforeOpen = session.getState().pages[id]!;
     expect(session.execute({ type: 'page.markOpened', id, now: 4 }).ok).toBe(true);
-    undo.run();
+    await undo.run();
     expect(session.getState().pages[id]?.trashedAt).not.toBeNull();
     expect(session.getState().pages[id]?.id).toBe(beforeOpen.id);
     expect(session.execute({ type: 'page.restore', id }).ok).toBe(true);
@@ -193,7 +193,7 @@ describe('row defaults through vault persistence', () => {
     ]);
     if (!secondDatabase.ok) throw new Error(secondDatabase.error);
     setSession(second);
-    undo.run();
+    await undo.run();
     expect(first.getState().pages[firstId]?.trashedAt).toBeNull();
     expect(second.getState().pages[firstId]?.trashedAt).toBeNull();
     await first.close();

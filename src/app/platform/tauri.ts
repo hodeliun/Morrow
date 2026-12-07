@@ -30,7 +30,7 @@ declare global {
   }
 }
 
-type Listener = (id: string) => void | Promise<void>;
+type Listener = (id: string, attempt?: number) => void | boolean | Promise<void | boolean>;
 
 // a listener that can be removed straight away, though tauri hands back its remover a moment later
 function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
@@ -159,14 +159,21 @@ export function tauriBridge(): DesktopBridge | null {
       }
     },
   );
-  const run = (id: string) =>
-    Promise.all([...listeners].map((listener) => Promise.resolve(listener(id)).catch(() => undefined)));
+  const run = async (id: string, attempt?: number) => {
+    const results = await Promise.all(
+      [...listeners].map((listener) => Promise.resolve(listener(id, attempt)).catch(() => undefined)),
+    );
+    return results.every((result) => result !== false);
+  };
 
   subscribe<string>('morrow:command', (id) => {
     if (typeof id !== 'string') return;
-    const done = run(id);
-    // the native side waits for this before closing the window
-    if (id === 'app.prepareToClose') void done.finally(() => invoke('close_ready'));
+    void run(id);
+  });
+
+  subscribe<number>('morrow:prepare-to-close', (attempt) => {
+    const done = run('app.prepareToClose', attempt);
+    void done.then((ready) => invoke('close_ready', { attempt, ready })).catch(() => {});
   });
 
   // the quick capture box is a window of its own without the main window's buttons
@@ -212,6 +219,7 @@ export function tauriBridge(): DesktopBridge | null {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    vetoClose: (attempt) => invoke('close_ready', { attempt, ready: false }),
     onZoom(listener) {
       zoomListeners.add(listener);
       return () => zoomListeners.delete(listener);

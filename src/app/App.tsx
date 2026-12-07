@@ -261,13 +261,48 @@ function useLifecycle() {
     window.addEventListener('beforeunload', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibility);
 
-    const unsubscribe = desktop?.onCommand(async (id) => {
+    let closePreparations = 0;
+    const releaseCloseFence = () => {
+      closePreparations = Math.max(0, closePreparations - 1);
+      if (closePreparations === 0 && !session.hasDefaultRowCreationInFlight) session.setMutationFenced(false);
+    };
+    const unsubscribe = desktop?.onCommand(async (id, closeAttempt) => {
       if (id === 'app.prepareToClose') {
         commitEditors();
         flushPlaces();
+        closePreparations += 1;
+        session.setMutationFenced(true);
+        const hasDefaultCreationPending = session.pendingDefaultRowCreationIds.length > 0;
+        if (hasDefaultCreationPending && closeAttempt !== undefined) {
+          try {
+            await desktop?.vetoClose?.(closeAttempt);
+          } catch {
+            releaseCloseFence();
+            return false;
+          }
+        }
+        if (hasDefaultCreationPending) {
+          let saved = false;
+          try {
+            saved = await session.flush();
+          } catch {
+            // Keep the row retryable and let the native veto hold this close attempt.
+          }
+          releaseCloseFence();
+          if (!saved || session.pendingDefaultRowCreationIds.length > 0) {
+            toast(
+              session.saveStatus.error ??
+                'A row with relation defaults is still waiting to save. Retry the same create action before closing.',
+              { tone: 'error' },
+            );
+          } else {
+            toast('A row with relation defaults was being created. Review its result, then close again.', { tone: 'info' });
+          }
+          return false;
+        }
         await session.flush();
         await writeAutoBackup();
-        return;
+        return true;
       }
       if (id.startsWith('page:')) {
         if (getState().pages[id.slice(5)]) openPage(id.slice(5));

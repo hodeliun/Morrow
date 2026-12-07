@@ -221,7 +221,7 @@ export function FormView({
         setTitle('');
         setAnswers({});
       }
-      const action = rowCreationUndoAction(dbId, id);
+      const action = rowCreationUndoAction(dbId, id, Object.keys(values));
       toast(t('database.formSent'), action ? { action, durationMs: 5000 } : { durationMs: 2500 });
     }
   };

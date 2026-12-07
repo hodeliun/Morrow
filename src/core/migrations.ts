@@ -243,7 +243,7 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       : undefined;
   const fillMode = ['manual', 'default', 'calculated'].includes(raw.fillMode as string)
     ? (raw.fillMode as PropDef['fillMode'])
-    : defaultSequence
+    : defaultSequence || raw.defaultRelationRowIds !== undefined
       ? 'default'
       : undefined;
   const formulaBindings =
@@ -251,6 +251,20 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
       ? normalizeFormulaBindings(raw.formula.slice(0, 2000), raw.formulaBindings)
       : [];
   const defaultValue = Object.hasOwn(raw, 'defaultValue') ? normalizeValue(raw.defaultValue) : undefined;
+  const rawDefaultRelationRowIds = raw.defaultRelationRowIds;
+  const defaultRelationRowIds = Array.isArray(rawDefaultRelationRowIds)
+    ? rawDefaultRelationRowIds.filter((id): id is string => validId(id))
+    : undefined;
+  if (
+    Object.hasOwn(raw, 'defaultRelationRowIds') &&
+    (raw.type !== 'relation' || !Array.isArray(rawDefaultRelationRowIds) ||
+      rawDefaultRelationRowIds.length > 200 ||
+      defaultRelationRowIds?.length !== rawDefaultRelationRowIds.length ||
+      new Set(defaultRelationRowIds ?? []).size !== defaultRelationRowIds?.length ||
+      (raw.relationLimit === 'single' && (defaultRelationRowIds?.length ?? 0) > 1) ||
+      raw.defaultValue !== undefined || raw.defaultFormula !== undefined ||
+      (raw.fillMode !== undefined && raw.fillMode !== 'default'))
+  ) return null;
   const defaultFormula =
     raw.type !== 'button' && typeof raw.defaultFormula === 'string'
       ? raw.defaultFormula.slice(0, 2000)
@@ -382,6 +396,7 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(description ? { description } : {}),
     ...(raw.type !== 'button' && fillMode ? { fillMode } : {}),
     ...(raw.type !== 'button' && defaultValue !== undefined ? { defaultValue } : {}),
+    ...(defaultRelationRowIds !== undefined ? { defaultRelationRowIds } : {}),
     ...(defaultSequence ? { defaultSequence } : {}),
     ...(sequenceNext !== undefined ? { sequenceNext: sequenceNext as number } : {}),
     ...(defaultFormula !== undefined ? { defaultFormula } : {}),

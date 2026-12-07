@@ -1103,7 +1103,7 @@ async function newRowAndOpen(dbId: PageId, values: Record<string, PropValue>): P
   const generation = getWorkspaceSessionGeneration();
   const id = await createRowAsync(dbId, values);
   if (id && isCurrentWorkspaceSession(capturedSession, generation)) {
-    const action = rowCreationUndoAction(dbId, id);
+    const action = rowCreationUndoAction(dbId, id, Object.keys(values));
     toast(t('database.rowCreated'), action ? { action } : {});
     openPage(id);
   }

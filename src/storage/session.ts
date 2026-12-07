@@ -68,21 +68,46 @@ export interface TemplateBatchInput {
   commands: Command[];
 }
 
+export type DefaultRelationBatchResult =
+  | { ok: true; value: WorkspaceState; staged: true }
+  | { ok: false; error: string; staged: boolean };
+
 function sequenceHighWaterKey(databaseId: PageId, propertyId: string): string {
   return `${databaseId}\0${propertyId}`;
 }
 
-function defaultSourceDatabase(state: WorkspaceState, command: Command): PageId | null {
-  if (command.type !== 'page.create' || !command.parentId) return null;
+function defaultRelationCheckPages(state: WorkspaceState, command: Command): PageId[] {
+  if (command.type !== 'page.create' || !command.parentId) return [];
   const database = state.pages[command.parentId]?.database;
-  if (!database) return null;
-  return database.properties.some(
+  if (!database) return [];
+  const pages = new Set<PageId>();
+  if (
+    database.properties.some(
+      (property) =>
+        property.fillMode === 'default' &&
+        (Object.hasOwn(property, 'defaultValue') || Object.hasOwn(property, 'defaultRelationRowIds') ||
+          Boolean(property.defaultFormula) || Boolean(property.defaultSequence)),
+    )
+  ) pages.add(command.parentId);
+  for (const property of database.properties) {
+    if (
+      property.type !== 'relation' || property.fillMode !== 'default' ||
+      property.defaultRelationRowIds === undefined || Object.hasOwn(command.properties ?? {}, property.id)
+    ) continue;
+    if (property.relation) pages.add(property.relation);
+    for (const rowId of property.defaultRelationRowIds) pages.add(rowId);
+  }
+  return [...pages];
+}
+
+function appliesDefaultRelationRows(state: WorkspaceState, command: Command): command is Extract<Command, { type: 'page.create' }> {
+  if (command.type !== 'page.create' || !command.parentId) return false;
+  const database = state.pages[command.parentId]?.database;
+  return Boolean(database?.properties.some(
     (property) =>
-      property.fillMode === 'default' &&
-      (Object.hasOwn(property, 'defaultValue') || Boolean(property.defaultFormula) || Boolean(property.defaultSequence)),
-  )
-    ? command.parentId
-    : null;
+      property.type === 'relation' && property.fillMode === 'default' &&
+      (property.defaultRelationRowIds?.length ?? 0) > 0 && !Object.hasOwn(command.properties ?? {}, property.id),
+  ));
 }
 
 function randomSessionId(): string {
@@ -96,9 +121,12 @@ export class WorkspaceSession {
   private state: WorkspaceState;
   private closed = false;
   private mutationFenced = false;
+  private scopedMutationFences = 0;
   private readonly listeners = new Set<() => void>();
   private readonly closeListeners = new Set<() => void>();
   private readonly mutationFenceListeners = new Set<() => void>();
+  private readonly pendingDefaultRowCreations = new Set<PageId>();
+  private readonly inFlightDefaultRowCreations = new Set<PageId>();
   private readonly pilotDataSessionId = randomSessionId();
   private readonly noteStyleSessionId = randomSessionId();
   private noteStyleRevisionClock = 0;
@@ -530,12 +558,61 @@ export class WorkspaceSession {
   }
 
   get isMutationFenced(): boolean {
-    return this.mutationFenced;
+    return this.mutationFenced || this.scopedMutationFences > 0;
+  }
+
+  get pendingDefaultRowCreationIds(): readonly PageId[] {
+    return [...new Set([...this.pendingDefaultRowCreations, ...this.inFlightDefaultRowCreations])];
+  }
+
+  get hasDefaultRowCreationInFlight(): boolean {
+    return this.inFlightDefaultRowCreations.size > 0;
+  }
+
+  markDefaultRowCreationPending(id: PageId): void {
+    this.pendingDefaultRowCreations.add(id);
+  }
+
+  clearDefaultRowCreationPending(id: PageId): void {
+    this.pendingDefaultRowCreations.delete(id);
+  }
+
+  clearAllDefaultRowCreationsPending(): void {
+    this.pendingDefaultRowCreations.clear();
+  }
+
+  beginDefaultRowCreation(id: PageId): void {
+    this.inFlightDefaultRowCreations.add(id);
+  }
+
+  finishDefaultRowCreation(id: PageId): void {
+    this.inFlightDefaultRowCreations.delete(id);
   }
 
   setMutationFenced(fenced: boolean): void {
     if (this.mutationFenced === fenced) return;
+    const wasFenced = this.isMutationFenced;
     this.mutationFenced = fenced;
+    if (wasFenced === this.isMutationFenced) return;
+    this.notifyMutationFenceListeners();
+  }
+
+  /** Holds the mutation fence for one async lifecycle operation without releasing other owners' fences. */
+  acquireMutationFence(): () => void {
+    const wasFenced = this.isMutationFenced;
+    this.scopedMutationFences += 1;
+    if (!wasFenced) this.notifyMutationFenceListeners();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const wasHeld = this.isMutationFenced;
+      this.scopedMutationFences = Math.max(0, this.scopedMutationFences - 1);
+      if (wasHeld !== this.isMutationFenced) this.notifyMutationFenceListeners();
+    };
+  }
+
+  private notifyMutationFenceListeners(): void {
     for (const listener of [...this.mutationFenceListeners]) {
       try {
         listener();
@@ -1310,6 +1387,7 @@ export class WorkspaceSession {
 
       const databaseId = command.parentId;
       this.activeSequenceReservations.add(databaseId);
+      let relationBatchFenced = false;
       try {
         if (!(await this.queue.flush())) {
           return fail(
@@ -1395,6 +1473,12 @@ export class WorkspaceSession {
           ...this.state.pages,
           [databaseId]: { ...parent, database: databaseWithReservation },
         };
+        const preflightState = { ...this.state, pages: preflightPages };
+        const relationDefaultRefusal = this.validateDefaultRelationTargets(
+          { ...initialCommand.value, properties },
+          preflightState,
+        );
+        if (relationDefaultRefusal) return fail(relationDefaultRefusal);
         const preflight = applyCommand(
           { ...this.state, pages: preflightPages },
           { ...initialCommand.value, properties },
@@ -1432,28 +1516,46 @@ export class WorkspaceSession {
 
         const finalCommand = commandAtCurrentPosition(this.state);
         if (!finalCommand.ok) return fail(finalCommand.error);
+        const finalRelationDefaultRefusal = this.validateDefaultRelationTargets(
+          { ...finalCommand.value, properties },
+          this.state,
+        );
+        if (finalRelationDefaultRefusal) return fail(finalRelationDefaultRefusal);
         const finalPreflight = applyCommand(this.state, { ...finalCommand.value, properties });
         if (!finalPreflight.ok) return fail(finalPreflight.error);
 
+        const durableRelationDefault = appliesDefaultRelationRows(
+          this.state,
+          { ...finalCommand.value, properties },
+        );
+        if (durableRelationDefault) {
+          this.setMutationFenced(true);
+          relationBatchFenced = true;
+        }
         const before = this.state;
         const created = this.executeCommand(
           { ...finalCommand.value, properties },
           undefined,
           undefined,
-          { allowSequenceCreate: true },
+          { allowSequenceCreate: true, allowWhenFenced: durableRelationDefault },
         );
         if (!created.ok) return fail(created.error);
         afterCreate?.(before, created.value);
         if (!(await this.queue.flush())) {
-          return fail(
-            this.queue.status.error ??
-              'The sequence was reserved, but the row could not be saved. Retry the same row id to finish saving it.',
-          );
+          const saveError = this.queue.status.error ??
+            'The sequence was reserved, but the row could not be saved. Retry the same row id to finish saving it.';
+          if (durableRelationDefault && this.queue.failedBeforeMutation && this.queue.discardPreMutationConflict()) {
+            this.restoreUnwrittenBatch(before, this.state);
+            this.pendingDefaultRowCreations.delete(command.id);
+            return fail(saveError);
+          }
+          return fail(saveError);
         }
         return ok(command.id);
       } catch (error) {
         return fail(error instanceof Error ? error.message : String(error));
       } finally {
+        if (relationBatchFenced) this.setMutationFenced(false);
         this.activeSequenceReservations.delete(databaseId);
       }
     } finally {
@@ -1521,10 +1623,15 @@ export class WorkspaceSession {
     command: Command,
     pilotDataDatabaseId?: PageId,
     beforeQueue?: () => void,
-    options: { checkPages?: PageId[]; allowSequenceCreate?: boolean; allowSequenceSchemaWrite?: boolean } = {},
+    options: {
+      checkPages?: PageId[];
+      allowSequenceCreate?: boolean;
+      allowSequenceSchemaWrite?: boolean;
+      allowWhenFenced?: boolean;
+    } = {},
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
-    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (this.isMutationFenced && !options.allowWhenFenced) return fail(MUTATION_FENCE_MESSAGE);
     if (command.type === 'page.setNoteStyle')
       return fail('Note styles must be changed through the typed note-style operation.');
     if (
@@ -1542,8 +1649,10 @@ export class WorkspaceSession {
     ) {
       return fail('This database uses sequential defaults. Create the row through the database row creation flow.');
     }
+    const relationDefaultRefusal = this.validateDefaultRelationTargets(command, this.state);
+    if (relationDefaultRefusal) return fail(relationDefaultRefusal);
     const prepared = this.preserveSequenceHighWater(command, this.state);
-    const defaultSource = defaultSourceDatabase(this.state, prepared);
+    const defaultCheckPages = defaultRelationCheckPages(this.state, prepared);
     const result = applyCommand(this.state, prepared);
     if (!result.ok) return result;
     const { state, changes } = result.value;
@@ -1560,6 +1669,7 @@ export class WorkspaceSession {
       }
     }
     this.state = state;
+    if (appliesDefaultRelationRows(this.state, prepared)) this.pendingDefaultRowCreations.add(prepared.id);
     this.bumpNoteStyleRevisions([
       ...(command.type === 'page.markOpened' ? [] : changes.pages),
       ...changes.docs,
@@ -1574,7 +1684,7 @@ export class WorkspaceSession {
       [
         ...new Set([
           ...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []),
-          ...(defaultSource ? [defaultSource] : []),
+          ...defaultCheckPages,
           ...(options.checkPages ?? []),
         ]),
       ],
@@ -1586,6 +1696,95 @@ export class WorkspaceSession {
   // runs several commands as one unit, nothing is applied if any of them fails
   executeAll(commands: Command[]): Result<WorkspaceState> {
     return this.executeBatch(commands);
+  }
+
+  /** Applies a relation-default create or its toast undo as one isolated, durable save batch. */
+  async applyDefaultRelationBatch(
+    rowId: PageId,
+    commands: Command[],
+    expectedState: WorkspaceState = this.state,
+    checkPages: PageId[] = [],
+  ): Promise<DefaultRelationBatchResult> {
+    if (this.closed) return { ok: false, error: 'The workspace session is closed.', staged: false };
+    if (this.isMutationFenced) return { ok: false, error: MUTATION_FENCE_MESSAGE, staged: false };
+    if (this.pendingDefaultRowCreationIds.length > 0) {
+      return {
+        ok: false,
+        error: 'A relation-default row is still saving. Retry it before starting another relation change.',
+        staged: false,
+      };
+    }
+
+    this.beginDefaultRowCreation(rowId);
+    this.setMutationFenced(true);
+    let baseline: WorkspaceState | undefined;
+    let staged = false;
+    try {
+      if (!(await this.queue.flush())) {
+        return {
+          ok: false,
+          error: this.queue.status.error ?? 'Pending changes could not be saved before the relation change.',
+          staged: false,
+        };
+      }
+      if (this.state !== expectedState) {
+        return {
+          ok: false,
+          error: 'The workspace changed while saves finished. Review the relation change and retry.',
+          staged: false,
+        };
+      }
+      baseline = this.state;
+      this.pendingDefaultRowCreations.add(rowId);
+      const result = this.executeBatch(commands, undefined, undefined, {
+        allowWhenFenced: true,
+        checkPages,
+      });
+      if (!result.ok) {
+        this.pendingDefaultRowCreations.delete(rowId);
+        return { ok: false, error: result.error, staged: false };
+      }
+      staged = this.state !== baseline;
+      if (!staged) {
+        this.pendingDefaultRowCreations.delete(rowId);
+        return { ok: true, value: result.value, staged: true };
+      }
+      if (await this.queue.flush()) {
+        this.pendingDefaultRowCreations.delete(rowId);
+        return { ok: true, value: this.state, staged: true };
+      }
+
+      const error = this.queue.status.error ?? 'The relation change is waiting for a durable save.';
+      if (
+        baseline && this.queue.failedBeforeMutation && this.queue.discardPreMutationConflict()
+      ) {
+        this.restoreUnwrittenBatch(baseline, this.state);
+        this.pendingDefaultRowCreations.delete(rowId);
+        staged = false;
+      }
+      return { ok: false, error, staged };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        staged,
+      };
+    } finally {
+      this.finishDefaultRowCreation(rowId);
+      this.setMutationFenced(false);
+    }
+  }
+
+  private restoreUnwrittenBatch(baseline: WorkspaceState, stagedState: WorkspaceState): void {
+    const affected = new Set<PageId>();
+    for (const id of new Set([...Object.keys(baseline.pages), ...Object.keys(stagedState.pages)])) {
+      if (baseline.pages[id] !== stagedState.pages[id] || baseline.docs[id] !== stagedState.docs[id]) affected.add(id);
+    }
+    this.state = baseline;
+    this.bumpNoteStyleRevisions([...affected]);
+    this.rememberSequenceHighWater(baseline);
+    this.refreshPilotDataRevisions(baseline);
+    for (const listener of this.listeners) listener();
   }
 
   /** Moves one previewed row through the normal save queue, fenced until its durable journal completes. */
@@ -1731,7 +1930,8 @@ export class WorkspaceSession {
     )
       return fail('The target page changed while this template was being prepared. Review it and try again.');
     let draft = this.state;
-    const defaultSources = new Set<PageId>();
+    const defaultCheckPages = new Set<PageId>();
+    const defaultCreatedRows = new Set<PageId>();
     const all = { pages: new Set<PageId>(), docs: new Set<PageId>(), removed: new Set<PageId>() };
     for (const command of commands) {
       if (command.type === 'database.set' && this.activeSequenceReservations.has(command.id)) {
@@ -1744,11 +1944,13 @@ export class WorkspaceSession {
       ) {
         return fail('This database uses sequential defaults. Create the row through the database row creation flow.');
       }
+      const relationDefaultRefusal = this.validateDefaultRelationTargets(command, draft);
+      if (relationDefaultRefusal) return fail(relationDefaultRefusal);
       const prepared = this.preserveSequenceHighWater(command, draft);
-      const defaultSource = defaultSourceDatabase(draft, prepared);
-      if (defaultSource) defaultSources.add(defaultSource);
+      for (const id of defaultRelationCheckPages(draft, prepared)) defaultCheckPages.add(id);
       const result = applyCommand(draft, prepared);
       if (!result.ok) return result;
+      if (appliesDefaultRelationRows(draft, prepared)) defaultCreatedRows.add(prepared.id);
       draft = result.value.state;
       for (const id of result.value.changes.pages) all.pages.add(id);
       for (const id of result.value.changes.docs) all.docs.add(id);
@@ -1784,6 +1986,7 @@ export class WorkspaceSession {
       }
     }
     this.state = draft;
+    for (const id of defaultCreatedRows) this.pendingDefaultRowCreations.add(id);
     this.bumpNoteStyleRevisions([...all.pages, ...all.docs, ...all.removed]);
     this.rememberSequenceHighWater(draft);
     this.refreshPilotDataRevisions(this.state);
@@ -1794,7 +1997,7 @@ export class WorkspaceSession {
       [
         ...new Set([
           ...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []),
-          ...defaultSources,
+          ...defaultCheckPages,
           ...(options.checkPages ?? []),
         ]),
       ],
@@ -1805,7 +2008,10 @@ export class WorkspaceSession {
   }
 
   flush(): Promise<boolean> {
-    return this.queue.flush();
+    return this.queue.flush().then((saved) => {
+      if (saved && this.inFlightDefaultRowCreations.size === 0) this.pendingDefaultRowCreations.clear();
+      return saved;
+    });
   }
 
   markInitialized(): Promise<void> {
@@ -1988,6 +2194,44 @@ export class WorkspaceSession {
     return ids;
   }
 
+  private validateDefaultRelationTargets(command: Command, state: WorkspaceState): string | null {
+    if (command.type !== 'page.create' || !command.parentId) return null;
+    const database = state.pages[command.parentId]?.database;
+    if (!database) return null;
+    const protectedIds = this.protectedPilotIds();
+    for (const property of database.properties) {
+      if (
+        property.type !== 'relation' || property.fillMode !== 'default' ||
+        property.defaultRelationRowIds === undefined || Object.hasOwn(command.properties ?? {}, property.id)
+      ) continue;
+      if (property.relation) {
+        const targetDatabase = state.pages[property.relation];
+        if (
+          !targetDatabase || targetDatabase.kind !== 'database' || !targetDatabase.database ||
+          isEffectivelyTrashed(state.pages, targetDatabase.id)
+        ) {
+          return `Default for ${property.name}: the target table is missing or unavailable.`;
+        }
+        if (targetDatabase.encrypted || protectedIds.has(targetDatabase.id)) {
+          return `Default for ${property.name}: the target table is protected or unreadable.`;
+        }
+      }
+      for (const id of property.defaultRelationRowIds) {
+        const target = state.pages[id];
+        if (!target || isEffectivelyTrashed(state.pages, id)) {
+          return `Default for ${property.name}: selected row ${id} is missing or trashed.`;
+        }
+        if (target.encrypted || protectedIds.has(id)) {
+          return `Default for ${property.name}: selected row ${id} is protected or unreadable.`;
+        }
+        if (property.relation && target.parentId !== property.relation) {
+          return `Default for ${property.name}: selected row ${id} is no longer in the target table.`;
+        }
+      }
+    }
+    return null;
+  }
+
   private protectionMessage(id: PageId): string {
     const reason = this.protectedReasons.get(id);
     return reason
@@ -2034,8 +2278,20 @@ export class WorkspaceSession {
     );
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  async close(): Promise<boolean> {
+    if (this.closed) return true;
+    if (this.inFlightDefaultRowCreations.size > 0) return false;
+    if (this.pendingDefaultRowCreations.size > 0) {
+      const wasFenced = this.isMutationFenced;
+      this.setMutationFenced(true);
+      const saved = await this.queue.flush();
+      if (!saved || this.inFlightDefaultRowCreations.size > 0) {
+        this.setMutationFenced(wasFenced);
+        return false;
+      }
+      this.pendingDefaultRowCreations.clear();
+      this.setMutationFenced(wasFenced);
+    }
     this.closed = true;
     for (const listener of [...this.closeListeners]) {
       try {
@@ -2051,6 +2307,7 @@ export class WorkspaceSession {
     await this.queue.flush();
     this.queue.dispose();
     this.repository.close();
+    return true;
   }
 }
 

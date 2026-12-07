@@ -16,6 +16,12 @@ import { isValidNoteStyleInput, mergeNoteStyleExtra } from './noteStyle';
 import type { NoteStyle } from './noteStyle';
 import { formulaResult } from './database';
 import type { LegacyFormulaContextFactory } from './database';
+import {
+  inspectInverseRelation,
+  planRelationBatchUpdate,
+  relationTargets,
+  relationTitleResolvesUniquelyToRow,
+} from './relations';
 import { parseFormula } from './legacyFormula';
 import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
 import { displayTitle, emptyDoc, isCalculatedProperty, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
@@ -460,6 +466,7 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!page.ok) return page;
       if (page.value.kind !== 'database') return fail('That page is not a database.');
       if (hasInvalidSequenceDefinition(command.database)) return fail('Invalid numeric sequence configuration.');
+      if (hasInvalidRelationDefaultDefinition(command.database)) return fail('Invalid relation row default configuration.');
       const database = normalizeDatabase(command.database);
       if (!database) return fail('Invalid database.');
       return updatePage(state, {
@@ -532,6 +539,29 @@ function hasInvalidSequenceDefinition(database: unknown): boolean {
       typeof start !== 'number' || !Number.isFinite(start) ||
       typeof increment !== 'number' || !Number.isFinite(increment) || increment <= 0 ||
       !Number.isFinite(start + increment) || start + increment <= start
+    );
+  });
+}
+
+function hasInvalidRelationDefaultDefinition(database: unknown): boolean {
+  if (typeof database !== 'object' || database === null || !('properties' in database)) return false;
+  const properties = (database as { properties?: unknown }).properties;
+  if (!Array.isArray(properties)) return false;
+  return properties.some((raw) => {
+    if (typeof raw !== 'object' || raw === null) return false;
+    const property = raw as Record<string, unknown>;
+    if (!Object.hasOwn(property, 'defaultRelationRowIds')) return false;
+    const rowIds = property.defaultRelationRowIds;
+    return (
+      property.type !== 'relation' ||
+      (property.fillMode !== undefined && property.fillMode !== 'default') ||
+      !Array.isArray(rowIds) ||
+      rowIds.length > 200 ||
+      rowIds.some((id) => typeof id !== 'string' || !ID_PATTERN.test(id)) ||
+      new Set(rowIds).size !== rowIds.length ||
+      (property.relationLimit === 'single' && rowIds.length > 1) ||
+      property.defaultValue !== undefined ||
+      property.defaultFormula !== undefined
     );
   });
 }
@@ -779,6 +809,9 @@ function createPage(
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
+  if (kind === 'database' && hasInvalidRelationDefaultDefinition(command.database)) {
+    return fail('Invalid relation row default configuration.');
+  }
   let extra = normalizeExtra(command.extra ?? {});
   if (command.noteStyle !== undefined) {
     if (kind !== 'page') return fail('Note styles can only be saved on ordinary pages.');
@@ -815,6 +848,7 @@ function createPage(
     database:
       kind === 'database' ? (normalizeDatabase(command.database) ?? { properties: [], views: [] }) : null,
   });
+  const relationDefaults: Array<{ property: PropDef; rowIds: PageId[] }> = [];
   if (parentDb && command.parentId) {
     const database = parentDb;
     const defaults = new Map<string, { property: PropDef; bindings: ReturnType<typeof bindFormulaReferences> }>();
@@ -833,6 +867,37 @@ function createPage(
 
     for (const prop of parentDb.properties) {
       if (Object.hasOwn(properties, prop.id) || prop.fillMode !== 'default') continue;
+      if (prop.type === 'relation' && prop.defaultRelationRowIds !== undefined) {
+        const rowIds = prop.defaultRelationRowIds;
+        if (
+          prop.defaultValue !== undefined || prop.defaultFormula !== undefined ||
+          !Array.isArray(rowIds) || rowIds.some((id) => typeof id !== 'string' || !ID_PATTERN.test(id)) ||
+          new Set(rowIds).size !== rowIds.length || rowIds.length > 200 ||
+          (prop.relationLimit === 'single' && rowIds.length > 1)
+        ) {
+          return fail(`Default for ${prop.name}: the selected relation rows are invalid for this column.`);
+        }
+        if (rowIds.length > 0 && prop.inversePropertyId && inspectInverseRelation(state, command.parentId, prop.id).status !== 'valid') {
+          return fail(`Default for ${prop.name}: its configured inverse relation is broken. Repair or unlink the inverse before creating rows.`);
+        }
+        const titles: string[] = [];
+        for (const rowId of rowIds) {
+          const target = state.pages[rowId];
+          if (!target || isEffectivelyTrashed(state.pages, rowId)) {
+            return fail(`Default for ${prop.name}: selected row ${rowId} is missing or trashed.`);
+          }
+          if (target.encrypted) return fail(`Default for ${prop.name}: selected row ${rowId} is protected.`);
+          if (prop.relation && target.parentId !== prop.relation) {
+            return fail(`Default for ${prop.name}: selected row ${rowId} is no longer in the target table.`);
+          }
+          titles.push(displayTitle(target));
+        }
+        if (titles.length > 0) {
+          properties[prop.id] = prop.relationLimit === 'single' ? titles[0]! : titles;
+        }
+        relationDefaults.push({ property: prop, rowIds: [...rowIds] });
+        continue;
+      }
       const hasFormula = Boolean(prop.defaultFormula);
       if (
         prop.type === 'relation' && prop.inversePropertyId &&
@@ -964,7 +1029,97 @@ function createPage(
   }
   const siblings = childrenOf(state.pages, command.parentId);
   const placed = placeAmong(siblings, page, command.index);
-  return setDocs(withChanges(state, { pages: placed }), { [page.id]: doc.value });
+  const created = setDocs(withChanges(state, { pages: placed }), { [page.id]: doc.value });
+  if (!created.ok || relationDefaults.length === 0) return created;
+
+  let currentState = created.value.state;
+  const updates: Array<{ rowId: PageId; propId: string; value: PropValue }> = [];
+  for (const { property, rowIds } of relationDefaults) {
+    if (!rowIds.length) continue;
+    const targetDb = property.relation ? currentState.pages[property.relation] : undefined;
+    if (property.relation && (!targetDb || targetDb.kind !== 'database' || isEffectivelyTrashed(currentState.pages, targetDb.id))) {
+      return fail(`Default for ${property.name}: the target table is missing or unavailable.`);
+    }
+    const titles: string[] = [];
+    for (const rowId of rowIds) {
+      const target = currentState.pages[rowId];
+      if (!target || isEffectivelyTrashed(currentState.pages, rowId)) {
+        return fail(`Default for ${property.name}: selected row ${rowId} is missing or trashed.`);
+      }
+      if (target.encrypted) return fail(`Default for ${property.name}: selected row ${rowId} is protected.`);
+      if (property.relation && target.parentId !== property.relation) {
+        return fail(`Default for ${property.name}: selected row ${rowId} is no longer in the target table.`);
+      }
+      const title = displayTitle(target);
+      if (!relationTitleResolvesUniquelyToRow(currentState, property.relation, title, rowId)) {
+        return fail(
+          `Default for ${property.name}: “${title}” is not unique or cannot be represented as a relation link to that row. Rename the row or change the selection before creating this relation.`,
+        );
+      }
+      const inverse = inspectInverseRelation(currentState, page.parentId!, property.id);
+      if (property.inversePropertyId && inverse.status !== 'valid') {
+        return fail(`Default for ${property.name}: its configured inverse relation is broken. Repair or unlink the inverse before creating rows.`);
+      }
+      if (inverse.status === 'valid' && inverse.targetProp?.relationLimit === 'single') {
+        const currentBacklinks = relationTargets(target.properties[inverse.targetProp.id] ?? null);
+        if (currentBacklinks.length > 0) {
+          return fail(
+            `Default for ${property.name}: the selected row's single inverse relation is already occupied. Unlink it or create the relation explicitly.`,
+          );
+        }
+      }
+      if (
+        inverse.status === 'valid' &&
+        !relationTitleResolvesUniquelyToRow(currentState, page.parentId!, displayTitle(page), page.id)
+      ) {
+        return fail(
+          `Default for ${property.name}: “${displayTitle(page)}” cannot be represented as a unique inverse relation link to the new row. Rename it before creating this relation.`,
+        );
+      }
+      titles.push(title);
+    }
+    updates.push({
+      rowId: page.id,
+      propId: property.id,
+      value: property.relationLimit === 'single' ? (titles[0] ?? null) : titles,
+    });
+  }
+
+  const relationPropertyIds = new Set(
+    relationDefaults.filter((item) => item.rowIds.length > 0).map((item) => item.property.id),
+  );
+  const sourcePage = currentState.pages[page.id]!;
+  const relationPlanState = {
+    ...currentState,
+    pages: {
+      ...currentState.pages,
+      [page.id]: {
+        ...sourcePage,
+        properties: Object.fromEntries(
+          Object.entries(sourcePage.properties).filter(([propertyId]) => !relationPropertyIds.has(propertyId)),
+        ),
+      },
+    },
+  };
+  const plan = planRelationBatchUpdate(relationPlanState, updates, { now: command.now });
+  if (!plan.ok) {
+    const name = relationDefaults[0]?.property.name ?? 'relation';
+    return fail(`Default for ${name}: ${plan.reason}`);
+  }
+  const changes: Changes = {
+    pages: new Set(created.value.changes.pages),
+    docs: new Set(created.value.changes.docs),
+    removed: new Set(created.value.changes.removed),
+  };
+  for (const relationCommand of plan.commands) {
+    const applied = applyCommand(currentState, relationCommand);
+    if (!applied.ok) return applied;
+    currentState = applied.value.state;
+    for (const id of applied.value.changes.pages) changes.pages.add(id);
+    for (const id of applied.value.changes.docs) changes.docs.add(id);
+    for (const id of applied.value.changes.removed) changes.removed.add(id);
+  }
+  return ok({ state: currentState, changes });
 }
 
 function movePage(

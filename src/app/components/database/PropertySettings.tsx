@@ -36,6 +36,7 @@ import type {
 import { planPropertyConversion, previewPropertyConversion } from '../../../core/propertyConversion';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { inspectInverseRelation } from '../../../core/relations';
+import { isEffectivelyTrashed, livePages } from '../../../core/tree';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { confirmAction, toast } from '../../ui';
@@ -1182,6 +1183,7 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
   'datetime',
   'select',
   'multiSelect',
+  'relation',
 ]);
 
 function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
@@ -1189,7 +1191,18 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
   const supportsCalculated = isCalculatedScalarType(prop.type) || prop.type === 'relation';
   if (!supportsDefault && !supportsCalculated) return null;
   const mode = prop.fillMode === 'calculated' ? 'calculated' : prop.fillMode === 'default' ? 'default' : 'manual';
-  const source = prop.defaultSequence ? 'sequence' : prop.defaultFormula !== undefined ? 'formula' : 'literal';
+  const source = prop.defaultRelationRowIds !== undefined
+    ? 'relation'
+    : prop.defaultSequence ? 'sequence'
+      : prop.defaultFormula !== undefined ? 'formula'
+        : prop.type === 'relation' && prop.defaultValue === undefined ? 'relation' : 'literal';
+  const defaultSources = prop.type === 'relation'
+    ? [
+        ...(prop.defaultValue !== undefined ? ['literal' as const] : []),
+        ...(prop.defaultFormula !== undefined ? ['formula' as const] : []),
+        'relation' as const,
+      ]
+    : ['literal' as const, 'formula' as const, ...(prop.type === 'number' ? ['sequence' as const] : [])];
   const modes = [
     'manual',
     ...(supportsDefault ? ['default'] : []),
@@ -1212,19 +1225,22 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
               if (next === 'calculated' && prop.type === 'relation' && prop.inversePropertyId) return;
               updateProp(dbId, prop.id, (current) => {
                 if (next === 'default') return { ...current, fillMode: 'default' };
-                if (next === 'calculated')
+                if (next === 'calculated') {
+                  const { defaultRelationRowIds: _defaultRelationRowIds, ...rest } = current;
                   return {
-                    ...current,
+                    ...rest,
                     fillMode: 'calculated',
                     formula: current.formula ?? '',
                     formulaBindings: current.formulaBindings ?? [],
                   };
+                }
                 const {
                   fillMode: _fillMode,
                   defaultValue: _defaultValue,
                   defaultFormula: _defaultFormula,
                   defaultFormulaBindings: _defaultFormulaBindings,
                   defaultSequence: _defaultSequence,
+                  defaultRelationRowIds: _defaultRelationRowIds,
                   ...rest
                 } = current;
                 return rest;
@@ -1239,7 +1255,7 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         <>
           <span>{t('database.defaultSource')}</span>
           <div className="segmented" role="radiogroup" aria-label={t('database.defaultSource')}>
-            {(['literal', 'formula', ...(prop.type === 'number' ? ['sequence' as const] : [])] as const).map((next) => (
+            {defaultSources.map((next) => (
               <button
                 key={next}
                 type="button"
@@ -1251,7 +1267,8 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                   updateProp(dbId, prop.id, (current) => {
                     if (next === 'sequence') {
                       const { defaultValue: _defaultValue, defaultFormula: _defaultFormula,
-                        defaultFormulaBindings: _defaultFormulaBindings, ...rest } = current;
+                        defaultFormulaBindings: _defaultFormulaBindings,
+                        defaultRelationRowIds: _defaultRelationRowIds, ...rest } = current;
                       return {
                         ...rest,
                         fillMode: 'default',
@@ -1261,8 +1278,23 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                         },
                       };
                     }
+                    if (next === 'relation') {
+                      const {
+                        defaultValue: _defaultValue,
+                        defaultFormula: _defaultFormula,
+                        defaultFormulaBindings: _defaultFormulaBindings,
+                        defaultSequence: _defaultSequence,
+                        ...rest
+                      } = current;
+                      return {
+                        ...rest,
+                        fillMode: 'default',
+                        defaultRelationRowIds: current.defaultRelationRowIds ?? [],
+                      };
+                    }
                     if (next === 'formula') {
-                      const { defaultValue: _defaultValue, defaultSequence: _defaultSequence, ...rest } = current;
+                      const { defaultValue: _defaultValue, defaultSequence: _defaultSequence,
+                        defaultRelationRowIds: _defaultRelationRowIds, ...rest } = current;
                       return {
                         ...rest,
                         fillMode: 'default',
@@ -1274,18 +1306,29 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                       defaultFormula: _defaultFormula,
                       defaultFormulaBindings: _defaultFormulaBindings,
                       defaultSequence: _defaultSequence,
+                      defaultRelationRowIds: _defaultRelationRowIds,
                       ...rest
                     } = current;
                     return { ...rest, fillMode: 'default' };
                   })
                 }
               >
-                {t(next === 'formula' ? 'database.typeFormula' : next === 'sequence' ? 'database.sequence' : 'database.literal')}
+                {t(
+                  next === 'formula'
+                    ? 'database.typeFormula'
+                    : next === 'sequence'
+                      ? 'database.sequence'
+                      : next === 'relation'
+                        ? 'database.relation'
+                        : 'database.literal',
+                )}
               </button>
             ))}
           </div>
           {source === 'sequence' ? (
             <RowDefaultSequence dbId={dbId} prop={prop} />
+          ) : source === 'relation' ? (
+            <RowDefaultRelation dbId={dbId} prop={prop} />
           ) : source === 'literal' ? (
             <RowDefaultLiteral dbId={dbId} prop={prop} />
           ) : (
@@ -1497,6 +1540,78 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         editable
         onCommit={(raw) => setValue(raw === '' ? undefined : raw)}
       />
+    </label>
+  );
+}
+
+function RowDefaultRelation({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
+  const state = useWorkspace();
+  const session = getSession();
+  const protectedIds = new Set<PageId>([
+    ...session.unreadable,
+    ...session.protectedReasons.keys(),
+  ]);
+  const selected = prop.defaultRelationRowIds ?? [];
+  const isMultiple = prop.relationLimit !== 'single';
+  const targetDatabase = prop.relation ? state.pages[prop.relation] : undefined;
+  const targetAvailable = !prop.relation || (
+    targetDatabase?.kind === 'database' && !targetDatabase.encrypted && !protectedIds.has(targetDatabase.id) &&
+    !isEffectivelyTrashed(state.pages, targetDatabase.id)
+  );
+  const baseRows = prop.relation
+    ? targetAvailable ? rowsOf(state, prop.relation) : []
+    : livePages(state.pages);
+  const selectable = baseRows.filter((row) => !row.encrypted && !protectedIds.has(row.id));
+  const visibleById = new Map(selectable.map((row) => [row.id, row]));
+  for (const id of selected) {
+    if (visibleById.has(id)) continue;
+    const existing = state.pages[id];
+    if (existing) visibleById.set(id, existing);
+  }
+  const options = [...visibleById.values()].sort((a, b) =>
+    displayTitle(a).localeCompare(displayTitle(b)) || a.id.localeCompare(b.id),
+  );
+
+  return (
+    <label className="field">
+      <span>{t('database.defaultRelationRows')}</span>
+      <select
+        className="text-input small"
+        data-action="prop-default-relation-rows"
+        aria-label={t('database.defaultRelationRows')}
+        multiple={isMultiple}
+        size={isMultiple ? 7 : undefined}
+        value={isMultiple ? selected : selected[0] ?? ''}
+        onChange={(event) => {
+          const next = isMultiple
+            ? [...event.currentTarget.selectedOptions].map((option) => option.value).filter(Boolean)
+            : event.currentTarget.value ? [event.currentTarget.value] : [];
+          if (next.length > 200) {
+            toast(t('database.defaultRelationLimit'), { tone: 'error' });
+            return;
+          }
+          updateProp(dbId, prop.id, (current) => ({
+            ...current,
+            defaultRelationRowIds: [...new Set(next)],
+          }));
+        }}
+      >
+        {!isMultiple && <option value="">{t('database.empty')}</option>}
+        {selected.filter((id) => !visibleById.has(id)).map((id) => (
+          <option key={id} value={id}>{t('database.unavailable')} · {id}</option>
+        ))}
+        {options.map((row) => {
+          const unavailable = !targetAvailable || (prop.relation !== undefined && row.parentId !== prop.relation) ||
+            row.encrypted || protectedIds.has(row.id) || isEffectivelyTrashed(state.pages, row.id);
+          const context = row.parentId ? displayTitle(state.pages[row.parentId]) : t('database.page');
+          return (
+            <option key={row.id} value={row.id}>
+              {unavailable ? `${t('database.unavailable')} · ` : ''}{displayTitle(row)} — {context} · {row.id}
+            </option>
+          );
+        })}
+      </select>
+      <small className="muted">{t('database.defaultRelationHelp')}</small>
     </label>
   );
 }

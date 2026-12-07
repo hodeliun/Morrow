@@ -54,6 +54,7 @@ export class SaveQueue {
   private retryBlocked = false;
   private disposed = false;
   private rowMoveRecovery: WriteBatch['rowMoveRecovery'] | null = null;
+  private lastFailureBeforeMutation = false;
 
   constructor(
     private readonly writer: { write(batch: WriteBatch): Promise<void> },
@@ -100,6 +101,35 @@ export class SaveQueue {
     return this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0 || this.inFlight !== null;
   }
 
+  get failedBeforeMutation(): boolean {
+    return this.lastFailureBeforeMutation && this.current.state === 'error';
+  }
+
+  /** Drop an isolated staged batch only when its guarded preflight failed before any mutation. */
+  discardPreMutationConflict(): boolean {
+    if (
+      this.inFlight !== null || this.writing.size > 0 || !this.failedBeforeMutation ||
+      this.current.errorCode !== 'save-conflict'
+    ) return false;
+    this.clearTimer();
+    this.dirtyPages.clear();
+    this.dirtyDocs.clear();
+    this.removed.clear();
+    this.checkPages.clear();
+    this.quiet.clear();
+    this.rowMoveRecovery = null;
+    this.retryBlocked = false;
+    this.lastFailureBeforeMutation = false;
+    this.setStatus({
+      ...this.current,
+      state: 'saved',
+      error: null,
+      errorCode: null,
+      failures: 0,
+    });
+    return true;
+  }
+
   private hasNonQuietPendingChanges(): boolean {
     return (
       this.dirtyDocs.size + this.removed.size > 0 || [...this.dirtyPages].some((id) => !this.quiet.has(id))
@@ -128,6 +158,7 @@ export class SaveQueue {
       return;
     }
     this.retryBlocked = false;
+    this.lastFailureBeforeMutation = false;
     if (rowMoveRecovery) this.rowMoveRecovery = rowMoveRecovery;
     for (const id of checkPages) this.checkPages.add(id);
     for (const id of [...changes.pages, ...changes.docs, ...changes.removed]) this.quiet.delete(id);
@@ -226,6 +257,7 @@ export class SaveQueue {
           failures: 0,
         });
       this.retryBlocked = false;
+      this.lastFailureBeforeMutation = false;
       if (more && this.timer === null) this.schedule(moreReal ? this.delayMs : this.quietDelayMs);
     } catch (error) {
       // put the ids back so the next attempt writes the latest version of each record
@@ -249,6 +281,7 @@ export class SaveQueue {
       this.inFlight = null;
       const nonRetryable = error instanceof WorkspaceWriteError && !error.retryable;
       this.retryBlocked = nonRetryable;
+      this.lastFailureBeforeMutation = error instanceof WorkspaceWriteError && error.beforeMutation;
       this.setStatus({
         ...this.current,
         state: 'error',

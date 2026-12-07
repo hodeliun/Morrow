@@ -9,20 +9,57 @@ import { getSession } from './workspace';
 export async function switchVault(dir: string, options: { copyLegacy?: boolean } = {}): Promise<boolean> {
   const vault = desktop?.vault;
   if (!vault) return false;
+  let session: ReturnType<typeof getSession> | null = null;
+  let releaseMutationFence: (() => void) | null = null;
+  let hadDefaultRelationPending = false;
   try {
-    commitEditors();
-    await getSession().flush();
-  } catch {
-    // no workspace is open yet when choosing the first vault
+    try {
+      session = getSession();
+      hadDefaultRelationPending = session.pendingDefaultRowCreationIds.length > 0;
+      if (session.isMutationFenced) {
+        toast('A workspace operation is still in progress. Try switching vaults again when it finishes.', {
+          tone: 'error',
+        });
+        return false;
+      }
+      commitEditors();
+      hadDefaultRelationPending ||= session.pendingDefaultRowCreationIds.length > 0;
+      releaseMutationFence = session.acquireMutationFence();
+      const saved = await session.flush();
+      const defaultRelationPendingNow = session.pendingDefaultRowCreationIds.length > 0;
+      if (
+        (hadDefaultRelationPending || defaultRelationPendingNow) &&
+        (!saved || defaultRelationPendingNow)
+      ) {
+        toast(
+          session.saveStatus.error ??
+            'A relation-default row is still waiting for a durable save. Retry it before switching vaults.',
+          { tone: 'error' },
+        );
+        return false;
+      }
+    } catch {
+      if (hadDefaultRelationPending && session) {
+        toast(
+          session.saveStatus.error ??
+            'A relation-default row is still waiting for a durable save. Retry it before switching vaults.',
+          { tone: 'error' },
+        );
+        return false;
+      }
+      // no workspace is open yet when choosing the first vault, or an unrelated legacy save failed
+    }
+    const result = await vault.select(dir);
+    if (!result.ok) {
+      toast(result.error ?? t('toasts.folderCouldNotOpen'), { tone: 'error' });
+      return false;
+    }
+    if (options.copyLegacy) sessionStorage.setItem(COPY_LEGACY_KEY, '1');
+    window.location.reload();
+    return true;
+  } finally {
+    releaseMutationFence?.();
   }
-  const result = await vault.select(dir);
-  if (!result.ok) {
-    toast(result.error ?? t('toasts.folderCouldNotOpen'), { tone: 'error' });
-    return false;
-  }
-  if (options.copyLegacy) sessionStorage.setItem(COPY_LEGACY_KEY, '1');
-  window.location.reload();
-  return true;
 }
 
 // asks for a folder. a phone first asks to be allowed to read files outside the app, and says so when it is not

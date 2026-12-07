@@ -23,7 +23,7 @@ mod vault_catalog;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -43,6 +43,8 @@ const LIGHT: tauri::window::Color = tauri::window::Color(0xf8, 0xf8, 0xf7, 0xff)
 const DARK: tauri::window::Color = tauri::window::Color(0x20, 0x20, 0x20, 0xff);
 
 static READY_TO_CLOSE: AtomicBool = AtomicBool::new(false);
+static CLOSE_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static CLOSE_VETO_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 type Res<T> = Result<T, String>;
 
@@ -68,10 +70,6 @@ fn main_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
 
 fn to_window<R: Runtime>(app: &AppHandle<R>, event: &str, payload: impl serde::Serialize + Clone) {
     let _ = app.emit_to("main", event, payload);
-}
-
-fn command<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    to_window(app, "morrow:command", id.to_string());
 }
 
 fn bring_forward<R: Runtime>(app: &AppHandle<R>) {
@@ -289,7 +287,14 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 // ---- the app
 
 #[tauri::command]
-fn close_ready<R: Runtime>(app: AppHandle<R>) {
+fn close_ready<R: Runtime>(app: AppHandle<R>, attempt: u64, ready: bool) {
+    if attempt != CLOSE_REQUEST_SEQUENCE.load(Ordering::SeqCst) {
+        return;
+    }
+    if !ready {
+        CLOSE_VETO_SEQUENCE.store(attempt, Ordering::SeqCst);
+        return;
+    }
     READY_TO_CLOSE.store(true, Ordering::SeqCst);
     if let Some(window) = main_window(&app) {
         let _ = window.close();
@@ -1765,17 +1770,25 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
     let closing = app.clone();
     window.on_window_event(move |event| {
-        // the interface writes pending edits and a backup before the window closes, for five seconds at most
+        // the interface writes pending edits and a backup before the close-ready signal; a failed
+        // defaulted-row save vetoes only this attempt and keeps the normal timeout fallback intact
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             if READY_TO_CLOSE.load(Ordering::SeqCst) {
                 vault::close();
                 return;
             }
             api.prevent_close();
-            command(&closing, "app.prepareToClose");
+            let attempt = CLOSE_REQUEST_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+            to_window(&closing, "morrow:prepare-to-close", attempt);
             let later = closing.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if CLOSE_REQUEST_SEQUENCE.load(Ordering::SeqCst) != attempt
+                    || CLOSE_VETO_SEQUENCE.load(Ordering::SeqCst) == attempt
+                    || READY_TO_CLOSE.load(Ordering::SeqCst)
+                {
+                    return;
+                }
                 READY_TO_CLOSE.store(true, Ordering::SeqCst);
                 if let Some(window) = main_window(&later) {
                     let _ = window.close();

@@ -180,6 +180,7 @@ function onlyCalculatedMetadataChanged(
       'formulaResultType',
       'fillMode',
       'defaultValue',
+      'defaultRelationRowIds',
       'defaultSequence',
       'sequenceNext',
       'defaultFormula',
@@ -198,6 +199,7 @@ function onlyCalculatedMetadataChanged(
       [
         beforeProperty.fillMode,
         beforeProperty.defaultValue,
+        beforeProperty.defaultRelationRowIds,
         beforeProperty.defaultSequence,
         beforeProperty.sequenceNext,
         beforeProperty.defaultFormula,
@@ -206,6 +208,7 @@ function onlyCalculatedMetadataChanged(
       [
         afterProperty.fillMode,
         afterProperty.defaultValue,
+        afterProperty.defaultRelationRowIds,
         afterProperty.defaultSequence,
         afterProperty.sequenceNext,
         afterProperty.defaultFormula,
@@ -698,16 +701,16 @@ export class VaultRepository implements WorkspaceRepository {
       { op: 'check', path: RECENT_PATH, expect: this.recentText },
     ];
     const guardedCheckPages = new Set(batch.checkPages ?? []);
-    const databasesCreatedInBatch = new Set(
+    const pagesCreatedInBatch = new Set(
       batch.pages
-        .filter((page) => page.kind === 'database' && !this.layout.has(page.id))
+        .filter((page) => !this.layout.has(page.id))
         .map((page) => page.id),
     );
     for (const id of guardedCheckPages) {
       const source = this.layout.get(id);
       const baseline = this.texts.get(id);
       if (!source?.file || baseline === undefined) {
-        if (!this.layout.has(id) && databasesCreatedInBatch.has(id)) continue;
+        if (!this.layout.has(id) && pagesCreatedInBatch.has(id)) continue;
         throw new WorkspaceWriteError(
           'save-conflict',
           'The source database for a staged data edit is no longer available.',
@@ -1718,6 +1721,7 @@ export class VaultRepository implements WorkspaceRepository {
     const confirmedMovedPages = new Set<PageId>();
     const writtenReferrers = new Set<PageId>();
     const writtenFileReferrers = new Set<PageId>();
+    let mutationStarted = false;
     try {
       for (let attempt = 0; attempt < 3; attempt++) {
         if (pending.length === 0) break;
@@ -1728,6 +1732,7 @@ export class VaultRepository implements WorkspaceRepository {
           const beforeRename = op.op === 'rename' ? affectedPlacements(layout, op.from) : null;
           if (results[i]!.ok) {
             this.applied(op, layout, next, plannedSources);
+            if (op.op !== 'check') mutationStarted = true;
             if (op.op === 'write' && op.id) {
               if (guardedLinkReferrers.has(op.id)) writtenReferrers.add(op.id);
               if (plannedFileRetargets.has(op.id)) writtenFileReferrers.add(op.id);
@@ -1775,6 +1780,7 @@ export class VaultRepository implements WorkspaceRepository {
               ? 'The source database changed on disk. The staged row was kept in memory and not written; reopen the vault to review the external version.'
               : 'The source page changed on disk. The staged edit was kept in memory and not written; reopen the vault to review the external version.',
             false,
+            !mutationStarted,
           );
         }
         if (
@@ -1788,6 +1794,7 @@ export class VaultRepository implements WorkspaceRepository {
             'save-conflict',
             'A page-link referrer changed on disk; its bytes were preserved and the retarget was refused. Reopen the vault to review the external version.',
             false,
+            !mutationStarted,
           );
         }
         if (

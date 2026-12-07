@@ -5,6 +5,8 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { newView, rowsOf } from '../../../core/database';
+import type { Command } from '../../../core/commands';
+import type { DatabaseDef, PropDef } from '../../../core/model';
 import type { VaultOp, VaultOpResult } from '../../../core/vault/plan';
 import { MemoryVault } from '../../../storage/memoryVault';
 import { WorkspaceSession } from '../../../storage/session';
@@ -343,6 +345,79 @@ describe('row defaults settings (#385)', () => {
     expect(values).toEqual([10, 14]);
     expect(session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'score')?.sequenceNext)
       .toBe(18);
+  });
+
+  it('selects relation defaults by stable ID, distinguishes homonyms, and rejects ambiguous creation until renamed', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const session = await openSession();
+    const sourcePage = session.getState().pages['db-records']!;
+    const sourceDatabase = sourcePage.database!;
+    const relationProperty: PropDef = {
+      id: 'related', name: 'Related', type: 'relation', options: [], relation: 'db-targets',
+      inversePropertyId: 'back', relationLimit: 'single',
+    };
+    const sourceWithRelation: DatabaseDef = {
+      ...sourceDatabase,
+      properties: [...sourceDatabase.properties, relationProperty],
+      views: sourceDatabase.views.map((view) => view.type === 'table'
+        ? { ...view, columns: [...(view.columns ?? []), 'related'] }
+        : view),
+    };
+    const targetDatabase: DatabaseDef = {
+      properties: [{
+        id: 'back', name: 'Sources', type: 'relation', options: [], relation: 'db-records', inversePropertyId: 'related',
+      }],
+      views: [],
+    };
+    const setup = session.executeAll([
+      { type: 'page.create', id: 'db-targets', parentId: null, now: 1, title: 'Targets', kind: 'database', database: targetDatabase },
+      { type: 'page.create', id: 'target-a', parentId: 'db-targets', now: 2, title: 'Twin' },
+      { type: 'page.create', id: 'target-b', parentId: 'db-targets', now: 3, title: 'Twin' },
+      { type: 'database.set', id: 'db-records', now: 4, database: sourceWithRelation },
+    ] as Command[]);
+    expect(setup.ok).toBe(true);
+    if (!setup.ok) return;
+    await mountDatabase();
+
+    const header = await waitForSelector<HTMLButtonElement>(activeHost!, 'th[data-col-id="related"] button.db-header');
+    await act(async () => header.click());
+    await flushTicks();
+    await act(async () => {
+      (await waitForSelector<HTMLButtonElement>(document.body, '[data-action="prop-fill-mode-default"]')).click();
+    });
+    await flushTicks();
+    await act(async () => {
+      (await waitForSelector<HTMLButtonElement>(document.body, '[data-action="prop-default-source-relation"]')).click();
+    });
+    await flushTicks();
+    const picker = await waitForSelector<HTMLSelectElement>(document.body, 'select[data-action="prop-default-relation-rows"]');
+    expect(picker.multiple).toBe(false);
+    expect([...picker.options].filter((option) => option.value === 'target-a')[0]?.textContent).toContain('target-a');
+    expect([...picker.options].filter((option) => option.value === 'target-b')[0]?.textContent).toContain('target-b');
+    await act(async () => {
+      picker.value = 'target-a';
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushTicks();
+    expect(session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'related'))
+      .toMatchObject({ fillMode: 'default', defaultRelationRowIds: ['target-a'] });
+
+    const ambiguous = session.execute({
+      type: 'page.create', id: 'ambiguous-created', parentId: 'db-records', now: 5, title: 'Ambiguous source',
+    });
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous.ok ? '' : ambiguous.error).toMatch(/not unique/i);
+    expect(session.getState().pages['ambiguous-created']).toBeUndefined();
+
+    expect(session.execute({ type: 'page.rename', id: 'target-a', title: 'Unique target', now: 6 }).ok).toBe(true);
+    const created = session.execute({
+      type: 'page.create', id: 'created-after-rename', parentId: 'db-records', now: 7, title: 'Created after rename',
+    });
+    expect(created.ok).toBe(true);
+    if (created.ok) {
+      expect(created.value.pages['created-after-rename']?.properties.related).toEqual(['Unique target']);
+      expect(created.value.pages['target-a']?.properties.back).toEqual(['Created after rename']);
+    }
   });
 
   it('aborts the remaining ICS events when the workspace changes during the first row', async () => {

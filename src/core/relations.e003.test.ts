@@ -5,6 +5,7 @@ import {
   planCreateRelationProperty,
   planEnableInverseRelation,
   planRelationBatchUpdate,
+  planUpdateRelationSettings,
 } from './relations';
 
 function relation(id: string, name: string, other: Partial<PropDef> = {}): PropDef {
@@ -112,5 +113,33 @@ describe('calculated relation inverse protections (#424)', () => {
         { rowId: 'source-row', propId: 'derived', value: ['Target row'] },
       ]),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('calculated') });
+  });
+});
+
+describe('relation row defaults (#425)', () => {
+  it('keeps a valid single-row default when changing relation cardinality', () => {
+    const state = workspace([
+      relation('related', 'Related', {
+        fillMode: 'default',
+        defaultRelationRowIds: ['target-row', 'second-target-row'],
+      }),
+    ]);
+    const plan = planUpdateRelationSettings({
+      state,
+      dbId: 'source-db',
+      propId: 'related',
+      nextLimit: 'single',
+    });
+
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect(plan.commands[0]).toMatchObject({
+      type: 'database.set',
+      database: {
+        properties: [
+          { id: 'related', relationLimit: 'single', defaultRelationRowIds: ['target-row'] },
+        ],
+      },
+    });
   });
 });

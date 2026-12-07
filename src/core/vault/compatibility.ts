@@ -64,6 +64,7 @@ const PROPERTY_KEYS = new Set([
   'options',
   'fillMode',
   'defaultValue',
+  'defaultRelationRowIds',
   'defaultSequence',
   'sequenceNext',
   'defaultFormula',
@@ -572,6 +573,17 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (Object.hasOwn(raw, 'defaultValue')) {
     if (raw.type === 'button' || !representablePropertyValue(raw.defaultValue)) {
       return 'A database property default value uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'defaultRelationRowIds')) {
+    const ids = raw.defaultRelationRowIds;
+    if (
+      raw.type !== 'relation' || raw.fillMode !== 'default' || !Array.isArray(ids) || ids.length > 200 ||
+      ids.some((id) => typeof id !== 'string' || !ID.test(id)) ||
+      new Set(ids).size !== ids.length || (raw.relationLimit === 'single' && ids.length > 1) ||
+      Object.hasOwn(raw, 'defaultValue') || Object.hasOwn(raw, 'defaultFormula')
+    ) {
+      return 'A relation default row selection uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'defaultFormula')) {

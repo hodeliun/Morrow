@@ -2,9 +2,9 @@ import type { Command } from './commands';
 import { insertPropertyInDatabase, rowsOf, titleLabelMatchesProperty } from './database';
 import { displayTitle, isCalculatedProperty } from './model';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue, RelationLimit, WorkspaceState } from './model';
-import { resolveLinkTarget } from './search';
+import { linkTargetMatches, resolveLinkTarget } from './search';
 import { isEffectivelyTrashed } from './tree';
-import { reservedPropertyName } from './vault/pageFile';
+import { readProperty, reservedPropertyName, writeProperty } from './vault/pageFile';
 
 export interface InverseRelationStatus {
   readonly status: 'none' | 'valid' | 'broken';
@@ -60,6 +60,33 @@ export function resolveRelationTargetRow(
   const id = resolveLinkTarget(state, target);
   const page = id ? state.pages[id] : undefined;
   return page && !isEffectivelyTrashed(state.pages, page.id) ? page : null;
+}
+
+/** Check that a title survives Morrow's stored wikilink codec and resolves uniquely to the same row. */
+export function relationTitleResolvesUniquelyToRow(
+  state: WorkspaceState,
+  targetDbId: string | undefined,
+  title: string,
+  rowId: PageId,
+): boolean {
+  const codecProperty: PropDef = {
+    id: 'relation-title-check',
+    name: 'Relation title check',
+    type: 'relation',
+    options: [],
+  };
+  const stored = writeProperty(codecProperty, title);
+  const decoded = readProperty(codecProperty, stored, () => 'relation-title-check-option').value;
+  const tokens = relationTargets(decoded);
+  if (tokens.length !== 1) return false;
+  if (resolveRelationTargetRow(state, targetDbId, tokens[0]!)?.id !== rowId) return false;
+
+  const matches = targetDbId
+    ? rowsOf(state, targetDbId).filter(
+        (row) => displayTitle(row).trim().toLowerCase() === tokens[0]!.trim().toLowerCase(),
+      )
+    : linkTargetMatches(state, tokens[0]!);
+  return matches.length === 1 && matches[0]?.id === rowId;
 }
 
 function rowsMatchingRelationTitle(state: WorkspaceState, databaseId: PageId, title: string): PageMeta[] {
@@ -693,6 +720,12 @@ export function planUpdateRelationSettings(input: {
     ...(nextRelation ? { relation: nextRelation } : {}),
     ...(nextLimit === 'single' ? { relationLimit: 'single' as const } : {}),
   };
+  if (nextLimit === 'single' && (updatedSourceProp.defaultRelationRowIds?.length ?? 0) > 1) {
+    updatedSourceProp = {
+      ...updatedSourceProp,
+      defaultRelationRowIds: updatedSourceProp.defaultRelationRowIds!.slice(0, 1),
+    };
+  }
   if (!nextRelation) delete updatedSourceProp.relation;
   if (nextLimit !== 'single') delete updatedSourceProp.relationLimit;
 
