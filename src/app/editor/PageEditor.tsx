@@ -38,9 +38,9 @@ import {
   usePane,
 } from '../tabs';
 import { canFocusLaunchPosition } from '../readingFocus';
-import { getSession, getState } from '../workspace';
+import { getSession, getState, getWorkspaceSessionGeneration } from '../workspace';
 import type { BlockMenuRequest } from './BlockHandle';
-import { focusedEditor, setFocusedEditor } from './commits';
+import { registerUndoEditor, setFocusedEditor } from './commits';
 import { registerPageEditorCoordinator } from './pageEditorCoordination';
 import type { PageEditorCoordinator } from './pageEditorCoordination';
 import { revealAt } from './Blocks';
@@ -631,6 +631,9 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     const instance = new Editor({
       extensions: [
         ...createExtensions({
+          hostPageId: pageId,
+          hostSession: session,
+          hostSessionGeneration: getWorkspaceSessionGeneration(),
           getTitle: titleOf,
           getIcon: (id) => getState().pages[id]?.icon ?? null,
           subscribe: (listener) => getSession().subscribe(listener),
@@ -735,6 +738,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     });
 
     const menuOwner = { editor: instance, pageId };
+    const unregisterUndoEditor = registerUndoEditor(instance);
     editorOwnerRef.current = menuOwner;
     coordinator.attach(instance);
     instance.on('focus', () => setFocusedEditor(instance));
@@ -744,7 +748,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     return () => {
       coordinator.dispose();
       if (editorOwnerRef.current === menuOwner) editorOwnerRef.current = null;
-      if (focusedEditor() === instance) setFocusedEditor(null);
+      unregisterUndoEditor();
       if (coordinatorRef.current === coordinator) coordinatorRef.current = null;
       blockMenuRef.current = null;
       blockMenuOwnerRef.current = null;

@@ -246,6 +246,12 @@ describe('vault representability guard for Morrow 2.3.0', () => {
   });
 
   it('rejects unsupported fork markers and future fields while accepting bounded scalar metadata', () => {
+    expect(findUnrepresentablePageContent('Literal label: data-morrow-control\n')).toBeNull();
+    expect(findUnrepresentablePageContent('<p data-morrow-future="x">Future</p>\n')).toMatch(/attribute/i);
+    expect(findUnrepresentablePageContent('Text <span data-morrow-future="x">Future</span> text\n')).toMatch(/attribute/i);
+    expect(findUnrepresentablePageContent('Document \\<span data-morrow-control="owner">Owner\\</span>\n')).toBeNull();
+    expect(findUnrepresentablePageContent('Document \\\\<span data-morrow-control="owner">Owner\\</span>\n')).toMatch(/attribute/i);
+    expect(findUnrepresentablePageContent('<p>Document \\<span data-morrow-control="owner">Owner\\</span></p>\n')).not.toBeNull();
     expect(findUnrepresentablePageContent('<span data-morrow-control="year">Year</span>\n')).toMatch(
       /attribute/i,
     );

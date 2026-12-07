@@ -467,6 +467,17 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
       pendingSpace = '';
       continue;
     }
+    if (node.type === 'namedControl') {
+      closeTo(0);
+      const id = String(node.attrs?.controlId ?? '');
+      const label = String(node.attrs?.label ?? 'Control');
+      if (node.attrs?.provisional === true) out += `${pendingSpace}${escapeText(label)}`;
+      else if (/^[A-Za-z0-9_-]{1,64}$/.test(id))
+        out += `${pendingSpace}<span data-morrow-control="${id}">${escapeHtmlText(label)}</span>`;
+      else out += `${pendingSpace}${escapeText(label)}`;
+      pendingSpace = '';
+      continue;
+    }
     if (node.type !== 'text' || !node.text) continue;
 
     const marks = sortMarks(node.marks ?? []);
@@ -515,6 +526,10 @@ function codeSpan(text: string): string {
 
 function escapeHtml(text: string): string {
   return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 // escapes only what would turn into formatting, so files stay pleasant to read in other editors

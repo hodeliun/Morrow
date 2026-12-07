@@ -105,6 +105,17 @@ function useTheme(theme: 'system' | 'light' | 'dark', palette: Palette) {
 
 function useGlobalShortcuts() {
   useEffect(() => {
+    const onUndoKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (getUi().dialog) return;
+      const redo = matchesShortcut(event, 'Mod+Shift+Z') || matchesShortcut(event, 'Mod+Y');
+      const undo = matchesShortcut(event, 'Mod+Z');
+      if ((redo || undo) && !ownsUndo(event.target, redo ? 'redo' : 'undo')) {
+        event.preventDefault();
+        event.stopPropagation();
+        undoRedo(redo ? 'redo' : 'undo', event.target);
+      }
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       const ui = getUi();
@@ -112,14 +123,6 @@ function useGlobalShortcuts() {
       if (event.key === 'Escape' && ui.focusMode && !ui.palette) {
         setUi({ focusMode: false });
         return;
-      }
-      if (!ownsUndo(event.target)) {
-        const redo = matchesShortcut(event, 'Mod+Shift+Z') || matchesShortcut(event, 'Mod+Y');
-        if (redo || matchesShortcut(event, 'Mod+Z')) {
-          event.preventDefault();
-          undoRedo(redo ? 'redo' : 'undo');
-          return;
-        }
       }
       // ctrl or cmd and a number picks a tab, nine is always the last one
       const digit = /^Digit([1-9])$/.exec(event.code);
@@ -142,8 +145,12 @@ function useGlobalShortcuts() {
         }
       }
     };
+    window.addEventListener('keydown', onUndoKeyDown, true);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onUndoKeyDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 }
 

@@ -918,6 +918,13 @@ export const en = {
     newPropertyNameAria: 'New property name',
     pressEnterToAdd: 'Press Enter to add',
   },
+  controls: {
+    defaultName: 'Text control', configure: 'Configure text control', name: 'Name', defaultValue: 'Default value',
+    save: 'Save', cancel: 'Cancel', clear: 'Clear', reset: 'Reset to default', format: 'Format',
+    plainText: 'Plain text', email: 'Email', missing: '{name} is not configured.',
+    invalidName: 'Enter a name with up to 100 characters.', duplicateName: 'A control with that name already exists.',
+    invalidEmail: 'Enter a valid email address.', stale: 'This control changed while its settings were open. Close and reopen its settings.',
+  },
   editor: {
     showEmbedTitle: "Show the page's title",
     showPreview: 'Show preview',
@@ -1374,6 +1381,11 @@ export const en = {
         title: 'Link to page',
         description: 'Mention another page',
         keywords: 'mention reference wiki',
+      },
+      namedControl: {
+        title: 'Text control',
+        description: 'Insert a saved text field',
+        keywords: 'named control input field value default reset clear',
       },
     },
   },

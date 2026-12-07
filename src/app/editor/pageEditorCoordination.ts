@@ -1,18 +1,28 @@
 import { Extension } from '@tiptap/core';
 import type { AnyExtension, Editor, EditorEvents } from '@tiptap/core';
+import { closeHistory, isHistoryTransaction, redoDepth } from '@tiptap/pm/history';
 import type { Node as ProseNode } from '@tiptap/pm/model';
 import { Plugin } from '@tiptap/pm/state';
-import type { Transaction } from '@tiptap/pm/state';
+import type { EditorState, Transaction } from '@tiptap/pm/state';
 import { Step } from '@tiptap/pm/transform';
+import type { Command } from '../../core/commands';
+import { normalizeNamedControls } from '../../core/controls';
 import { walk } from '../../core/doc';
 import { linkedBlockIds } from '../../core/links';
-import type { DocNode, PageId } from '../../core/model';
+import type { DocNode, NamedControlDef, PageId, WorkspaceState } from '../../core/model';
+import { fail, ok } from '../../core/result';
+import type { Result } from '../../core/result';
 import { isEffectivelyTrashed } from '../../core/tree';
 import type { WorkspaceSession } from '../../storage/session';
 import { targetPane } from '../tabs';
 import type { PaneId } from '../tabs';
 import { registerCommit } from './commits';
+import {
+  invalidateNamedControlHistoryRedo,
+  recordNamedControlHistoryChanges,
+} from './namedControlHistoryRegistry';
 import { toast } from '../ui';
+import { getSession, getWorkspaceSessionGeneration, isCurrentWorkspaceSession, runAll } from '../workspace';
 
 const HOST_SYNC = 'morrowPageEditorHostSync';
 const entries = new WeakMap<WorkspaceSession, Map<PageId, Entry>>();
@@ -20,12 +30,18 @@ const peersByEditor = new WeakMap<Editor, Peer>();
 
 type ConflictKind = 'external' | 'peer-sync' | 'external-clean-sync' | 'unrepresentable';
 
+interface AcceptedProjection {
+  editorDoc: DocNode;
+  sessionDoc: DocNode;
+}
+
 interface Entry {
   session: WorkspaceSession;
   pageId: PageId;
   baselineSessionDoc: DocNode;
   baselinePMDoc: DocNode | null;
   draftPMDoc: DocNode;
+  acceptedProjection: AcceptedProjection | null;
   observedSessionDoc: DocNode;
   projected: boolean;
   dirty: boolean;
@@ -50,6 +66,7 @@ interface Peer {
   entry: Entry;
   editor: Editor | null;
   pane: PaneId;
+  workspaceGeneration: number | null;
   editable: boolean;
   editableGeneration: number;
   ready: boolean;
@@ -66,10 +83,31 @@ interface Peer {
 export interface PageEditorInsertionPeer {
   readonly identity: object;
   readonly session: WorkspaceSession;
+  readonly sessionGeneration: number | null;
   readonly pageId: PageId;
   readonly pane: PaneId;
   readonly editableGeneration: number;
 }
+
+/** Captured review state for one page-editor peer before an atomic named-control change. */
+export interface PageEditorRevision {
+  readonly identity: object;
+  readonly session: WorkspaceSession;
+  readonly sessionGeneration: number;
+  readonly location: string | null;
+  readonly pageId: PageId;
+  readonly editableGeneration: number;
+  readonly sessionDoc: DocNode;
+  readonly editorDoc: DocNode;
+  readonly controlDefinitions: string;
+}
+
+export type PageEditorNamedControlChange =
+  | { readonly type: 'configure'; readonly control: NamedControlDef }
+  | { readonly type: 'configureMany'; readonly controls: readonly NamedControlDef[] }
+  | { readonly type: 'delete'; readonly controlId: string }
+  | { readonly type: 'deleteMany'; readonly controlIds: readonly string[] }
+  | null;
 
 export function pageEditorInsertionPeerFor(editor: Editor): PageEditorInsertionPeer | null {
   const peer = peersByEditor.get(editor);
@@ -77,6 +115,7 @@ export function pageEditorInsertionPeerFor(editor: Editor): PageEditorInsertionP
   return {
     identity: peer,
     session: peer.entry.session,
+    sessionGeneration: peer.workspaceGeneration,
     pageId: peer.entry.pageId,
     pane: peer.pane,
     editableGeneration: peer.editableGeneration,
@@ -91,10 +130,57 @@ export function isPageEditorInsertionPeerCurrent(editor: Editor, expected: PageE
     peer.editor === editor &&
     !peer.disposed &&
     peer.entry.session === expected.session &&
+    peer.workspaceGeneration === expected.sessionGeneration &&
     peer.entry.pageId === expected.pageId &&
     peer.pane === expected.pane &&
     peer.editableGeneration === expected.editableGeneration,
   );
+}
+
+/**
+ * Checks the live page-editor context without comparing transient draft docs.
+ * This is also useful for distinguishing a mutation fence from a stale peer.
+ */
+export function isPageEditorInsertionContextCurrent(editor: Editor, expected: PageEditorInsertionPeer): boolean {
+  const peer = peersByEditor.get(editor);
+  if (
+    !peer ||
+    !isPageEditorInsertionPeerCurrent(editor, expected) ||
+    !peer.ready ||
+    peer.workspaceGeneration === null ||
+    !isCurrentWorkspaceSession(peer.entry.session, peer.workspaceGeneration) ||
+    !peer.editable ||
+    peer.disposed ||
+    !editor.isEditable ||
+    editor.isDestroyed ||
+    peer.entry.session.isClosed ||
+    peer.entry.conflict ||
+    peer.entry.error ||
+    peer.entry.commitInProgress ||
+    !peer.entry.projected ||
+    !peer.entry.draftPMDoc
+  )
+    return false;
+
+  const state = peer.entry.session.getState();
+  const page = state.pages[peer.entry.pageId];
+  return Boolean(
+    page &&
+      !page.encrypted &&
+      !isEffectivelyTrashed(state.pages, peer.entry.pageId) &&
+      !peer.entry.session.unreadable.has(peer.entry.pageId) &&
+      !peer.entry.session.protectedReasons.has(peer.entry.pageId) &&
+      state.docs[peer.entry.pageId],
+  );
+}
+
+/**
+ * Cheap context gate for offering page-editor-only actions while a transaction's
+ * coordinator draft is still catching up. Execution must still use
+ * `canInsertPageEditorTarget`, which also compares the live editor and peers.
+ */
+export function canOfferPageEditorTarget(editor: Editor, expected: PageEditorInsertionPeer): boolean {
+  return isPageEditorInsertionContextCurrent(editor, expected) && !expected.session.isMutationFenced;
 }
 
 export function canInsertPageEditorTarget(editor: Editor, expected: PageEditorInsertionPeer): boolean {
@@ -103,6 +189,8 @@ export function canInsertPageEditorTarget(editor: Editor, expected: PageEditorIn
     !peer ||
     !isPageEditorInsertionPeerCurrent(editor, expected) ||
     !peer.ready ||
+    peer.workspaceGeneration === null ||
+    !isCurrentWorkspaceSession(peer.entry.session, peer.workspaceGeneration) ||
     !peer.editable ||
     peer.disposed ||
     !editor.isEditable ||
@@ -112,7 +200,10 @@ export function canInsertPageEditorTarget(editor: Editor, expected: PageEditorIn
     return false;
 
   const entry = peer.entry;
-  if (entry.conflict || entry.error || entry.commitInProgress || !entry.projected || !entry.draftPMDoc)
+  if (
+    entry.conflict || entry.error || entry.commitInProgress || !entry.projected || !entry.draftPMDoc ||
+    hasProvisionalNamedControl(entry.draftPMDoc)
+  )
     return false;
   const state = entry.session.getState();
   const page = state.pages[entry.pageId];
@@ -136,6 +227,233 @@ export function canInsertPageEditorTarget(editor: Editor, expected: PageEditorIn
       item.editor && !item.editor.isDestroyed && jsonEqual(item.editor.getJSON(), entry.draftPMDoc),
     );
   });
+}
+
+/** Captures the current page-editor peer and its document baselines before a named-control edit. */
+export function capturePageEditorRevision(editor: Editor, pageId: PageId): PageEditorRevision | null {
+  const peer = peersByEditor.get(editor);
+  if (!peer || peer.entry.pageId !== pageId || !isCurrentPageEditorRevisionPeer(peer, editor)) return null;
+  const entry = peer.entry;
+  const session = entry.session;
+  const sessionGeneration = getWorkspaceSessionGeneration();
+  try {
+    if (getSession() !== session || !isCurrentWorkspaceSession(session, sessionGeneration)) return null;
+  } catch {
+    return null;
+  }
+  const current = session.getState().docs[pageId];
+  if (
+    !current ||
+    !entry.projected ||
+    !entry.draftPMDoc ||
+    entry.conflict ||
+    entry.error ||
+    entry.commitInProgress ||
+    session.isMutationFenced ||
+    !jsonEqual(current, entry.baselineSessionDoc) ||
+    !jsonEqual(current, entry.observedSessionDoc) ||
+    !jsonEqual(editor.getJSON(), entry.draftPMDoc) ||
+    !revisionPageIsWritable(session, pageId)
+  )
+    return null;
+
+  return {
+    identity: peer,
+    session,
+    sessionGeneration,
+    location: session.location,
+    pageId,
+    editableGeneration: peer.editableGeneration,
+    sessionDoc: structuredClone(entry.baselineSessionDoc),
+    editorDoc: structuredClone(entry.draftPMDoc),
+    controlDefinitions: controlDefinitionsSignature(session.getState().pages[pageId]!),
+  };
+}
+
+/**
+ * Applies a reviewed page-editor transaction and its named-control metadata as one workspace batch.
+ * No caller writes the NodeView document directly, and stale peers cannot replace a newer page.
+ */
+export function commitPageEditorRevision(
+  editor: Editor,
+  revision: PageEditorRevision,
+  transaction: Transaction,
+  change: PageEditorNamedControlChange,
+  dispatchOwner?: (transaction: Transaction) => void,
+): Result<WorkspaceState> {
+  if (!isCurrentPageEditorRevision(revision, editor))
+    return fail('The page changed while this control was being configured. Review it again before saving.');
+
+  const peer = peersByEditor.get(editor)!;
+  const entry = peer.entry;
+  const targetDoc = transaction.doc.toJSON() as DocNode;
+  const persistedDoc = withoutProvisionalNamedControls(targetDoc);
+  const currentSessionDoc = revision.session.getState().docs[revision.pageId];
+  if (!currentSessionDoc) return fail('The page is no longer available. Review it again before saving this control.');
+  const writePage = change !== null || !samePageContent(currentSessionDoc, persistedDoc);
+  const persistedBaselineDoc = writePage ? persistedDoc : currentSessionDoc;
+  if (
+    !transaction.docChanged ||
+    !jsonEqual(transaction.before.toJSON(), revision.editorDoc) ||
+    !jsonEqual(editor.getJSON(), revision.editorDoc) ||
+    !revisionCommandsMatch(revision.session, revision.pageId, targetDoc, change)
+  )
+    return fail('The page changed while this control was being configured. Review it again before saving.');
+
+  const ownerTransaction = transaction.setMeta(HOST_SYNC, true);
+  const livePeers = [...entry.peers].filter(
+    (item) => item.ready && item.editor && !item.editor.isDestroyed,
+  );
+  const prepared: Array<{ peer: Peer; transaction: Transaction }> = [];
+  let projectedBaseline: DocNode;
+  try {
+    for (const item of livePeers) {
+      if (!jsonEqual(item.editor!.getJSON(), revision.editorDoc)) {
+        return fail('Another open view has a different page draft. Review the page before saving this control.');
+      }
+      const nextTransaction = item === peer
+        ? ownerTransaction
+        : buildFanoutTransaction(item, ownerTransaction.steps.map((step) => step.toJSON()), targetDoc);
+      preflightHostSync(item, nextTransaction, targetDoc);
+      prepared.push({ peer: item, transaction: nextTransaction });
+    }
+    const projected = livePeers.map((item) => projectDoc(item.editor!, persistedBaselineDoc));
+    projectedBaseline = projected[0] ?? persistedBaselineDoc;
+    if (projected.some((doc) => !jsonEqual(doc, projectedBaseline)))
+      return fail('The saved page cannot be represented consistently in all open views.');
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+
+  if (!isCurrentPageEditorRevision(revision, editor))
+    return fail('The page changed while this control was being configured. Review it again before saving.');
+
+  const now = Date.now();
+  const configuredControls = change?.type === 'configure'
+    ? [change.control]
+    : change?.type === 'configureMany'
+      ? change.controls
+      : [];
+  const deletedControlIds = change?.type === 'delete'
+    ? [change.controlId]
+    : change?.type === 'deleteMany'
+      ? change.controlIds
+      : [];
+  const commands: Command[] = [
+    ...configuredControls.map((control) => ({ type: 'page.control.configure' as const, id: revision.pageId, control, now })),
+    ...deletedControlIds.map((controlId) => ({ type: 'page.control.delete' as const, id: revision.pageId, controlId, now })),
+    { type: 'page.setDoc', id: revision.pageId, doc: persistedDoc, now },
+  ];
+
+  const previousStates = prepared.map(({ peer: preparedPeer }) => ({
+    peer: preparedPeer,
+    state: preparedPeer.editor!.state,
+  }));
+  try {
+    for (const item of prepared) {
+      item.peer.hostSyncDepth++;
+      try {
+        if (item.peer === peer && dispatchOwner) dispatchOwner(item.transaction);
+        else item.peer.editor!.view.dispatch(item.transaction);
+        if (!jsonEqual(item.peer.editor!.getJSON(), targetDoc)) {
+          throw new Error('The page change could not be synchronized across all open views.');
+        }
+      } finally {
+        item.peer.hostSyncDepth--;
+      }
+    }
+    if (!isCurrentPageEditorRevision(revision, editor, targetDoc)) {
+      throw new Error('The page changed before all open views accepted the control update.');
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const restoreError = restorePageEditorStates(previousStates);
+    if (restoreError) {
+      preservePeerDrafts(entry);
+      reportError(entry, `${message} Editor state restoration also failed: ${restoreError}`, 'peer-sync');
+      notifyDirty(entry);
+      return fail(`${message} Editor state restoration also failed: ${restoreError}`);
+    }
+    return fail(message);
+  }
+
+  entry.commitInProgress = writePage;
+  entry.pendingCommitDoc = writePage ? persistedDoc : null;
+  entry.pendingAckDoc = null;
+  let result: Result<WorkspaceState>;
+  try {
+    result = writePage ? runAll(commands) : ok(revision.session.getState());
+  } catch (error) {
+    const accepted = acceptedRevisionState(
+      revision,
+      editor,
+      targetDoc,
+      persistedDoc,
+      change,
+      prepared.map(({ peer: preparedPeer }) => preparedPeer),
+    );
+    if (accepted) {
+      // Session listeners run after the batch is enqueued. A later listener can throw
+      // after the exact page and definition have already been accepted; keep that commit.
+      result = ok(accepted);
+    } else {
+      entry.commitInProgress = false;
+      entry.pendingCommitDoc = null;
+      entry.pendingAckDoc = null;
+      const message = error instanceof Error ? error.message : String(error);
+      const restoreError = restorePageEditorStates(previousStates);
+      if (restoreError) {
+        preservePeerDrafts(entry);
+        reportError(entry, `${message} Editor state restoration also failed: ${restoreError}`, 'peer-sync');
+        notifyDirty(entry);
+        return fail(`${message} Editor state restoration also failed: ${restoreError}`);
+      }
+      return fail(message);
+    }
+  }
+  if (!result.ok) {
+    entry.commitInProgress = false;
+    entry.pendingCommitDoc = null;
+    entry.pendingAckDoc = null;
+    const restoreError = restorePageEditorStates(previousStates);
+    if (restoreError) {
+      preservePeerDrafts(entry);
+      reportError(entry, `${result.error} Editor state restoration also failed: ${restoreError}`, 'peer-sync');
+      notifyDirty(entry);
+      return fail(`${result.error} Editor state restoration also failed: ${restoreError}`);
+    }
+    return result;
+  }
+
+  const savedDoc = result.value.docs[revision.pageId]!;
+  entry.commitInProgress = false;
+  entry.pendingCommitDoc = null;
+  entry.pendingAckDoc = null;
+  entry.baselineSessionDoc = savedDoc;
+  entry.observedSessionDoc = savedDoc;
+  entry.baselinePMDoc = projectedBaseline;
+  entry.draftPMDoc = targetDoc;
+  entry.acceptedProjection = { editorDoc: structuredClone(targetDoc), sessionDoc: structuredClone(savedDoc) };
+  entry.projected = true;
+  entry.conflict = null;
+  entry.error = null;
+  entry.dirty = hasProvisionalNamedControl(targetDoc) || !samePageContent(entry.baselinePMDoc, targetDoc);
+  entry.owner = entry.dirty ? peer : null;
+  entry.commitAuthorized = entry.dirty && peer.editable && !entry.session.isClosed;
+  entry.preservedPeerDrafts = [];
+  if (entry.dirty && !hasProvisionalNamedControl(targetDoc)) scheduleCommit(entry, peer);
+  else clearTimer(entry);
+  for (const item of prepared) {
+    if (item.peer === peer) {
+      try {
+        item.peer.editor!.view.dispatch(closeHistoryTransaction(item.peer.editor!));
+      } catch {
+        // The saved document is already clean; a history boundary is best effort.
+      }
+    }
+  }
+  notifyDirty(entry);
+  return result;
 }
 
 export function subscribePageEditorInsertionPeer(
@@ -478,6 +796,7 @@ function setClean(entry: Entry, rawDoc: DocNode, projectedDoc: DocNode, notify =
   entry.observedSessionDoc = rawDoc;
   entry.baselinePMDoc = projectedDoc;
   entry.draftPMDoc = projectedDoc;
+  entry.acceptedProjection = null;
   entry.projected = true;
   entry.dirty = false;
   entry.conflict = null;
@@ -525,6 +844,8 @@ function updateFromSession(entry: Entry, doc: DocNode | undefined): void {
     return;
   }
 
+  if (!jsonEqual(doc, entry.baselineSessionDoc)) entry.acceptedProjection = null;
+
   if (jsonEqual(doc, entry.baselineSessionDoc) && entry.conflict !== 'external-clean-sync') {
     entry.observedSessionDoc = doc;
     if (entry.conflict === 'external') {
@@ -533,6 +854,12 @@ function updateFromSession(entry: Entry, doc: DocNode | undefined): void {
       const owner = entry.owner ?? [...entry.peers].find((peer) => peer.ready && peer.editable) ?? null;
       if (entry.dirty && entry.commitAuthorized && owner) scheduleCommit(entry, owner);
     }
+    return;
+  }
+
+  // A named-control history step writes the live editor draft together with its page metadata.
+  if (entry.dirty && jsonEqual(doc, entry.draftPMDoc)) {
+    setClean(entry, doc, doc);
     return;
   }
 
@@ -661,6 +988,7 @@ function collectLocalSteps(peer: Peer, update: EditorEvents['update'], initial: 
 }
 
 function failLocalSync(entry: Entry, peer: Peer, finalDoc: DocNode, message: string): void {
+  entry.acceptedProjection = null;
   preservePeerDrafts(entry);
   entry.draftPMDoc = finalDoc;
   entry.dirty = !entry.baselinePMDoc || !samePageContent(entry.baselinePMDoc, finalDoc);
@@ -722,6 +1050,7 @@ function handleUpdate(entry: Entry, peer: Peer, update: EditorEvents['update']):
   }
 
   entry.draftPMDoc = local.finalDoc;
+  entry.acceptedProjection = null;
   entry.owner = peer;
   entry.dirty = !entry.baselinePMDoc || !samePageContent(entry.baselinePMDoc, local.finalDoc);
   entry.commitAuthorized = peer.editable && !entry.session.isClosed;
@@ -731,7 +1060,31 @@ function handleUpdate(entry: Entry, peer: Peer, update: EditorEvents['update']):
   notifyDirty(entry);
 }
 
+function namedControlMarkerCount(doc: DocNode, pageId: PageId, controlId: string): number {
+  let count = 0;
+  walk(doc, (node) => {
+    if (
+      node.type === 'namedControl' &&
+      node.attrs?.controlId === controlId &&
+      (node.attrs?.pageId === undefined || node.attrs.pageId === pageId)
+    ) count++;
+  });
+  return count;
+}
+
+function removedNamedControlDefinitions(peer: Peer, targetDoc: DocNode): NamedControlDef[] {
+  const { entry } = peer;
+  const beforeDoc = entry.draftPMDoc;
+  const controls = entry.session.getState().pages[entry.pageId]?.controls ?? [];
+  if (!beforeDoc) return [];
+  return controls.filter((control) =>
+    namedControlMarkerCount(beforeDoc, entry.pageId, control.id) > 0 &&
+    namedControlMarkerCount(targetDoc, entry.pageId, control.id) === 0,
+  );
+}
+
 function finishCommit(entry: Entry, doc: DocNode, committedDraft: DocNode): boolean {
+  const sourceDraft = structuredClone(entry.draftPMDoc);
   entry.commitInProgress = false;
   entry.pendingCommitDoc = null;
   entry.pendingAckDoc = null;
@@ -759,8 +1112,17 @@ function finishCommit(entry: Entry, doc: DocNode, committedDraft: DocNode): bool
   }
   entry.conflict = null;
   entry.error = null;
+  entry.acceptedProjection = { editorDoc: sourceDraft, sessionDoc: structuredClone(doc) };
+  if (hasProvisionalNamedControl(entry.draftPMDoc)) {
+    entry.dirty = true;
+    entry.commitAuthorized = entry.commitAuthorized || [...entry.peers].some((peer) => peer.ready && peer.editable);
+    clearTimer(entry);
+    notifyDirty(entry);
+    return true;
+  }
   if (samePageContent(committedDraft, entry.draftPMDoc)) {
     setClean(entry, doc, committedDraft);
+    entry.acceptedProjection = { editorDoc: sourceDraft, sessionDoc: structuredClone(doc) };
     return !entry.dirty && !entry.conflict && !entry.error;
   }
   entry.dirty = true;
@@ -801,12 +1163,19 @@ function commitEntry(entry: Entry): boolean {
 
   if (!cleanUnlinkedBlockIds(entry)) return false;
 
-  if (!entry.baselinePMDoc || samePageContent(entry.baselinePMDoc, entry.draftPMDoc)) {
-    setClean(entry, current, entry.draftPMDoc);
+  const hasProvisional = hasProvisionalNamedControl(entry.draftPMDoc);
+  const doc = withoutProvisionalNamedControls(entry.draftPMDoc);
+  if (!entry.baselinePMDoc || samePageContent(entry.baselinePMDoc, doc)) {
+    if (hasProvisional) {
+      entry.dirty = true;
+      clearTimer(entry);
+      notifyDirty(entry);
+      return true;
+    }
+    setClean(entry, current, doc);
     return !entry.dirty && !entry.conflict && !entry.error;
   }
 
-  const doc = entry.draftPMDoc;
   entry.pendingAckDoc = null;
   entry.commitInProgress = true;
   entry.pendingCommitDoc = doc;
@@ -849,6 +1218,326 @@ export function commitPageEditorDraft(session: WorkspaceSession, pageId: PageId)
   return commitEntry(entry);
 }
 
+function isCurrentPageEditorRevisionPeer(peer: Peer, editor: Editor): boolean {
+  return Boolean(
+    peer.editor === editor &&
+    !editor.isDestroyed &&
+    !peer.disposed &&
+    peer.ready &&
+    peer.editable &&
+    editor.isEditable &&
+    !peer.entry.session.isClosed &&
+    !peer.entry.session.isMutationFenced,
+  );
+}
+
+function expectedControlDefinitionsSignature(
+  revision: PageEditorRevision,
+  change: PageEditorNamedControlChange,
+): string | null {
+  let controls: Array<{
+    id: string;
+    name: string;
+    type: string;
+    options: unknown;
+    textFormat: unknown;
+    defaultValue: unknown;
+  }>;
+  try {
+    controls = JSON.parse(revision.controlDefinitions) as typeof controls;
+  } catch {
+    return null;
+  }
+
+  const configured = change?.type === 'configure'
+    ? [change.control]
+    : change?.type === 'configureMany'
+      ? change.controls
+      : [];
+  for (const control of configured) {
+    const normalized = normalizeNamedControls([control])?.[0];
+    if (!normalized) return null;
+    controls = controls.filter((item) => item.id !== normalized.id);
+    controls.push({
+      id: normalized.id,
+      name: normalized.name,
+      type: normalized.type,
+      options: normalized.options ?? null,
+      textFormat: normalized.textFormat ?? null,
+      defaultValue: normalized.defaultValue,
+    });
+  }
+  const deleted = change?.type === 'delete'
+    ? [change.controlId]
+    : change?.type === 'deleteMany'
+      ? change.controlIds
+      : [];
+  if (deleted.length > 0) {
+    const deletedIds = new Set(deleted);
+    controls = controls.filter((item) => !deletedIds.has(item.id));
+  }
+
+  controls.sort((first, second) => first.id.localeCompare(second.id));
+  return JSON.stringify(controls);
+}
+
+/** Returns the exact state accepted by this revision's batch after a listener throws. */
+function acceptedRevisionState(
+  revision: PageEditorRevision,
+  editor: Editor,
+  targetDoc: DocNode,
+  persistedDoc: DocNode,
+  change: PageEditorNamedControlChange,
+  preparedPeers: Peer[],
+): WorkspaceState | null {
+  const peer = peersByEditor.get(editor);
+  if (
+    !peer ||
+    peer !== revision.identity ||
+    !isCurrentPageEditorRevisionPeer(peer, editor) ||
+    peer.entry.session !== revision.session ||
+    peer.entry.pageId !== revision.pageId ||
+    peer.editableGeneration !== revision.editableGeneration ||
+    revision.session.location !== revision.location ||
+    revision.session.isClosed ||
+    revision.session.isMutationFenced ||
+    !peer.entry.commitInProgress ||
+    !peer.entry.pendingCommitDoc ||
+    !jsonEqual(peer.entry.pendingCommitDoc, persistedDoc) ||
+    !isCurrentWorkspaceSession(revision.session, revision.sessionGeneration)
+  )
+    return null;
+
+  try {
+    if (getSession() !== revision.session || getWorkspaceSessionGeneration() !== revision.sessionGeneration)
+      return null;
+  } catch {
+    return null;
+  }
+
+  const state = revision.session.getState();
+  const page = state.pages[revision.pageId];
+  const expectedSignature = expectedControlDefinitionsSignature(revision, change);
+  if (
+    !page ||
+    page.encrypted ||
+    page.kind === 'canvas' ||
+    page.kind === 'database' ||
+    isEffectivelyTrashed(state.pages, revision.pageId) ||
+    revision.session.unreadable.has(revision.pageId) ||
+    revision.session.protectedReasons.has(revision.pageId) ||
+    !expectedSignature ||
+    controlDefinitionsSignature(page) !== expectedSignature ||
+    !jsonEqual(state.docs[revision.pageId], persistedDoc) ||
+    !jsonEqual(editor.getJSON(), targetDoc)
+  )
+    return null;
+
+  for (const item of preparedPeers) {
+    const preparedEditor = item.editor;
+    if (item.disposed || !preparedEditor || preparedEditor.isDestroyed) continue;
+    if (!jsonEqual(preparedEditor.getJSON(), targetDoc)) return null;
+  }
+  return state;
+}
+
+function isCurrentPageEditorRevision(
+  revision: PageEditorRevision,
+  editor: Editor,
+  expectedPeerDoc: DocNode = revision.editorDoc,
+): boolean {
+  const peer = peersByEditor.get(editor);
+  if (
+    !peer ||
+    peer !== revision.identity ||
+    !isCurrentPageEditorRevisionPeer(peer, editor) ||
+    peer.entry.session !== revision.session ||
+    peer.entry.pageId !== revision.pageId ||
+    peer.editableGeneration !== revision.editableGeneration ||
+    revision.session.location !== revision.location ||
+    !isCurrentWorkspaceSession(revision.session, revision.sessionGeneration)
+  )
+    return false;
+
+  try {
+    if (getSession() !== revision.session || getWorkspaceSessionGeneration() !== revision.sessionGeneration)
+      return false;
+  } catch {
+    return false;
+  }
+
+  const entry = peer.entry;
+  const state = revision.session.getState();
+  const page = state.pages[revision.pageId];
+  const current = state.docs[revision.pageId];
+  const sameCapturedBaseline =
+    jsonEqual(entry.baselineSessionDoc, revision.sessionDoc) &&
+    jsonEqual(entry.observedSessionDoc, revision.sessionDoc) &&
+    jsonEqual(current, revision.sessionDoc);
+  const sameCoordinatedProjection = Boolean(
+    entry.acceptedProjection &&
+    jsonEqual(entry.acceptedProjection.editorDoc, revision.editorDoc) &&
+    jsonEqual(entry.acceptedProjection.editorDoc, entry.draftPMDoc) &&
+    jsonEqual(entry.acceptedProjection.sessionDoc, entry.baselineSessionDoc) &&
+    jsonEqual(entry.acceptedProjection.sessionDoc, entry.observedSessionDoc) &&
+    jsonEqual(entry.acceptedProjection.sessionDoc, current),
+  );
+  if (
+    !page ||
+    page.encrypted ||
+    page.kind === 'canvas' ||
+    page.kind === 'database' ||
+    isEffectivelyTrashed(state.pages, revision.pageId) ||
+    revision.session.unreadable.has(revision.pageId) ||
+    revision.session.protectedReasons.has(revision.pageId) ||
+    !current ||
+    entry.conflict ||
+    entry.error ||
+    entry.commitInProgress ||
+    !entry.projected ||
+    !entry.draftPMDoc ||
+    !jsonEqual(entry.draftPMDoc, revision.editorDoc) ||
+    (!sameCapturedBaseline && !sameCoordinatedProjection) ||
+    controlDefinitionsSignature(page) !== revision.controlDefinitions ||
+    !jsonEqual(editor.getJSON(), expectedPeerDoc)
+  )
+    return false;
+
+  return [...entry.peers].every((item) => {
+    if (!item.ready || item.disposed) return true;
+    return Boolean(item.editor && !item.editor.isDestroyed && jsonEqual(item.editor.getJSON(), expectedPeerDoc));
+  });
+}
+
+function restorePageEditorStates(states: Array<{ peer: Peer; state: EditorState }>): string | null {
+  let failure: string | null = null;
+  for (const { peer, state } of [...states].reverse()) {
+    const editor = peer.editor;
+    if (!editor || editor.isDestroyed) {
+      failure ??= 'an editor closed before its prior state could be restored';
+      continue;
+    }
+    try {
+      editor.view.updateState(state);
+      if (editor.state !== state) throw new Error('the editor did not accept its saved state');
+    } catch (error) {
+      failure ??= error instanceof Error ? error.message : String(error);
+    }
+  }
+  return failure;
+}
+
+function revisionPageIsWritable(session: WorkspaceSession, pageId: PageId): boolean {
+  if (session.isClosed || session.isMutationFenced) return false;
+  const state = session.getState();
+  const page = state.pages[pageId];
+  return Boolean(
+    page &&
+    state.docs[pageId] &&
+    !page.encrypted &&
+    page.kind !== 'canvas' &&
+    page.kind !== 'database' &&
+    !session.unreadable.has(pageId) &&
+    !session.protectedReasons.has(pageId) &&
+    !isEffectivelyTrashed(state.pages, pageId),
+  );
+}
+
+function revisionCommandsMatch(
+  session: WorkspaceSession,
+  pageId: PageId,
+  targetDoc: DocNode,
+  change: PageEditorNamedControlChange,
+): boolean {
+  if (!revisionPageIsWritable(session, pageId)) return false;
+  if (!change) return true;
+  const configured = change.type === 'configure'
+    ? [change.control]
+    : change.type === 'configureMany'
+      ? change.controls
+      : [];
+  for (const control of configured) {
+    if (!control.id || control.id.length > 64) return false;
+    let matchingMarkers = 0;
+    let invalidMarker = false;
+    walk(targetDoc, (node) => {
+      if (
+        node.type === 'namedControl' &&
+        node.attrs?.controlId === control.id &&
+        (node.attrs?.pageId === undefined || node.attrs.pageId === pageId)
+      ) {
+        matchingMarkers++;
+        if (node.attrs?.label !== control.name || node.attrs?.provisional === true) invalidMarker = true;
+      }
+    });
+    if (matchingMarkers === 0 || invalidMarker) return false;
+  }
+  const deleted = change.type === 'delete'
+    ? [change.controlId]
+    : change.type === 'deleteMany'
+      ? change.controlIds
+      : [];
+  for (const controlId of deleted) {
+    if (!controlId || controlId.length > 64) return false;
+    let nonProvisionalMarker = false;
+    walk(targetDoc, (node) => {
+      if (
+        node.type === 'namedControl' &&
+        node.attrs?.controlId === controlId &&
+        (node.attrs?.pageId === undefined || node.attrs.pageId === pageId) &&
+        node.attrs?.provisional !== true
+      ) nonProvisionalMarker = true;
+    });
+    // Undoing a new definition leaves its provisional marker behind; removing the last
+    // configured marker leaves no marker. Both states can remove the definition.
+    if (nonProvisionalMarker) return false;
+  }
+  return true;
+}
+
+function closeHistoryTransaction(editor: Editor): Transaction {
+  return closeHistory(editor.state.tr);
+}
+
+function controlDefinitionsSignature(page: { controls?: NamedControlDef[] }): string {
+  return JSON.stringify(
+    (page.controls ?? [])
+      .map((control) => ({
+        id: control.id,
+        name: control.name,
+        type: control.type,
+        options: control.options ?? null,
+        textFormat: control.textFormat ?? null,
+        defaultValue: control.defaultValue,
+      }))
+      .sort((first, second) => first.id.localeCompare(second.id)),
+  );
+}
+
+function hasProvisionalNamedControl(doc: DocNode): boolean {
+  let provisional = false;
+  walk(doc, (node) => {
+    if (node.type === 'namedControl' && node.attrs?.provisional === true) provisional = true;
+  });
+  return provisional;
+}
+
+function withoutProvisionalNamedControls(doc: DocNode): DocNode {
+  const visit = (node: DocNode): DocNode | null => {
+    if (node.type === 'namedControl' && node.attrs?.provisional === true) return null;
+    if (!node.content) return node;
+    let changed = false;
+    const content: DocNode[] = [];
+    for (const child of node.content) {
+      const next = visit(child);
+      if (next !== child) changed = true;
+      if (next) content.push(next);
+    }
+    return changed ? { ...node, content } : node;
+  };
+  return visit(doc) ?? { type: 'doc', content: [] };
+}
+
 function getEntry(session: WorkspaceSession, pageId: PageId, initialDoc: DocNode): Entry {
   let byPage = entries.get(session);
   if (!byPage) {
@@ -864,6 +1553,7 @@ function getEntry(session: WorkspaceSession, pageId: PageId, initialDoc: DocNode
       baselineSessionDoc: currentDoc,
       baselinePMDoc: null,
       draftPMDoc: currentDoc,
+      acceptedProjection: null,
       observedSessionDoc: currentDoc,
       projected: false,
       dirty: false,
@@ -905,6 +1595,7 @@ function getEntry(session: WorkspaceSession, pageId: PageId, initialDoc: DocNode
     entry.observedSessionDoc = currentDoc;
     entry.baselinePMDoc = null;
     entry.draftPMDoc = currentDoc;
+    entry.acceptedProjection = null;
     entry.projected = false;
     entry.conflict = null;
     entry.error = null;
@@ -933,6 +1624,7 @@ export function registerPageEditorCoordinator(
     entry,
     editor: null,
     pane,
+    workspaceGeneration: activeWorkspaceGenerationFor(session),
     editable: editable && !session.isClosed,
     editableGeneration: 0,
     ready: false,
@@ -983,12 +1675,57 @@ export function registerPageEditorCoordinator(
         return;
       }
 
+      const targetDoc = transaction.doc.toJSON() as DocNode;
+      const removedControls = removedNamedControlDefinitions(peer, targetDoc);
+      if (removedControls.length > 0) {
+        const editor = peer.editor;
+        const revision = editor && !editor.isDestroyed
+          ? capturePageEditorRevision(editor, entry.pageId)
+          : null;
+        if (!editor || !revision) {
+          reportError(entry, 'The page changed before its last named-control marker could be removed. Review the page and try again.');
+          return;
+        }
+        const coordinatedTransaction = closeHistory(transaction).setMeta('addToHistory', true);
+        const change: PageEditorNamedControlChange = removedControls.length === 1
+          ? { type: 'delete', controlId: removedControls[0]!.id }
+          : { type: 'deleteMany', controlIds: removedControls.map((control) => control.id) };
+        const result = commitPageEditorRevision(
+          editor,
+          revision,
+          coordinatedTransaction,
+          change,
+          (acceptedTransaction) => next(acceptedTransaction),
+        );
+        if (!result.ok) {
+          if (isCurrentPageEditorRevision(revision, editor)) toast(result.error, { tone: 'error' });
+          else reportError(entry, result.error);
+          return;
+        }
+        recordNamedControlHistoryChanges(
+          editor,
+          entry.pageId,
+          removedControls.map((control) => ({ controlId: control.id, before: control, after: null })),
+        );
+        return;
+      }
+
       const previousRoot = peer.pendingRoot;
       const previousExpected = peer.pendingExpected;
       peer.pendingRoot = transaction;
       peer.pendingExpected = transaction.doc.toJSON() as DocNode;
+      const editor = peer.editor && !peer.editor.isDestroyed ? peer.editor : null;
+      const redoDepthBefore = editor ? redoDepth(editor.state) : 0;
       try {
         next(transaction);
+        if (
+          editor &&
+          transaction.docChanged &&
+          transaction.getMeta('addToHistory') !== false &&
+          !isHistoryTransaction(transaction) &&
+          redoDepthBefore > 0 &&
+          redoDepth(editor.state) === 0
+        ) invalidateNamedControlHistoryRedo(editor);
       } finally {
         peer.pendingRoot = previousRoot;
         peer.pendingExpected = previousExpected;
@@ -1115,4 +1852,12 @@ export function registerPageEditorCoordinator(
       }
     },
   };
+}
+
+function activeWorkspaceGenerationFor(session: WorkspaceSession): number | null {
+  try {
+    return getSession() === session ? getWorkspaceSessionGeneration() : null;
+  } catch {
+    return null;
+  }
 }
