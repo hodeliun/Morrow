@@ -1,0 +1,175 @@
+name: E003 461 native daily-note reopen
+on:
+  push:
+    branches: [e003/validation-g91-461]
+permissions:
+  contents: read
+jobs:
+  native-reopen:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Verify no product differences from pinned source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = '3e34209311aa042983b960dc2f56786825036f3a'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/e003-461-linux-reopen.yml'
+      - name: Linux build and display libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev libdbus-1-dev xvfb xauth x11-apps x11-utils xdotool netpbm dbus-x11 strace locales python3-pil
+          sudo locale-gen en_US.UTF-8
+      - run: npm ci
+      - run: npm run build:web
+      - name: Build candidate Debian installer
+        run: npm run tauri -- build --ci --config src-tauri/tauri.candidate.conf.json --features candidate --bundles deb
+      - name: Assemble candidate artifact and manifest
+        run: node scripts/candidate/package-candidate.mjs --platform linux --arch x64 --output "$RUNNER_TEMP/morrow-461-output" --bundle-dirs src-tauri/target/release/bundle/deb
+      - name: Open and reopen the same journal in C.UTF-8, then run en-US control
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/morrow-461-reopen.XXXXXX")
+          mkdir -p "$scratch/package" "$scratch/SyntheticVault" "$scratch"/{config,data,cache,state,runtime}
+          chmod 700 "$scratch/runtime"
+          cp -a "$RUNNER_TEMP/morrow-461-output/DemoVault/." "$scratch/SyntheticVault/"
+          deb="$RUNNER_TEMP/morrow-461-output/Installers/Morrow Candidate_2.3.0_amd64.deb"
+          app="$scratch/package/usr/bin/morrow"
+          dpkg-deb -x "$deb" "$scratch/package"
+          mkdir -p "$RUNNER_TEMP/morrow-461-evidence"
+          sha256sum "$deb" "$app" > "$RUNNER_TEMP/morrow-461-evidence/package.sha256"
+          git log -1 --format='%H %T %P' > "$RUNNER_TEMP/morrow-461-evidence/source.txt"
+          dpkg-query -W libwebkit2gtk-4.1-0 > "$RUNNER_TEMP/morrow-461-evidence/webkit-version.txt"
+          cat > "$scratch/reopen.sh" <<'REOPEN'
+          set -euo pipefail
+          scratch="$1"
+          evidence="$2"
+          app="$scratch/package/usr/bin/morrow"
+          test -x "$app"
+          export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+          export XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/runtime"
+          unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY WAYLAND_SOCKET MORROW_USER_DATA || true
+          export GDK_BACKEND=x11
+          vault="$scratch/SyntheticVault"
+          notes_hash="$evidence/notes-before.sha256"
+          mkdir -p "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
+          if [[ "$3" == first-launch ]]; then
+            printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$vault" "$vault" > "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate/vaults.json"
+            (cd "$vault" && LC_ALL=C sha256sum ./*.md) > "$notes_hash"
+          else
+            today="$(date +%F)"
+            test -f "$vault/Journal/$today.md"
+            (cd "$vault" && sha256sum -c "$evidence/persisted-markdown.sha256")
+          fi
+          if [[ "$3" == locale-us ]]; then
+            export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 LANGUAGE=en_US:en
+          else
+            export LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=
+          fi
+          locale > "$evidence/$3-locale.txt"
+          printf '%s\n' "$DISPLAY" > "$evidence/$3-display.txt"
+          cat /etc/os-release > "$evidence/runner-os.txt"
+          pid=''
+          trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
+          capture() {
+            local step="$1" wid='' pid_window x y w
+            timeout --kill-after=2s 75s dbus-run-session -- strace -f -y -e trace=openat,openat2 \
+              -o "$scratch/$step-strace.log" "$app" >"$evidence/$step-app.log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 50); do
+              mapfile -t ids < <(xdotool search --onlyvisible --name '^Morrow Candidate$' 2>/dev/null || true)
+              if [[ ${#ids[@]} -eq 1 ]] && grep -Fq "$vault/Welcome.md" "$scratch/$step-strace.log" 2>/dev/null; then
+                wid="${ids[0]}"
+                break
+              fi
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 0.35
+            done
+            [[ "$wid" =~ ^[0-9]+$ ]]
+            xwininfo -id "$wid" > "$evidence/$step-window.txt"
+            grep -F 'Map State: IsViewable' "$evidence/$step-window.txt"
+            pid_window=$(xdotool getwindowpid "$wid")
+            [[ "$pid_window" =~ ^[0-9]+$ ]]
+            test "$(readlink "/proc/$pid_window/exe")" = "$app"
+            sha256sum "/proc/$pid_window/exe" > "$evidence/$step-bin.sha256"
+            grep -F "/SyntheticVault/" "$scratch/$step-strace.log" > "$evidence/$step-vault-reads.log"
+            sleep 5
+            if [[ "$step" == first-launch ]]; then
+              xwd -id "$wid" -silent -out "$evidence/first-launch-onboarding.xwd"
+              xwdtopnm "$evidence/first-launch-onboarding.xwd" | pnmtopng > "$evidence/first-launch-onboarding.png"
+              read -r left top width < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+              [[ "$left" =~ ^[0-9]+$ && "$top" =~ ^[0-9]+$ && "$width" == 1280 ]]
+              xdotool mousemove "$(( left + 879 ))" "$(( top + 114 ))" click 1
+              sleep 0.8
+              xdotool mousemove "$(( left + 90 ))" "$(( top + 473 ))" click 1
+              sleep 0.8
+            fi
+            xwd -id "$wid" -silent -out "$evidence/$step-client.xwd"
+            xwdtopnm "$evidence/$step-client.xwd" | pnmtopng > "$evidence/$step-client.png"
+            if [[ "$step" == fresh-data ]]; then
+              read -r left top width < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+              [[ "$left" =~ ^[0-9]+$ && "$top" =~ ^[0-9]+$ && "$width" == 1280 ]]
+              xdotool mousemove "$(( left + 879 ))" "$(( top + 114 ))" click 1
+              sleep 0.8
+            fi
+            read -r x y w < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+            [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
+            xdotool mousemove "$(( x + w - 23 ))" "$(( y + 23 ))" click 1
+            for i in $(seq 1 40); do
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 0.25
+            done
+            if kill -0 "$pid" 2>/dev/null; then printf 'Failed to close %s with close control\n' "$step" >&2; return 1; fi
+            wait "$pid"
+            pid=''
+            test ! -e "/proc/$pid_window/exe"
+            (cd "$vault" && sha256sum -c "$notes_hash")
+            if [[ "$step" != first-launch ]]; then
+              (cd "$vault" && sha256sum -c "$evidence/persisted-markdown.sha256")
+              grep -F "/Journal/$(date +%F).md" "$evidence/$step-vault-reads.log"
+            fi
+          }
+          capture "$3"
+          REOPEN
+          xvfb-run --server-num=140 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-461-evidence" first-launch
+          (cd "$scratch/SyntheticVault" && test -f "Journal/$(date +%F).md" &&             find . -type f -name '*.md' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/morrow-461-evidence/persisted-markdown.sha256"
+          xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-461-evidence" second-launch
+          xvfb-run --server-num=142 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-461-evidence" locale-us
+          (cd "$RUNNER_TEMP/morrow-461-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
+          /usr/bin/python3 - "$RUNNER_TEMP/morrow-461-evidence" <<'PIXELS'
+          from PIL import Image
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          for n in ("second-launch", "locale-us"):
+              img = Image.open(p / (n + "-client.png")).convert("RGB").crop((269, 119, 955, 425))
+              dark = sum(1 for px in img.getdata() if max(px) < 100)
+              print(n, "center dark pixels:", dark)
+              assert dark > 450, f"blank or missing note in {n}"
+          PIXELS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e003-461-linux-reopen-${{ github.run_id }}
+          path: ${{ runner.temp }}/morrow-461-evidence
+          if-no-files-found: warn
+          retention-days: 14
