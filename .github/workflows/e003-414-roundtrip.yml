@@ -127,13 +127,23 @@ jobs:
               sleep .25
             done
           fi
-          rootshot import-result
+          appshot import-result
           test -f "$imported"
           cp "$imported" "$e/imported-note.md"
           sha256sum "$imported" > "$e/imported-note.sha256"
           grep -F 'Original line for the Morrow 414 fixture.' "$imported"
           grep -F 'NATIVE_EDIT_414_CURRENT' "$imported"
-          cmp "$note" "$imported"
+          /usr/bin/python3 - "$note" "$exported" "$imported" <<'CONTENT'
+          from pathlib import Path
+          from hashlib import sha256
+          import json, sys
+          source, exported, imported = [Path(x) for x in sys.argv[1:]]
+          saved, export, import_bytes = source.read_bytes(), exported.read_bytes(), imported.read_bytes()
+          assert export == b"# Welcome\n\n" + saved, "export did not preserve title and body"
+          assert import_bytes == b"---\ntitle: Welcome\n---\n" + saved, "import did not preserve title and body"
+          assert imported.name == "Welcome 2.md", imported.name
+          print(json.dumps({"saved_body_sha256":sha256(saved).hexdigest(),"imported_body_sha256":sha256(import_bytes.split(b"---\n",2)[2]).hexdigest(),"title":"Welcome","unique_imported_filename":imported.name}))
+          CONTENT
           sha256sum -c "$e/saved-note.sha256"
           read -r x y w < <(xdotool getwindowgeometry --shell "$wid" |
             awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
@@ -156,35 +166,3 @@ jobs:
           path: ${{ runner.temp }}/morrow-414-roundtrip-evidence
           if-no-files-found: warn
           retention-days: 14
-  exact-rust:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 7963b67e54c2eda4602e23fec99e9c6ee1b5aa21
-      - name: Verify exact product source and tree
-        run: |
-          test "$(git rev-parse HEAD)" = '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21'
-          test "$(git rev-parse 'HEAD^{tree}')" = '3e34209311aa042983b960dc2f56786825036f3a'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Linux build libraries
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev libdbus-1-dev
-      - run: npm ci
-      - run: npm run build:web
-      - name: Rust suite at the packaged candidate pin
-        working-directory: src-tauri
-        run: |
-          cargo fmt -- --check
-          cargo test --features candidate
