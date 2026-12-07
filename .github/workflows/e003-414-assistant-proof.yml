@@ -150,7 +150,7 @@ jobs:
           PREF
           launch enabled
           snap enabled-before-message
-          xdotool mousemove 1020 747 click 1
+          xdotool mousemove 1020 775 click 1
           xdotool type --delay 45 'Polaris E003 synthetic prompt 414'
           snap enabled-typed
           xdotool key Return
