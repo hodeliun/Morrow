@@ -8,6 +8,7 @@ import 'pdfjs-dist/web/pdf_viewer.css';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { t } from '../i18n';
 import { getSession } from '../workspace';
+import type { WorkspaceSession } from '../../storage/session';
 import { toast } from '../ui';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
@@ -73,8 +74,9 @@ export async function mountPdf(
   shell: HTMLElement,
   fileId: string,
   editable: boolean,
+  targetSession?: WorkspaceSession,
 ): Promise<PdfViewHandle> {
-  const session = getSession();
+  const session = targetSession ?? getSession();
   const stored = await session.getFile(fileId);
   if (!stored) throw new Error('missing');
   // character maps, standard fonts and picture decoders are files of morrow's own, read only when a pdf needs

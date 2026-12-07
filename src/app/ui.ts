@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
+import type { StoredFile } from '../storage/repository';
+import type { WorkspaceSession } from '../storage/session';
+import type { InternalFileViewer } from './platform/fileOpening';
 
 export type SettingsSection =
   'general' | 'language' | 'appearance' | 'assistant' | 'sync' | 'vault' | 'plugins' | 'about';
@@ -37,7 +40,8 @@ export type Dialog =
   | { kind: 'encrypt'; pageId: PageId }
   | { kind: 'pair' }
   | { kind: 'capture' }
-  | { kind: 'sessionManager' };
+  | { kind: 'sessionManager' }
+  | { kind: 'filePreview'; file: StoredFile; session: WorkspaceSession; viewer: InternalFileViewer };
 
 // a question asked before something that can't be undone. it opens over whatever dialog is showing, such
 // as settings, which is still there once it is answered

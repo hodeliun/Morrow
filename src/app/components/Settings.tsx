@@ -54,6 +54,8 @@ import type {
   FooterSection,
 } from '../platform/preferences';
 import type { PageWidth, StartPage, ThemePreference, TrashDays, WritingFont } from '../platform/preferences';
+import { normalizeExtensionKey } from '../platform/fileOpening';
+import type { FileOpenMode, OpenApplication } from '../platform/fileOpening';
 import type { AttachmentLayout } from '../../core/vault/paths';
 import { closeDialog, confirmAction, openDialog, toast } from '../ui';
 import { useVaultName, VAULT_RENAMED, vaultName } from '../platform/vault';
@@ -157,50 +159,197 @@ function GeneralSettings() {
   const { t } = useTranslation();
   const prefs = usePreferences();
   return (
-    <SettingsGroup>
-      <SettingRow label={t('settings.general.yourName')} help={t('settings.general.yourNameHelp')}>
-        <input
-          className="text-input small settings-input"
-          placeholder={t('settings.general.yourNamePlaceholder')}
-          aria-label={t('settings.general.yourName')}
-          maxLength={60}
-          defaultValue={prefs.name}
-          onBlur={(event) => setPreferences({ name: event.target.value.trim() })}
-          onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
-        />
-      </SettingRow>
-      <SettingRow
-        label={t('settings.general.whenOpens')}
-        help={t('settings.general.whenOpensHelp', {
-          shortcutDaily: formatShortcut('Alt+D'),
-          shortcutCapture: formatShortcut('Mod+Alt+M'),
-        })}
-      >
-        <Segmented<StartPage>
-          label={t('settings.general.whenOpens')}
-          value={
-            prefs.startPage === 'today' && prefs.hiddenModules.includes('daily') ? 'home' : prefs.startPage
-          }
-          options={[
-            ...(prefs.hiddenModules.includes('daily')
-              ? []
-              : [['today', t('settings.general.startPages.today')] as [StartPage, string]]),
-            ['home', t('settings.general.startPages.home')],
-            ['last', t('settings.general.startPages.last')],
-          ]}
-          onChange={(startPage) => setPreferences({ startPage })}
-        />
-      </SettingRow>
-      {!prefs.hiddenModules.includes('daily') && (
-        <SettingRow label={t('settings.general.autoDaily')} help={t('settings.general.autoDailyHelp')}>
-          <Switch
-            label={t('settings.general.autoDaily')}
-            checked={prefs.autoDaily}
-            onChange={(autoDaily) => setPreferences({ autoDaily })}
+    <>
+      <SettingsGroup>
+        <SettingRow label={t('settings.general.yourName')} help={t('settings.general.yourNameHelp')}>
+          <input
+            className="text-input small settings-input"
+            placeholder={t('settings.general.yourNamePlaceholder')}
+            aria-label={t('settings.general.yourName')}
+            maxLength={60}
+            defaultValue={prefs.name}
+            onBlur={(event) => setPreferences({ name: event.target.value.trim() })}
+            onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
           />
         </SettingRow>
-      )}
-      <BackgroundRows />
+        <SettingRow
+          label={t('settings.general.whenOpens')}
+          help={t('settings.general.whenOpensHelp', {
+            shortcutDaily: formatShortcut('Alt+D'),
+            shortcutCapture: formatShortcut('Mod+Alt+M'),
+          })}
+        >
+          <Segmented<StartPage>
+            label={t('settings.general.whenOpens')}
+            value={
+              prefs.startPage === 'today' && prefs.hiddenModules.includes('daily') ? 'home' : prefs.startPage
+            }
+            options={[
+              ...(prefs.hiddenModules.includes('daily')
+                ? []
+                : [['today', t('settings.general.startPages.today')] as [StartPage, string]]),
+              ['home', t('settings.general.startPages.home')],
+              ['last', t('settings.general.startPages.last')],
+            ]}
+            onChange={(startPage) => setPreferences({ startPage })}
+          />
+        </SettingRow>
+        {!prefs.hiddenModules.includes('daily') && (
+          <SettingRow label={t('settings.general.autoDaily')} help={t('settings.general.autoDailyHelp')}>
+            <Switch
+              label={t('settings.general.autoDaily')}
+              checked={prefs.autoDaily}
+              onChange={(autoDaily) => setPreferences({ autoDaily })}
+            />
+          </SettingRow>
+        )}
+        <BackgroundRows />
+      </SettingsGroup>
+      <FileOpeningSettings />
+    </>
+  );
+}
+
+function FileOpeningSettings() {
+  const { t } = useTranslation();
+  const prefs = usePreferences();
+  const [draft, setDraft] = useState('');
+  const [applications, setApplications] = useState<Record<string, OpenApplication[]>>({});
+  const applicationExtensions = Object.entries(prefs.fileOpenPreferences)
+    .filter(([, preference]) => preference.mode === 'application')
+    .map(([extension]) => extension)
+    .join('|');
+
+  useEffect(() => {
+    let live = true;
+    const extensions = applicationExtensions ? applicationExtensions.split('|') : [];
+    if (extensions.length) {
+      void Promise.all(
+        extensions.map(async (extension) => [
+          extension,
+          await (desktop?.vault?.listOpenApplications?.(extension) ?? Promise.resolve([])).catch(() => []),
+        ] as const),
+      ).then((entries) => {
+        if (!live) return;
+        setApplications((current) => ({ ...current, ...Object.fromEntries(entries) }));
+      });
+    }
+    return () => {
+      live = false;
+    };
+  }, [applicationExtensions]);
+
+  const update = (extension: string, preference: { mode: FileOpenMode; applicationId?: string }) => {
+    setPreferences({
+      fileOpenPreferences: { ...prefs.fileOpenPreferences, [extension]: preference },
+    });
+  };
+  const add = () => {
+    const extension = normalizeExtensionKey(draft);
+    if (!extension || prefs.fileOpenPreferences[extension]) return;
+    setPreferences({ fileOpenPreferences: { ...prefs.fileOpenPreferences, [extension]: { mode: 'system' } } });
+    setDraft('');
+  };
+  const remove = (extension: string) => {
+    const next = { ...prefs.fileOpenPreferences };
+    delete next[extension];
+    setPreferences({ fileOpenPreferences: next });
+  };
+
+  return (
+    <SettingsGroup title={t('settings.general.fileOpening.title')} help={t('settings.general.fileOpening.help')}>
+      <SettingRow label={t('settings.general.fileOpening.extension')}>
+        <div className="file-opening-add">
+          <input
+            className="text-input small settings-input"
+            aria-label={t('settings.general.fileOpening.extension')}
+            placeholder={t('settings.general.fileOpening.extensionPlaceholder')}
+            maxLength={17}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => event.key === 'Enter' && add()}
+          />
+          <button
+            type="button"
+            className="button small"
+            onClick={add}
+            disabled={!normalizeExtensionKey(draft) || Boolean(prefs.fileOpenPreferences[normalizeExtensionKey(draft)])}
+          >
+            {t('settings.general.fileOpening.add')}
+          </button>
+        </div>
+      </SettingRow>
+      {Object.entries(prefs.fileOpenPreferences)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([extension, preference]) => {
+          const label = t('settings.general.fileOpening.ruleLabel', { extension });
+          const apps = applications[extension] ?? [];
+          const selectedApplicationUnavailable =
+            preference.mode === 'application' &&
+            Boolean(preference.applicationId) &&
+            !apps.some((app) => app.id === preference.applicationId);
+          return (
+            <SettingRow
+              key={extension}
+              stacked
+              label={label}
+              help={t('settings.general.fileOpening.ruleHelp')}
+            >
+              <div className="file-opening-controls">
+                <Segmented<FileOpenMode>
+                  label={label}
+                  value={preference.mode}
+                  options={[
+                    ['internal', t('settings.general.fileOpening.modes.internal')],
+                    ['system', t('settings.general.fileOpening.modes.system')],
+                    ['application', t('settings.general.fileOpening.modes.application')],
+                  ]}
+                  onChange={(mode) => update(extension, { mode })}
+                />
+                {preference.mode === 'application' && (
+                  <div className="file-opening-application">
+                    {!Object.hasOwn(applications, extension) ? (
+                      <span className="muted small">{t('settings.general.fileOpening.loading')}</span>
+                    ) : apps.length ? (
+                      <select
+                        aria-label={t('settings.general.fileOpening.applicationAria', { extension })}
+                        value={preference.applicationId ?? ''}
+                        onChange={(event) =>
+                          update(extension, { mode: 'application', applicationId: event.target.value })
+                        }
+                      >
+                        <option value="">{t('settings.general.fileOpening.chooseApplication')}</option>
+                        {selectedApplicationUnavailable && (
+                          <option value={preference.applicationId}>
+                            {t('settings.general.fileOpening.unavailableApplication')}
+                          </option>
+                        )}
+                        {apps.map((app) => (
+                          <option key={app.id} value={app.id}>
+                            {app.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span role="status" className="muted small">
+                        {t('settings.general.fileOpening.noApplications')}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="icon-button small"
+                  aria-label={t('settings.general.fileOpening.remove', { extension })}
+                  title={t('settings.general.fileOpening.remove', { extension })}
+                  onClick={() => remove(extension)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            </SettingRow>
+          );
+        })}
     </SettingsGroup>
   );
 }

@@ -1,4 +1,5 @@
 import { tauriBridge } from './tauri';
+import type { OpenApplication } from './fileOpening';
 
 export interface CloudFolder {
   provider: string;
@@ -75,10 +76,17 @@ export interface DesktopVaultApi {
   list(path: string): Promise<Array<{ path: string; size: number; mtime: number }>>;
   // One bounded page of immediate metadata entries in the active vault session.
   listFilesPage(directory: string, cursor?: string | null, limit?: number): Promise<VaultFilePage>;
-  // Opens or reveals one regular DOCX/PSD file from the active vault generation.
-  actOnFile(path: string, generation: number, action: VaultFileAction): Promise<VaultFileActionResult>;
+  // Opens a supported vault file or reveals one regular DOCX/PSD file from the active generation.
+  actOnFile(
+    path: string,
+    generation: number,
+    action: VaultFileAction,
+    applicationId?: string,
+  ): Promise<VaultFileActionResult>;
+  listOpenApplications?(extension: string): Promise<OpenApplication[]>;
   reveal(path?: string): Promise<void>;
-  openFile(path: string): Promise<boolean>;
+  currentGeneration?(): number | null;
+  openFile(path: string, applicationId?: string, generation?: number | null): Promise<VaultFileActionResult>;
   openLink?(href: string, pagePath: string | null): Promise<boolean>;
   copyImage(path: string): Promise<boolean>;
   onChanges(listener: (changes: unknown) => void): () => void;

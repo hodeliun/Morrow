@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { VaultFileActionResult, VaultFilePage } from './desktop';
-import { createVaultFilePageSession, type VaultFilePageRequest } from './vaultCatalogBridge';
+import {
+  createVaultFilePageSession,
+  type VaultFileActionRequest,
+  type VaultFilePageRequest,
+} from './vaultCatalogBridge';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -70,7 +74,7 @@ describe('vault metadata page session', () => {
 
   it('binds file actions to the current generation and discards a delayed A→B→A action', async () => {
     const delayedAction = deferred<VaultFileActionResult>();
-    const actionRequests: Array<{ path: string; generation: number; action: 'open' | 'reveal' }> = [];
+    const actionRequests: VaultFileActionRequest[] = [];
     const session = createVaultFilePageSession(
       (request) => Promise.resolve(page(request.generation, 'unused')),
       (request) => {
@@ -118,5 +122,38 @@ describe('vault metadata page session', () => {
       generation: 71,
       status: 'unavailable',
     });
+  });
+
+  it('opens with the generation captured before asynchronous file resolution', async () => {
+    const actionRequests: VaultFileActionRequest[] = [];
+    const session = createVaultFilePageSession(
+      (request) => Promise.resolve(page(request.generation, 'unused')),
+      (request) => {
+        actionRequests.push(request);
+        return Promise.resolve({ generation: request.generation, status: 'opened' });
+      },
+    );
+    const open = session.beginTransition();
+    session.acceptTransition(open, { generation: 81, sessionGeneration: 81 });
+    const capturedGeneration = session.currentGeneration();
+
+    await expect(
+      session.openFileAtGeneration('Manual.docx', capturedGeneration, 'C:\\Apps\\Writer.exe'),
+    ).resolves.toEqual({ generation: 81, status: 'opened' });
+    expect(actionRequests).toEqual([
+      {
+        path: 'Manual.docx',
+        generation: 81,
+        action: 'open',
+        applicationId: 'C:\\Apps\\Writer.exe',
+      },
+    ]);
+
+    const switched = session.beginTransition();
+    session.acceptTransition(switched, { generation: 82, sessionGeneration: 82 });
+    await expect(
+      session.openFileAtGeneration('Manual.docx', capturedGeneration, 'C:\\Apps\\Writer.exe'),
+    ).resolves.toEqual({ generation: 82, status: 'stale' });
+    expect(actionRequests).toHaveLength(1);
   });
 });

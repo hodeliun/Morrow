@@ -15,6 +15,7 @@ export interface VaultFileActionRequest {
   path: string;
   generation: number;
   action: VaultFileAction;
+  applicationId?: string;
 }
 
 export interface VaultSessionTransition {
@@ -94,6 +95,7 @@ export function createVaultFilePageSession(
     path: string,
     requestedGeneration: number,
     action: VaultFileAction,
+    applicationId?: string,
   ): Promise<VaultFileActionResult> {
     const requestEpoch = epoch;
     const requestGeneration = generation;
@@ -108,7 +110,12 @@ export function createVaultFilePageSession(
 
     let result: VaultFileActionResult;
     try {
-      result = await invokeAction({ path, generation: requestGeneration, action });
+      result = await invokeAction({
+        path,
+        generation: requestGeneration,
+        action,
+        ...(applicationId ? { applicationId } : {}),
+      });
     } catch {
       if (epoch !== requestEpoch || generation !== requestGeneration) {
         return { generation: generation ?? generationFloor, status: 'stale' };
@@ -127,5 +134,27 @@ export function createVaultFilePageSession(
     return result;
   }
 
-  return { beginTransition, acceptTransition, listFilesPage, actOnFile };
+  async function openFile(path: string, applicationId?: string): Promise<VaultFileActionResult> {
+    return openFileAtGeneration(path, generation, applicationId);
+  }
+
+  async function openFileAtGeneration(
+    path: string,
+    requestedGeneration: number | null,
+    applicationId?: string,
+  ): Promise<VaultFileActionResult> {
+    const requestGeneration = requestedGeneration;
+    if (requestGeneration === null) return { generation: generationFloor, status: 'stale' };
+    return actOnFile(path, requestGeneration, 'open', applicationId);
+  }
+
+  return {
+    beginTransition,
+    acceptTransition,
+    listFilesPage,
+    actOnFile,
+    openFile,
+    openFileAtGeneration,
+    currentGeneration: () => generation,
+  };
 }

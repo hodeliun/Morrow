@@ -87,7 +87,7 @@ import { Menu } from '../components/Menu';
 import { colourSwatch } from '../components/TagColorMenu';
 import { t } from '../i18n';
 import type { MenuEntry } from '../components/Menu';
-import { copyImageFile, downloadFile } from '../platform/attachments';
+import { copyImageFile, downloadFile, openVaultFile } from '../platform/attachments';
 import { copyText, desktop, openExternal } from '../platform/desktop';
 import { attachSelection } from '../assistant/selection';
 import { setPreferences, usePreferences } from '../platform/preferences';
@@ -1966,9 +1966,9 @@ export function BlockMenu({
       ...(vault
         ? [
             {
-              label: t('editor.openInDefaultApp'),
+              label: t('editor.openFile'),
               icon: ExternalLink,
-              onSelect: () => void vault.openFile(fileId),
+              onSelect: () => void openVaultFile(fileId),
             },
             {
               label: t('pageMenu.showInFolder'),

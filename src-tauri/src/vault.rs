@@ -354,6 +354,18 @@ pub fn act_on_catalog_file(
     action: VaultFileAction,
     launch: impl FnOnce(&Path, VaultFileAction) -> io::Result<()>,
 ) -> VaultFileActionResult {
+    act_on_catalog_file_with_application(generation, relative, action, None, |path, action, _| {
+        launch(path, action)
+    })
+}
+
+pub fn act_on_catalog_file_with_application(
+    generation: u64,
+    relative: &str,
+    action: VaultFileAction,
+    application_id: Option<&str>,
+    launch: impl FnOnce(&Path, VaultFileAction, Option<&str>) -> io::Result<()>,
+) -> VaultFileActionResult {
     let actual_generation = session_generation();
     let stale = |generation| VaultFileActionResult {
         generation,
@@ -376,7 +388,13 @@ pub fn act_on_catalog_file(
         Err(FilePageStatus::Stale) => return stale(session_generation()),
         Err(_) => return failed(session_generation()),
     };
-    let result = vault_catalog::act_on_file(&snapshot, relative, action, launch);
+    let result = vault_catalog::act_on_file_with_application(
+        &snapshot,
+        relative,
+        action,
+        application_id,
+        launch,
+    );
     let actual_generation = session_generation();
     if actual_generation == generation {
         result

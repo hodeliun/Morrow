@@ -3,10 +3,10 @@
 use crate::paths::{millis, normalize};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use cap_fs_ext::{ambient_authority, DirExt};
-#[cfg(windows)]
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{ambient_authority, DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::Dir as CapabilityDir;
+#[cfg(unix)]
+use cap_std::fs::MetadataExt as CapabilityMetadataExt;
 #[cfg(windows)]
 use cap_std::fs::OpenOptionsExt as CapabilityOpenOptionsExt;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 use std::ffi::OsString;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as StdMetadataExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
@@ -114,15 +116,23 @@ pub(crate) struct CatalogSnapshot {
 
 struct ActionTarget {
     path: PathBuf,
-    // Keep path components and the file pinned through the synchronous opener call. This makes
-    // the path resolve to the checked capability target at handoff; an arbitrary app may reopen
-    // that path after the opener returns, which this path-based API cannot bind to our handle.
+    // Windows also denies delete sharing to keep the checked path stable during handoff. On Unix,
+    // no-follow capability handles validate and retain the target, but the path-based launcher
+    // cannot bind a later application reopen to those handles.
     #[cfg(windows)]
     _pin: WindowsActionPin,
+    #[cfg(unix)]
+    _pin: PortableActionPin,
 }
 
 #[cfg(windows)]
 struct WindowsActionPin {
+    _directories: Vec<CapabilityDir>,
+    _file: cap_std::fs::File,
+}
+
+#[cfg(unix)]
+struct PortableActionPin {
     _directories: Vec<CapabilityDir>,
     _file: cap_std::fs::File,
 }
@@ -549,9 +559,65 @@ pub(crate) fn list_page(
     page
 }
 
+pub(crate) fn supports_open_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "rtf"
+            | "json"
+            | "xml"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "gz"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "svg"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "mp3"
+            | "m4a"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "flac"
+            | "aac"
+            | "opus"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "mkv"
+            | "pdf"
+            | "psd"
+    )
+}
+
 fn action_target(
     snapshot: &CatalogSnapshot,
     requested: &str,
+    action: VaultFileAction,
 ) -> Result<ActionTarget, VaultFileActionStatus> {
     let Some(absolute) = relative_path(&snapshot.real_root, requested) else {
         return Err(VaultFileActionStatus::Blocked);
@@ -572,7 +638,11 @@ fn action_target(
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "docx" | "psd") {
+    let supported = match action {
+        VaultFileAction::Reveal => matches!(extension.as_str(), "docx" | "psd"),
+        VaultFileAction::Open => supports_open_extension(&extension),
+    };
+    if !supported {
         return Err(VaultFileActionStatus::InvalidResource);
     }
 
@@ -585,14 +655,22 @@ fn action_target(
         });
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let pin = pin_portable_action_target(snapshot, requested)?;
+        Ok(ActionTarget {
+            path: absolute,
+            _pin: pin,
+        })
+    }
+
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (absolute, name);
         Err(VaultFileActionStatus::Unavailable)
     }
 }
 
-#[cfg(windows)]
 fn action_io_status(error: &io::Error) -> VaultFileActionStatus {
     match error.kind() {
         io::ErrorKind::NotFound => VaultFileActionStatus::NotFound,
@@ -601,7 +679,6 @@ fn action_io_status(error: &io::Error) -> VaultFileActionStatus {
     }
 }
 
-#[cfg(windows)]
 fn action_page_status(status: FilePageStatus) -> VaultFileActionStatus {
     match status {
         FilePageStatus::NotFound => VaultFileActionStatus::NotFound,
@@ -611,6 +688,102 @@ fn action_page_status(status: FilePageStatus) -> VaultFileActionStatus {
         FilePageStatus::Stale => VaultFileActionStatus::Stale,
         FilePageStatus::Ready | FilePageStatus::Empty => VaultFileActionStatus::Failed,
     }
+}
+
+#[cfg(unix)]
+fn pin_portable_action_target(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+) -> Result<PortableActionPin, VaultFileActionStatus> {
+    let capability_root = snapshot
+        .metadata_root
+        .as_ref()
+        .ok_or(VaultFileActionStatus::Unavailable)?;
+    let capability_metadata = capability_root
+        .dir_metadata()
+        .map_err(|error| action_io_status(&error))?;
+    let path_metadata =
+        std::fs::symlink_metadata(&snapshot.real_root).map_err(|error| action_io_status(&error))?;
+    if is_alias(&capability_metadata)
+        || !capability_metadata.is_dir()
+        || path_metadata.file_type().is_symlink()
+        || !path_metadata.is_dir()
+        || capability_metadata.dev() != path_metadata.dev()
+        || capability_metadata.ino() != path_metadata.ino()
+    {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+
+    let mut directories = vec![capability_root
+        .try_clone()
+        .map_err(|error| action_io_status(&error))?];
+    let mut current = capability_root
+        .try_clone()
+        .map_err(|error| action_io_status(&error))?;
+    let name = requested
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(VaultFileActionStatus::InvalidResource)?;
+    let directory = requested
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .unwrap_or_default();
+    if !directory.is_empty() {
+        for part in directory.split('/') {
+            let file_name = canonical_child_name(&current, part).map_err(action_page_status)?;
+            let metadata = current
+                .symlink_metadata(&file_name)
+                .map_err(|error| action_io_status(&error))?;
+            if is_alias(&metadata) || has_hidden_attribute(&metadata) || !metadata.is_dir() {
+                return Err(VaultFileActionStatus::Blocked);
+            }
+            let next = current
+                .open_dir_nofollow(&file_name)
+                .map_err(|error| action_io_status(&error))?;
+            directories.push(next.try_clone().map_err(|error| action_io_status(&error))?);
+            current = next;
+        }
+    }
+
+    let file_name = canonical_child_name(&current, name).map_err(action_page_status)?;
+    let metadata = current
+        .symlink_metadata(&file_name)
+        .map_err(|error| action_io_status(&error))?;
+    if is_alias(&metadata) || has_hidden_attribute(&metadata) {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+    if !metadata.is_file() {
+        return Err(VaultFileActionStatus::InvalidResource);
+    }
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    options.follow(FollowSymlinks::No);
+    let file = match current.open_with(&file_name, &options) {
+        Ok(file) => file,
+        Err(error) => {
+            if current
+                .symlink_metadata(&file_name)
+                .is_ok_and(|metadata| is_alias(&metadata) || has_hidden_attribute(&metadata))
+            {
+                return Err(VaultFileActionStatus::Blocked);
+            }
+            return Err(action_io_status(&error));
+        }
+    };
+    let opened_file = file.metadata().map_err(|error| action_io_status(&error))?;
+    if is_alias(&opened_file) || has_hidden_attribute(&opened_file) {
+        return Err(VaultFileActionStatus::Blocked);
+    }
+    if !opened_file.is_file() {
+        return Err(VaultFileActionStatus::InvalidResource);
+    }
+
+    Ok(PortableActionPin {
+        _directories: directories,
+        _file: file,
+    })
 }
 
 #[cfg(windows)]
@@ -811,14 +984,29 @@ pub(crate) fn act_on_file(
     action: VaultFileAction,
     launch: impl FnOnce(&Path, VaultFileAction) -> io::Result<()>,
 ) -> VaultFileActionResult {
+    act_on_file_with_application(snapshot, requested, action, None, |target, action, _| {
+        launch(target, action)
+    })
+}
+
+pub(crate) fn act_on_file_with_application(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+    action: VaultFileAction,
+    application_id: Option<&str>,
+    launch: impl FnOnce(&Path, VaultFileAction, Option<&str>) -> io::Result<()>,
+) -> VaultFileActionResult {
     let generation = snapshot.generation;
     let result = |status| VaultFileActionResult { generation, status };
-    let target = match action_target(snapshot, requested) {
+    if action == VaultFileAction::Reveal && application_id.is_some() {
+        return result(VaultFileActionStatus::InvalidResource);
+    }
+    let target = match action_target(snapshot, requested, action) {
         Ok(target) => target,
         Err(status) => return result(status),
     };
 
-    match launch(&target.path, action) {
+    match launch(&target.path, action, application_id) {
         Ok(()) => result(match action {
             VaultFileAction::Open => VaultFileActionStatus::Opened,
             VaultFileAction::Reveal => VaultFileActionStatus::Revealed,
@@ -826,7 +1014,7 @@ pub(crate) fn act_on_file(
         Err(error) if is_no_association(&error) => result(VaultFileActionStatus::NoAssociation),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // Distinguish a missing file from a launcher that has no registered file handler.
-            match action_target(snapshot, requested) {
+            match action_target(snapshot, requested, action) {
                 Err(VaultFileActionStatus::NotFound) => result(VaultFileActionStatus::NotFound),
                 Err(status) => result(status),
                 Ok(_) => result(VaultFileActionStatus::NoAssociation),
@@ -834,6 +1022,9 @@ pub(crate) fn act_on_file(
         }
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             result(VaultFileActionStatus::Blocked)
+        }
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            result(VaultFileActionStatus::Unavailable)
         }
         Err(_) => result(VaultFileActionStatus::Failed),
     }
@@ -852,6 +1043,16 @@ mod tests {
             std::env::temp_dir().join(format!("morrow-catalog-{label}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn open_extensions_are_limited_to_supported_non_executable_file_types() {
+        assert!(supports_open_extension("docx"));
+        assert!(supports_open_extension("pdf"));
+        assert!(supports_open_extension("mp4"));
+        assert!(!supports_open_extension("exe"));
+        assert!(!supports_open_extension("bat"));
+        assert!(!supports_open_extension("unknown"));
     }
 
     fn snapshot_for(root: &Path, generation: u64) -> CatalogSnapshot {
@@ -1011,13 +1212,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn file_actions_validate_regular_docx_and_psd_before_calling_the_injected_launcher() {
+    fn file_actions_validate_supported_regular_files_before_calling_the_injected_launcher() {
         let root = test_root("file-actions");
         let outside = test_root("file-actions-outside");
         fs::write(root.join("Manual.DOCX"), b"synthetic docx").unwrap();
         fs::write(root.join("Artwork.PSD"), b"synthetic psd").unwrap();
         fs::create_dir(root.join("Folder.PSD")).unwrap();
-        fs::write(root.join("archive.zip"), b"not an allowed type").unwrap();
+        fs::write(root.join("archive.zip"), b"synthetic archive").unwrap();
+        fs::write(root.join("program.exe"), b"not a document").unwrap();
         fs::write(outside.join("outside.docx"), b"outside the vault").unwrap();
         let alias = root.join("Alias.docx");
         #[cfg(unix)]
@@ -1058,8 +1260,13 @@ mod tests {
             (root.join("Artwork.PSD"), VaultFileAction::Reveal)
         );
 
+        let archive = act_on_file(&snapshot, "archive.zip", VaultFileAction::Open, |_, _| {
+            Ok(())
+        });
+        assert_eq!(archive.status, VaultFileActionStatus::Opened);
+
         let blocked_paths = [
-            ("archive.zip", VaultFileActionStatus::InvalidResource),
+            ("program.exe", VaultFileActionStatus::InvalidResource),
             ("Folder.PSD", VaultFileActionStatus::InvalidResource),
             ("Alias.docx", VaultFileActionStatus::Blocked),
             ("manual.docx", VaultFileActionStatus::Blocked),
@@ -1092,19 +1299,92 @@ mod tests {
         fs::remove_dir_all(outside).unwrap();
     }
 
-    #[cfg(not(windows))]
+    #[cfg(windows)]
     #[test]
-    fn file_actions_fail_closed_without_native_path_identity_guards() {
-        let root = test_root("file-actions-no-native-guard");
+    fn file_action_forwards_only_the_selected_application_after_path_validation() {
+        let root = test_root("application-action");
+        fs::write(root.join("Manual.docx"), b"synthetic docx").unwrap();
+        let snapshot = snapshot_for(&root, 118);
+        let application = r"C:\Apps\Writer.exe";
+        let mut launch = None;
+        let result = act_on_file_with_application(
+            &snapshot,
+            "Manual.docx",
+            VaultFileAction::Open,
+            Some(application),
+            |path, action, selected| {
+                launch = Some((path.to_path_buf(), action, selected.map(str::to_string)));
+                Ok(())
+            },
+        );
+        assert_eq!(result.status, VaultFileActionStatus::Opened);
+        assert_eq!(result.generation, 118);
+        assert_eq!(
+            launch,
+            Some((
+                root.join("Manual.docx"),
+                VaultFileAction::Open,
+                Some(application.to_string()),
+            ))
+        );
+
+        let unavailable = act_on_file_with_application(
+            &snapshot,
+            "Manual.docx",
+            VaultFileAction::Open,
+            Some(application),
+            |_, _, _| {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "association disappeared",
+                ))
+            },
+        );
+        assert_eq!(unavailable.status, VaultFileActionStatus::Unavailable);
+
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_actions_validate_and_pin_supported_files_on_unix() {
+        let root = test_root("file-actions-unix-pin");
         fs::write(root.join("Manual.DOCX"), b"synthetic docx").unwrap();
+        fs::write(root.join("program.exe"), b"not a document").unwrap();
+        std::os::unix::fs::symlink(root.join("Manual.DOCX"), root.join("Alias.DOCX")).unwrap();
         let snapshot = snapshot_for(&root, 117);
-        let mut launches = 0;
-        let result = act_on_file(&snapshot, "Manual.DOCX", VaultFileAction::Open, |_, _| {
-            launches += 1;
+        let mut launches = Vec::new();
+        let result = act_on_file(
+            &snapshot,
+            "Manual.DOCX",
+            VaultFileAction::Open,
+            |path, action| {
+                launches.push((path.to_path_buf(), action));
+                Ok(())
+            },
+        );
+        assert_eq!(result.status, VaultFileActionStatus::Opened);
+        assert_eq!(result.generation, 117);
+        assert_eq!(
+            launches,
+            vec![(root.join("Manual.DOCX"), VaultFileAction::Open)]
+        );
+
+        let executable = act_on_file(&snapshot, "program.exe", VaultFileAction::Open, |_, _| {
+            launches.push((PathBuf::new(), VaultFileAction::Open));
             Ok(())
         });
-        assert_eq!(result.status, VaultFileActionStatus::Unavailable);
-        assert_eq!(launches, 0);
+        assert_eq!(executable.status, VaultFileActionStatus::InvalidResource);
+        #[cfg(unix)]
+        {
+            let alias = act_on_file(&snapshot, "Alias.DOCX", VaultFileAction::Open, |_, _| {
+                launches.push((PathBuf::new(), VaultFileAction::Open));
+                Ok(())
+            });
+            assert_eq!(alias.status, VaultFileActionStatus::Blocked);
+        }
+        assert_eq!(launches.len(), 1);
         drop(snapshot);
         fs::remove_dir_all(root).unwrap();
     }

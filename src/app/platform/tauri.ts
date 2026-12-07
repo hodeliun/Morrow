@@ -9,6 +9,7 @@ import type {
   VaultFileActionResult,
   VaultFilePage,
 } from './desktop';
+import type { OpenApplication } from './fileOpening';
 import { createVaultFilePageSession } from './vaultCatalogBridge';
 
 interface NativeInfo {
@@ -321,14 +322,20 @@ export function tauriBridge(): DesktopBridge | null {
       list: (path) => invoke('vault_list', { path }),
       listFilesPage: (directory, cursor = null, limit = 100) =>
         vaultFilePages.listFilesPage(directory, cursor, limit),
-      actOnFile: (path, generation, action) => vaultFilePages.actOnFile(path, generation, action),
+      actOnFile: (path, generation, action, applicationId) =>
+        vaultFilePages.actOnFile(path, generation, action, applicationId),
+      listOpenApplications: (extension) => invoke<OpenApplication[]>('vault_open_applications', { extension }),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing
       reveal: (path) =>
         invoke<void>('vault_reveal', { path: path ?? null }).catch(async (error: unknown) => {
           const { toast } = await import('../ui');
           toast(String(error), { tone: 'error' });
         }),
-      openFile: (path) => invoke('vault_open_file', { path }),
+      currentGeneration: () => vaultFilePages.currentGeneration(),
+      openFile: (path, applicationId, generation) =>
+        generation === undefined
+          ? vaultFilePages.openFile(path, applicationId)
+          : vaultFilePages.openFileAtGeneration(path, generation, applicationId),
       openLink: (href, pagePath) => invoke('vault_open_link', { href, pagePath }),
       copyImage: (path) => invoke('vault_copy_image', { path }),
       manifest: () => invoke('vault_manifest'),

@@ -3,12 +3,13 @@ import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../c
 import type { StoredFile } from '../../storage/repository';
 import type { WorkspaceSession } from '../../storage/session';
 import { t } from '../i18n';
-import { toast } from '../ui';
+import { openDialog, toast } from '../ui';
 import { activeRoute } from '../router';
 import { getSession } from '../workspace';
 import { desktop } from './desktop';
 import { newId, saveFile } from './files';
 import { getPreferences } from './preferences';
+import { fileOpenPreferenceFor, internalViewerForExtension } from './fileOpening';
 
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
 
@@ -20,7 +21,11 @@ export interface VaultFileResolution {
   readonly url: string | null;
 }
 
-export type VaultFileOpener = (path: string, url: string | null) => boolean | void | Promise<boolean | void>;
+export type VaultFileOpener = (
+  path: string,
+  url: string | null,
+  preference?: ReturnType<typeof fileOpenPreferenceFor>,
+) => boolean | void | Promise<boolean | void>;
 
 let vaultFileOpener: VaultFileOpener | null = null;
 
@@ -94,6 +99,7 @@ export async function openVaultFile(
   if (!checked.ok) return false;
   const session = targetSession ?? tryGetSession();
   if (!session) return false;
+  const nativeGeneration = desktop?.vault?.currentGeneration?.() ?? null;
   const exists = await session.hasVaultFile(checked.value).catch(() => false);
   if (!exists) {
     toast(t('toasts.fileMissing'), { tone: 'error' });
@@ -102,13 +108,58 @@ export async function openVaultFile(
   const resolvedRaw = session.currentFileId(checked.value);
   const resolved = validateVaultFilePath(resolvedRaw);
   if (!resolved.ok) return false;
+  const preference = fileOpenPreferenceFor(resolved.value, getPreferences().fileOpenPreferences);
   const url = await fileUrl(resolved.value, session);
   if (vaultFileOpener) {
-    const outcome = await vaultFileOpener(resolved.value, url);
+    const outcome = await vaultFileOpener(resolved.value, url, preference);
     return outcome !== false;
   }
+
+  if (preference.mode === 'internal') {
+    const viewer = internalViewerForExtension(resolved.value);
+    if (!viewer) {
+      toast(t('settings.general.fileOpening.internalUnavailable'), { tone: 'error' });
+      return false;
+    }
+    const stored = await session.getFile(resolved.value).catch(() => null);
+    if (!stored) {
+      toast(t('toasts.fileMissing'), { tone: 'error' });
+      return false;
+    }
+    const maxBytes = viewer === 'text' ? 5 * 1024 * 1024 : MAX_FILE_BYTES;
+    if (stored.data.byteLength > maxBytes) {
+      toast(t('settings.general.fileOpening.previewTooLarge'), { tone: 'error' });
+      return false;
+    }
+    openDialog({ kind: 'filePreview', file: stored, session, viewer });
+    return true;
+  }
+
   if (desktop?.vault?.openFile) {
-    return desktop.vault.openFile(resolved.value);
+    const applicationId = preference.mode === 'application' ? preference.applicationId : undefined;
+    if (preference.mode === 'application' && !applicationId) {
+      toast(t('settings.general.fileOpening.openUnavailable'), { tone: 'error' });
+      return false;
+    }
+    const result = await desktop.vault.openFile(resolved.value, applicationId, nativeGeneration);
+    if (result.status === 'opened') return true;
+    const message =
+      result.status === 'invalidResource'
+        ? t('settings.general.fileOpening.fileTypeUnavailable')
+        : preference.mode === 'application'
+          ? t('settings.general.fileOpening.openUnavailable')
+          : result.status === 'noAssociation'
+            ? t('settings.general.fileOpening.noSystemAssociation')
+            : t('vaultCatalog.actionFailed');
+    toast(
+      message,
+      { tone: 'error' },
+    );
+    return false;
+  }
+  if (preference.mode === 'application') {
+    toast(t('settings.general.fileOpening.openUnavailable'), { tone: 'error' });
+    return false;
   }
   await downloadFile(resolved.value, session);
   return true;

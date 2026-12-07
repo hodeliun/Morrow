@@ -12,6 +12,7 @@ mod cloud;
 mod device;
 mod mcp;
 mod native;
+mod open_apps;
 mod paths;
 mod spell;
 mod sync;
@@ -1026,22 +1027,44 @@ async fn vault_catalog_file_action(
     generation: u64,
     path: String,
     action: vault::VaultFileAction,
+    application_id: Option<String>,
 ) -> Res<vault::VaultFileActionResult> {
     blocking(move || {
-        vault::act_on_catalog_file(generation, &path, action, |target, action| {
+        vault::act_on_catalog_file_with_application(
+            generation,
+            &path,
+            action,
+            application_id.as_deref(),
+            |target, action, application_id| {
             let result = match action {
-                vault::VaultFileAction::Open => {
-                    tauri_plugin_opener::open_path(target, None::<&str>)
-                }
+                vault::VaultFileAction::Open => match application_id {
+                    Some(application_id) => {
+                        let extension = target.extension().and_then(|value| value.to_str()).unwrap_or_default();
+                        if !open_apps::is_registered_for_extension(extension, application_id) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "The selected application is no longer registered for this extension.",
+                            ));
+                        }
+                        tauri_plugin_opener::open_path(target, Some(application_id))
+                    }
+                    None => tauri_plugin_opener::open_path(target, None::<&str>),
+                },
                 vault::VaultFileAction::Reveal => tauri_plugin_opener::reveal_item_in_dir(target),
             };
             result.map_err(|error| match error {
                 tauri_plugin_opener::Error::Io(error) => error,
                 error => std::io::Error::new(std::io::ErrorKind::Other, error.to_string()),
             })
-        })
+        },
+        )
     })
     .await
+}
+
+#[tauri::command]
+async fn vault_open_applications(extension: String) -> Res<Vec<open_apps::OpenApplication>> {
+    blocking(move || open_apps::list_for_extension(&extension)).await?
 }
 
 #[tauri::command]
@@ -1057,19 +1080,6 @@ async fn vault_reveal<R: Runtime>(app: AppHandle<R>, path: Option<String>) -> Re
     app.opener()
         .reveal_item_in_dir(target)
         .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn vault_open_file<R: Runtime>(app: AppHandle<R>, path: String) -> bool {
-    if !vault::openable(&path) {
-        return false;
-    }
-    let Some(absolute) = vault::file_path(&path) else {
-        return false;
-    };
-    app.opener()
-        .open_path(absolute.to_string_lossy(), None::<&str>)
-        .is_ok()
 }
 
 #[tauri::command]
@@ -1844,8 +1854,8 @@ pub fn run() {
             vault_list,
             vault_files_page,
             vault_catalog_file_action,
+            vault_open_applications,
             vault_reveal,
-            vault_open_file,
             vault_open_link,
             vault_copy_image,
             vault_manifest,
