@@ -12,6 +12,7 @@ mod cloud;
 mod device;
 mod mcp;
 mod native;
+mod open_apps;
 mod paths;
 mod spell;
 mod sync;
@@ -43,6 +44,13 @@ const DARK: tauri::window::Color = tauri::window::Color(0x20, 0x20, 0x20, 0xff);
 static READY_TO_CLOSE: AtomicBool = AtomicBool::new(false);
 
 type Res<T> = Result<T, String>;
+
+fn opener_result_to_io(result: Result<(), tauri_plugin_opener::Error>) -> std::io::Result<()> {
+    result.map_err(|error| match error {
+        tauri_plugin_opener::Error::Io(error) => error,
+        error => std::io::Error::other(error.to_string()),
+    })
+}
 
 fn platform() -> &'static str {
     // the names node used, which the interface already knows
@@ -1026,20 +1034,67 @@ async fn vault_catalog_file_action(
     generation: u64,
     path: String,
     action: vault::VaultFileAction,
+    application_id: Option<String>,
 ) -> Res<vault::VaultFileActionResult> {
     blocking(move || {
-        vault::act_on_catalog_file(generation, &path, action, |target, action| {
-            let result = match action {
-                vault::VaultFileAction::Open => {
-                    tauri_plugin_opener::open_path(target, None::<&str>)
-                }
-                vault::VaultFileAction::Reveal => tauri_plugin_opener::reveal_item_in_dir(target),
-            };
-            result.map_err(|error| match error {
-                tauri_plugin_opener::Error::Io(error) => error,
-                error => std::io::Error::new(std::io::ErrorKind::Other, error.to_string()),
-            })
-        })
+        vault::act_on_catalog_file_with_application(
+            generation,
+            &path,
+            action,
+            application_id.as_deref(),
+            |target, action, application_id| {
+                let result = match action {
+                    vault::VaultFileAction::Open => match application_id {
+                        Some(application_id) => {
+                            let extension = target
+                                .extension()
+                                .and_then(|value| value.to_str())
+                                .unwrap_or_default();
+                            open_apps::invoke_for_extension(extension, application_id, target)
+                        }
+                        None => opener_result_to_io(tauri_plugin_opener::open_path(
+                            target.to_string_lossy().into_owned(),
+                            None::<&str>,
+                        )),
+                    },
+                    vault::VaultFileAction::Reveal => {
+                        opener_result_to_io(tauri_plugin_opener::reveal_item_in_dir(target))
+                    }
+                };
+                result
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vault_open_applications(extension: String) -> Res<Vec<open_apps::OpenApplication>> {
+    blocking(move || open_apps::list_for_extension(&extension)).await?
+}
+
+// The Android opener keeps using the established mobile command for ordinary system opens. The
+// generation-bound catalog action still supplies its safe file selection and stale checks.
+#[tauri::command]
+async fn vault_open_file<R: Runtime>(
+    app: AppHandle<R>,
+    generation: u64,
+    path: String,
+) -> Res<vault::VaultFileActionResult> {
+    blocking(move || {
+        vault::act_on_catalog_file(
+            generation,
+            &path,
+            vault::VaultFileAction::Open,
+            |target, _| {
+                app.opener()
+                    .open_path(target.to_string_lossy().into_owned(), None::<&str>)
+                    .map_err(|error| match error {
+                        tauri_plugin_opener::Error::Io(error) => error,
+                        error => std::io::Error::other(error.to_string()),
+                    })
+            },
+        )
     })
     .await
 }
@@ -1057,19 +1112,6 @@ async fn vault_reveal<R: Runtime>(app: AppHandle<R>, path: Option<String>) -> Re
     app.opener()
         .reveal_item_in_dir(target)
         .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn vault_open_file<R: Runtime>(app: AppHandle<R>, path: String) -> bool {
-    if !vault::openable(&path) {
-        return false;
-    }
-    let Some(absolute) = vault::file_path(&path) else {
-        return false;
-    };
-    app.opener()
-        .open_path(absolute.to_string_lossy(), None::<&str>)
-        .is_ok()
 }
 
 #[tauri::command]
@@ -1844,8 +1886,9 @@ pub fn run() {
             vault_list,
             vault_files_page,
             vault_catalog_file_action,
-            vault_reveal,
+            vault_open_applications,
             vault_open_file,
+            vault_reveal,
             vault_open_link,
             vault_copy_image,
             vault_manifest,

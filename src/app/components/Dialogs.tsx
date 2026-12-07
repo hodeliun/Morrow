@@ -9,6 +9,7 @@ import { closeConfirm, closeDialog, getUi, useUi } from '../ui';
 import type { Confirm } from '../ui';
 import { run, useWorkspace } from '../workspace';
 import { CaptureDialog } from './CaptureDialog';
+import { FilePreviewDialog } from './FilePreviewDialog';
 import { EmojiPicker } from './EmojiPicker';
 import { EncryptDialog } from './EncryptDialog';
 import { HistoryDialog } from './HistoryDialog';
@@ -135,6 +136,15 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <CaptureDialog />;
     case 'sessionManager':
       return <SessionManagerModal />;
+    case 'filePreview':
+      return (
+        <FilePreviewDialog
+          file={dialog.file}
+          session={dialog.session}
+          workspaceGeneration={dialog.workspaceGeneration}
+          viewer={dialog.viewer}
+        />
+      );
   }
 }
 

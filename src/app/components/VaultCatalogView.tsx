@@ -7,6 +7,8 @@ import type {
   VaultFileActionStatus,
   VaultFileMetadata,
 } from '../platform/desktop';
+import { getPreferences } from '../platform/preferences';
+import { resolveFileOpenRoute } from '../platform/fileOpening';
 import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
 import { TopBar } from './TopBar';
 
@@ -31,6 +33,7 @@ type FileActionState = {
   path: string;
   action: VaultFileAction;
   status: VaultFileActionStatus | 'running';
+  applicationUnavailable?: boolean;
   identity: string;
   generation: number;
 };
@@ -54,7 +57,7 @@ function supportsFileActions(entry: VaultFileMetadata): boolean {
   return entry.kind === 'file' && ['docx', 'psd'].includes(extensionOf(entry.path));
 }
 
-function actionStatusText(status: FileActionState['status']): string {
+function actionStatusText(status: FileActionState['status'], applicationUnavailable = false): string {
   switch (status) {
     case 'running':
       return t('vaultCatalog.actionRunning');
@@ -69,7 +72,9 @@ function actionStatusText(status: FileActionState['status']): string {
     case 'noAssociation':
       return t('vaultCatalog.noAssociation');
     case 'unavailable':
-      return t('vaultCatalog.actionUnavailable');
+      return applicationUnavailable
+        ? t('settings.general.fileOpening.openUnavailable')
+        : t('vaultCatalog.actionUnavailable');
     case 'failed':
       return t('vaultCatalog.actionFailed');
     case 'opened':
@@ -242,11 +247,23 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
 
     const token = ++fileActionToken.current;
     setFileAction({ path, action, status: 'running', identity: identityId, generation });
+    const route = action === 'open'
+      ? resolveFileOpenRoute(path, getPreferences().fileOpenPreferences)
+      : null;
+    const preference = route?.preference ?? null;
     let result: Awaited<ReturnType<NonNullable<VaultCatalogBridge['actOnFile']>>>;
-    try {
-      result = await act(path, generation, action);
-    } catch {
-      result = { generation, status: 'failed' };
+    if (route?.preference.mode === 'internal') {
+      // The integrated catalog only owns native DOCX/PSD files; internal viewers are opened by the
+      // attachment router, which has a WorkspaceSession and can bind reads to that session.
+      result = { generation, status: 'unavailable' };
+    } else if (preference?.mode === 'application' && !preference.applicationId) {
+      result = { generation, status: 'unavailable' };
+    } else {
+      try {
+        result = await act(path, generation, action, preference?.mode === 'application' ? preference.applicationId : undefined);
+      } catch {
+        result = { generation, status: 'failed' };
+      }
     }
     if (token !== fileActionToken.current) return;
     if (result.generation !== generation) result = { generation: result.generation, status: 'stale' };
@@ -254,7 +271,16 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
       setFileAction(null);
       return;
     }
-    setFileAction({ path, action, status: result.status, identity: identityId, generation });
+    setFileAction({
+      path,
+      action,
+      status: result.status,
+      ...(result.status === 'unavailable' && preference?.mode === 'application'
+        ? { applicationUnavailable: true }
+        : {}),
+      identity: identityId,
+      generation,
+    });
   };
 
   return (
@@ -393,7 +419,7 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                 >
                   <p>
                     {currentFileAction.path.slice(currentFileAction.path.lastIndexOf('/') + 1)}:{' '}
-                    {actionStatusText(currentFileAction.status)}
+                    {actionStatusText(currentFileAction.status, currentFileAction.applicationUnavailable)}
                   </p>
                   {(currentFileAction.status === 'notFound' ||
                     currentFileAction.status === 'invalidResource' ||

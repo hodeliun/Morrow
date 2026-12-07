@@ -748,6 +748,41 @@ td[data-fill-preview-value]::after {
 .row-move-preview-dialog .dialog-body {
   max-height: min(76vh, 820px);
 }
+.file-preview-dialog {
+  width: min(1100px, calc(100vw - 32px));
+}
+.file-preview-dialog .dialog-body {
+  display: grid;
+  min-height: min(52vh, 600px);
+  max-height: min(78vh, 820px);
+  place-items: center;
+  overflow: auto;
+  background: var(--surface);
+}
+.file-preview-image,
+.file-preview-video {
+  display: block;
+  max-width: 100%;
+  max-height: 72vh;
+  object-fit: contain;
+}
+.file-preview-audio {
+  width: min(560px, 100%);
+}
+.file-preview-text {
+  justify-self: stretch;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.file-preview-pdf {
+  width: 100%;
+  min-height: min(72vh, 760px);
+}
 .row-move-preview-dialog .dialog-hint {
   padding: 10px 12px;
   border: 1px solid var(--border);
@@ -3642,6 +3677,16 @@ td:hover .prop-empty,
 }
 .settings-input {
   width: 220px;
+}
+.file-opening-add,
+.file-opening-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.file-opening-application select {
+  max-width: min(320px, 100%);
 }
 .settings-row .button.primary:disabled {
   background: transparent;

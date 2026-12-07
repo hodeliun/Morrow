@@ -7,6 +7,8 @@ import { isValidNoteStyle, projectNoteStyle } from '../../core/noteStyle';
 import type { NoteStyle } from '../../core/noteStyle';
 import { ATTACHMENT_LAYOUTS } from '../../core/vault/paths';
 import type { AttachmentLayout } from '../../core/vault/paths';
+import { normalizeFileOpenPreferences } from './fileOpening';
+import type { FileOpenPreference } from './fileOpening';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type WritingFont = 'serif' | 'sans' | 'mono';
@@ -143,6 +145,9 @@ export interface Preferences {
   // where new pictures and files go: beside the note they were added to, in a folder of the note's own, or in
   // the vault's one attachments folder
   attachmentFolder: AttachmentLayout;
+  // how files open on this device, keyed by their lower-case extension. This lives in the local profile,
+  // never in a vault.
+  fileOpenPreferences: Record<string, FileOpenPreference>;
   // reminders set on dates in pages, shown by this computer when they are due
   reminders: Reminder[];
   // how much of a split tab the first side takes
@@ -251,6 +256,7 @@ const defaults: Preferences = {
   databaseLimit: 100,
   trashDays: 0,
   attachmentFolder: 'beside',
+  fileOpenPreferences: {},
   reminders: [],
   splitShare: 0.5,
   startPage: 'today',
@@ -407,6 +413,7 @@ function read(): Preferences {
         : [],
       trashDays: ([30, 60, 90] as const).find((days) => days === parsed.trashDays) ?? 0,
       attachmentFolder: ATTACHMENT_LAYOUTS.find((layout) => layout === parsed.attachmentFolder) ?? 'beside',
+      fileOpenPreferences: normalizeFileOpenPreferences(parsed.fileOpenPreferences),
       outlines: parsed.outlines !== false,
       shownOutlines: Array.isArray(parsed.shownOutlines)
         ? parsed.shownOutlines.filter((id): id is string => typeof id === 'string').slice(0, 2000)
@@ -551,6 +558,8 @@ export function getPreferences(): Preferences {
 
 export function setPreferences(patch: Partial<Preferences>): void {
   const normalized = { ...patch };
+  if ('fileOpenPreferences' in patch)
+    normalized.fileOpenPreferences = normalizeFileOpenPreferences(patch.fileOpenPreferences);
   if ('defaultNoteStyle' in patch) {
     normalized.defaultNoteStyle = isValidNoteStyle(patch.defaultNoteStyle)
       ? projectNoteStyle(patch.defaultNoteStyle) ?? undefined
