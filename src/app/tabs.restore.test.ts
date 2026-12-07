@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PageId } from '../core/model';
 
 const KEY = 'morrow.tabs';
 
@@ -37,6 +38,7 @@ function setupBrowser(hash = ''): void {
   });
   const windowLike = {
     location,
+    localStorage: storage,
     addEventListener: eventTarget.addEventListener.bind(eventTarget),
     removeEventListener: eventTarget.removeEventListener.bind(eventTarget),
     dispatchEvent: eventTarget.dispatchEvent.bind(eventTarget),
@@ -1361,5 +1363,405 @@ describe('saved two-pane session restore', () => {
 
     expect(storage.values.get(KEY)).toBe(raw);
     expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('allocates a fresh reading identity after swapping, closing, and reopening the side', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 1,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+    const main = tabs.readingPlaceIdentityForPane('main')!;
+    const side = tabs.readingPlaceIdentityForPane('side')!;
+    expect(main.instanceId).not.toBe(side.instanceId);
+    readingPlaces.rememberPlace('pane-test-alpha' as PageId, { scroll: 23 }, context(main));
+    readingPlaces.rememberPlace('pane-test-beta' as PageId, { scroll: 64 }, context(side));
+
+    tabs.swapSides();
+    const swappedMain = tabs.readingPlaceIdentityForPane('main')!;
+    const swappedSide = tabs.readingPlaceIdentityForPane('side')!;
+    expect(swappedMain.instanceId).toBe(side.instanceId);
+    expect(swappedSide.instanceId).toBe(main.instanceId);
+    tabs.closeSide();
+
+    expect(readingPlaces.readingPlace('pane-test-beta' as PageId, context(swappedMain))?.scroll).toBe(64);
+    expect(readingPlaces.readingPlace('pane-test-alpha' as PageId, context(swappedSide))).toBeNull();
+    tabs.openSide('#/page/reopened');
+
+    const reopened = tabs.readingPlaceIdentityForPane('side')!;
+    expect(reopened.instanceId).not.toBe(swappedMain.instanceId);
+    expect(reopened.instanceId).not.toBe(swappedSide.instanceId);
+    expect(readingPlaces.readingPlace('pane-test-beta' as PageId, context(reopened))).toBeNull();
+    expect(readingPlaces.readingPlace('pane-test-beta' as PageId, context(swappedMain))?.scroll).toBe(64);
+  });
+
+  it('preserves the swapped main reading identity when closing the side before a preset', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 2,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+    const side = tabs.readingPlaceIdentityForPane('side')!;
+    readingPlaces.rememberPlace('pane-test-beta' as PageId, { scroll: 146 }, context(side));
+
+    tabs.swapSides();
+    const swappedMain = tabs.readingPlaceIdentityForPane('main')!;
+    expect(swappedMain.instanceId).toBe(side.instanceId);
+    tabs.closeSide();
+    expect(readingPlaces.readingPlace('pane-test-beta' as PageId, context(swappedMain))?.scroll).toBe(146);
+
+    tabs.setPanePreset('two-columns');
+    const presetMain = tabs.readingPlaceIdentityForPane('main')!;
+    expect(presetMain.instanceId).toBe(swappedMain.instanceId);
+    expect(readingPlaces.readingPlace('pane-test-beta' as PageId, context(presetMain))?.scroll).toBe(146);
+  });
+
+  it('keeps a suspended pane reading instance through preset reduction and re-expansion', async () => {
+    storage.values.set(KEY, fourPaneFixture());
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    const identity = tabs.readingPlaceIdentityForPane('two')!;
+    const context = {
+      instance: {
+        sessionGeneration: 3,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    };
+    readingPlaces.rememberPlace('group-one:side' as PageId, { scroll: 146 }, context);
+
+    tabs.setPanePreset('two-columns');
+    const reduced = tabs.getTabs().layoutTemplate!;
+    const paneLayout = await import('./paneLayout');
+    expect(reduced.tabs.some((tab) => tab.id === identity.instanceId)).toBe(true);
+    expect(paneLayout.visiblePaneLeaves(reduced).some((leaf) => leaf.tabId === identity.instanceId)).toBe(
+      false,
+    );
+    expect(readingPlaces.readingPlace('group-one:side' as PageId, context)?.scroll).toBe(146);
+
+    tabs.activateTab(identity.instanceId);
+    const moved = paneLayout
+      .visiblePaneLeaves(tabs.getTabs().layoutTemplate!)
+      .map((leaf) => tabs.readingPlaceIdentityForPane(leaf.id))
+      .find((candidate) => candidate?.instanceId === identity.instanceId)!;
+    expect(moved.paneId).not.toBe(identity.paneId);
+    expect(
+      readingPlaces.readingPlace('group-one:side' as PageId, {
+        instance: {
+          sessionGeneration: 3,
+          instanceId: moved.instanceId,
+          paneId: moved.paneId,
+        },
+      })?.scroll,
+    ).toBe(146);
+
+    tabs.setPanePreset('two-by-two');
+    const restored = paneLayout
+      .visiblePaneLeaves(tabs.getTabs().layoutTemplate!)
+      .map((leaf) => tabs.readingPlaceIdentityForPane(leaf.id))
+      .find((candidate) => candidate?.instanceId === identity.instanceId)!;
+    expect(restored.instanceId).toBe(identity.instanceId);
+    expect(
+      readingPlaces.readingPlace('group-one:side' as PageId, {
+        instance: {
+          sessionGeneration: 3,
+          instanceId: restored.instanceId,
+          paneId: restored.paneId,
+        },
+      })?.scroll,
+    ).toBe(146);
+  });
+
+  it('keeps the v2 main/side adapter after swap, reload, and closing the side', async () => {
+    storage.values.set(KEY, currentFixture());
+    const tabs = await loadTabs();
+    expect(tabs.getTabs().layoutMode).toBe(false);
+    tabs.swapSides();
+
+    let saved = JSON.parse(storage.values.get(KEY)!) as {
+      schemaVersion: number;
+      paneLayout: { root: { first: { tabId: string | null }; second: { tabId: string | null } } };
+    };
+    expect(saved.schemaVersion).toBe(2);
+    expect(saved.paneLayout.root.first.tabId).toBe('legacy-one');
+    expect(saved.paneLayout.root.second.tabId).toBe('legacy-one:side');
+
+    const reloaded = await loadTabs();
+    expect(reloaded.getTabs().layoutMode).toBe(false);
+    reloaded.closeSide();
+
+    saved = JSON.parse(storage.values.get(KEY)!) as typeof saved;
+    expect(saved.schemaVersion).toBe(2);
+    expect(reloaded.getTabs().persistenceMode).toBe('current');
+    expect(reloaded.getTabs().tabs.find((tab) => tab.id === 'legacy-one')?.side).toBeNull();
+    expect(saved.paneLayout.root).toBeTruthy();
+  });
+
+  it('transfers fallback ownership only to a surviving instance of the same page', async () => {
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [
+          { id: 'other', hash: '#/page/other', back: [], forward: [], side: null },
+          { id: 'owner', hash: '#/page/same-page', back: [], forward: [], side: null },
+          { id: 'duplicate', hash: '#/page/same-page', back: [], forward: [], side: null },
+        ],
+        active: 'owner',
+        pane: 'main',
+        closed: [],
+      }),
+    );
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    readingPlaces.setReadingVaultScope('/vault/a', undefined, ['same-page' as PageId]);
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 11,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+
+    const owner = tabs.readingPlaceIdentityForPane('main')!;
+    expect(owner.tabId).toBe('owner');
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 11 }, context(owner));
+    readingPlaces.flushPlaces();
+
+    tabs.activateTab('duplicate');
+    const duplicate = tabs.readingPlaceIdentityForPane('main')!;
+    expect(duplicate.tabId).toBe('duplicate');
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 22 }, context(duplicate));
+    readingPlaces.flushPlaces();
+    tabs.closeTab('owner');
+
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 33 }, context(duplicate));
+    readingPlaces.flushPlaces();
+    expect(readingPlaces.readingPlace('same-page' as PageId, context(duplicate))?.scroll).toBe(33);
+    const saved = JSON.parse(storage.values.get('morrow.readingPlaces.v2') ?? 'null') as {
+      entries: Array<[string, { scroll: number }]>;
+    };
+    expect(saved.entries).toContainEqual([
+      JSON.stringify(['/vault/a', 'same-page']),
+      expect.objectContaining({ scroll: 33 }),
+    ]);
+  });
+
+  it('releases fallback ownership when no same-page instance survives, then allows a reopened tab to claim it', async () => {
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [
+          { id: 'other', hash: '#/page/other', back: [], forward: [], side: null },
+          { id: 'owner', hash: '#/page/same-page', back: [], forward: [], side: null },
+        ],
+        active: 'owner',
+        pane: 'main',
+        closed: [],
+      }),
+    );
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    readingPlaces.setReadingVaultScope('/vault/a', undefined, ['same-page' as PageId]);
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 12,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+    const owner = tabs.readingPlaceIdentityForPane('main')!;
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 55 }, context(owner));
+    readingPlaces.flushPlaces();
+
+    tabs.closeTab('owner');
+    expect(readingPlaces.readingPlace('same-page' as PageId, context(owner))).toBeNull();
+    tabs.openTab('#/page/same-page');
+    const reopened = tabs.readingPlaceIdentityForPane('main')!;
+    expect(reopened.instanceId).not.toBe(owner.instanceId);
+    expect(readingPlaces.readingPlace('same-page' as PageId, context(reopened))?.scroll).toBe(55);
+  });
+
+  it('uses current routes after real hashchange and preserves historical positions without granting ownership', async () => {
+    setHash('#/page/A');
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [
+          { id: 'other', hash: '#/page/C', back: [], forward: [], side: null },
+          { id: 'owner', hash: '#/page/A', back: [], forward: [], side: null },
+          { id: 'duplicate-prior', hash: '#/page/A', back: [], forward: [], side: null },
+          { id: 'duplicate-current', hash: '#/page/A', back: [], forward: [], side: null },
+        ],
+        active: 'owner',
+        pane: 'main',
+        closed: [],
+      }),
+    );
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    readingPlaces.setReadingVaultScope('/vault/a', undefined, ['A' as PageId, 'B' as PageId, 'C' as PageId]);
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 21,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+    const stop = tabs.startTabs({ restoreMainHash: false });
+    try {
+      const owner = tabs.readingPlaceIdentityForPane('main')!;
+      readingPlaces.rememberPlace('A' as PageId, { scroll: 71 }, context(owner));
+      readingPlaces.flushPlaces();
+
+      tabs.activateTab('duplicate-prior');
+      const previous = tabs.readingPlaceIdentityForPane('main')!;
+      readingPlaces.rememberPlace('A' as PageId, { scroll: 72 }, context(previous));
+      readingPlaces.flushPlaces();
+      window.location.hash = '#/page/B';
+      expect(tabs.getTabs().tabs.find((tab) => tab.id === 'duplicate-prior')?.hash).toBe('#/page/B');
+
+      tabs.activateTab('duplicate-current');
+      const current = tabs.readingPlaceIdentityForPane('main')!;
+      readingPlaces.rememberPlace('A' as PageId, { scroll: 73 }, context(current));
+      readingPlaces.flushPlaces();
+      tabs.closeTab('owner');
+
+      readingPlaces.rememberPlace('A' as PageId, { scroll: 99 }, context(previous));
+      readingPlaces.flushPlaces();
+      expect(readingPlaces.readingPlace('A' as PageId, context(previous))?.scroll).toBe(99);
+      expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(71);
+
+      readingPlaces.rememberPlace('A' as PageId, { scroll: 74 }, context(current));
+      readingPlaces.flushPlaces();
+      expect(readingPlaces.readingPlace('A' as PageId, context(current))?.scroll).toBe(74);
+      expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(74);
+
+      tabs.activateTab('duplicate-prior');
+      window.location.hash = '#/page/A';
+      expect(tabs.getTabs().tabs.find((tab) => tab.id === 'duplicate-prior')?.hash).toBe('#/page/A');
+      expect(readingPlaces.readingPlace('A' as PageId, context(previous))?.scroll).toBe(99);
+      readingPlaces.rememberPlace('A' as PageId, { scroll: 100 }, context(owner));
+      readingPlaces.flushPlaces();
+      expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(74);
+    } finally {
+      stop();
+    }
+  });
+
+  it('moves fallback eligibility to the remaining A pane when its owner navigates away', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      tabs: Array<{ id: string; target: string }>;
+    };
+    snapshot.tabs.find((tab) => tab.id === 'group-one:side')!.target = '#/page/A';
+    snapshot.tabs.find((tab) => tab.id === 'group-two')!.target = '#/page/A';
+    storage.values.set(KEY, JSON.stringify(snapshot));
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    readingPlaces.setReadingVaultScope('/vault/layout', undefined, ['A' as PageId, 'B' as PageId]);
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 22,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+    const owner = tabs.readingPlaceIdentityForPane('two')!;
+    const current = tabs.readingPlaceIdentityForPane('three')!;
+    expect(owner.instanceId).toBe('group-one:side');
+    expect(current.instanceId).toBe('group-two');
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 71 }, context(owner));
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 73 }, context(current));
+    readingPlaces.flushPlaces();
+
+    tabs.showInPane('#/page/B', 'two');
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 99 }, context(owner));
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 74 }, context(current));
+    readingPlaces.flushPlaces();
+
+    expect(readingPlaces.readingPlace('A' as PageId, context(owner))?.scroll).toBe(99);
+    expect(readingPlaces.readingPlace('A' as PageId, context(current))?.scroll).toBe(74);
+    expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(74);
+  });
+
+  it('tracks current targets through legacy split aliases after a side swap', async () => {
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [
+          {
+            id: 'split',
+            hash: '#/page/A',
+            back: [],
+            forward: [],
+            side: { hash: '#/page/A', back: [], forward: [] },
+          },
+          { id: 'other', hash: '#/page/C', back: [], forward: [], side: null },
+        ],
+        active: 'split',
+        pane: 'main',
+        closed: [],
+      }),
+    );
+    const tabs = await loadTabs();
+    const readingPlaces = await import('./readingPlace');
+    readingPlaces.setReadingVaultScope('/vault/split', undefined, ['A' as PageId, 'B' as PageId, 'C' as PageId]);
+    const context = (
+      identity: NonNullable<ReturnType<typeof tabs.readingPlaceIdentityForPane>>,
+    ) => ({
+      side: identity.side,
+      instance: {
+        sessionGeneration: 23,
+        instanceId: identity.instanceId,
+        paneId: identity.paneId,
+      },
+    });
+    const owner = tabs.readingPlaceIdentityForPane('main')!;
+    const duplicate = tabs.readingPlaceIdentityForPane('side')!;
+    expect(owner.instanceId).not.toBe(duplicate.instanceId);
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 71 }, context(owner));
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 73 }, context(duplicate));
+    readingPlaces.flushPlaces();
+
+    tabs.swapSides();
+    const movedDuplicate = tabs.readingPlaceIdentityForPane('main')!;
+    const movedOwner = tabs.readingPlaceIdentityForPane('side')!;
+    expect(movedDuplicate.instanceId).toBe(duplicate.instanceId);
+    expect(movedOwner.instanceId).toBe(owner.instanceId);
+    tabs.showInSide('#/page/B');
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 99 }, context(movedOwner));
+    readingPlaces.rememberPlace('A' as PageId, { scroll: 74 }, context(movedDuplicate));
+    readingPlaces.flushPlaces();
+
+    expect(readingPlaces.readingPlace('A' as PageId, context(movedOwner))?.scroll).toBe(99);
+    expect(readingPlaces.readingPlace('A' as PageId, context(movedDuplicate))?.scroll).toBe(74);
+    expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(74);
   });
 });

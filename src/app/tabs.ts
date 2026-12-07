@@ -30,6 +30,7 @@ import {
   MAX_PANE_TAB_INSTANCES,
 } from './paneLayoutStorage';
 import type { CurrentTabsSnapshot, LegacyTabsSnapshot, PaneTabsWriteResult } from './paneLayoutStorage';
+import { clearReadingPlaceInstances, setReadingPlaceInstanceTargets } from './readingPlace';
 
 export type PaneId = string;
 
@@ -62,6 +63,8 @@ interface TabState {
   layoutMode: boolean;
   runtimePaneTargets: Record<string, Tab>;
   instanceIds: Record<string, { main: string; side?: string }>;
+  // Volatile reading identities may follow histories across swaps; persistence IDs remain structural.
+  readingInstanceIds: Record<string, { main: string; side?: string }>;
   restoredFromStorage: boolean;
   restoreMainHashOnStart: boolean;
   hasExplicitLaunchRoute: boolean;
@@ -90,6 +93,7 @@ function stateMetadata(
       | 'layoutMode'
       | 'runtimePaneTargets'
       | 'instanceIds'
+      | 'readingInstanceIds'
       | 'restoredFromStorage'
       | 'restoreMainHashOnStart'
       | 'hasExplicitLaunchRoute'
@@ -106,6 +110,7 @@ function stateMetadata(
   | 'layoutMode'
   | 'runtimePaneTargets'
   | 'instanceIds'
+  | 'readingInstanceIds'
   | 'restoredFromStorage'
   | 'restoreMainHashOnStart'
   | 'hasExplicitLaunchRoute'
@@ -120,6 +125,7 @@ function stateMetadata(
     layoutMode: extras.layoutMode ?? false,
     runtimePaneTargets: extras.runtimePaneTargets ?? {},
     instanceIds: extras.instanceIds ?? {},
+    readingInstanceIds: extras.readingInstanceIds ?? {},
     restoredFromStorage: extras.restoredFromStorage ?? false,
     restoreMainHashOnStart: extras.restoreMainHashOnStart ?? false,
     hasExplicitLaunchRoute: extras.hasExplicitLaunchRoute ?? false,
@@ -156,6 +162,19 @@ function isLocalRouteHash(hash: string): boolean {
   return ['tasks', 'templates', 'journal', 'trash', 'archive', 'files', 'catalog'].includes(name) &&
     segments.length === 1 &&
     onlyQueryKeys([]);
+}
+
+function readingPageIdForHash(hash: string): string | null {
+  if (!isLocalRouteHash(hash)) return null;
+  const queryAt = hash.indexOf('?');
+  const path = queryAt < 0 ? hash : hash.slice(0, queryAt);
+  const segments = path.slice(2).split('/');
+  if (segments.length !== 2 || segments[0] !== 'page' || !segments[1]) return null;
+  try {
+    return decodeURIComponent(segments[1]);
+  } catch {
+    return null;
+  }
 }
 
 function validHistoryTargets(history: {
@@ -457,6 +476,7 @@ let state: TabState | null = null;
 const current = (): TabState => {
   if (state) return state;
   state = load();
+  setReadingPlaceInstanceTargets(readingPlaceTargets(state));
   const primaryPane = layoutPrimaryPane(state);
   const launchOwner = state.layoutMode && primaryPane
     ? layoutTabForPane(primaryPane, state)?.id ?? state.active
@@ -510,6 +530,13 @@ function set(
       (previousOwner?.hash !== owner.hash && !legitimateCleanup)
     )
       startupPositionOverlay = null;
+  }
+  setReadingPlaceInstanceTargets(readingPlaceTargets(next));
+  if (state) {
+    const before = readingPlaceInstanceIds(state);
+    const after = readingPlaceInstanceIds(next);
+    const removed = [...before].filter((id) => !after.has(id));
+    clearReadingPlaceInstances(removed);
   }
   if (startupNavigationSuppressionDepth > 0) {
     state = next;
@@ -914,6 +941,135 @@ export function tabIdForPane(pane: PaneId): string | null {
   const now = current();
   if (now.layoutMode) return layoutTabForPane(pane, now)?.id ?? null;
   return now.active;
+}
+
+function legacyReadingInstanceIds(now: TabState): Map<string, { main: string; side?: string }> {
+  const mainIds = now.tabs.map((tab) =>
+    now.readingInstanceIds[tab.id]?.main ?? now.instanceIds[tab.id]?.main ?? tab.id,
+  );
+  const usedIds = new Set(mainIds);
+  const result = new Map<string, { main: string; side?: string }>();
+  for (const tab of now.tabs) {
+    const saved = now.readingInstanceIds[tab.id] ?? now.instanceIds[tab.id] ?? { main: tab.id };
+    if (!tab.side) {
+      result.set(tab.id, { main: saved.main });
+      continue;
+    }
+    let side = saved.side;
+    if (!side) side = allocateSideInstanceId(tab.id, usedIds);
+    else usedIds.add(side);
+    result.set(tab.id, { main: saved.main, side });
+  }
+  return result;
+}
+
+function readingInstanceIdForLayout(
+  now: TabState,
+  instance: PaneTabInstance<string>,
+): string {
+  const aliases = now.readingInstanceIds[instance.groupId];
+  if (!aliases) return instance.id;
+  if (instance.id === instance.groupId) return aliases.main;
+  if (isSideInstanceIdFor(instance.groupId, instance.id)) return aliases.side ?? instance.id;
+  return instance.id;
+}
+
+function readingPlaceInstanceIds(value: TabState): Set<string> {
+  if (value.layoutMode && value.layoutTemplate) {
+    return new Set([
+      ...value.layoutTemplate.tabs.map((tab) => readingInstanceIdForLayout(value, tab)),
+      ...Object.values(value.runtimePaneTargets).map((tab) => tab.id),
+    ]);
+  }
+  return new Set(
+    [...legacyReadingInstanceIds(value).values()].flatMap((ids) =>
+      ids.side ? [ids.main, ids.side] : [ids.main],
+    ),
+  );
+}
+
+function readingPlaceTargets(value: TabState): Array<{ instanceId: string; pageId: string | null }> {
+  if (value.layoutMode && value.layoutTemplate) {
+    const tabs = new Map(value.tabs.map((tab) => [tab.id, tab]));
+    return [
+      ...value.layoutTemplate.tabs.map((instance) => ({
+        instanceId: readingInstanceIdForLayout(value, instance),
+        pageId: readingPageIdForHash(tabs.get(instance.id)?.hash ?? instance.target),
+      })),
+      ...Object.values(value.runtimePaneTargets).map((tab) => ({
+        instanceId: tab.id,
+        pageId: readingPageIdForHash(tab.hash),
+      })),
+    ];
+  }
+
+  const ids = legacyReadingInstanceIds(value);
+  return value.tabs.flatMap((tab) => {
+    const instanceIds = ids.get(tab.id);
+    if (!instanceIds) return [];
+    return [
+      { instanceId: instanceIds.main, pageId: readingPageIdForHash(tab.hash) },
+      ...(tab.side && instanceIds.side
+        ? [{ instanceId: instanceIds.side, pageId: readingPageIdForHash(tab.side.hash) }]
+        : []),
+    ];
+  });
+}
+
+function uniqueReadingInstanceId(now: TabState): string {
+  const usedIds = new Set(now.tabs.map((tab) => tab.id));
+  for (const ids of [...Object.values(now.instanceIds), ...Object.values(now.readingInstanceIds)]) {
+    usedIds.add(ids.main);
+    if (ids.side) usedIds.add(ids.side);
+  }
+  for (const ids of legacyReadingInstanceIds(now).values()) {
+    usedIds.add(ids.main);
+    if (ids.side) usedIds.add(ids.side);
+  }
+  let id = `reading:${newTabId()}`;
+  while (usedIds.has(id)) id = `reading:${newTabId()}`;
+  return id;
+}
+
+export interface PaneReadingPlaceIdentity {
+  readonly tabId: string;
+  readonly instanceId: string;
+  readonly paneId: string;
+  readonly side: boolean;
+}
+
+/** Returns the live reading slot for a pane, including a unique legacy split-side identity. */
+export function readingPlaceIdentityForPane(pane: PaneId): PaneReadingPlaceIdentity | null {
+  const now = current();
+  if (now.layoutMode && now.layoutTemplate) {
+    const paneId = paneIdInLayout(pane, now.layoutTemplate);
+    const leaf = paneId ? visiblePaneLeaves(now.layoutTemplate).find((item) => item.id === paneId) : null;
+    const instance = leaf?.tabId ? now.layoutTemplate.tabs.find((item) => item.id === leaf.tabId) : undefined;
+    const tab = leaf?.tabId
+      ? now.tabs.find((item) => item.id === leaf.tabId)
+      : paneId
+        ? now.runtimePaneTargets[paneId]
+        : null;
+    return paneId && tab
+      ? {
+          tabId: tab.id,
+          instanceId: instance ? readingInstanceIdForLayout(now, instance) : tab.id,
+          paneId,
+          side: Boolean(instance && isSideInstanceIdFor(instance.groupId, instance.id)),
+        }
+      : null;
+  }
+
+  const tab = now.tabs.find((item) => item.id === now.active);
+  if (!tab || (pane === 'side' && !tab.side)) return null;
+  const ids = legacyReadingInstanceIds(now).get(tab.id);
+  if (!ids) return null;
+  return {
+    tabId: tab.id,
+    instanceId: pane === 'side' ? (ids.side ?? ids.main) : ids.main,
+    paneId: pane === 'side' ? 'side' : 'main',
+    side: pane === 'side',
+  };
 }
 
 function updateActive(change: (tab: Tab) => Tab, extra: Partial<TabState> = {}): void {
@@ -1341,21 +1497,47 @@ export function showInPane(hash: string, pane: PaneId = targetPane(), replace = 
 // splits the tab, the new side shows the given place and becomes where navigation goes
 export function openSide(hash = activeHash()): void {
   if (!isLocalRouteHash(hash)) return;
-  if (current().layoutMode) return;
-  updateActive((item) => ({ ...item, side: { hash, back: [], forward: [] } }), { pane: 'side' });
+  const now = current();
+  if (now.layoutMode) return;
+  const tab = activeTab(now);
+  let extra: Partial<TabState> = { pane: 'side' };
+  if (!tab.side) {
+    const ids = legacyReadingInstanceIds(now).get(tab.id);
+    if (ids)
+      extra = {
+        ...extra,
+        readingInstanceIds: {
+          ...now.readingInstanceIds,
+          [tab.id]: { main: ids.main, side: uniqueReadingInstanceId(now) },
+        },
+      };
+  }
+  updateActive((item) => ({ ...item, side: { hash, back: [], forward: [] } }), extra);
 }
 
 export function closeSide(): void {
-  if (!activeTab().side) return;
-  updateActive((item) => ({ ...item, side: null }), { pane: 'main' });
+  const now = current();
+  const tab = activeTab(now);
+  if (!tab.side) return;
+  const ids = legacyReadingInstanceIds(now).get(tab.id);
+  const readingInstanceIds = { ...now.readingInstanceIds };
+  if (ids) readingInstanceIds[tab.id] = { main: ids.main };
+  updateActive((item) => ({ ...item, side: null }), { pane: 'main', readingInstanceIds });
 }
 
 export function swapSides(): void {
-  const tab = activeTab();
+  const now = current();
+  const tab = activeTab(now);
   if (!tab.side) return;
   const main: PaneHistory = { hash: tab.hash, back: tab.back, forward: tab.forward };
   const side = tab.side;
-  updateActive((item) => ({ ...item, ...side, side: main }));
+  const ids = legacyReadingInstanceIds(now).get(tab.id);
+  updateActive(
+    (item) => ({ ...item, ...side, side: main }),
+    ids?.side
+      ? { readingInstanceIds: { ...now.readingInstanceIds, [tab.id]: { main: ids.side, side: ids.main } } }
+      : {},
+  );
   go(side.hash);
 }
 

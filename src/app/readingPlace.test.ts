@@ -389,4 +389,85 @@ describe('reading place profile storage', () => {
       { scroll: 400, from: 40, to: 41 },
     ]);
   });
+
+  it('isolates duplicate page instances and transfers the single durable owner on cleanup', async () => {
+    window.localStorage.setItem(
+      KEY,
+      JSON.stringify({
+        version: 2,
+        entries: [[JSON.stringify(['/vault/a', 'same-page']), { scroll: 38, from: 4, to: 6 }]],
+      }),
+    );
+    const { readingPlaces, workspace } = await modules();
+    workspace.setSession(session('/vault/a', ['same-page' as PageId]));
+    const owner = {
+      instance: { sessionGeneration: 4, instanceId: 'tab-owner', paneId: 'main' },
+    };
+    const survivor = {
+      instance: { sessionGeneration: 4, instanceId: 'tab-survivor', paneId: 'side' },
+    };
+
+    expect(readingPlaces.readingPlace('same-page' as PageId, owner)).toEqual({
+      scroll: 38,
+      from: 4,
+      to: 6,
+    });
+    expect(readingPlaces.readingPlace('same-page' as PageId, survivor)).toBeNull();
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 112, from: 8, to: 9 }, owner);
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 227, from: 14, to: 15 }, survivor);
+    readingPlaces.flushPlaces();
+
+    let saved = JSON.parse(window.localStorage.getItem(KEY) ?? 'null') as { entries: unknown[] };
+    expect(saved.entries).toEqual([
+      [JSON.stringify(['/vault/a', 'same-page']), { scroll: 112, from: 8, to: 9 }],
+    ]);
+    readingPlaces.clearReadingPlaceInstances(['tab-owner']);
+
+    expect(readingPlaces.readingPlace('same-page' as PageId, owner)).toBeNull();
+    expect(readingPlaces.readingPlace('same-page' as PageId, survivor)?.scroll).toBe(227);
+    readingPlaces.rememberPlace('same-page' as PageId, { scroll: 231 }, survivor);
+    readingPlaces.flushPlaces();
+
+    saved = JSON.parse(window.localStorage.getItem(KEY) ?? 'null') as { entries: unknown[] };
+    expect(saved.entries).toEqual([
+      [JSON.stringify(['/vault/a', 'same-page']), { scroll: 231, from: 14, to: 15 }],
+    ]);
+    expect(window.localStorage.getItem(LEGACY_KEY)).toBeNull();
+  });
+
+  it('keeps canonical memory aligned with instance-owner writes in durable and memory-only scopes', async () => {
+    const { readingPlaces, workspace } = await modules();
+    workspace.setSession(session('/vault/a', ['durable-page' as PageId]));
+    readingPlaces.rememberPlace('durable-page' as PageId, { scroll: 100, from: 10, to: 11 });
+    readingPlaces.flushPlaces();
+    const durableOwner = {
+      instance: { sessionGeneration: 7, instanceId: 'durable-tab', paneId: 'main' },
+    };
+    expect(readingPlaces.readingPlace('durable-page' as PageId, durableOwner)?.scroll).toBe(100);
+    readingPlaces.rememberPlace('durable-page' as PageId, { scroll: 200 }, durableOwner);
+    readingPlaces.flushPlaces();
+
+    expect(readingPlaces.readingPlace('durable-page' as PageId)?.scroll).toBe(200);
+    let saved = JSON.parse(window.localStorage.getItem(KEY) ?? 'null') as {
+      entries: Array<[string, { scroll: number }]>;
+    };
+    expect(saved.entries).toEqual([
+      [JSON.stringify(['/vault/a', 'durable-page']), expect.objectContaining({ scroll: 200 })],
+    ]);
+
+    const memoryOnly = await modules();
+    memoryOnly.workspace.setSession(session(null, ['memory-page' as PageId]));
+    memoryOnly.readingPlaces.rememberPlace('memory-page' as PageId, { scroll: 300 });
+    const memoryOwner = {
+      instance: { sessionGeneration: 8, instanceId: 'memory-tab', paneId: 'main' },
+    };
+    expect(memoryOnly.readingPlaces.readingPlace('memory-page' as PageId, memoryOwner)?.scroll).toBe(300);
+    memoryOnly.readingPlaces.rememberPlace('memory-page' as PageId, { scroll: 400 }, memoryOwner);
+
+    expect(memoryOnly.readingPlaces.readingPlace('memory-page' as PageId)?.scroll).toBe(400);
+    saved = JSON.parse(window.localStorage.getItem(KEY) ?? 'null') as typeof saved;
+    expect(saved.entries).toEqual([
+      [JSON.stringify(['/vault/a', 'durable-page']), expect.objectContaining({ scroll: 200 })],
+    ]);
+  });
 });

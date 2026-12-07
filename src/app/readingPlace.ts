@@ -8,8 +8,16 @@ export interface ReadingPlace {
   to: number;
 }
 
+/** A live tab slot; instanceId stays stable if its tab moves between pane IDs. */
+export interface ReadingPlaceInstance {
+  readonly sessionGeneration: number;
+  readonly instanceId: string;
+  readonly paneId: string;
+}
+
 export interface ReadingPlaceContext {
   side?: boolean;
+  instance?: ReadingPlaceInstance;
 }
 
 const KEY = 'morrow.readingPlaces.v2';
@@ -34,6 +42,12 @@ let memoryScope = 'session:initial';
 let pageIds = new Set<PageId>();
 const sessionScopes = new WeakMap<object, string>();
 const memoryPlaces = new Map<string, { pages: Map<PageId, ReadingPlace>; sides: Map<PageId, ReadingPlace> }>();
+const instancePlaces = new Map<string, { instanceId: string; place: ReadingPlace }>();
+const instanceFallbackOwners = new Map<string, { key: string; instanceId: string }>();
+const instanceFallbackCandidates = new Map<string, Set<string>>();
+const closedInstanceIds = new Set<string>();
+let readingTargetsInitialized = false;
+let currentPageByInstance = new Map<string, PageId | null>();
 const legacySideKeys = new Set<string>();
 let nextSessionScope = 1;
 
@@ -298,9 +312,146 @@ export function setReadingVaultScope(
 }
 
 export function readingPlace(id: PageId, context: ReadingPlaceContext = {}): ReadingPlace | null {
+  if (context.instance) return readingPlaceForInstance(id, context);
   const canonical = canonicalPlace(id);
   if (canonical) return canonical;
   return context.side ? sideMemoryMap().get(id) ?? null : null;
+}
+
+function instanceKey(id: PageId, context: ReadingPlaceContext): string | null {
+  const instance = context.instance;
+  if (
+    !instance ||
+    !instance.instanceId ||
+    closedInstanceIds.has(instance.instanceId) ||
+    !instance.paneId ||
+    !Number.isSafeInteger(instance.sessionGeneration) ||
+    instance.sessionGeneration < 0
+  )
+    return null;
+  // paneId is a live-view fence, not part of the key, so a moved tab keeps its position.
+  return JSON.stringify([memoryScope, instance.sessionGeneration, instance.instanceId, id]);
+}
+
+function instanceFallbackOwnerKey(id: PageId, context: ReadingPlaceContext): string | null {
+  const instance = context.instance;
+  if (
+    !instance ||
+    closedInstanceIds.has(instance.instanceId) ||
+    !instance.paneId ||
+    !Number.isSafeInteger(instance.sessionGeneration) ||
+    instance.sessionGeneration < 0
+  )
+    return null;
+  return JSON.stringify([memoryScope, instance.sessionGeneration, id]);
+}
+
+function fallbackPlace(id: PageId, context: ReadingPlaceContext): ReadingPlace | null {
+  return canonicalPlace(id) ?? (context.side ? sideMemoryMap().get(id) ?? null : null);
+}
+
+function registerInstanceFallbackCandidate(ownerKey: string, instanceId: string): void {
+  let candidates = instanceFallbackCandidates.get(ownerKey);
+  if (!candidates) {
+    candidates = new Set();
+    instanceFallbackCandidates.set(ownerKey, candidates);
+  }
+  candidates.add(instanceId);
+}
+
+function ownerKeyPageId(ownerKey: string): PageId | null {
+  try {
+    const parts: unknown = JSON.parse(ownerKey);
+    return Array.isArray(parts) && parts.length === 3 && typeof parts[2] === 'string'
+      ? (parts[2] as PageId)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function ownerInstanceKey(ownerKey: string, instanceId: string): string | null {
+  try {
+    const parts: unknown = JSON.parse(ownerKey);
+    return Array.isArray(parts) && parts.length === 3
+      ? JSON.stringify([parts[0], parts[1], instanceId, parts[2]])
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function promoteFallbackOwner(ownerKey: string, candidates: ReadonlySet<string>): void {
+  const nextOwnerId = candidates.values().next().value as string | undefined;
+  if (!nextOwnerId) {
+    instanceFallbackOwners.delete(ownerKey);
+    return;
+  }
+  const key = ownerInstanceKey(ownerKey, nextOwnerId);
+  if (key) instanceFallbackOwners.set(ownerKey, { key, instanceId: nextOwnerId });
+  else instanceFallbackOwners.delete(ownerKey);
+}
+
+/** Updates fallback eligibility from the current route held by each live tab/pane instance. */
+export function setReadingPlaceInstanceTargets(
+  targets: readonly { readonly instanceId: string; readonly pageId: PageId | null }[],
+): void {
+  currentPageByInstance = new Map(
+    targets.filter((target) => target.instanceId && !closedInstanceIds.has(target.instanceId))
+      .map((target) => [target.instanceId, target.pageId]),
+  );
+  readingTargetsInitialized = true;
+
+  const ownerKeys = new Set([...instanceFallbackOwners.keys(), ...instanceFallbackCandidates.keys()]);
+  for (const ownerKey of ownerKeys) {
+    const pageId = ownerKeyPageId(ownerKey);
+    if (pageId === null) {
+      instanceFallbackOwners.delete(ownerKey);
+      instanceFallbackCandidates.delete(ownerKey);
+      continue;
+    }
+    const candidates = new Set(
+      [...currentPageByInstance].flatMap(([instanceId, target]) =>
+        target === pageId ? [instanceId] : [],
+      ),
+    );
+    if (candidates.size > 0) instanceFallbackCandidates.set(ownerKey, candidates);
+    else instanceFallbackCandidates.delete(ownerKey);
+
+    const owner = instanceFallbackOwners.get(ownerKey);
+    if (owner && !candidates.has(owner.instanceId)) promoteFallbackOwner(ownerKey, candidates);
+  }
+}
+
+function instanceCurrentlyShowsPage(instanceId: string, pageId: PageId): boolean {
+  return !readingTargetsInitialized || currentPageByInstance.get(instanceId) === pageId;
+}
+
+function readingPlaceForInstance(id: PageId, context: ReadingPlaceContext): ReadingPlace | null {
+  const key = instanceKey(id, context);
+  const ownerKey = instanceFallbackOwnerKey(id, context);
+  if (!key || !ownerKey) return null;
+
+  const instanceId = context.instance!.instanceId;
+  const cached = instancePlaces.get(key)?.place;
+  if (!instanceCurrentlyShowsPage(instanceId, id)) return cached ? { ...cached } : null;
+
+  registerInstanceFallbackCandidate(ownerKey, instanceId);
+  let owner = instanceFallbackOwners.get(ownerKey);
+  if (!owner) {
+    owner = { key, instanceId };
+    instanceFallbackOwners.set(ownerKey, owner);
+  }
+  if (cached) return { ...cached };
+  if (owner.key !== key) return null;
+
+  const saved = fallbackPlace(id, context);
+  if (!saved) return null;
+  instancePlaces.set(key, {
+    instanceId: context.instance!.instanceId,
+    place: { ...saved },
+  });
+  return { ...saved };
 }
 
 function canonicalPlace(id: PageId): ReadingPlace | null {
@@ -316,11 +467,46 @@ export function rememberPlace(
   change: Partial<ReadingPlace>,
   context: ReadingPlaceContext = {},
 ): void {
+  if (context.instance) {
+    rememberInstancePlace(id, change, context);
+    return;
+  }
+
   // Legacy side aliases are read-only fallbacks; every new event updates the canonical page entry.
   const previous = canonicalPlace(id) ?? (context.side ? sideMemoryMap().get(id) : null);
   const next = { scroll: 0, from: 0, to: 0, ...previous, ...change };
   if (!validPlace(next)) return;
 
+  persistCanonicalPlace(id, next);
+}
+
+function rememberInstancePlace(
+  id: PageId,
+  change: Partial<ReadingPlace>,
+  context: ReadingPlaceContext,
+): void {
+  const key = instanceKey(id, context);
+  const ownerKey = instanceFallbackOwnerKey(id, context);
+  if (!key || !ownerKey) return;
+
+  const instanceId = context.instance!.instanceId;
+  const eligible = instanceCurrentlyShowsPage(instanceId, id);
+  if (eligible) registerInstanceFallbackCandidate(ownerKey, instanceId);
+  let owner = eligible ? instanceFallbackOwners.get(ownerKey) : undefined;
+  if (eligible && !owner) {
+    owner = { key, instanceId };
+    instanceFallbackOwners.set(ownerKey, owner);
+  }
+  const ownsFallback = eligible && owner?.key === key;
+  const previous = instancePlaces.get(key)?.place ?? (ownsFallback ? fallbackPlace(id, context) : null);
+  const next = { scroll: 0, from: 0, to: 0, ...previous, ...change };
+  if (!validPlace(next)) return;
+
+  instancePlaces.set(key, { instanceId, place: next });
+  if (ownsFallback) persistCanonicalPlace(id, next);
+}
+
+function persistCanonicalPlace(id: PageId, next: ReadingPlace): void {
   memoryMap().set(id, next);
   if (vaultKey === null) return;
 
@@ -333,6 +519,24 @@ export function rememberPlace(
   while (all.size > MAX_PAGES) all.delete(all.keys().next().value!);
   dirty = true;
   timer ??= setTimeout(save, 400);
+}
+
+/** Clears removed instances and transfers fallback ownership only to live candidates for that page. */
+export function clearReadingPlaceInstances(instanceIds: readonly string[]): void {
+  if (instanceIds.length === 0) return;
+  const removed = new Set(instanceIds);
+  for (const instanceId of removed) closedInstanceIds.add(instanceId);
+  for (const [key, entry] of instancePlaces) {
+    if (removed.has(entry.instanceId)) instancePlaces.delete(key);
+  }
+  for (const [ownerKey, candidates] of instanceFallbackCandidates) {
+    for (const instanceId of removed) candidates.delete(instanceId);
+    if (candidates.size === 0) instanceFallbackCandidates.delete(ownerKey);
+
+    const owner = instanceFallbackOwners.get(ownerKey);
+    if (!owner || !removed.has(owner.instanceId)) continue;
+    promoteFallbackOwner(ownerKey, candidates);
+  }
 }
 
 // writes what is still waiting, morrow calls this as it closes
