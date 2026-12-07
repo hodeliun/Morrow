@@ -928,6 +928,13 @@ export const es: TranslationSchema = {
     newPropertyNameAria: 'Nombre de la nueva propiedad',
     pressEnterToAdd: 'Pulsa Enter para añadir',
   },
+  controls: {
+    defaultName: 'Campo de texto', configure: 'Configurar campo de texto', name: 'Nombre', defaultValue: 'Valor predeterminado',
+    save: 'Guardar', cancel: 'Cancelar', clear: 'Borrar', reset: 'Restablecer valor', format: 'Formato',
+    plainText: 'Texto sin formato', email: 'Correo electrónico', missing: '{name} no está configurado.',
+    invalidName: 'Escribe un nombre de hasta 100 caracteres.', duplicateName: 'Ya existe un control con ese nombre.',
+    invalidEmail: 'Escribe una dirección de correo válida.', stale: 'Este control cambió mientras su configuración estaba abierta. Ciérrala y vuelve a abrirla.',
+  },
   editor: {
     showEmbedTitle: 'Mostrar el título de la página',
     showPreview: 'Mostrar vista previa',
@@ -1384,6 +1391,11 @@ export const es: TranslationSchema = {
         title: 'Enlace a página',
         description: 'Menciona otra página',
         keywords: 'enlace link pagina mencion referencia wiki',
+      },
+      namedControl: {
+        title: 'Campo de texto',
+        description: 'Inserta un campo de texto guardado',
+        keywords: 'control nombre campo entrada valor predeterminado restablecer borrar',
       },
     },
   },

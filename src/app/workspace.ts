@@ -321,12 +321,15 @@ export function run(command: Command): Result<WorkspaceState> {
 export function runAll(commands: Command[]): Result<WorkspaceState> {
   const prepared = commands.map(withNoteDefaults);
   const before = propertySnapshots(prepared);
+  const beforeControlValues = controlValueSnapshots(prepared);
   const prior = getState();
+  const activeSession = getSession();
+  const generation = getWorkspaceSessionGeneration();
   const result =
     prepared.length === 1 ? getSession().execute(prepared[0]!) : getSession().executeAll(prepared);
   if (!result.ok) toast(result.error, { tone: 'error' });
   else {
-    if (before) recordProperties(before);
+    recordHistory(activeSession, generation, before, beforeControlValues, result.value);
     runAutomations(prior, result.value, prepared);
   }
   return result;
@@ -354,7 +357,7 @@ export async function runTemplateBatch(input: TemplateBatchInput): Promise<Resul
     toast(result.error, { tone: 'error' });
     return result;
   }
-  if (before) recordProperties(before);
+  recordHistory(capturedSession, generation, before, [], result.value);
   runAutomations(prior, result.value, input.commands);
   return result;
 }
@@ -494,7 +497,9 @@ function runAutomations(prior: WorkspaceState, next: WorkspaceState, commands: C
 
 // property values and types live outside a page's text, so the editor's undo never sees them. ctrl+z away
 // from the text steps back through them here, a type change and the values it converted as one step
-const PROPERTY_COMMANDS = new Set<Command['type']>(['database.set', 'page.setProperties', 'page.setFields']);
+const PROPERTY_COMMANDS = new Set<Command['type']>([
+  'database.set', 'page.setProperties', 'page.setFields',
+]);
 const MAX_PROPERTY_STEPS = 100;
 type Snapshot = Array<{
   id: PageId;
@@ -502,13 +507,27 @@ type Snapshot = Array<{
   properties: PageMeta['properties'];
   extra: PageMeta['extra'];
 }>;
-let undoStack: Array<{ before: Snapshot; after: Snapshot }> = [];
-let redoStack: Array<{ before: Snapshot; after: Snapshot }> = [];
+interface ControlValueChange {
+  id: PageId;
+  controlId: string;
+  before: string | null;
+  after: string | null;
+}
+interface WorkspaceHistoryStep {
+  session: WorkspaceSession;
+  generation: number;
+  location: string | null;
+  before: Snapshot | null;
+  after: Snapshot | null;
+  controlValues: ControlValueChange[];
+}
+let undoStack: WorkspaceHistoryStep[] = [];
+let redoStack: WorkspaceHistoryStep[] = [];
 let replaying = false;
 let recorded = 0;
 
-function snapshot(ids: PageId[]): Snapshot {
-  const pages = getState().pages;
+function snapshot(ids: PageId[], state: WorkspaceState = getState()): Snapshot {
+  const pages = state.pages;
   return ids.flatMap((id) => {
     const page = pages[id];
     return page ? [{ id, database: page.database, properties: page.properties, extra: page.extra }] : [];
@@ -523,10 +542,46 @@ function propertySnapshots(commands: Command[]): Snapshot | null {
   return ids.length > 0 ? snapshot([...new Set(ids.filter((id): id is PageId => id !== null))]) : null;
 }
 
-function recordProperties(before: Snapshot): void {
-  const after = snapshot(before.map((page) => page.id));
-  if (JSON.stringify(before) === JSON.stringify(after)) return;
-  undoStack = [...undoStack, { before, after }].slice(-MAX_PROPERTY_STEPS);
+function controlValueSnapshots(commands: Command[]): Array<Omit<ControlValueChange, 'after'>> {
+  if (replaying || !session) return [];
+  const changes = new Map<string, Omit<ControlValueChange, 'after'>>();
+  const pages = getState().pages;
+  for (const command of commands) {
+    if (command.type !== 'page.control.setValue' && command.type !== 'page.control.reset') continue;
+    const control = pages[command.id]?.controls?.find((item) => item.id === command.controlId);
+    if (!control) continue;
+    const key = `${command.id}\u0000${command.controlId}`;
+    if (!changes.has(key)) changes.set(key, { id: command.id, controlId: command.controlId, before: control.value });
+  }
+  return [...changes.values()];
+}
+
+function recordHistory(
+  activeSession: WorkspaceSession,
+  generation: number,
+  before: Snapshot | null,
+  beforeControlValues: Array<Omit<ControlValueChange, 'after'>>,
+  afterState: WorkspaceState,
+): void {
+  let after = before ? snapshot(before.map((page) => page.id), afterState) : null;
+  if (before && JSON.stringify(before) === JSON.stringify(after)) {
+    before = null;
+    after = null;
+  }
+  const controlValues = beforeControlValues.flatMap((change): ControlValueChange[] => {
+    const control = afterState.pages[change.id]?.controls?.find((item) => item.id === change.controlId);
+    if (!control || control.value === change.before) return [];
+    return [{ ...change, after: control.value }];
+  });
+  if (!before && controlValues.length === 0) return;
+  undoStack = [...undoStack, {
+    session: activeSession,
+    generation,
+    location: activeSession.location,
+    before,
+    after,
+    controlValues,
+  }].slice(-MAX_PROPERTY_STEPS);
   redoStack = [];
   recorded += 1;
 }
@@ -546,9 +601,13 @@ export function stepProperties(direction: 'undo' | 'redo'): boolean {
   const [from, to] = direction === 'undo' ? [undoStack, redoStack] : [redoStack, undoStack];
   const step = from.pop();
   if (!step) return false;
+  if (
+    session !== step.session || sessionGeneration !== step.generation ||
+    step.session.location !== step.location || step.session.isClosed
+  ) return true;
   const target = direction === 'undo' ? step.before : step.after;
   const pages = getState().pages;
-  const commands: Command[] = target.flatMap(({ id, database, properties, extra }): Command[] => {
+  const commands: Command[] = (target ?? []).flatMap(({ id, database, properties, extra }): Command[] => {
     const page = pages[id];
     if (!page) return [];
     const now = Date.now();
@@ -557,18 +616,56 @@ export function stepProperties(direction: 'undo' | 'redo'): boolean {
       { type: 'page.setFields' as const, id, properties, extra, now },
     ];
   });
+  for (const change of step.controlValues) {
+    const control = pages[change.id]?.controls?.find((item) => item.id === change.controlId);
+    if (!control) continue;
+    const value = direction === 'undo' ? change.before : change.after;
+    if (control.value === value) continue;
+    commands.push({ type: 'page.control.setValue', id: change.id, controlId: change.controlId, value, now: Date.now() });
+  }
+  if (commands.length === 0) return true;
   replaying = true;
   try {
-    const result = getSession().executeAll(commands);
+    const result = step.session.executeAll(commands);
     if (!result.ok) {
+      from.push(step);
       toast(result.error, { tone: 'error' });
       return true;
     }
+  } catch (error) {
+    const accepted = (() => {
+      try {
+        return session === step.session && sessionGeneration === step.generation &&
+          step.session.location === step.location && !step.session.isClosed &&
+          historyStepMatchesState(step, direction, step.session.getState());
+      } catch {
+        return false;
+      }
+    })();
+    if (accepted) to.push(step);
+    else {
+      from.push(step);
+      toast(error instanceof Error ? error.message : String(error), { tone: 'error' });
+    }
+    return true;
   } finally {
     replaying = false;
   }
   to.push(step);
   return true;
+}
+
+function historyStepMatchesState(
+  step: WorkspaceHistoryStep,
+  direction: 'undo' | 'redo',
+  state: WorkspaceState,
+): boolean {
+  const target = direction === 'undo' ? step.before : step.after;
+  if (target && JSON.stringify(snapshot(target.map((page) => page.id), state)) !== JSON.stringify(target)) return false;
+  return step.controlValues.every((change) => {
+    const control = state.pages[change.id]?.controls?.find((item) => item.id === change.controlId);
+    return Boolean(control && control.value === (direction === 'undo' ? change.before : change.after));
+  });
 }
 
 export function useWorkspace(): WorkspaceState {

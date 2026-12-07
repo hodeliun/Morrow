@@ -5572,3 +5572,77 @@ button.calendar-chip {
 .acp-empty-custom {
   margin: 0 0 8px;
 }
+
+.named-control-wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: baseline;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px 5px;
+  margin: 0 2px;
+  background: var(--surface);
+}
+.named-control-line,
+.named-control-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.named-control-name {
+  color: var(--text-faint);
+  font-size: 0.85em;
+}
+.named-control-value {
+  min-width: 72px;
+  max-width: 180px;
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+}
+.named-control-action {
+  padding: 1px 4px;
+  font-size: 0.8em;
+}
+.named-control-popover {
+  position: absolute;
+  inset-block-start: calc(100% + 6px);
+  inset-inline-start: 0;
+  z-index: 1000;
+  display: grid;
+  gap: 8px;
+  min-width: 230px;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+}
+.named-control-popover label {
+  display: grid;
+  gap: 4px;
+  font-size: 0.85em;
+}
+.named-control-popover input,
+.named-control-popover select {
+  min-width: 0;
+  width: 100%;
+}
+.named-control-actions {
+  justify-content: flex-end;
+}
+.named-control-error {
+  color: var(--danger);
+  font-size: 0.85em;
+}
+.named-control-missing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-faint);
+}

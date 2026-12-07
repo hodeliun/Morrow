@@ -1,4 +1,5 @@
 import { normalizeAutomations } from './automations';
+import { normalizeNamedControls } from './controls';
 import { isTimeZoneEligiblePropType } from './dateTimeDuration';
 import { isRecord, validateDoc } from './doc';
 import { normalizeExtra } from './vault/frontmatter';
@@ -90,6 +91,8 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 // fills safe defaults for missing optional fields, rejects records without a usable id
 export function normalizePage(raw: unknown): PageMeta | null {
   if (!isRecord(raw) || typeof raw.id !== 'string' || !ID_PATTERN.test(raw.id)) return null;
+  const controls = normalizeNamedControls(raw.controls);
+  if (!controls) return null;
   const num = (value: unknown, fallback: number) =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   const updatedAt = num(raw.updatedAt, num(raw.createdAt, 0));
@@ -119,6 +122,7 @@ export function normalizePage(raw: unknown): PageMeta | null {
     tags: Array.isArray(raw.tags)
       ? [...new Set(raw.tags.filter((tag): tag is string => typeof tag === 'string' && tag.length > 0))]
       : [],
+    controls,
     properties: normalizeProperties(raw.properties),
     extra: normalizeExtra(raw.extra),
     database: normalizeDatabase(raw.database),

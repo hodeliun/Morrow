@@ -2726,6 +2726,7 @@ export class VaultRepository implements WorkspaceRepository {
       cover: read.cover,
       kind: read.kind ?? 'page',
       tags: read.tags,
+      controls: read.controls,
       database: read.database,
       dailyDate,
       properties: {},

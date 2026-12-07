@@ -226,6 +226,20 @@ export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'
     (property.fillMode === 'calculated' && isCalculatedScalarType(property.type));
 }
 
+export type NamedControlType = 'text';
+
+/** A page-scoped text input referenced by an inline Markdown marker. */
+export interface NamedControlDef {
+  id: string;
+  name: string;
+  type: NamedControlType;
+  /** Empty inert field emitted by the earlier scalar-control format. */
+  options?: [];
+  textFormat?: 'plain' | 'email';
+  value: string | null;
+  defaultValue: string | null;
+}
+
 export interface FormulaBindingSpan {
   start: number;
   end: number;
@@ -362,6 +376,7 @@ export interface PageMeta {
   dailyDate: string | null;
   lastOpenedAt: number | null;
   tags: string[];
+  controls?: NamedControlDef[];
   // values for the properties of the database this page is a row of, keyed by property id
   properties: Record<string, PropValue>;
   // frontmatter keys morrow gives no meaning to, such as obsidian properties, shown and edited as they are
@@ -436,6 +451,7 @@ export const KNOWN_NODE_TYPES = new Set([
   'column',
   'tableOfContents',
   'dateMention',
+  'namedControl',
   'webEmbed',
   'bookmark',
   'linkMention',
@@ -585,6 +601,7 @@ export function newPageMeta(fields: Pick<PageMeta, 'id' | 'parentId'> & Partial<
     dailyDate: null,
     lastOpenedAt: null,
     tags: [],
+    controls: [],
     properties: {},
     extra: {},
     database: null,

@@ -928,6 +928,13 @@ export const pt: TranslationSchema = {
     newPropertyNameAria: 'Nome da nova propriedade',
     pressEnterToAdd: 'Pressione Enter para adicionar',
   },
+  controls: {
+    defaultName: 'Controle de texto', configure: 'Configurar controle de texto', name: 'Nome', defaultValue: 'Valor padrão',
+    save: 'Salvar', cancel: 'Cancelar', clear: 'Limpar', reset: 'Restaurar valor padrão', format: 'Formato',
+    plainText: 'Texto simples', email: 'E-mail', missing: '{name} não está configurado.',
+    invalidName: 'Digite um nome com até 100 caracteres.', duplicateName: 'Já existe um controle com esse nome.',
+    invalidEmail: 'Digite um endereço de e-mail válido.', stale: 'Este controle mudou enquanto as configurações estavam abertas. Feche e abra as configurações novamente.',
+  },
   editor: {
     showEmbedTitle: 'Mostrar o título da página',
     showPreview: 'Mostrar pré-visualização',
@@ -1384,6 +1391,11 @@ export const pt: TranslationSchema = {
         title: 'Link para página',
         description: 'Mencione outra página',
         keywords: 'link pagina mencao referencia wiki',
+      },
+      namedControl: {
+        title: 'Controle de texto',
+        description: 'Insira um campo de texto salvo',
+        keywords: 'controle nomeado campo input valor padrão restaurar limpar',
       },
     },
   },

@@ -1,4 +1,4 @@
-import { validateDoc } from './doc';
+import { validateDoc, walk } from './doc';
 import { emptyDoc } from './model';
 import type { DocNode, PageId, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { normalizeDatabase, normalizePage } from './migrations';
@@ -32,6 +32,9 @@ const PAGE_KEYS = [...LEGACY_PAGE_KEYS, 'hideTasks'] as const;
 const LEGACY_PAGE_METADATA_FIELDS = [
   'controls', 'coverPosition', 'noteStyle', 'calculatedResultBackground',
 ] as const;
+const legacyPageMetadataPresence = new WeakMap<object, ReadonlySet<string>>();
+const NAMED_CONTROL_CLIPBOARD_ERROR =
+  'Rows with named controls cannot be represented in the historical v1 clipboard format.';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -75,6 +78,22 @@ function boundedPlainJson(value: unknown, depth = 0): boolean {
   );
 }
 
+function hasUnrepresentableNamedControls(
+  page: { controls?: unknown; extra?: unknown },
+  doc: DocNode,
+): boolean {
+  const extraControls = isRecord(page.extra) ? page.extra.controls : undefined;
+  if (
+    (Array.isArray(page.controls) && page.controls.length > 0) ||
+    (Array.isArray(extraControls) && extraControls.length > 0)
+  ) return true;
+  let found = false;
+  walk(doc, (node) => {
+    if (node.type === 'namedControl') found = true;
+  });
+  return found;
+}
+
 function validLegacyPageMetadata(key: (typeof LEGACY_PAGE_METADATA_FIELDS)[number], value: unknown): boolean {
   if (key === 'controls') return Array.isArray(value) && value.length <= 100 && boundedPlainJson(value);
   if (key === 'coverPosition')
@@ -114,7 +133,11 @@ export function createRowClipboardPayload(
     if (page.kind === 'database' || page.database) return fail('A nested table cannot be copied as a row.');
     const validDoc = validateDoc(state.docs[id] ?? emptyDoc());
     if (!validDoc.ok) return fail(`The content of “${page.title || 'Untitled'}” cannot be copied: ${validDoc.error}`);
-    rows.push({ page: structuredClone(page), doc: structuredClone(validDoc.value) });
+    if (hasUnrepresentableNamedControls(page, validDoc.value))
+      return fail(NAMED_CONTROL_CLIPBOARD_ERROR);
+    const rowPage = structuredClone(page);
+    delete rowPage.controls;
+    rows.push({ page: rowPage, doc: structuredClone(validDoc.value) });
   }
 
   return ok({
@@ -140,7 +163,12 @@ export function serializeRowClipboard(value: unknown): Result<string> {
       return fail('Rows with hide-tasks enabled cannot be copied in the interoperable v1 clipboard format.');
     const page = structuredClone(entry.page) as unknown as Record<string, unknown>;
     const extra = structuredClone(entry.page.extra);
+    const presentMetadata = legacyPageMetadataPresence.get(entry.page) ?? new Set<string>();
     for (const field of LEGACY_PAGE_METADATA_FIELDS) {
+      if (!presentMetadata.has(field)) {
+        delete page[field];
+        continue;
+      }
       if (!Object.hasOwn(extra, field)) continue;
       const metadata = extra[field];
       if (!validLegacyPageMetadata(field, metadata))
@@ -150,7 +178,10 @@ export function serializeRowClipboard(value: unknown): Result<string> {
     }
     page.extra = extra;
     delete page.hideTasks;
-    rows.push({ page: page as unknown as PageMeta, doc: entry.doc });
+    const orderedPage = Object.fromEntries(
+      LEGACY_PAGE_KEYS.filter((key) => Object.hasOwn(page, key)).map((key) => [key, page[key]]),
+    ) as unknown as PageMeta;
+    rows.push({ page: orderedPage, doc: entry.doc });
   }
   const compatiblePayload: RowClipboardPayload = { ...validated.value, rows };
   let text: string;
@@ -233,9 +264,14 @@ export function validateRowClipboardPayload(value: unknown): Result<RowClipboard
       return fail('Clipboard data contains an invalid hide-tasks setting.');
     const pageInput: Record<string, unknown> = { ...entry.page };
     const extra = isRecord(entry.page.extra) ? { ...entry.page.extra } : {};
+    const presentMetadata = legacyPageMetadataPresence.get(entry.page) ?? new Set(
+      LEGACY_PAGE_METADATA_FIELDS.filter((field) =>
+        Object.hasOwn(pageInput, field) || Object.hasOwn(extra, field),
+      ),
+    );
     for (const field of LEGACY_PAGE_METADATA_FIELDS) {
-      if (!Object.hasOwn(entry.page, field)) continue;
-      const metadata = entry.page[field];
+      if (!presentMetadata.has(field)) continue;
+      const metadata = Object.hasOwn(entry.page, field) ? entry.page[field] : extra[field];
       if (!validLegacyPageMetadata(field, metadata))
         return fail(`Clipboard data contains historical “${field}” metadata this version cannot preserve exactly.`);
       if (Object.hasOwn(extra, field) && canonical(extra[field]) !== canonical(metadata))
@@ -260,7 +296,10 @@ export function validateRowClipboardPayload(value: unknown): Result<RowClipboard
     ) return fail('Clipboard data contains a row that cannot be copied safely.');
     const doc = validateDoc(entry.doc);
     if (!doc.ok) return fail(`Clipboard row content is invalid: ${doc.error}`);
+    if (hasUnrepresentableNamedControls(entry.page, doc.value))
+      return fail(NAMED_CONTROL_CLIPBOARD_ERROR);
     ids.add(page.id);
+    legacyPageMetadataPresence.set(page, presentMetadata);
     rows.push({ page, doc: doc.value });
   }
 

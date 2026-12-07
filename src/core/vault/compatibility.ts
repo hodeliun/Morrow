@@ -24,6 +24,7 @@ import {
 } from '../model';
 import type { DocNode, DurationUnit, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
+import { normalizeNamedControls } from '../controls';
 import { parseColumnLayoutTag, parseLegacyColumnWidths } from '../columnWidths';
 import {
   isUnambiguousFrontmatter,
@@ -154,7 +155,8 @@ export function findUnrepresentablePageContent(
     if (extraIssue) return extraIssue;
   }
 
-  return unsupportedMarkerIssue(split.body);
+  const controls = normalizeNamedControls(data?.morrowControls);
+  return unsupportedMarkerIssue(split.body, new Set((controls ?? []).map((control) => control.id)));
 }
 
 export function hasUnrepresentableDatabaseSchema(text: string): boolean {
@@ -293,6 +295,13 @@ function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string 
 
   const databaseReason = databaseMetadataIssue(data, yaml);
   if (databaseReason) return databaseReason;
+
+  if (Object.hasOwn(data, 'morrowControls')) {
+    if (!normalizeNamedControls(data.morrowControls))
+      return 'The named control metadata is not supported by this version.';
+    if (!isUnambiguousFrontmatter(yaml, data))
+      return 'The named control metadata has ambiguous YAML frontmatter.';
+  }
 
   return null;
 }
@@ -1157,7 +1166,7 @@ function unknownKey(raw: Record<string, unknown>, accepted: ReadonlySet<string>)
   return Object.keys(raw).some((key) => !accepted.has(key));
 }
 
-function unsupportedMarkerIssue(body: string): string | null {
+function unsupportedMarkerIssue(body: string, controlIds: ReadonlySet<string>): string | null {
   if (hasOverdeepPolarisDadosView(body)) {
     return 'The page contains a Morrow block marker beyond the supported wrapper depth.';
   }
@@ -1223,13 +1232,17 @@ function unsupportedMarkerIssue(body: string): string | null {
   const toggleIssue = toggleMarkupIssue(body);
   if (toggleIssue) return toggleIssue;
 
-  const outsideCode = markdownOutsideFences(body);
-  const widthAttributeCount = [...outsideCode.matchAll(/\bdata-widths\b/gi)].length;
+  const activeMarkup = htmlMarkupFromMarkdown(body);
+  const withoutNamedControls = activeMarkup.replace(
+    /<span\s+data-morrow-control=["']([A-Za-z0-9_-]{1,64})["']\s*>[^<>]*<\/span\s*>/gi,
+    (markup, id: string) => (controlIds.has(id) ? ' '.repeat(markup.length) : markup),
+  );
+  const widthAttributeCount = countHtmlAttributes(withoutNamedControls, /\sdata-widths\b/i);
   if (
-    /\bdata-morrow-[\w-]+\b/i.test(outsideCode) ||
-    /\bdata-block-background\b/i.test(outsideCode) ||
+    hasHtmlAttribute(withoutNamedControls, /\sdata-morrow-[\w-]+\b/i) ||
+    hasHtmlAttribute(withoutNamedControls, /\sdata-block-background\b/i) ||
     widthAttributeCount !== columnLayout.widthsAttributeCount ||
-    /\bdata-block-id\b/i.test(outsideCode)
+    hasHtmlAttribute(withoutNamedControls, /\sdata-block-id\b/i)
   ) {
     return 'The page contains a layout, formula, or block attribute this version cannot safely edit.';
   }
@@ -1554,6 +1567,52 @@ function markdownOutsideFences(markdown: string): string {
     output.push(withoutInlineCode(content));
   }
   return output.join('\n');
+}
+
+function htmlMarkupFromMarkdown(source: string): string {
+  const markup: string[] = [];
+  for (const token of markerMarkdown.parse(source, {})) {
+    if (token.type === 'html_block') markup.push(token.content);
+    if (token.type === 'inline') {
+      for (const child of token.children ?? []) {
+        if (child.type === 'html_inline') markup.push(child.content);
+      }
+    }
+  }
+  return markup.join('\n');
+}
+
+function hasHtmlAttribute(markup: string, attribute: RegExp): boolean {
+  return countHtmlAttributes(markup, attribute) > 0;
+}
+
+function countHtmlAttributes(markup: string, attribute: RegExp): number {
+  const source = markup.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  const tags = /<\/?[A-Za-z][\w:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'"<>])*)?>/g;
+  let count = 0;
+  for (const match of source.matchAll(tags)) {
+    let markup = match[0].replace(/^<\/?[A-Za-z][\w:-]*/, '').replace(/>$/, '');
+    while (markup) {
+      markup = markup.replace(/^\s+/, '');
+      if (!markup) break;
+      if (markup.startsWith('/')) break;
+      const name = /^[^\s=/>]+/.exec(markup)?.[0];
+      if (!name) break;
+      if (attribute.test(` ${name} `)) count++;
+      markup = markup.slice(name.length).replace(/^\s+/, '');
+      if (!markup.startsWith('=')) continue;
+      markup = markup.slice(1).replace(/^\s+/, '');
+      const quote = markup[0];
+      if (quote === '"' || quote === "'") {
+        const end = markup.indexOf(quote, 1);
+        if (end < 0) break;
+        markup = markup.slice(end + 1);
+      } else {
+        markup = markup.replace(/^[^\s>]*/, '');
+      }
+    }
+  }
+  return count;
 }
 
 function stripContainerMarkers(line: string): string {
