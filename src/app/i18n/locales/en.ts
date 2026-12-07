@@ -903,6 +903,8 @@ export const en = {
     alignLeft: 'Left',
     alignCentre: 'Centre',
     alignRight: 'Right',
+    insertParagraphBefore: 'Insert paragraph before',
+    insertParagraphAfter: 'Insert paragraph after',
     dragColumn: 'Drag to move this column',
     moveColumnLeft: 'Move column left',
     moveColumnRight: 'Move column right',
