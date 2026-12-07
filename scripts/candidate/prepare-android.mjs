@@ -12,7 +12,7 @@ function replaceExactlyOnce(source, pattern, replacement, description) {
   return source.replace(pattern, replacement);
 }
 
-export function prepareAndroidCandidate({ root = ROOT }) {
+export function prepareAndroidCandidate({ root = ROOT } = {}) {
   const gradlePath = path.join(root, 'src-tauri', 'gen', 'android', 'app', 'build.gradle.kts');
   const stringsPath = path.join(root, 'src-tauri', 'gen', 'android', 'app', 'src', 'main', 'res', 'values', 'strings.xml');
   let gradle = readFileSync(gradlePath, 'utf8').replace(/\r\n/g, '\n');

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -188,6 +188,61 @@ test('prepares only the generated Android app ID and display labels', () => {
     assert.match(gradle, /buildToolsVersion = "37\.0\.0"/);
     assert.equal((strings.match(/Morrow Candidate/g) ?? []).length, 2);
     assert.equal(kotlin, 'package app.morrow\nclass MainActivity\n');
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+});
+
+test('runs the Android candidate CLI in a synthetic project without mutating stable sources', () => {
+  const temporary = mkdtempSync(path.join(os.tmpdir(), 'morrow-candidate-android-cli-'));
+  const root = path.join(temporary, 'repo');
+  const app = path.join(root, 'src-tauri', 'gen', 'android', 'app');
+  const resources = path.join(app, 'src', 'main', 'res', 'values');
+  const scripts = path.join(root, 'scripts', 'candidate');
+  const gradlePath = path.join(app, 'build.gradle.kts');
+  const stringsPath = path.join(resources, 'strings.xml');
+  const kotlinPath = path.join(app, 'src', 'main', 'java', 'app', 'morrow', 'MainActivity.kt');
+  const androidConfigPath = path.join(root, 'src-tauri', 'tauri.android.conf.json');
+  const gradleFixture = 'android {\n    compileSdk = 37\n    namespace = "app.morrow"\n    defaultConfig {\n        applicationId = "app.morrow"\n    }\n}\n';
+  const stringsFixture = '<resources>\n    <string name="app_name">"Morrow"</string>\n    <string name="main_activity_title">"Morrow"</string>\n</resources>\n';
+  const kotlinFixture = 'package app.morrow\nclass MainActivity\n';
+  const androidConfigFixture = '{"identifier":"app.morrow"}\n';
+
+  mkdirSync(path.dirname(gradlePath), { recursive: true });
+  mkdirSync(resources, { recursive: true });
+  mkdirSync(path.dirname(kotlinPath), { recursive: true });
+  mkdirSync(scripts, { recursive: true });
+  mkdirSync(path.dirname(androidConfigPath), { recursive: true });
+  copyFileSync(new URL('./prepare-android.mjs', import.meta.url), path.join(scripts, 'prepare-android.mjs'));
+  writeFileSync(gradlePath, gradleFixture);
+  writeFileSync(stringsPath, stringsFixture);
+  writeFileSync(kotlinPath, kotlinFixture);
+  writeFileSync(androidConfigPath, androidConfigFixture);
+
+  const checkoutGradle = new URL('../../src-tauri/gen/android/app/build.gradle.kts', import.meta.url);
+  const checkoutStrings = new URL('../../src-tauri/gen/android/app/src/main/res/values/strings.xml', import.meta.url);
+  const checkoutAndroidConfig = new URL('../../src-tauri/tauri.android.conf.json', import.meta.url);
+  const stableCheckoutBefore = [checkoutGradle, checkoutStrings, checkoutAndroidConfig].map((file) => readFileSync(file));
+
+  try {
+    const child = spawnSync(process.execPath, [path.join(scripts, 'prepare-android.mjs')], {
+      encoding: 'utf8',
+      env: { ...process.env, GITHUB_ACTIONS: 'true' },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(child.stdout, /Prepared Android candidate identity app\.morrow\.candidate/);
+
+    const preparedGradle = readFileSync(gradlePath, 'utf8');
+    const preparedStrings = readFileSync(stringsPath, 'utf8');
+    assert.match(preparedGradle, /namespace = "app\.morrow"/);
+    assert.match(preparedGradle, /applicationId = "app\.morrow\.candidate"/);
+    assert.match(preparedStrings, /Morrow Candidate/);
+    assert.equal(readFileSync(kotlinPath, 'utf8'), kotlinFixture);
+    assert.equal(readFileSync(androidConfigPath, 'utf8'), androidConfigFixture);
+    assert.deepEqual(
+      [checkoutGradle, checkoutStrings, checkoutAndroidConfig].map((file) => readFileSync(file)),
+      stableCheckoutBefore,
+    );
   } finally {
     rmSync(temporary, { recursive: true, force: true });
   }
