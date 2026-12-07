@@ -53,6 +53,30 @@ jobs:
           export GDK_BACKEND=x11
           vault="$scratch/SyntheticVault"
           notes_hash="$evidence/notes-before.sha256"
+          if [[ "$3" == clean-plus-daily || "$3" == persisted-other-date || "$3" == persisted-with-content ]]; then
+            date_note=$(find "$scratch/persisted-vault-copy/Journal" -maxdepth 1 -type f -name '????-??-??.md' -print)
+            test "$(printf '%s\n' "$date_note" | wc -l)" = 1
+            test -f "$date_note"
+            filename="${date_note##*/}"
+            sha256sum "$date_note" > "$evidence/$3-archived-daily.sha256"
+            stat -c '%s' "$date_note" > "$evidence/$3-archived-daily-size.txt"
+            cp -a -- "$date_note" "$evidence/$3-synthetic-daily.md"
+            case "$3" in
+              clean-plus-daily)
+                mv -- "$vault" "$scratch/daily-old-vault"
+                mkdir "$vault"
+                cp -a "$RUNNER_TEMP/morrow-460-download/DemoVault/." "$vault/"
+                mkdir -p "$vault/Journal"
+                cp -a "$date_note" "$vault/Journal/$filename"
+                ;;
+              persisted-other-date)
+                mv -- "$vault/Journal/$filename" "$vault/Journal/2000-01-01.md"
+                ;;
+              persisted-with-content)
+                printf '\nSynthetic journal body for the Linux reopen probe.\n' >> "$vault/Journal/$filename"
+                ;;
+            esac
+          fi
           if [[ "$3" == without-workspace || "$3" == without-recent ]]; then
             target="${3#without-}"
             test -f "$vault/.morrow/$target.json"
@@ -165,15 +189,15 @@ jobs:
           (cd "$scratch/persisted-vault-copy" && find . -type f -print | LC_ALL=C sort) > "$RUNNER_TEMP/morrow-460-evidence/persisted-vault-files.txt"
           xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" second-launch
-          restore_snapshot journal
+          restore_snapshot daily
           xvfb-run --server-num=142 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-journal
-          restore_snapshot metadata
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" clean-plus-daily
+          restore_snapshot historical
           xvfb-run --server-num=143 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-metadata
-          restore_snapshot pristine
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" persisted-other-date
+          restore_snapshot body
           xvfb-run --server-num=144 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" pristine-same-path
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" persisted-with-content
           (cd "$RUNNER_TEMP/morrow-460-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
       - uses: actions/upload-artifact@v4
         if: always()
