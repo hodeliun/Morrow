@@ -2254,6 +2254,20 @@ function formatOriginCellText(
   if (isCalculatedProperty(column)) {
     const result = formulaResult(row, column, database);
     if (result.error) return t('database.error');
+    if (column.type === 'relation') {
+      const targets = Array.isArray(result.value)
+        ? result.value.filter((value): value is string => typeof value === 'string')
+        : typeof result.value === 'string'
+          ? [result.value]
+          : [];
+      const targetRows = column.relation ? rowsOf(state, column.relation) : [];
+      return targets
+        .map((targetId) => {
+          const target = targetRows.find((candidate) => candidate.id === targetId);
+          return target ? databaseRowLabel(state, target) : targetId;
+        })
+        .join(', ');
+    }
     if (column.type === 'number' && typeof result.value === 'number')
       return formatPropNumber(result.value, column, locale);
     if (column.type === 'date' && typeof result.value === 'string')

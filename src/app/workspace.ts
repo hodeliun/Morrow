@@ -139,7 +139,8 @@ export function setSession(next: WorkspaceSession): void {
       return undefined;
     }
     const source = property.formula ?? '';
-    if (!shouldUseLegacyFormula(source, {
+    const isCalculatedRelation = property.type === 'relation' && property.fillMode === 'calculated';
+    if (!isCalculatedRelation && !shouldUseLegacyFormula(source, {
       hasResultMetadata: property.formulaResultType !== undefined || property.format !== undefined,
       optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
     })) {
@@ -203,6 +204,7 @@ export function setSession(next: WorkspaceSession): void {
           bindings: property.formulaBindings ?? [],
           currentPage: page,
           currentDatabase: database,
+          currentFormulaProperty: property,
           currentSnapshot: relationalSnapshot.snapshot,
           databasePages: projectionEntry.databasePages,
           snapshotFor: (targetDatabaseId) => {
@@ -248,6 +250,9 @@ export function setSession(next: WorkspaceSession): void {
         const resolved = relational?.resolveProperty?.(name, span);
         return resolved !== undefined ? resolved : localTable?.resolveProperty?.(name, span);
       },
+      resolveRelationProperty(name) {
+        return relational?.resolveRelationProperty?.(name);
+      },
       resolveMember(receiver, name, span, receiverExpression) {
         if (isFormulaTableRef(receiver) && !relationalTables.has(receiver)) {
           const local = localTable?.resolveMember?.(receiver, name, span, receiverExpression);
@@ -267,6 +272,9 @@ export function setSession(next: WorkspaceSession): void {
         return resolved !== undefined
           ? resolved
           : localTable?.invokeMethod?.(receiver, name, arguments_, evaluate, span);
+      },
+      resolveRelationResult(value, relation) {
+        return relational?.resolveRelationResult?.(value, relation);
       },
     };
     return context;

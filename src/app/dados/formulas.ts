@@ -238,7 +238,7 @@ function evaluateFormulaProperty(
       ? `${pageMeta.parentId ?? scope.snapshot.databaseId}\u0000${row.id}\u0000${property.id}`
       : undefined;
     if (scope && evaluationKey && scope.evaluatingFormulaCells.has(evaluationKey)) {
-      return { kind: 'error', message: `Formula cycle detected at “${property.name}”.` };
+      return { kind: 'error', message: `Formula cycle at “${property.name}”.` };
     }
     if (scope && evaluationKey) scope.evaluatingFormulaCells.add(evaluationKey);
     try {
@@ -257,7 +257,15 @@ function evaluateFormulaProperty(
               )
           : undefined,
       );
-      return formulaResultCell(result.value, result.error);
+      const cellValue =
+        property.type === 'relation' && property.fillMode === 'calculated'
+          ? result.value === null
+            ? []
+            : Array.isArray(result.value)
+              ? result.value
+              : [result.value]
+          : result.value;
+      return formulaResultCell(cellValue, result.error);
     } finally {
       if (scope && evaluationKey) scope.evaluatingFormulaCells.delete(evaluationKey);
     }
@@ -281,6 +289,7 @@ function createLegacyFormulaContext(
     bindings: property.formulaBindings ?? [],
     currentPage: page,
     currentDatabase: database,
+    currentFormulaProperty: property,
     currentSnapshot: snapshot,
     databasePages: scope.databasePages,
     trackDatabaseTitleLookup: (name) => {
@@ -345,6 +354,9 @@ function createLegacyFormulaContext(
       const resolved = relational.resolveProperty?.(name, span);
       return resolved !== undefined ? resolved : localTable.resolveProperty?.(name, span);
     },
+    resolveRelationProperty(name) {
+      return relational.resolveRelationProperty?.(name);
+    },
     resolveMember(receiver, name, span, receiverExpression) {
       if (isFormulaTableRef(receiver) && !relationalTables.has(receiver)) {
         const local = localTable.resolveMember?.(receiver, name, span, receiverExpression);
@@ -365,6 +377,9 @@ function createLegacyFormulaContext(
         ? resolved
         : localTable.invokeMethod?.(receiver, name, arguments_, evaluate, span);
     },
+    resolveRelationResult(value, relation) {
+      return relational.resolveRelationResult?.(value, relation);
+    },
   };
 }
 
@@ -378,7 +393,7 @@ function readFormulaProjectionCell(
   if (isCalculatedProperty(property)) {
     const key = `${snapshot.databaseId}\u0000${row.id}\u0000${property.id}`;
     if (scope.evaluatingFormulaCells.has(key)) {
-      throw new Error(`Formula cycle detected at “${property.name}”.`);
+      throw new Error(`Formula cycle at “${property.name}”.`);
     }
     scope.evaluatingFormulaCells.add(key);
     try {

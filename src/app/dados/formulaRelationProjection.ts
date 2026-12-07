@@ -8,7 +8,7 @@ import type {
   FormulaSpan,
   FormulaTableRef,
 } from '../../core/legacyFormula';
-import { displayTitle } from '../../core/model';
+import { displayTitle, isCalculatedProperty } from '../../core/model';
 import type { DatabaseDef, FormulaReferenceBinding, PageMeta, PropDef } from '../../core/model';
 import type { DataApiRow } from '../plugins/dataApi';
 
@@ -35,6 +35,7 @@ export interface FormulaRelationProjectionOptions {
   readonly bindings: readonly FormulaReferenceBinding[];
   readonly currentPage: PageMeta;
   readonly currentDatabase: DatabaseDef;
+  readonly currentFormulaProperty?: Pick<PropDef, 'type' | 'fillMode'>;
   readonly currentSnapshot: FormulaProjectionDatabaseSnapshot;
   readonly databasePages: readonly FormulaProjectionDatabasePage[];
   /** Records title searches, including searches with no matching database. */
@@ -175,44 +176,114 @@ export function createFormulaRelationProjectionContext(
     return { snapshot, row };
   };
 
-  const rowReferences = (property: PropDef, row: DataApiRow): FormulaRuntimeValue => {
+  const referencesForValue = (
+    name: string,
+    targetDatabaseId: string | undefined,
+    relationLimit: PropDef['relationLimit'],
+    raw: unknown,
+    stringReferences: 'titles' | 'ids',
+  ): FormulaRowRef[] => {
+    if (!targetDatabaseId) throw new Error(`Relation “${name}” has no target table.`);
+    const targetSnapshot = snapshotFor(targetDatabaseId);
+    const index = indexFor(targetSnapshot);
+    let references: FormulaRowRef[];
+    if (isFormulaRowRef(raw)) {
+      references = [raw];
+    } else if (isFormulaRowList(raw)) {
+      if (raw.databaseId !== targetDatabaseId) {
+        throw new Error(`Relation “${name}” points to a row in a different table.`);
+      }
+      references = [...raw.rows];
+    } else if (Array.isArray(raw) && raw.every(isFormulaRowRef)) {
+      references = [...raw];
+    } else {
+      const ids =
+        raw === null || raw === undefined || raw === ''
+          ? []
+          : Array.isArray(raw)
+            ? raw
+            : typeof raw === 'string'
+              ? [raw]
+              : null;
+      if (!ids || ids.some((id) => typeof id !== 'string' || !id.trim())) {
+        throw new Error(`Relation “${name}” has an invalid row reference.`);
+      }
+      if (ids.length > MAX_FORMULA_PROJECTION_ROWS) {
+        throw new Error(
+          `Relation “${name}” exceeds the ${MAX_FORMULA_PROJECTION_ROWS}-row projection limit.`,
+        );
+      }
+      references = ids.map((id) => {
+        const trimmed = id.trim();
+        if (stringReferences === 'titles') {
+          const matchingRows = index.rowsByTitle.get(trimmed.toLocaleLowerCase()) ?? [];
+          if (matchingRows.length > 1) {
+            throw new Error(`Relation “${name}” points to an ambiguous row title: “${id}”.`);
+          }
+          const titledRow = matchingRows[0];
+          if (!titledRow) throw new Error(`Relation “${name}” points to an unavailable row: “${id}”.`);
+          return { formulaKind: 'row', id: titledRow.id, databaseId: targetDatabaseId };
+        }
+        const byId = index.rowsById.get(trimmed);
+        if (!byId) {
+          throw new Error(`Relation “${name}” points to an unavailable row ID: “${id}”.`);
+        }
+        return { formulaKind: 'row', id: byId.id, databaseId: targetDatabaseId };
+      });
+    }
+    if (references.length > MAX_FORMULA_PROJECTION_ROWS) {
+      throw new Error(`Relation “${name}” exceeds the ${MAX_FORMULA_PROJECTION_ROWS}-row projection limit.`);
+    }
+    if (relationLimit === 'single' && references.length > 1) {
+      throw new Error(`Relation “${name}” allows one related row.`);
+    }
+    for (const reference of references) {
+      if (reference.databaseId !== targetDatabaseId) {
+        throw new Error(`Relation “${name}” points to a row in a different table.`);
+      }
+      if (!index.rowsById.has(reference.id)) {
+        throw new Error(`Related row “${reference.id}” is unavailable in table “${targetDatabaseId}”.`);
+      }
+    }
+    return references;
+  };
+
+  const rowReferences = (
+    snapshot: FormulaProjectionDatabaseSnapshot,
+    property: PropDef,
+    row: DataApiRow,
+  ): FormulaRuntimeValue => {
+    const raw = isCalculatedProperty(property)
+      ? options.readFormulaCell(snapshot, row, property)
+      : row.properties[property.id];
+    const references = referencesForValue(
+      property.name,
+      property.relation,
+      property.relationLimit,
+      raw,
+      isCalculatedProperty(property) ? 'ids' : 'titles',
+    );
     const targetDatabaseId = property.relation;
     if (!targetDatabaseId) throw new Error(`Relation “${property.name}” has no target table.`);
-    const targetSnapshot = snapshotFor(targetDatabaseId);
-    const rowsByTitle = indexFor(targetSnapshot).rowsByTitle;
-    const raw = row.properties[property.id];
-    const ids =
-      raw === null || raw === undefined || raw === ''
-        ? []
-        : Array.isArray(raw)
-          ? raw
-          : typeof raw === 'string'
-            ? [raw]
-            : null;
-    if (!ids || ids.some((id) => typeof id !== 'string' || !id.trim())) {
-      throw new Error(`Relation “${property.name}” has an invalid row reference.`);
-    }
-    if (ids.length > MAX_FORMULA_PROJECTION_ROWS) {
-      throw new Error(
-        `Relation “${property.name}” exceeds the ${MAX_FORMULA_PROJECTION_ROWS}-row projection limit.`,
-      );
-    }
-    if (property.relationLimit === 'single' && ids.length > 1) {
-      throw new Error(`Relation “${property.name}” allows one related row.`);
-    }
-    const references = ids.map((id) => {
-      const matchingRows = rowsByTitle.get(id.trim().toLocaleLowerCase()) ?? [];
-      if (matchingRows.length > 1) {
-        throw new Error(`Relation “${property.name}” points to an ambiguous row title: “${id}”.`);
-      }
-      const targetRow = matchingRows[0];
-      if (!targetRow) throw new Error(`Relation “${property.name}” points to an unavailable row: “${id}”.`);
-      return { formulaKind: 'row' as const, id: targetRow.id, databaseId: targetDatabaseId };
-    });
     return property.relationLimit === 'single'
       ? (references[0] ?? null)
       : { formulaKind: 'rows', databaseId: targetDatabaseId, rows: references };
   };
+
+  const isCalculatedRelationFormula =
+    options.currentFormulaProperty?.type === 'relation' &&
+    options.currentFormulaProperty.fillMode === 'calculated';
+  const currentRow = (): DataApiRow => ({
+    id: options.currentPage.id,
+    title: displayTitle(options.currentPage),
+    createdAt: options.currentPage.createdAt,
+    updatedAt: options.currentPage.updatedAt,
+    properties: options.currentPage.properties as DataApiRow['properties'],
+  });
+  const currentRelationReference = (property: PropDef): FormulaRuntimeValue | undefined =>
+    isCalculatedRelationFormula && property.type === 'relation'
+      ? rowReferences(options.currentSnapshot, property, currentRow())
+      : undefined;
 
   const readRowProperty = (
     reference: FormulaRowRef,
@@ -231,7 +302,7 @@ export function createFormulaRelationProjectionContext(
       if (foldedName === 'updated' || foldedName === 'edited') return row.updatedAt ?? null;
     }
     const property = resolveProperty(snapshot, name, span);
-    if (property.type === 'relation') return rowReferences(property, row);
+    if (property.type === 'relation') return rowReferences(snapshot, property, row);
     return options.readFormulaCell(snapshot, row, property);
   };
 
@@ -300,7 +371,7 @@ export function createFormulaRelationProjectionContext(
       updatedAt: options.currentPage.updatedAt,
       properties: options.currentPage.properties as DataApiRow['properties'],
     };
-    const references = rowReferences(relation, row);
+    const references = rowReferences(options.currentSnapshot, relation, row);
     if (isFormulaRowRef(references)) return readRowProperty(references, name, span);
     if (isFormulaRowList(references)) {
       return projectRows(references.rows, references.databaseId, name, span, false);
@@ -415,6 +486,17 @@ export function createFormulaRelationProjectionContext(
   };
 
   return {
+    resolveRelationResult(value, relation) {
+      const references = referencesForValue(
+        relation.name,
+        relation.targetDatabaseId,
+        relation.relationLimit,
+        value,
+        'ids',
+      );
+      if (relation.relationLimit === 'single') return references[0]?.id ?? null;
+      return references.map((reference) => reference.id);
+    },
     resolveIdentifier(name, span, _resolveDefault) {
       const binding = bindingAt(span);
       if (binding?.kind === 'database')
@@ -427,17 +509,10 @@ export function createFormulaRelationProjectionContext(
         const snapshot = snapshotFor(binding.databaseId);
         const property = snapshot.schema.properties.find((candidate) => candidate.id === binding.propertyId);
         if (!property) throw new Error(`Bound column “${binding.source}” no longer exists.`);
-        return options.readFormulaCell(
-          snapshot,
-          {
-            id: options.currentPage.id,
-            title: displayTitle(options.currentPage),
-            createdAt: options.currentPage.createdAt,
-            updatedAt: options.currentPage.updatedAt,
-            properties: options.currentPage.properties as DataApiRow['properties'],
-          },
-          property,
-        );
+        const relationReference = currentRelationReference(property);
+        return relationReference !== undefined
+          ? relationReference
+          : options.readFormulaCell(snapshot, currentRow(), property);
       }
 
       const localMatches = options.currentDatabase.properties.filter(
@@ -450,6 +525,8 @@ export function createFormulaRelationProjectionContext(
         if (tableMatches.length === 1 && tableMatches[0]!.id !== options.currentSnapshot.databaseId) {
           throw new Error(`“${name}” is ambiguous between a local column and a named table.`);
         }
+        const relationReference = currentRelationReference(localMatches[0]!);
+        if (relationReference !== undefined) return relationReference;
         return undefined;
       }
       const tableId = resolveTableId(name, span);
@@ -459,9 +536,16 @@ export function createFormulaRelationProjectionContext(
       return undefined;
     },
 
-    resolveProperty(_name, span) {
+    resolveProperty(name, span) {
       const binding = bindingAt(span);
-      if (!binding) return undefined;
+      if (!binding) {
+        if (!isCalculatedRelationFormula) return undefined;
+        const matches = options.currentSnapshot.schema.properties.filter(
+          (property) => property.name.trim().toLocaleLowerCase() === name.trim().toLocaleLowerCase(),
+        );
+        if (matches.length > 1) throw new Error(`Column name “${name}” is ambiguous in this table.`);
+        return matches[0] ? currentRelationReference(matches[0]) : undefined;
+      }
       if (binding.kind !== 'property') throw bindingTargetError(binding, 'property');
       if (binding.databaseId !== options.currentSnapshot.databaseId) {
         throw new Error(`Bound column “${binding.source}” belongs to a different table.`);
@@ -469,19 +553,26 @@ export function createFormulaRelationProjectionContext(
       const snapshot = snapshotFor(binding.databaseId);
       const property = snapshot.schema.properties.find((candidate) => candidate.id === binding.propertyId);
       if (!property) throw new Error(`Bound column “${binding.source}” no longer exists.`);
-      const row: DataApiRow = {
-        id: options.currentPage.id,
-        title: displayTitle(options.currentPage),
-        createdAt: options.currentPage.createdAt,
-        updatedAt: options.currentPage.updatedAt,
-        properties: options.currentPage.properties as DataApiRow['properties'],
-      };
+      const relationReference = currentRelationReference(property);
+      if (relationReference !== undefined) return relationReference;
       if (property.type === 'select' || property.type === 'multiSelect') {
+        const row = currentRow();
         return Object.hasOwn(row.properties, property.id)
           ? toRuntimeValue(row.properties[property.id])
           : null;
       }
-      return options.readFormulaCell(snapshot, row, property);
+      return options.readFormulaCell(snapshot, currentRow(), property);
+    },
+
+    resolveRelationProperty(name) {
+      if (!isCalculatedRelationFormula) return undefined;
+      const matches = options.currentSnapshot.schema.properties.filter(
+        (property) => property.name.trim().toLocaleLowerCase() === name.trim().toLocaleLowerCase(),
+      );
+      if (matches.length > 1) throw new Error(`Column name “${name}” is ambiguous in this table.`);
+      const property = matches[0];
+      if (!property || property.type !== 'relation') return undefined;
+      return currentRelationReference(property);
     },
 
     resolveMember(receiver, name, span, receiverExpression) {
@@ -509,7 +600,31 @@ export function createFormulaRelationProjectionContext(
           receiverExpression?.kind === 'identifier' &&
           receiverExpression.name.toLocaleLowerCase() === 'thisrow' &&
           !bindingAt(span);
-        if (isUnboundCurrentRowField) return undefined;
+      if (isUnboundCurrentRowField) {
+        if (
+          options.currentFormulaProperty?.type !== 'relation' ||
+          options.currentFormulaProperty.fillMode !== 'calculated'
+        ) {
+          return undefined;
+        }
+        const folded = name.trim().toLocaleLowerCase();
+        const matches = options.currentSnapshot.schema.properties.filter(
+          (candidate) => candidate.name.trim().toLocaleLowerCase() === folded,
+        );
+        if (matches.length > 1) throw new Error(`Column name “${name}” is ambiguous in this table.`);
+        const currentProperty = matches[0];
+        if (currentProperty?.type === 'relation') {
+          const row: DataApiRow = {
+            id: options.currentPage.id,
+            title: displayTitle(options.currentPage),
+            createdAt: options.currentPage.createdAt,
+            updatedAt: options.currentPage.updatedAt,
+            properties: options.currentPage.properties as DataApiRow['properties'],
+          };
+          return rowReferences(options.currentSnapshot, currentProperty, row);
+        }
+        return undefined;
+      }
         return readRowProperty(receiver, name, span);
       }
       if (isFormulaRowList(receiver))
@@ -605,12 +720,24 @@ export function createFormulaRelationProjectionContext(
   }
 }
 
-function isFormulaRowRef(value: FormulaRuntimeValue): value is FormulaRowRef {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && value.formulaKind === 'row';
+function isFormulaRowRef(value: unknown): value is FormulaRowRef {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'formulaKind' in value &&
+    value.formulaKind === 'row'
+  );
 }
 
-function isFormulaRowList(value: FormulaRuntimeValue): value is FormulaRowList {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && value.formulaKind === 'rows';
+function isFormulaRowList(value: unknown): value is FormulaRowList {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'formulaKind' in value &&
+    value.formulaKind === 'rows'
+  );
 }
 
 function isFormulaTableRef(value: FormulaRuntimeValue): value is FormulaTableRef {

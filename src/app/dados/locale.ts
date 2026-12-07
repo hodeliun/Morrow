@@ -235,6 +235,8 @@ export interface ProviderMessages {
   readonly fillApplied: (count: number) => string;
   readonly fillUnavailable: string;
   readonly fillStale: string;
+  readonly relationOpenTarget: (label: string) => string;
+  readonly relationMissingTarget: (target: string) => string;
 }
 
 const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
@@ -498,6 +500,8 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fillApplied: (count) => `${count} célula(s) preenchida(s).`,
     fillUnavailable: 'Este intervalo não pode ser preenchido com segurança.',
     fillStale: 'Os dados ou a visualização mudaram. Cancele e refaça a prévia.',
+    relationOpenTarget: (label) => `Abrir ${label}`,
+    relationMissingTarget: (target) => `Destino ausente: ${target}`,
   },
   en: {
     region: 'Polaris Data',
@@ -753,6 +757,8 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fillApplied: (count) => `${count} cell(s) filled.`,
     fillUnavailable: 'This range cannot be filled safely.',
     fillStale: 'The data or view changed. Cancel and preview again.',
+    relationOpenTarget: (label) => `Open ${label}`,
+    relationMissingTarget: (target) => `Missing target: ${target}`,
   },
   es: {
     region: 'Polaris Datos',
@@ -1016,6 +1022,8 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fillApplied: (count) => `${count} celda(s) rellenada(s).`,
     fillUnavailable: 'Este rango no se puede rellenar de forma segura.',
     fillStale: 'Los datos o la vista cambiaron. Cancela y vuelve a previsualizar.',
+    relationOpenTarget: (label) => `Abrir ${label}`,
+    relationMissingTarget: (target) => `Destino ausente: ${target}`,
   },
 };
 

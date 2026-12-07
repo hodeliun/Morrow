@@ -215,15 +215,15 @@ export function isCalculatedScalarType(type: PropType): boolean {
   return CALCULATED_SCALAR_TYPES.has(type);
 }
 
-/** Whether the property's schema can retain an inactive or active scalar expression. */
+/** Whether the property's schema can retain an inactive or active formula expression. */
 export function canStoreFormulaForProperty(property: Pick<PropDef, 'type'>): boolean {
-  return property.type === 'formula' || isCalculatedScalarType(property.type);
+  return property.type === 'formula' || property.type === 'relation' || isCalculatedScalarType(property.type);
 }
 
 /** Whether a property computes a value rather than reading one from a row. */
 export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'>): boolean {
   return property.type === 'formula' ||
-    (property.fillMode === 'calculated' && isCalculatedScalarType(property.type));
+    (property.fillMode === 'calculated' && (property.type === 'relation' || isCalculatedScalarType(property.type)));
 }
 
 export type NamedControlType = 'text' | 'number' | 'slider' | 'checkbox' | 'date';

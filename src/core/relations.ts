@@ -1,6 +1,6 @@
 import type { Command } from './commands';
 import { insertPropertyInDatabase, rowsOf, titleLabelMatchesProperty } from './database';
-import { displayTitle } from './model';
+import { displayTitle, isCalculatedProperty } from './model';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue, RelationLimit, WorkspaceState } from './model';
 import { resolveLinkTarget } from './search';
 import { isEffectivelyTrashed } from './tree';
@@ -210,6 +210,10 @@ export function planCreateRelationProperty(input: {
   };
   delete cleanSourceProp.inversePropertyId;
 
+  if (isCalculatedProperty(cleanSourceProp) && inverse?.create) {
+    return { ok: false, reason: 'A calculated relation cannot have a manual inverse.' };
+  }
+
   if (!inverse?.create) {
     const nextDb = insertAt
       ? insertPropertyInDatabase(
@@ -333,6 +337,9 @@ export function planEnableInverseRelation(input: {
   if (!sourceDb || sourceDb.kind !== 'database' || !sourceDb.database || !sourceProp || sourceProp.type !== 'relation') {
     return { ok: false, reason: 'Relation property not found.' };
   }
+  if (isCalculatedProperty(sourceProp)) {
+    return { ok: false, reason: 'A calculated relation cannot have a manual inverse.' };
+  }
   if (!sourceProp.relation) {
     return { ok: false, reason: 'Select a target database before creating an inverse relation.' };
   }
@@ -371,6 +378,9 @@ export function planEnableInverseRelation(input: {
     const existingTarget = targetDb.database.properties.find((item) => item.id === inversePropId);
     if (!existingTarget || existingTarget.type !== 'relation') {
       return { ok: false, reason: 'Selected inverse property does not exist.' };
+    }
+    if (isCalculatedProperty(existingTarget)) {
+      return { ok: false, reason: 'A calculated relation cannot be used as a manual inverse.' };
     }
     if (targetDb.id === dbId && existingTarget.id === propId) {
       return { ok: false, reason: 'A relation property cannot be linked to itself.' };
@@ -932,6 +942,18 @@ export function planRelationBatchUpdate(
         continue;
       }
 
+      if (isCalculatedProperty(prop)) {
+        return { ok: false, reason: `${prop.name} is calculated and cannot be edited.` };
+      }
+      const inverse = inspectInverseRelation(state, parentDb.id, prop.id);
+      if (
+        inverse.status === 'valid' &&
+        inverse.targetProp &&
+        isCalculatedProperty(inverse.targetProp)
+      ) {
+        return { ok: false, reason: 'The inverse relation is calculated and cannot receive manual values.' };
+      }
+
       const currentProps = getProps(row);
       const oldTargets = relationTargets(currentProps[prop.id] ?? null);
       let nextTargets = relationTargets(update.value);
@@ -942,7 +964,6 @@ export function planRelationBatchUpdate(
 
       setCell(row, prop.id, normalizedNext);
 
-      const inverse = parentDb ? inspectInverseRelation(state, parentDb.id, prop.id) : { status: 'none' as const };
       const targetDb = prop.relation ? state.pages[prop.relation] : undefined;
       if (targetDb && isProtectedOrUnavailable(state, targetDb.id, protectedIds)) {
         return { ok: false, reason: 'The target database is protected or read-only.' };

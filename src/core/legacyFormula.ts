@@ -318,8 +318,8 @@ export function usesLegacyFormulaSyntax(source: string): boolean {
   return visit(expression);
 }
 
-/** True when `prop()` or `rollup()` occurs in the parsed formula tree. */
-export function hasNativeFormulaReference(source: string): boolean {
+/** True when one of the current database formula calls occurs in the parsed formula tree. */
+function containsNativeFormulaCall(source: string, names: ReadonlySet<string>): boolean {
   let expression: Expr;
   try {
     expression = parseFormula(source);
@@ -342,13 +342,22 @@ export function hasNativeFormulaReference(source: string): boolean {
       case 'call':
         return (
           (node.callee.kind === 'identifier' &&
-            ['prop', 'rollup'].includes(node.callee.name.toLowerCase())) ||
+            names.has(node.callee.name.toLowerCase())) ||
           visit(node.callee) ||
           node.args.some(visit)
         );
     }
   };
   return visit(expression);
+}
+
+export function hasNativeFormulaCall(source: string, name: 'prop' | 'rollup'): boolean {
+  return containsNativeFormulaCall(source, new Set([name]));
+}
+
+/** True when `prop()` or `rollup()` occurs in the parsed formula tree. */
+export function hasNativeFormulaReference(source: string): boolean {
+  return containsNativeFormulaCall(source, new Set(['prop', 'rollup']));
 }
 
 /** Selects a dialect from parsed syntax and explicit marker/metadata, never from evaluation errors. */
@@ -371,6 +380,8 @@ export interface FormulaEvaluationContext {
   ) => FormulaRuntimeValue | undefined;
   /** Return undefined to use the normal property resolver for the built-in prop() call. */
   resolveProperty?: (name: string, span: FormulaSpan) => FormulaRuntimeValue | undefined;
+  /** Preserve row identity when a native prop() reads a relation in a calculated relation formula. */
+  resolveRelationProperty?: (name: string) => FormulaRuntimeValue | undefined;
   /** Return undefined to let the caller continue with its normal member resolver. */
   resolveMember?: (
     receiver: FormulaRuntimeValue,
@@ -385,6 +396,15 @@ export interface FormulaEvaluationContext {
     arguments_: Expr[],
     evaluate: (expr: Expr, currentValue?: FormulaRuntimeValue) => FormulaRuntimeValue,
     span: FormulaSpan,
+  ) => FormulaRuntimeValue | undefined;
+  /** Resolve relation-typed formula results to live target row IDs. */
+  resolveRelationResult?: (
+    value: FormulaRuntimeValue,
+    relation: {
+      readonly name: string;
+      readonly targetDatabaseId?: string;
+      readonly relationLimit?: 'single' | 'multiple';
+    },
   ) => FormulaRuntimeValue | undefined;
 }
 

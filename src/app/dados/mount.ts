@@ -6731,6 +6731,45 @@ export function mountPolarisDados(
         output.append(chip);
       });
       output.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
+    } else if (property.type === 'relation' && value.kind === 'list') {
+      output.className = 'polaris-dados-relations';
+      const state = getSession().getState();
+      value.value.forEach((item) => {
+        const target = String(item);
+        const page = property.relation
+          ? isCalculatedProperty(property)
+            ? (() => {
+                const candidate = state.pages[target];
+                return candidate?.parentId === property.relation ? candidate : undefined;
+              })()
+            : resolveRelationTargetRow(state, property.relation, target)
+          : undefined;
+        const chip = document.createElement('span');
+        chip.className = `relation-chip${page ? '' : ' is-missing'}`;
+        chip.setAttribute('role', 'link');
+        if (page) {
+          const label = databaseRowLabel(state, page);
+          chip.dataset.pageId = page.id;
+          chip.tabIndex = 0;
+          chip.title = messages.relationOpenTarget(label);
+          chip.textContent = label;
+          chip.addEventListener('click', (event) => {
+            event.stopPropagation();
+            openPage?.(page.id);
+          });
+          chip.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            event.stopPropagation();
+            openPage?.(page.id);
+          });
+        } else {
+          chip.textContent = target;
+          chip.title = messages.relationMissingTarget(target);
+        }
+        output.append(chip);
+      });
+      output.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
     } else {
       if (property.type === 'text' && value.kind === 'text' && value.value.includes('\n')) {
         output.style.whiteSpace = 'pre-wrap';
@@ -6871,7 +6910,12 @@ export function mountPolarisDados(
           state && relationTargetDbId
             ? evaluated.value.map((item) => {
                 const target = String(item);
-                const row = resolveRelationTargetRow(state, relationTargetDbId, target);
+                const row = isCalculatedProperty(property)
+                  ? (() => {
+                      const candidate = state.pages[target];
+                      return candidate?.parentId === relationTargetDbId ? candidate : undefined;
+                    })()
+                  : resolveRelationTargetRow(state, relationTargetDbId, target);
                 return row ? databaseRowLabel(state, row) : target;
               })
             : evaluated.value.map((item) => String(item));

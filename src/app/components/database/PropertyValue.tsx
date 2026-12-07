@@ -22,7 +22,7 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from '../../../core/dateTimeDuration';
-import { displayTitle, DURATION_UNITS, isCalculatedScalarType } from '../../../core/model';
+import { displayTitle, DURATION_UNITS, isCalculatedProperty } from '../../../core/model';
 import {
   formatFormulaPropNumber,
   formatPropNumber,
@@ -262,16 +262,23 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
 export function RelationChips({
   targets,
   targetDatabaseId,
+  targetsById = false,
 }: {
   targets: string[];
   targetDatabaseId?: string;
+  targetsById?: boolean;
 }) {
   const state = useWorkspace();
   return (
     <>
       {targets.map((target) => {
         const page = targetDatabaseId
-          ? resolveRelationTargetRow(state, targetDatabaseId, target)
+          ? targetsById
+            ? (() => {
+                const candidate = state.pages[target];
+                return candidate?.parentId === targetDatabaseId ? candidate : undefined;
+              })()
+            : resolveRelationTargetRow(state, targetDatabaseId, target)
           : (() => {
               const id = resolveLinkTarget(state, target);
               return id ? state.pages[id] : undefined;
@@ -327,8 +334,7 @@ export function PropertyInput({
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const label = t('properties.valueOf', { key: prop.name, title: displayTitle(row) });
 
-  if (isCalculatedScalarType(prop.type) && prop.fillMode === 'calculated')
-    return <FormulaCell dbId={dbId} prop={prop} row={row} />;
+  if (isCalculatedProperty(prop)) return <FormulaCell dbId={dbId} prop={prop} row={row} />;
 
   switch (prop.type) {
     case 'formula':
@@ -2456,6 +2462,14 @@ function FormulaCell({ dbId, prop, row }: { dbId: PageId; prop: PropDef; row: Pa
         {t('database.error')}
       </span>
     );
+  if (prop.type === 'relation') {
+    const targets = Array.isArray(result.value)
+      ? result.value.filter((value): value is string => typeof value === 'string')
+      : typeof result.value === 'string'
+        ? [result.value]
+        : [];
+    return <RelationChips targets={targets} targetDatabaseId={prop.relation} targetsById />;
+  }
   if (prop.type === 'number' && typeof result.value === 'number') {
     if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
     if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;

@@ -912,7 +912,8 @@ export function PropertySettings({
           />
         </label>
       )}
-      {(prop.type === 'formula' || (isCalculatedScalarType(prop.type) && prop.fillMode === 'calculated')) && (
+      {(prop.type === 'formula' ||
+        ((isCalculatedScalarType(prop.type) || prop.type === 'relation') && prop.fillMode === 'calculated')) && (
         <FormulaEditor dbId={dbId} prop={prop} database={database} />
       )}
       {prop.type === 'formula' && (
@@ -1185,7 +1186,7 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
 
 function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
   const supportsDefault = ROW_DEFAULT_TYPES.has(prop.type);
-  const supportsCalculated = isCalculatedScalarType(prop.type);
+  const supportsCalculated = isCalculatedScalarType(prop.type) || prop.type === 'relation';
   if (!supportsDefault && !supportsCalculated) return null;
   const mode = prop.fillMode === 'calculated' ? 'calculated' : prop.fillMode === 'default' ? 'default' : 'manual';
   const source = prop.defaultSequence ? 'sequence' : prop.defaultFormula !== undefined ? 'formula' : 'literal';
@@ -1204,9 +1205,11 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
             type="button"
             role="radio"
             data-action={`prop-fill-mode-${next}`}
+            disabled={next === 'calculated' && prop.type === 'relation' && Boolean(prop.inversePropertyId)}
             aria-checked={mode === next}
             className={mode === next ? 'is-active' : ''}
-            onClick={() =>
+            onClick={() => {
+              if (next === 'calculated' && prop.type === 'relation' && prop.inversePropertyId) return;
               updateProp(dbId, prop.id, (current) => {
                 if (next === 'default') return { ...current, fillMode: 'default' };
                 if (next === 'calculated')
@@ -1225,8 +1228,8 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                   ...rest
                 } = current;
                 return rest;
-              })
-            }
+              });
+            }}
           >
             {t(next === 'default' ? 'database.defaultMode' : next === 'calculated' ? 'database.calculatedMode' : 'database.manual')}
           </button>
@@ -1562,6 +1565,7 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
     targetDatabase?.properties.filter(
       (candidate) =>
         candidate.type === 'relation' &&
+        !isCalculatedProperty(candidate) &&
         candidate.id !== prop.id &&
         (!candidate.relation || candidate.relation === dbId) &&
         (!candidate.inversePropertyId || candidate.inversePropertyId === prop.id),
@@ -1648,7 +1652,8 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
           </button>
         </div>
       ) : prop.relation && targetDatabase ? (
-        <div className="field db-relation-inverse" data-inverse-status="none">
+        isCalculatedProperty(prop) ? null : (
+          <div className="field db-relation-inverse" data-inverse-status="none">
           <span>{t('database.inverseRelation')}</span>
           <label>
             <span className="sr-only">{t('database.inverseRelationAction')}</span>
@@ -1738,7 +1743,8 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
               </button>
             </>
           )}
-        </div>
+          </div>
+        )
       ) : (
         <p className="muted small">{t('database.inverseNeedsTarget')}</p>
       )}

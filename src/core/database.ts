@@ -38,8 +38,8 @@ import type {
   Widget,
   WorkspaceState,
 } from './model';
-import { computeFormula } from './formula';
-import type { FormulaValue } from './formula';
+import { computeFormulaWithRelationReference } from './formula';
+import type { FormulaRelationReference, FormulaValue } from './formula';
 import {
   computeRuntimeFormula,
   formulaOutputValidationError,
@@ -376,12 +376,13 @@ function formulaResultWithState(
       hasResultMetadata: prop.formulaResultType !== undefined || prop.format !== undefined,
       optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
     });
+  const useProjectionRuntime = legacy;
   const key = `${page.id}\u0000${prop.id}`;
   const cacheKey = `${key}\u0000${depth}`;
   const cached = state.cache.get(cacheKey);
   if (cached) return cached;
   if (state.visiting.has(key)) return { value: null, error: `Formula cycle at “${prop.name}”.` };
-  if (legacy && !state.evaluatedLegacy.has(key)) {
+  if (useProjectionRuntime && !state.evaluatedLegacy.has(key)) {
     if (state.evaluatedLegacy.size >= MAX_LEGACY_FORMULA_REFERENCES) {
       return { value: null, error: 'This formula references too many calculated properties.' };
     }
@@ -399,7 +400,7 @@ function formulaResultWithState(
     );
   let result: { value: FormulaOutputValue; error: string | null };
   try {
-    result = legacy
+    result = useProjectionRuntime
       ? evaluateLegacyFormula(page, prop, database, depth, state, legacyContextForProperty, evaluateDependency)
       : evaluateNativeFormula(page, prop, database, depth, state, legacyContextForProperty);
   } finally {
@@ -417,6 +418,25 @@ function evaluateNativeFormula(
   state: FormulaResultEvaluationState,
   legacyContextForProperty?: LegacyFormulaContextFactory,
 ): { value: FormulaOutputValue; error: string | null } {
+  const isCalculatedRelation = prop.type === 'relation' && prop.fillMode === 'calculated';
+  const evaluateDependency: FormulaDependencyEvaluator = (dependencyPage, dependencyProperty, dependencyDatabase) =>
+    formulaResultWithState(dependencyPage, dependencyProperty, dependencyDatabase, 0, state, legacyContextForProperty);
+  const extensions = isCalculatedRelation
+    ? legacyContextForProperty?.(page, prop, database, evaluateDependency)
+    : undefined;
+  const relationAwareValue = (
+    property: PropDef,
+    value: FormulaValue,
+  ): FormulaValue | FormulaRelationReference<() => FormulaRuntimeValue | undefined> => {
+    const resolveRelationProperty = extensions?.resolveRelationProperty;
+    return isCalculatedRelation && property.type === 'relation' && resolveRelationProperty
+      ? {
+          kind: 'relation-reference',
+          value,
+          reference: () => resolveRelationProperty(property.name),
+        }
+      : value;
+  };
   const rollup = (relationName: string, targetName: string, how: string): FormulaValue => {
     const relation = database.properties.find(
       (candidate) =>
@@ -469,9 +489,9 @@ function evaluateNativeFormula(
     });
     return rollupOf(values, how);
   };
-  const result = computeFormula(
+  const result = computeFormulaWithRelationReference<() => FormulaRuntimeValue | undefined>(
     prop.formula ?? '',
-    (name) => {
+    (name): FormulaValue | FormulaRelationReference<() => FormulaRuntimeValue | undefined> => {
       const wanted = name.trim().toLowerCase();
       const other = database.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!other) {
@@ -491,32 +511,71 @@ function evaluateNativeFormula(
         );
         if (result.error && isLegacyOrTypedFormulaProperty(other, database))
           throw new Error(result.error);
-        return requireScalarFormulaResult(result.value, 'prop()');
+        if (
+          isCalculatedRelation &&
+          other.type === 'relation' &&
+          other.fillMode === 'calculated' &&
+          Array.isArray(result.value)
+        ) {
+          return relationAwareValue(other, formatValue(other, result.value as PropValue));
+        }
+        return relationAwareValue(other, requireScalarFormulaResult(result.value, 'prop()'));
       }
-      if (other.type === 'createdTime') return page.createdAt;
-      if (other.type === 'updatedTime') return page.updatedAt;
+      if (other.type === 'createdTime') return relationAwareValue(other, page.createdAt);
+      if (other.type === 'updatedTime') return relationAwareValue(other, page.updatedAt);
       const value = page.properties[other.id] ?? null;
-      if (other.type === 'checkbox') return value === true;
+      if (other.type === 'checkbox') return relationAwareValue(other, value === true);
       if (
         other.type === 'number' ||
         other.type === 'duration' ||
         other.type === 'datetime' ||
         typeof value === 'boolean'
       )
-        return value as FormulaValue;
+        return relationAwareValue(other, value as FormulaValue);
       const text = formatValue(other, value);
-      return text === '' ? null : text;
+      return relationAwareValue(other, text === '' ? null : text);
     },
     state.now,
     rollup,
   );
-  return validateFormulaResult(prop, result.value, result.error);
+  if (result.error || prop.type !== 'relation' || prop.fillMode !== 'calculated') {
+    return validateFormulaResult(prop, result.value, result.error);
+  }
+  if (!extensions?.resolveRelationResult) {
+    return validateFormulaResult(
+      prop,
+      null,
+      `Calculated relation “${prop.name}” requires an available relation target context.`,
+    );
+  }
+  try {
+    const relationReference = result.relationReference?.();
+    const resolved = extensions.resolveRelationResult(
+      relationReference !== undefined ? relationReference : result.value,
+      {
+        name: prop.name,
+        targetDatabaseId: prop.relation,
+        relationLimit: prop.relationLimit,
+      },
+    );
+    if (resolved === undefined) {
+      return validateFormulaResult(
+        prop,
+        null,
+        `Calculated relation “${prop.name}” requires an available relation target context.`,
+      );
+    }
+    return validateFormulaResult(prop, resolved, null);
+  } catch (error) {
+    return validateFormulaResult(prop, null, error instanceof Error ? error.message : String(error));
+  }
 }
 
 function isLegacyOrTypedFormulaProperty(property: PropDef, database: DatabaseDef): boolean {
   if (
     property.formulaResultType !== undefined ||
     property.format !== undefined ||
+    property.type === 'relation' && property.fillMode === 'calculated' ||
     isCalculatedScalarType(property.type) && property.fillMode === 'calculated'
   ) return true;
   return shouldUseLegacyFormula(property.formula ?? '', {
@@ -599,7 +658,33 @@ function evaluateLegacyFormula(
       return extensions?.invokeMethod?.(receiver, name, arguments_, evaluateArgument, span);
     },
   }, state.now);
-  return validateFormulaResult(property, result.value, result.error);
+  if (result.error || property.type !== 'relation' || property.fillMode !== 'calculated') {
+    return validateFormulaResult(property, result.value, result.error);
+  }
+  if (!extensions?.resolveRelationResult) {
+    return validateFormulaResult(
+      property,
+      null,
+      `Calculated relation “${property.name}” requires an available relation target context.`,
+    );
+  }
+  try {
+    const resolved = extensions.resolveRelationResult(result.value, {
+      name: property.name,
+      targetDatabaseId: property.relation,
+      relationLimit: property.relationLimit,
+    });
+    if (resolved === undefined) {
+      return validateFormulaResult(
+        property,
+        null,
+        `Calculated relation “${property.name}” requires an available relation target context.`,
+      );
+    }
+    return validateFormulaResult(property, resolved, null);
+  } catch (error) {
+    return validateFormulaResult(property, null, error instanceof Error ? error.message : String(error));
+  }
 }
 
 function validateFormulaResult(
@@ -608,6 +693,28 @@ function validateFormulaResult(
   error: string | null,
 ): { value: FormulaOutputValue; error: string | null } {
   if (error) return { value: null, error };
+  if (property.type === 'relation' && property.fillMode === 'calculated') {
+    if (!property.relation?.trim()) {
+      return { value: null, error: `Relation “${property.name}” has no target table.` };
+    }
+    if (value === null) {
+      return { value: property.relationLimit === 'single' ? null : [], error: null };
+    }
+    const values = typeof value === 'string' ? [value] : Array.isArray(value) ? value : null;
+    if (!values || values.some((item) => typeof item !== 'string' || !item.trim())) {
+      return {
+        value: null,
+        error: `Calculated relation “${property.name}” must return valid rows or an empty value.`,
+      };
+    }
+    if (property.relationLimit === 'single') {
+      if (values.length > 1) {
+        return { value: null, error: `Relation “${property.name}” allows one related row.` };
+      }
+      return { value: values[0] ?? null, error: null };
+    }
+    return { value: values as string[], error: null };
+  }
   if (property.type !== 'formula' && property.fillMode === 'calculated' && isCalculatedScalarType(property.type)) {
     if (value === null) return { value: null, error: null };
     switch (property.type) {
