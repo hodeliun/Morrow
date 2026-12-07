@@ -744,8 +744,14 @@ export const pt: TranslationSchema = {
     address: 'Endereço web ou descritor Google Docs/Sheets',
     addressPlaceholder: 'https://exemplo.com ou gdoc:<id>',
     go: 'Ir',
+    resume: 'Retomar',
     content: 'Página web isolada',
     prompt: 'Digite um endereço HTTP ou HTTPS, ou um descritor gdoc:/gsheet:.',
+    suspended: 'Esta aba web restaurada está pausada. Toque em Retomar para carregar o endereço salvo.',
+    closeBeforeVaultSwitchFailed:
+      'Não foi possível fechar as abas isoladas da web. A troca de cofre foi cancelada.',
+    vaultSwitchStateUncertain:
+      'O Morrow não conseguiu verificar qual cofre está ativo. Ele será fechado e reaberto sem restaurar endereços de abas web.',
     invalidAddress: 'Digite um endereço HTTP ou HTTPS válido ou descritor Google Docs/Sheets.',
     unavailable: 'Abas isoladas da web não estão disponíveis nesta plataforma.',
     duplicateSplitUnsupported: 'Ainda não é possível duplicar ou dividir abas da web.',
@@ -2269,7 +2275,8 @@ export const pt: TranslationSchema = {
     defaultSource: 'Origem do padrão',
     relation: 'Relação',
     defaultRelationRows: 'Linhas relacionadas padrão',
-    defaultRelationHelp: 'As linhas são selecionadas por ID. Para criar a linha, cada título atual precisa ser único.',
+    defaultRelationHelp:
+      'As linhas são selecionadas por ID. Para criar a linha, cada título atual precisa ser único.',
     defaultRelationLimit: 'Selecione no máximo 200 linhas relacionadas.',
     unavailable: 'Indisponível',
     page: 'Página',

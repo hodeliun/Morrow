@@ -734,8 +734,14 @@ export const en = {
     address: 'Web address or Google Docs/Sheets descriptor',
     addressPlaceholder: 'https://example.com or gdoc:<id>',
     go: 'Go',
+    resume: 'Resume',
     content: 'Isolated web page',
     prompt: 'Enter an HTTP or HTTPS address, or a gdoc:/gsheet: descriptor.',
+    suspended: 'This restored web tab is paused. Press Resume to load the saved address.',
+    closeBeforeVaultSwitchFailed:
+      'The isolated web tabs could not be closed, so the vault switch was canceled.',
+    vaultSwitchStateUncertain:
+      'Morrow could not verify which vault is active. It is closing and reopening without restoring web tab addresses.',
     invalidAddress: 'Enter a valid HTTP or HTTPS address or Google Docs/Sheets descriptor.',
     unavailable: 'Isolated web tabs are unavailable on this platform.',
     duplicateSplitUnsupported: 'Web tabs cannot be duplicated or split yet.',

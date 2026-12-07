@@ -1,5 +1,5 @@
 import type { BrowserTabBounds, BrowserTabEvent, DesktopBrowserTabsApi } from './platform/desktop';
-import { updateBrowserTabState } from './browserTabState';
+import { browserTabStateIds, updateBrowserTabState } from './browserTabState';
 
 type BrowserAction = 'back' | 'forward' | 'reload';
 
@@ -49,6 +49,22 @@ export class BrowserTabLifecycle {
   private readonly entries = new Map<string, Entry>();
   private subscribedApi: DesktopBrowserTabsApi | null = null;
   private stopEvents: (() => void) | null = null;
+  private vaultSwitchFenceCount = 0;
+
+  /** Blocks new WebView work until a vault switch reloads or recovers its source. */
+  acquireVaultSwitchFence(): () => void {
+    this.vaultSwitchFenceCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.vaultSwitchFenceCount = Math.max(0, this.vaultSwitchFenceCount - 1);
+    };
+  }
+
+  isVaultSwitchFenced(): boolean {
+    return this.vaultSwitchFenceCount > 0;
+  }
 
   private entry(api: DesktopBrowserTabsApi, id: string): Entry {
     let entry = this.entries.get(id);
@@ -128,7 +144,12 @@ export class BrowserTabLifecycle {
     owner: object,
     address: string | null,
     bounds: BrowserTabBounds,
+    options: { readonly suspended?: boolean; readonly blocked?: boolean } = {},
   ): Promise<string | null> {
+    // Restored addresses are metadata until the user presses Go. In particular, do not create a
+    // native child WebView merely because a saved pane became visible during workspace restore.
+    if (this.isVaultSwitchFenced() || options.suspended || options.blocked)
+      return this.hide(api, id, owner).then(() => null);
     const entry = this.entry(api, id);
     if (!validBounds(bounds)) return this.hide(api, id, owner).then(() => null);
     this.setVisibleIntent(entry, owner, bounds, address);
@@ -147,6 +168,7 @@ export class BrowserTabLifecycle {
     address: string,
     bounds: BrowserTabBounds,
   ): Promise<string | null> {
+    if (this.isVaultSwitchFenced()) return Promise.resolve(null);
     const entry = this.entry(api, id);
     if (!validBounds(bounds)) return Promise.resolve(null);
     this.setVisibleIntent(entry, owner, bounds, address);
@@ -175,6 +197,7 @@ export class BrowserTabLifecycle {
     owner: object,
     action: BrowserAction,
   ): Promise<void> {
+    if (this.isVaultSwitchFenced()) return Promise.resolve();
     const entry = this.entries.get(id);
     if (!entry || entry.api !== api) return Promise.resolve();
     return this.enqueue(entry, async () => {
@@ -208,6 +231,39 @@ export class BrowserTabLifecycle {
         return matches;
       },
     };
+  }
+
+  async suspendAll(api: DesktopBrowserTabsApi): Promise<void> {
+    const entries = [...this.entries.entries()].filter(([, entry]) => entry.api === api);
+    const trackedIds = new Set(entries.map(([id]) => id));
+    const pending = entries.map(([id, entry]) => {
+      if (entry.intent.kind === 'visible')
+        entry.intent = { kind: 'hidden', generation: ++entry.generation };
+      return this.enqueue(entry, () => this.reconcile(id, entry));
+    });
+    const orphanedIds = browserTabStateIds().filter((id) => !trackedIds.has(id));
+    pending.push(...orphanedIds.map((id) => api.hide(id)));
+    const results = await Promise.allSettled(pending);
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+
+  async closeAll(api: DesktopBrowserTabsApi): Promise<void> {
+    const ids = [...this.entries.entries()].filter(([, entry]) => entry.api === api).map(([id]) => id);
+    const trackedIds = new Set(ids);
+    const tickets = ids.map((id) => ({ id, ticket: this.close(api, id) }));
+    const orphanedIds = browserTabStateIds().filter((id) => !trackedIds.has(id));
+    const results = await Promise.allSettled(
+      [
+        ...tickets.map(async ({ id, ticket }) => {
+          await ticket.done;
+          if (!ticket.isCurrent()) throw new Error(`Could not close browser tab ${id}`);
+        }),
+        ...orphanedIds.map((id) => api.close(id)),
+      ],
+    );
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
   isCurrentOwner(id: string, owner: object): boolean {

@@ -65,7 +65,7 @@ import {
 } from './tabs';
 import type { PaneId } from './tabs';
 import { flushPlaces } from './readingPlace';
-import { forgetBrowserTabState } from './browserTabState';
+import { forgetBrowserTabState, pruneBrowserTabStates } from './browserTabState';
 import { clearPropertyHistory, getSession, getState, getWorkspaceSessionGeneration } from './workspace';
 
 const AUTO_BACKUP_MS = 10 * 60 * 1000;
@@ -987,7 +987,12 @@ export function App() {
     return ids;
   }, [tabs.tabs, tabs.layoutTemplate, tabs.runtimePaneTargets]);
   const previousBrowserTabs = useRef(retainedBrowserTabs);
+  const prunedRestoredBrowserTabs = useRef(false);
   useEffect(() => {
+    if (!prunedRestoredBrowserTabs.current) {
+      pruneBrowserTabStates(retainedBrowserTabs);
+      prunedRestoredBrowserTabs.current = true;
+    }
     for (const id of previousBrowserTabs.current) {
       if (!retainedBrowserTabs.has(id)) {
         const api = desktop?.browserTabs;

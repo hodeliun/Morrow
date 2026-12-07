@@ -8,10 +8,18 @@ import { MemoryVault } from '../storage/memoryVault';
 import { WorkspaceSession } from '../storage/session';
 import { VaultRepository } from '../storage/vaultRepository';
 
-const { select } = vi.hoisted(() => ({ select: vi.fn().mockResolvedValue({ ok: true }) }));
+const { select, state, currentGeneration, close } = vi.hoisted(() => ({
+  select: vi.fn().mockResolvedValue({ ok: true }),
+  state: vi.fn().mockResolvedValue({ current: '/vault', recent: [] }),
+  currentGeneration: vi.fn().mockReturnValue(1),
+  close: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock('./platform/desktop', async (getOriginal) => {
   const actual = await getOriginal();
-  return { ...(actual as Record<string, unknown>), desktop: { vault: { select } } };
+  return {
+    ...(actual as Record<string, unknown>),
+    desktop: { vault: { select, state, currentGeneration, close } },
+  };
 });
 
 let counter = 0;

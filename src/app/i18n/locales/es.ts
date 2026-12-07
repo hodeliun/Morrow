@@ -745,8 +745,14 @@ export const es: TranslationSchema = {
     address: 'Dirección web o descriptor de Google Docs/Sheets',
     addressPlaceholder: 'https://ejemplo.com o gdoc:<id>',
     go: 'Ir',
+    resume: 'Reanudar',
     content: 'Página web aislada',
     prompt: 'Introduce una dirección HTTP o HTTPS, o un descriptor gdoc:/gsheet:.',
+    suspended: 'Esta pestaña web restaurada está en pausa. Pulsa Reanudar para cargar la dirección guardada.',
+    closeBeforeVaultSwitchFailed:
+      'No se pudieron cerrar las pestañas web aisladas. Se canceló el cambio de bóveda.',
+    vaultSwitchStateUncertain:
+      'Morrow no pudo verificar qué bóveda está activa. Se cerrará y volverá a abrir sin restaurar las direcciones web.',
     invalidAddress: 'Introduce una dirección HTTP o HTTPS válida o un descriptor de Google Docs/Sheets.',
     unavailable: 'Las pestañas web aisladas no están disponibles en esta plataforma.',
     duplicateSplitUnsupported: 'Aún no se pueden duplicar ni dividir pestañas web.',
@@ -2274,7 +2280,8 @@ export const es: TranslationSchema = {
     defaultSource: 'Origen del valor',
     relation: 'Relación',
     defaultRelationRows: 'Filas relacionadas predeterminadas',
-    defaultRelationHelp: 'Las filas se seleccionan por ID. Para crear la fila, cada título actual debe ser único.',
+    defaultRelationHelp:
+      'Las filas se seleccionan por ID. Para crear la fila, cada título actual debe ser único.',
     defaultRelationLimit: 'Selecciona como máximo 200 filas relacionadas.',
     unavailable: 'No disponible',
     page: 'Página',

@@ -5,6 +5,7 @@ import { browserTabLifecycle } from '../browserTabLifecycle';
 import { getBrowserTabState, updateBrowserTabState, useBrowserTabState } from '../browserTabState';
 import { t } from '../i18n';
 import { desktop } from '../platform/desktop';
+import { useUi } from '../ui';
 
 function boundsFor(element: HTMLElement) {
   const rect = element.getBoundingClientRect();
@@ -13,6 +14,12 @@ function boundsFor(element: HTMLElement) {
 
 export function BrowserTab({ id }: { id: string }) {
   const session = useBrowserTabState(id);
+  const suspended = useRef(session.suspended);
+  useLayoutEffect(() => {
+    suspended.current = session.suspended;
+  }, [session.suspended]);
+  const ui = useUi();
+  const coveredByDialog = Boolean(ui.dialog || ui.confirm);
   const host = useRef<HTMLDivElement>(null);
   const owner = useMemo(() => ({}), []);
   const [addressDraft, setAddressDraft] = useState<string | null>(null);
@@ -32,7 +39,10 @@ export function BrowserTab({ id }: { id: string }) {
       }
       const existingAddress = getBrowserTabState(id).address;
       void browserTabLifecycle
-        .show(api, id, owner, existingAddress || null, bounds)
+        .show(api, id, owner, existingAddress || null, bounds, {
+          suspended: suspended.current,
+          blocked: coveredByDialog,
+        })
         .then((url) => {
           if (!stopped && url && browserTabLifecycle.isCurrentOwner(id, owner)) {
             setAddressDraft(null);
@@ -54,10 +64,11 @@ export function BrowserTab({ id }: { id: string }) {
       window.removeEventListener('resize', showOrOpen);
       void browserTabLifecycle.hide(api, id, owner).catch(() => undefined);
     };
-  }, [api, id, owner]);
+  }, [api, id, owner, coveredByDialog]);
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (browserTabLifecycle.isVaultSwitchFenced()) return;
     const result = normalizeBrowserAddress(address);
     if (!result.ok) {
       updateBrowserTabState(id, { error: t('browserTab.invalidAddress') });
@@ -75,7 +86,7 @@ export function BrowserTab({ id }: { id: string }) {
       return;
     }
     setAddressDraft(result.url);
-    updateBrowserTabState(id, { address: result.url, title: null, error: null });
+    updateBrowserTabState(id, { address: result.url, title: null, error: null, suspended: false });
     void browserTabLifecycle
       .navigate(api, id, owner, result.url, bounds)
       .then((url) => {
@@ -91,7 +102,7 @@ export function BrowserTab({ id }: { id: string }) {
   };
 
   const run = (action: 'back' | 'forward' | 'reload') => {
-    if (!api || !session.address) return;
+    if (!api || !session.address || session.suspended) return;
     void browserTabLifecycle.command(api, id, owner, action).catch((error: unknown) => {
       if (browserTabLifecycle.isCurrentOwner(id, owner))
         updateBrowserTabState(id, { error: String(error) });
@@ -106,7 +117,7 @@ export function BrowserTab({ id }: { id: string }) {
           className="icon-button"
           aria-label={t('browserTab.back')}
           title={t('browserTab.back')}
-          disabled={!api || !session.address}
+          disabled={!api || !session.address || session.suspended}
           onClick={() => run('back')}
         >
           <ArrowLeft size={15} />
@@ -116,7 +127,7 @@ export function BrowserTab({ id }: { id: string }) {
           className="icon-button"
           aria-label={t('browserTab.forward')}
           title={t('browserTab.forward')}
-          disabled={!api || !session.address}
+          disabled={!api || !session.address || session.suspended}
           onClick={() => run('forward')}
         >
           <ArrowRight size={15} />
@@ -126,7 +137,7 @@ export function BrowserTab({ id }: { id: string }) {
           className="icon-button"
           aria-label={t('browserTab.reload')}
           title={t('browserTab.reload')}
-          disabled={!api || !session.address}
+          disabled={!api || !session.address || session.suspended}
           onClick={() => run('reload')}
         >
           <RotateCw size={14} />
@@ -143,7 +154,7 @@ export function BrowserTab({ id }: { id: string }) {
             autoCorrect="off"
           />
           <button type="submit" className="button browser-go" disabled={!api}>
-            {t('browserTab.go')}
+            {t(session.suspended ? 'browserTab.resume' : 'browserTab.go')}
           </button>
         </form>
       </div>
@@ -153,12 +164,17 @@ export function BrowserTab({ id }: { id: string }) {
         </div>
       )}
       <div ref={host} className="browser-host" aria-label={t('browserTab.content')}>
-        {!session.address && (
+        {session.suspended ? (
+          <div className="browser-suspended" role="status">
+            <Globe size={22} />
+            <span>{t('browserTab.suspended')}</span>
+          </div>
+        ) : !session.address ? (
           <div className="browser-empty">
             <Globe size={22} />
             <span>{api ? t('browserTab.prompt') : t('browserTab.unavailable')}</span>
           </div>
-        )}
+        ) : null}
       </div>
     </div>
   );

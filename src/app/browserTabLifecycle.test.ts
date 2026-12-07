@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BrowserTabBounds, BrowserTabEvent, DesktopBrowserTabsApi } from './platform/desktop';
 import { BrowserTabLifecycle } from './browserTabLifecycle';
+import {
+  forgetBrowserTabState,
+  getBrowserTabState,
+  suspendBrowserTabStates,
+  updateBrowserTabState,
+} from './browserTabState';
 
 const boundsA: BrowserTabBounds = { x: 10, y: 20, width: 400, height: 500 };
 const boundsB: BrowserTabBounds = { x: 410, y: 20, width: 400, height: 500 };
@@ -50,6 +56,147 @@ describe('isolated browser tab lifecycle', () => {
     await Promise.all([shown, hidden]);
     expect(api.show).not.toHaveBeenCalled();
     expect(api.close).not.toHaveBeenCalled();
+  });
+
+  it('restores a saved address as suspended and opens it only after explicit activation', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api } = fakeApi();
+    const owner = {};
+    const savedAddress = 'http://fixture.test/restored';
+
+    await expect(
+      lifecycle.show(api, 'tab-restored', owner, savedAddress, boundsA, { suspended: true }),
+    ).resolves.toBeNull();
+    expect(api.open).not.toHaveBeenCalled();
+    expect(api.navigate).not.toHaveBeenCalled();
+    expect(api.show).not.toHaveBeenCalled();
+
+    await expect(lifecycle.navigate(api, 'tab-restored', owner, savedAddress, boundsA)).resolves.toBe(
+      savedAddress,
+    );
+    expect(api.open).toHaveBeenCalledWith('tab-restored', savedAddress, boundsA);
+    expect(api.show).toHaveBeenCalledWith('tab-restored', boundsA);
+  });
+
+  it('blocks new tab entries and native work while a vault switch fence is held', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api } = fakeApi();
+    const releaseFence = lifecycle.acquireVaultSwitchFence();
+    try {
+      await expect(
+        lifecycle.show(
+          api,
+          '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1',
+          {},
+          'http://fixture.test/blocked',
+          boundsA,
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        lifecycle.navigate(
+          api,
+          '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1',
+          {},
+          'http://fixture.test/blocked',
+          boundsA,
+        ),
+      ).resolves.toBeNull();
+      await lifecycle.command(api, '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1', {}, 'reload');
+
+      expect(api.onEvent).not.toHaveBeenCalled();
+      expect(api.open).not.toHaveBeenCalled();
+      expect(api.navigate).not.toHaveBeenCalled();
+      expect(api.show).not.toHaveBeenCalled();
+      expect(api.reload).not.toHaveBeenCalled();
+    } finally {
+      releaseFence();
+    }
+  });
+
+  it('fences resize and Go during a pending vault selection, preserving a late open as suspended', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api, listeners } = fakeApi();
+    const id = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const owner = {};
+    const savedAddress = 'http://fixture.test/saved';
+    const eventAddress = 'http://fixture.test/redirected';
+    forgetBrowserTabState(id);
+    updateBrowserTabState(id, { address: savedAddress });
+
+    const opening = deferred<{ url: string }>();
+    vi.mocked(api.open).mockReturnValueOnce(opening.promise);
+    const openingTab = lifecycle.show(api, id, owner, savedAddress, boundsA);
+    await vi.waitFor(() => expect(api.open).toHaveBeenCalledTimes(1));
+
+    const releaseFence = lifecycle.acquireVaultSwitchFence();
+    try {
+      suspendBrowserTabStates();
+      const suspending = lifecycle.suspendAll(api);
+      const selection = deferred<{ ok: boolean }>();
+      const pendingSelection = selection.promise;
+
+      opening.resolve({ url: savedAddress });
+      for (const listener of listeners)
+        listener({ tabId: id, url: eventAddress, title: 'Late redirect event' });
+      await Promise.all([openingTab, suspending]);
+      await lifecycle.closeAll(api);
+
+      const callsBeforeSelectSettles = {
+        open: vi.mocked(api.open).mock.calls.length,
+        navigate: vi.mocked(api.navigate).mock.calls.length,
+        show: vi.mocked(api.show).mock.calls.length,
+        back: vi.mocked(api.back).mock.calls.length,
+        reload: vi.mocked(api.reload).mock.calls.length,
+      };
+      expect(getBrowserTabState(id)).toMatchObject({ address: eventAddress, suspended: true });
+
+      selection.resolve({ ok: false });
+      await expect(pendingSelection).resolves.toEqual({ ok: false });
+      await expect(lifecycle.show(api, id, owner, eventAddress, boundsB)).resolves.toBeNull();
+      await expect(lifecycle.navigate(api, id, owner, eventAddress, boundsB)).resolves.toBeNull();
+      await lifecycle.command(api, id, owner, 'reload');
+
+      expect(api.open).toHaveBeenCalledTimes(callsBeforeSelectSettles.open);
+      expect(api.navigate).toHaveBeenCalledTimes(callsBeforeSelectSettles.navigate);
+      expect(api.show).toHaveBeenCalledTimes(callsBeforeSelectSettles.show);
+      expect(api.back).toHaveBeenCalledTimes(callsBeforeSelectSettles.back);
+      expect(api.reload).toHaveBeenCalledTimes(callsBeforeSelectSettles.reload);
+      expect(getBrowserTabState(id).suspended).toBe(true);
+    } finally {
+      releaseFence();
+    }
+
+    try {
+      await expect(
+        lifecycle.show(api, id, owner, eventAddress, boundsB, { suspended: true }),
+      ).resolves.toBeNull();
+      expect(api.open).toHaveBeenCalledTimes(1);
+      expect(api.show).not.toHaveBeenCalled();
+
+      updateBrowserTabState(id, { address: eventAddress, suspended: false });
+      await expect(lifecycle.navigate(api, id, owner, eventAddress, boundsB)).resolves.toBe(eventAddress);
+      expect(api.open).toHaveBeenCalledTimes(2);
+      expect(api.show).toHaveBeenCalledTimes(1);
+    } finally {
+      forgetBrowserTabState(id);
+    }
+  });
+
+  it('hides a webview while a dialog covers its pane and restores its bounds afterward', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api } = fakeApi();
+    const owner = {};
+    const address = 'http://fixture.test/dialog';
+
+    await lifecycle.show(api, 'tab-dialog', owner, address, boundsA);
+    await expect(
+      lifecycle.show(api, 'tab-dialog', owner, address, boundsA, { blocked: true }),
+    ).resolves.toBeNull();
+    expect(api.hide).toHaveBeenCalledTimes(1);
+    expect(api.show).toHaveBeenCalledTimes(1);
+
+    await lifecycle.show(api, 'tab-dialog', owner, address, boundsB);
+    expect(api.show).toHaveBeenLastCalledWith('tab-dialog', boundsB);
   });
 
   it('cancels an open before registration and closes one that resolves after close', async () => {
@@ -108,5 +255,48 @@ describe('isolated browser tab lifecycle', () => {
     expect(api.hide).not.toHaveBeenCalled();
     expect(api.show).toHaveBeenLastCalledWith('tab-b', boundsA);
     expect(api.show).toHaveBeenCalledWith('tab-a', boundsB);
+  });
+
+  it('closes hidden native tabs before ending the browser session', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api } = fakeApi();
+    const owner = {};
+
+    await lifecycle.show(api, 'tab-close-all', owner, 'http://fixture.test/close', boundsA);
+    await lifecycle.hide(api, 'tab-close-all', owner);
+    await lifecycle.closeAll(api);
+
+    expect(api.close).toHaveBeenCalledTimes(1);
+    await expect(lifecycle.show(api, 'tab-close-all', {}, null, boundsA)).resolves.toBeNull();
+    expect(api.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides active and closes saved WebViews without a live owner before vault selection', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api } = fakeApi();
+    const liveId = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const savedId = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a2';
+
+    updateBrowserTabState(liveId, { address: 'http://fixture.test/live' });
+    updateBrowserTabState(savedId, { address: 'http://fixture.test/saved' });
+    try {
+      await lifecycle.show(api, liveId, {}, 'http://fixture.test/live', boundsA);
+      suspendBrowserTabStates();
+      await lifecycle.suspendAll(api);
+
+      expect(getBrowserTabState(liveId).suspended).toBe(true);
+      expect(api.hide).toHaveBeenCalledWith(liveId);
+      expect(api.hide).toHaveBeenCalledWith(savedId);
+
+      await lifecycle.closeAll(api);
+
+      expect(api.close).toHaveBeenCalledWith(liveId);
+      expect(api.close).toHaveBeenCalledWith(savedId);
+      expect(getBrowserTabState(liveId).address).toBe('http://fixture.test/live');
+      expect(getBrowserTabState(savedId).address).toBe('http://fixture.test/saved');
+    } finally {
+      forgetBrowserTabState(liveId);
+      forgetBrowserTabState(savedId);
+    }
   });
 });

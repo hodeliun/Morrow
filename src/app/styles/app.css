@@ -246,6 +246,19 @@ kbd,
   text-align: center;
 }
 
+.browser-suspended {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
 /* the content of a tab, two sides when it is split */
 
 .panes {
