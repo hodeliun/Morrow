@@ -30,12 +30,12 @@ describe('per-device file opening preferences', () => {
     });
   });
 
-  it('drops invalid extensions and modes loaded from the profile', async () => {
+  it('keeps bounded opaque association IDs for native revalidation and drops invalid modes', async () => {
     localStorage.setItem(
       KEY,
       JSON.stringify({
         fileOpenPreferences: {
-          exe: { mode: 'application', applicationId: 'cmd.exe' },
+          docx: { mode: 'application', applicationId: 'cmd.exe' },
           '../outside': { mode: 'system' },
           txt: { mode: 'shell' },
         },
@@ -43,6 +43,8 @@ describe('per-device file opening preferences', () => {
     );
     vi.resetModules();
     const preferences = await import('./preferences');
-    expect(preferences.getPreferences().fileOpenPreferences).toEqual({ exe: { mode: 'application' } });
+    expect(preferences.getPreferences().fileOpenPreferences).toEqual({
+      docx: { mode: 'application', applicationId: 'cmd.exe' },
+    });
   });
 });

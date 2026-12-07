@@ -5,11 +5,16 @@ import type { WorkspaceSession } from '../../storage/session';
 import { t } from '../i18n';
 import { openDialog, toast } from '../ui';
 import { activeRoute } from '../router';
-import { getSession } from '../workspace';
+import {
+  getSession,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+} from '../workspace';
 import { desktop } from './desktop';
 import { newId, saveFile } from './files';
 import { getPreferences } from './preferences';
-import { fileOpenPreferenceFor, internalViewerForExtension } from './fileOpening';
+import { resolveFileOpenRoute } from './fileOpening';
+import type { FileOpenPreference } from './fileOpening';
 
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
 
@@ -24,7 +29,7 @@ export interface VaultFileResolution {
 export type VaultFileOpener = (
   path: string,
   url: string | null,
-  preference?: ReturnType<typeof fileOpenPreferenceFor>,
+  preference?: FileOpenPreference,
 ) => boolean | void | Promise<boolean | void>;
 
 let vaultFileOpener: VaultFileOpener | null = null;
@@ -45,20 +50,25 @@ function tryGetSession(): WorkspaceSession | null {
   }
 }
 
-const urls = new Map<FileId, Promise<string | null>>();
+const urls = new WeakMap<WorkspaceSession, Map<FileId, Promise<string | null>>>();
 
 // files in a vault load straight from disk, browser storage hands out object urls created once per file
 export function fileUrl(id: FileId, targetSession?: WorkspaceSession): Promise<string | null> {
   const session = targetSession ?? getSession();
   const direct = session.fileUrl(id);
   if (direct) return Promise.resolve(direct);
-  let url = urls.get(id);
+  let sessionUrls = urls.get(session);
+  if (!sessionUrls) {
+    sessionUrls = new Map();
+    urls.set(session, sessionUrls);
+  }
+  let url = sessionUrls.get(id);
   if (!url) {
     url = session
       .getFile(id)
       .then((file) => (file ? URL.createObjectURL(new Blob([file.data], { type: file.meta.type })) : null))
       .catch(() => null);
-    urls.set(id, url);
+    sessionUrls.set(id, url);
   }
   return url;
 }
@@ -75,12 +85,17 @@ export async function resolveVaultFileInfo(
   if (!checked.ok) return null;
   const session = targetSession ?? tryGetSession();
   if (!session) return null;
+  const workspaceGeneration = getWorkspaceSessionGeneration();
+  const isCurrent = () => isCurrentWorkspaceSession(session, workspaceGeneration);
+  if (!isCurrent()) return null;
   const exists = await session.hasVaultFile(checked.value).catch(() => false);
+  if (!isCurrent()) return null;
   const resolvedRaw = session.currentFileId(checked.value);
   const resolved = validateVaultFilePath(resolvedRaw);
   if (!resolved.ok) return null;
   const isImage = isVaultImageFile(resolved.value);
   const url = exists && isImage ? await fileUrl(resolved.value, session) : null;
+  if (!isCurrent()) return null;
   return {
     exists,
     path: resolved.value,
@@ -99,29 +114,37 @@ export async function openVaultFile(
   if (!checked.ok) return false;
   const session = targetSession ?? tryGetSession();
   if (!session) return false;
+  const workspaceGeneration = getWorkspaceSessionGeneration();
+  const isCurrent = () => isCurrentWorkspaceSession(session, workspaceGeneration);
+  if (!isCurrent()) return false;
   const nativeGeneration = desktop?.vault?.currentGeneration?.() ?? null;
+  const resolvedRaw = session.currentFileId(checked.value);
+  const resolved = validateVaultFilePath(resolvedRaw);
+  if (!resolved.ok) return false;
+  // Keep the profile choice from the click even if the user changes that extension while reads are pending.
+  const route = resolveFileOpenRoute(resolved.value, getPreferences().fileOpenPreferences);
+  const preference = route.preference;
   const exists = await session.hasVaultFile(checked.value).catch(() => false);
+  if (!isCurrent()) return false;
   if (!exists) {
     toast(t('toasts.fileMissing'), { tone: 'error' });
     return false;
   }
-  const resolvedRaw = session.currentFileId(checked.value);
-  const resolved = validateVaultFilePath(resolvedRaw);
-  if (!resolved.ok) return false;
-  const preference = fileOpenPreferenceFor(resolved.value, getPreferences().fileOpenPreferences);
   const url = await fileUrl(resolved.value, session);
+  if (!isCurrent()) return false;
   if (vaultFileOpener) {
     const outcome = await vaultFileOpener(resolved.value, url, preference);
-    return outcome !== false;
+    return isCurrent() && outcome !== false;
   }
 
-  if (preference.mode === 'internal') {
-    const viewer = internalViewerForExtension(resolved.value);
+  if (route.preference.mode === 'internal') {
+    const viewer = route.internalViewer;
     if (!viewer) {
       toast(t('settings.general.fileOpening.internalUnavailable'), { tone: 'error' });
       return false;
     }
     const stored = await session.getFile(resolved.value).catch(() => null);
+    if (!isCurrent()) return false;
     if (!stored) {
       toast(t('toasts.fileMissing'), { tone: 'error' });
       return false;
@@ -131,7 +154,7 @@ export async function openVaultFile(
       toast(t('settings.general.fileOpening.previewTooLarge'), { tone: 'error' });
       return false;
     }
-    openDialog({ kind: 'filePreview', file: stored, session, viewer });
+    openDialog({ kind: 'filePreview', file: stored, session, workspaceGeneration, viewer });
     return true;
   }
 
@@ -142,6 +165,7 @@ export async function openVaultFile(
       return false;
     }
     const result = await desktop.vault.openFile(resolved.value, applicationId, nativeGeneration);
+    if (!isCurrent()) return false;
     if (result.status === 'opened') return true;
     const message =
       result.status === 'invalidResource'
@@ -161,7 +185,13 @@ export async function openVaultFile(
     toast(t('settings.general.fileOpening.openUnavailable'), { tone: 'error' });
     return false;
   }
-  await downloadFile(resolved.value, session);
+  const stored = await session.getFile(resolved.value).catch(() => null);
+  if (!isCurrent()) return false;
+  if (!stored) {
+    toast(t('toasts.fileMissing'), { tone: 'error' });
+    return false;
+  }
+  saveFile(stored.meta.name, stored.data, stored.meta.type);
   return true;
 }
 

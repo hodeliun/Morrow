@@ -45,6 +45,13 @@ static READY_TO_CLOSE: AtomicBool = AtomicBool::new(false);
 
 type Res<T> = Result<T, String>;
 
+fn opener_result_to_io(result: Result<(), tauri_plugin_opener::Error>) -> std::io::Result<()> {
+    result.map_err(|error| match error {
+        tauri_plugin_opener::Error::Io(error) => error,
+        error => std::io::Error::other(error.to_string()),
+    })
+}
+
 fn platform() -> &'static str {
     // the names node used, which the interface already knows
     match std::env::consts::OS {
@@ -1036,27 +1043,26 @@ async fn vault_catalog_file_action(
             action,
             application_id.as_deref(),
             |target, action, application_id| {
-            let result = match action {
-                vault::VaultFileAction::Open => match application_id {
-                    Some(application_id) => {
-                        let extension = target.extension().and_then(|value| value.to_str()).unwrap_or_default();
-                        if !open_apps::is_registered_for_extension(extension, application_id) {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "The selected application is no longer registered for this extension.",
-                            ));
+                let result = match action {
+                    vault::VaultFileAction::Open => match application_id {
+                        Some(application_id) => {
+                            let extension = target
+                                .extension()
+                                .and_then(|value| value.to_str())
+                                .unwrap_or_default();
+                            open_apps::invoke_for_extension(extension, application_id, target)
                         }
-                        tauri_plugin_opener::open_path(target, Some(application_id))
+                        None => opener_result_to_io(tauri_plugin_opener::open_path(
+                            target.to_string_lossy().into_owned(),
+                            None::<&str>,
+                        )),
+                    },
+                    vault::VaultFileAction::Reveal => {
+                        opener_result_to_io(tauri_plugin_opener::reveal_item_in_dir(target))
                     }
-                    None => tauri_plugin_opener::open_path(target, None::<&str>),
-                },
-                vault::VaultFileAction::Reveal => tauri_plugin_opener::reveal_item_in_dir(target),
-            };
-            result.map_err(|error| match error {
-                tauri_plugin_opener::Error::Io(error) => error,
-                error => std::io::Error::new(std::io::ErrorKind::Other, error.to_string()),
-            })
-        },
+                };
+                result
+            },
         )
     })
     .await
@@ -1065,6 +1071,32 @@ async fn vault_catalog_file_action(
 #[tauri::command]
 async fn vault_open_applications(extension: String) -> Res<Vec<open_apps::OpenApplication>> {
     blocking(move || open_apps::list_for_extension(&extension)).await?
+}
+
+// The Android opener keeps using the established mobile command for ordinary system opens. The
+// generation-bound catalog action still supplies its safe file selection and stale checks.
+#[tauri::command]
+async fn vault_open_file<R: Runtime>(
+    app: AppHandle<R>,
+    generation: u64,
+    path: String,
+) -> Res<vault::VaultFileActionResult> {
+    blocking(move || {
+        vault::act_on_catalog_file(
+            generation,
+            &path,
+            vault::VaultFileAction::Open,
+            |target, _| {
+                app.opener()
+                    .open_path(target.to_string_lossy().into_owned(), None::<&str>)
+                    .map_err(|error| match error {
+                        tauri_plugin_opener::Error::Io(error) => error,
+                        error => std::io::Error::other(error.to_string()),
+                    })
+            },
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1855,6 +1887,7 @@ pub fn run() {
             vault_files_page,
             vault_catalog_file_action,
             vault_open_applications,
+            vault_open_file,
             vault_reveal,
             vault_open_link,
             vault_copy_image,

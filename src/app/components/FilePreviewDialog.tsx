@@ -1,10 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { StoredFile } from '../../storage/repository';
 import type { WorkspaceSession } from '../../storage/session';
 import type { InternalFileViewer } from '../platform/fileOpening';
-import { closeDialog } from '../ui';
+import { closeDialog, getUi } from '../ui';
 import { useTranslation } from '../i18n';
 import { Dialog } from './primitives';
+import {
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  subscribeWorkspaceSession,
+} from '../workspace';
 
 const MIME_BY_EXTENSION: Record<string, string> = {
   png: 'image/png',
@@ -37,19 +42,39 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 export function FilePreviewDialog({
   file,
   session,
+  workspaceGeneration,
   viewer,
 }: {
   file: StoredFile;
   session: WorkspaceSession;
+  workspaceGeneration: number;
   viewer: InternalFileViewer;
 }) {
   const { t } = useTranslation();
+  const currentGeneration = useSyncExternalStore(
+    subscribeWorkspaceSession,
+    getWorkspaceSessionGeneration,
+    getWorkspaceSessionGeneration,
+  );
+  const current = currentGeneration === workspaceGeneration && isCurrentWorkspaceSession(session, workspaceGeneration);
   const [preview, setPreview] = useState<{ data: ArrayBuffer; url: string } | null>(null);
   const [failed, setFailed] = useState(false);
   const pdfShell = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (viewer === 'pdf' || viewer === 'text') return;
+    if (current) return;
+    const dialog = getUi().dialog;
+    if (
+      dialog?.kind === 'filePreview' &&
+      dialog.session === session &&
+      dialog.workspaceGeneration === workspaceGeneration
+    ) {
+      closeDialog();
+    }
+  }, [current, session, workspaceGeneration]);
+
+  useEffect(() => {
+    if (!current || viewer === 'pdf' || viewer === 'text') return;
     const extension = file.meta.name.split('.').pop()?.toLowerCase() ?? '';
     const objectUrl = URL.createObjectURL(
       new Blob([file.data], { type: MIME_BY_EXTENSION[extension] ?? file.meta.type ?? 'application/octet-stream' }),
@@ -62,14 +87,18 @@ export function FilePreviewDialog({
       live = false;
       URL.revokeObjectURL(objectUrl);
     };
-  }, [file.data, file.meta.name, file.meta.type, viewer]);
+  }, [current, file.data, file.meta.name, file.meta.type, viewer]);
 
   useEffect(() => {
-    if (viewer !== 'pdf' || !pdfShell.current) return;
+    if (!current || viewer !== 'pdf' || !pdfShell.current) return;
     let live = true;
     let handle: { destroy(): Promise<void> } | null = null;
     void import('../editor/PdfView')
-      .then(({ mountPdf }) => mountPdf(pdfShell.current!, file.meta.id, false, session))
+      .then(({ mountPdf }) =>
+        mountPdf(pdfShell.current!, file.meta.id, false, session, () =>
+          isCurrentWorkspaceSession(session, workspaceGeneration),
+        ),
+      )
       .then((mounted) => {
         if (!live) void mounted.destroy();
         else handle = mounted;
@@ -81,7 +110,9 @@ export function FilePreviewDialog({
       live = false;
       void handle?.destroy();
     };
-  }, [file.meta.id, session, viewer]);
+  }, [current, file.meta.id, session, viewer, workspaceGeneration]);
+
+  if (!current) return null;
 
   const text = viewer === 'text' ? new TextDecoder().decode(file.data) : null;
   const url = preview?.data === file.data ? preview.url : null;

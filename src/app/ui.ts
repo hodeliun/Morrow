@@ -41,7 +41,13 @@ export type Dialog =
   | { kind: 'pair' }
   | { kind: 'capture' }
   | { kind: 'sessionManager' }
-  | { kind: 'filePreview'; file: StoredFile; session: WorkspaceSession; viewer: InternalFileViewer };
+  | {
+      kind: 'filePreview';
+      file: StoredFile;
+      session: WorkspaceSession;
+      workspaceGeneration: number;
+      viewer: InternalFileViewer;
+    };
 
 // a question asked before something that can't be undone. it opens over whatever dialog is showing, such
 // as settings, which is still there once it is answered

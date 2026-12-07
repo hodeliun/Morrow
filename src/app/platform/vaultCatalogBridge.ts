@@ -23,6 +23,14 @@ export interface VaultSessionTransition {
   sessionGeneration?: unknown;
 }
 
+export function usesLegacyMobileSystemOpen(
+  platform: string,
+  action: VaultFileAction,
+  applicationId?: string,
+): boolean {
+  return platform === 'android' && action === 'open' && !applicationId;
+}
+
 type InvokeVaultFilePage = (request: VaultFilePageRequest) => Promise<VaultFilePage>;
 type InvokeVaultFileAction = (request: VaultFileActionRequest) => Promise<VaultFileActionResult>;
 

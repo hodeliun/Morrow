@@ -1615,12 +1615,20 @@ mod tests {
                 vec![(first_root.join("Manual.docx"), VaultFileAction::Open)]
             );
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, unix)))]
         {
             assert_eq!(first_action.status, VaultFileActionStatus::Unavailable);
             assert!(
                 launched.is_empty(),
                 "unsupported platforms never call the launcher"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(first_action.status, VaultFileActionStatus::Opened);
+            assert_eq!(
+                launched,
+                vec![(first_root.join("Manual.docx"), VaultFileAction::Open)]
             );
         }
 

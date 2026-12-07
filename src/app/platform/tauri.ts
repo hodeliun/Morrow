@@ -10,7 +10,7 @@ import type {
   VaultFilePage,
 } from './desktop';
 import type { OpenApplication } from './fileOpening';
-import { createVaultFilePageSession } from './vaultCatalogBridge';
+import { createVaultFilePageSession, usesLegacyMobileSystemOpen } from './vaultCatalogBridge';
 
 interface NativeInfo {
   version: string;
@@ -101,11 +101,17 @@ export function tauriBridge(): DesktopBridge | null {
         limit: request.limit,
       }),
     (request) =>
-      invoke<VaultFileActionResult>('vault_catalog_file_action', {
-        path: request.path,
-        generation: request.generation,
-        action: request.action,
-      }),
+      usesLegacyMobileSystemOpen(info.platform, request.action, request.applicationId)
+        ? invoke<VaultFileActionResult>('vault_open_file', {
+            path: request.path,
+            generation: request.generation,
+          })
+        : invoke<VaultFileActionResult>('vault_catalog_file_action', {
+            path: request.path,
+            generation: request.generation,
+            action: request.action,
+            applicationId: request.applicationId,
+          }),
   );
   const run = (id: string) =>
     Promise.all([...listeners].map((listener) => Promise.resolve(listener(id)).catch(() => undefined)));

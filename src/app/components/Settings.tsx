@@ -330,6 +330,10 @@ function FileOpeningSettings() {
                           </option>
                         ))}
                       </select>
+                    ) : selectedApplicationUnavailable ? (
+                      <span role="status" className="muted small">
+                        {t('settings.general.fileOpening.unavailableApplication')}
+                      </span>
                     ) : (
                       <span role="status" className="muted small">
                         {t('settings.general.fileOpening.noApplications')}

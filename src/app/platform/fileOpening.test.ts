@@ -19,6 +19,7 @@ describe('file opening preferences', () => {
     expect(
       normalizeFileOpenPreferences({
         '.DOCX': { mode: 'application', applicationId: 'C:\\Apps\\Writer.exe' },
+        psd: { mode: 'application', applicationId: 'OpenWith.GraphicsEditor' },
         pdf: { mode: 'internal', applicationId: 'ignored' },
         exe: { mode: 'application', applicationId: 'x'.repeat(5000) },
         'C:\\outside.exe': { mode: 'application', applicationId: 'C:\\Apps\\Writer.exe' },
@@ -29,6 +30,7 @@ describe('file opening preferences', () => {
       docx: { mode: 'application', applicationId: 'C:\\Apps\\Writer.exe' },
       exe: { mode: 'application' },
       pdf: { mode: 'internal' },
+      psd: { mode: 'application', applicationId: 'OpenWith.GraphicsEditor' },
     });
   });
 

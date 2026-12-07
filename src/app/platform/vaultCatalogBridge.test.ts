@@ -2,9 +2,19 @@ import { describe, expect, it } from 'vitest';
 import type { VaultFileActionResult, VaultFilePage } from './desktop';
 import {
   createVaultFilePageSession,
+  usesLegacyMobileSystemOpen,
   type VaultFileActionRequest,
   type VaultFilePageRequest,
 } from './vaultCatalogBridge';
+
+describe('mobile system file opening bridge', () => {
+  it('keeps Android system opens on the existing command and routes other actions through the catalog', () => {
+    expect(usesLegacyMobileSystemOpen('android', 'open')).toBe(true);
+    expect(usesLegacyMobileSystemOpen('android', 'open', 'OpenWith.Writer')).toBe(false);
+    expect(usesLegacyMobileSystemOpen('android', 'reveal')).toBe(false);
+    expect(usesLegacyMobileSystemOpen('win32', 'open')).toBe(false);
+  });
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

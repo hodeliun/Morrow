@@ -137,7 +137,14 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
     case 'sessionManager':
       return <SessionManagerModal />;
     case 'filePreview':
-      return <FilePreviewDialog file={dialog.file} session={dialog.session} viewer={dialog.viewer} />;
+      return (
+        <FilePreviewDialog
+          file={dialog.file}
+          session={dialog.session}
+          workspaceGeneration={dialog.workspaceGeneration}
+          viewer={dialog.viewer}
+        />
+      );
   }
 }
 

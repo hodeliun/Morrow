@@ -75,9 +75,12 @@ export async function mountPdf(
   fileId: string,
   editable: boolean,
   targetSession?: WorkspaceSession,
+  canUseSession: () => boolean = () => true,
 ): Promise<PdfViewHandle> {
   const session = targetSession ?? getSession();
+  if (!canUseSession()) throw new Error('stale');
   const stored = await session.getFile(fileId);
+  if (!canUseSession()) throw new Error('stale');
   if (!stored) throw new Error('missing');
   // character maps, standard fonts and picture decoders are files of morrow's own, read only when a pdf needs
   // them, see pdfjsData in vite.config.ts. the worker resolves them from its own address, so they are whole urls
@@ -92,6 +95,10 @@ export async function mountPdf(
     wasmUrl: dataUrl('wasm'),
   });
   const pdf: PDFDocumentProxy = await loading.promise;
+  if (!canUseSession()) {
+    await loading.destroy();
+    throw new Error('stale');
+  }
 
   const bar = document.createElement('div');
   bar.className = 'pdf-bar';
@@ -150,7 +157,7 @@ export async function mountPdf(
   const save = async () => {
     timer = null;
     if (saving) await saving;
-    if (!dirty) return;
+    if (!dirty || !canUseSession()) return;
     dirty = false;
     status.textContent = t('editor.pdf.saving');
     saving = (async () => {
@@ -159,6 +166,7 @@ export async function mountPdf(
       // the pdf as it was opened, plus every highlight there is now. with none left, as after the only one is
       // deleted, that is the pdf as it was opened
       const bytes = pdf.annotationStorage.size > 0 ? await pdf.saveDocument() : await pdf.getData();
+      if (!canUseSession()) return;
       const result = await session.replaceFile(fileId, bytes.slice().buffer);
       if (result.ok) {
         status.textContent = t('editor.pdf.saved');
@@ -171,6 +179,7 @@ export async function mountPdf(
     await saving;
   };
   const changed = () => {
+    if (!canUseSession()) return;
     dirty = true;
     status.textContent = t('editor.pdf.edited');
     if (timer) clearTimeout(timer);

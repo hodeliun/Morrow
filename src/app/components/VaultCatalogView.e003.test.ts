@@ -13,6 +13,7 @@ import type {
   VaultFileMetadata,
   VaultFilePage,
 } from '../platform/desktop';
+import { setPreferences } from '../platform/preferences';
 import { VaultCatalogView } from './VaultCatalogView';
 import type { VaultCatalogBridge } from './VaultCatalogView';
 
@@ -75,6 +76,7 @@ let session: WorkspaceSession | null = null;
 
 beforeEach(async () => {
   window.localStorage.clear();
+  setPreferences({ fileOpenPreferences: {} });
   const opened = await WorkspaceSession.open(
     new VaultRepository(
       new MemoryVault({ 'Catalog test.md': '# Catalog test\n' }),
@@ -337,12 +339,15 @@ describe('integrated vault catalog view', () => {
     expect(firstA.listFilesPage).toHaveBeenCalledOnce();
   });
 
-  it('offers DOCX/PSD actions only and reports a missing system association', async () => {
+  it('routes catalog opens through the saved extension preference and reports a missing association', async () => {
+    const applicationId = 'OpenWith.DocumentEditor';
+    setPreferences({ fileOpenPreferences: { docx: { mode: 'application', applicationId } } });
     const actOnFile = vi.fn(
       async (
         _path: string,
         generation: number,
         _action: VaultFileAction,
+        _applicationId?: string,
       ): Promise<VaultFileActionResult> => ({ generation, status: 'noAssociation' }),
     );
     const vault: VaultCatalogBridge = {
@@ -368,9 +373,31 @@ describe('integrated vault catalog view', () => {
       view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
       await Promise.resolve();
     });
-    expect(actOnFile).toHaveBeenCalledWith('Media/Manual.DOCX', 55, 'open');
+    expect(actOnFile).toHaveBeenCalledWith('Media/Manual.DOCX', 55, 'open', applicationId);
     expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.getAttribute('data-action-status'))
       .toBe('noAssociation');
+  });
+
+  it('rejects an internal catalog open when the selected extension has no integrated viewer', async () => {
+    setPreferences({ fileOpenPreferences: { docx: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({ generation, status: 'opened' as const }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-internal', name: 'Test vault' }),
+      listFilesPage: async () => page(58, [entry('Media/Manual.DOCX')]),
+      actOnFile,
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.getAttribute('data-action-status'))
+      .toBe('unavailable');
   });
 
   it('refreshes the active identity after a stale file action', async () => {

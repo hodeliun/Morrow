@@ -13,6 +13,11 @@ export interface OpenApplication {
   name: string;
 }
 
+export interface FileOpenRoute {
+  preference: FileOpenPreference;
+  internalViewer: InternalFileViewer | null;
+}
+
 const EXTENSION_KEY = /^[a-z0-9][a-z0-9_-]{0,15}$/;
 const MAX_PREFERENCES = 100;
 const MAX_APPLICATION_ID_LENGTH = 2048;
@@ -50,7 +55,6 @@ export function normalizeFileOpenPreferences(raw: unknown): Record<string, FileO
       typeof applicationId === 'string' &&
       applicationId.trim().length > 0 &&
       applicationId.length <= MAX_APPLICATION_ID_LENGTH &&
-      /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(applicationId.trim()) &&
       !applicationId
         .split('')
         .some((character) => character.charCodeAt(0) < 0x20 || character.charCodeAt(0) === 0x7f)
@@ -69,6 +73,17 @@ export function fileOpenPreferenceFor(
 ): FileOpenPreference {
   const extension = normalizeFileExtension(pathOrExtension);
   return preferences[extension] ?? { mode: 'system' };
+}
+
+export function resolveFileOpenRoute(
+  pathOrExtension: string,
+  preferences: Record<string, FileOpenPreference>,
+): FileOpenRoute {
+  const preference = fileOpenPreferenceFor(pathOrExtension, preferences);
+  return {
+    preference,
+    internalViewer: preference.mode === 'internal' ? internalViewerForExtension(pathOrExtension) : null,
+  };
 }
 
 export function internalViewerForExtension(pathOrExtension: string): InternalFileViewer | null {
