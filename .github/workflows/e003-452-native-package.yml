@@ -1,0 +1,66 @@
+name: E003 452 exact native package
+on:
+  push:
+    branches: [e003/validation-g71-452-package]
+permissions:
+  contents: read
+jobs:
+  native-package:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Verify no product differences from reviewed source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 'e20ab9f869ef9c9c45d07c556a0d8c158b85e689'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = '90724cfa064ecfcc68ec6469092c41d5ef6a6b56'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/e003-452-native-package.yml'
+      - name: Linux build and display libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev libdbus-1-dev xvfb xauth x11-apps x11-utils xdotool netpbm dbus-x11 strace locales python3-pil
+          sudo locale-gen en_US.UTF-8
+      - run: npm ci
+      - run: npm run build:web
+      - name: Build candidate Debian installer
+        run: npm run tauri -- build --ci --config src-tauri/tauri.candidate.conf.json --features candidate --bundles deb
+      - name: Assemble candidate artifact and manifest
+        run: node scripts/candidate/package-candidate.mjs --platform linux --arch x64 --output "$RUNNER_TEMP/morrow-452-output" --bundle-dirs src-tauri/target/release/bundle/deb
+      - name: Record pin and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/morrow-452-evidence"
+          mkdir -p "$evidence"
+          git log -1 --format='%H %T %P' > "$evidence/workflow-source.txt"
+          git log -1 --format='%H %T %P' HEAD^ > "$evidence/review-source.txt"
+          deb="$RUNNER_TEMP/morrow-452-output/Installers/Morrow Candidate_2.3.0_amd64.deb"
+          scratch=$(mktemp -d "$RUNNER_TEMP/morrow-452-package.XXXXXX")
+          dpkg-deb -x "$deb" "$scratch"
+          test -x "$scratch/usr/bin/morrow"
+          sha256sum "$deb" "$scratch/usr/bin/morrow" > "$evidence/package.sha256"
+      - name: Upload native package and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: morrow-452-native-exact
+          path: |
+            ${{ runner.temp }}/morrow-452-output/Installers/*.deb
+            ${{ runner.temp }}/morrow-452-output/DemoVault
+            ${{ runner.temp }}/morrow-452-evidence
+          if-no-files-found: error
+          retention-days: 10
