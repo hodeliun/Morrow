@@ -1,0 +1,44 @@
+name: E003 403 Linux file opener policy
+on:
+  push:
+    branches: [e003/validation-g77-403]
+permissions:
+  contents: read
+jobs:
+  check-unix:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify exact product source before the diagnostics workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 9aab13046128b344b6358ed578911dcdff863f9c HEAD
+          test "$(git rev-parse '9aab13046128b344b6358ed578911dcdff863f9c^{tree}')" = '74c1a7272f2c5325ef29c682ae43f569f629a70f'
+          test "$(git diff --name-only '9aab13046128b344b6358ed578911dcdff863f9c' HEAD)" = '.github/workflows/e003-403-linux-check.yml'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Native Linux libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev libdbus-1-dev
+      - run: npm ci
+      - run: npm run build:web
+      - name: Focused browser-side regression tests
+        run: npm test -- src/app/platform/fileOpening.test.ts src/app/platform/fileOpeningPreferences.test.ts src/app/platform/vaultCatalogBridge.test.ts
+      - name: Compile and test Unix candidate opener
+        working-directory: src-tauri
+        run: |
+          cargo fmt -- --check
+          cargo test --lib --features candidate
