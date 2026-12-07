@@ -45,9 +45,11 @@ import { applyTemplateTo, deleteForever, restorePage, setArchived, trashPage } f
 import { outlineShown, usePreferences } from '../platform/preferences';
 import type { FooterSection } from '../platform/preferences';
 import { readingPlace, rememberPlace } from '../readingPlace';
+import type { ReadingPlaceContext } from '../readingPlace';
 import { navigate, openPage, parseRoute, routeHash } from '../router';
 import {
   openSide,
+  readingPlaceIdentityForPane,
   routeHashForPane,
   startupReadingFocusAllowed,
   tabIdForPane,
@@ -75,6 +77,22 @@ import { readSavedNoteStyle } from './noteStyleProjection';
 
 const EMPTY_DOC = emptyDoc();
 
+function isAvailableForReadingInput(element: Element): boolean {
+  for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+    if (
+      ancestor.hasAttribute('hidden') ||
+      ancestor.hasAttribute('inert') ||
+      ancestor.getAttribute('aria-hidden') === 'true'
+    )
+      return false;
+    if (typeof window !== 'undefined') {
+      const style = window.getComputedStyle(ancestor);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+  }
+  return document.visibilityState !== 'hidden';
+}
+
 // canvases and database views load the first time one is opened
 const CanvasView = lazy(() => import('./CanvasView').then((module) => ({ default: module.CanvasView })));
 const DatabaseView = lazy(() =>
@@ -101,6 +119,31 @@ function openFirstLine(editor: Editor, text: string) {
   view.focus();
 }
 
+const pendingScrollIntentInvalidators = new WeakMap<HTMLElement, () => void>();
+const READING_WHEEL_INTENT_MS = 250;
+
+function invalidatePendingScrollIntents(scroller: HTMLElement | null): void {
+  if (scroller) pendingScrollIntentInvalidators.get(scroller)?.();
+}
+
+function hasNestedScrollConsumer(target: Element, scroller: HTMLElement, direction: number): boolean {
+  for (let ancestor: Element | null = target; ancestor && ancestor !== scroller; ancestor = ancestor.parentElement) {
+    if (!(ancestor instanceof HTMLElement)) continue;
+    const style = window.getComputedStyle(ancestor);
+    if (!['auto', 'scroll', 'overlay'].includes(style.overflowY)) continue;
+    const maximum = ancestor.scrollHeight - ancestor.clientHeight;
+    if (maximum <= 0.5) continue;
+    const canConsume = direction > 0 ? ancestor.scrollTop < maximum - 0.5 : ancestor.scrollTop > 0.5;
+    if (canConsume || ['contain', 'none'].includes(style.overscrollBehaviorY)) return true;
+  }
+  return false;
+}
+
+function canScrollInDirection(scroller: HTMLElement, direction: number): boolean {
+  const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  return direction > 0 ? scroller.scrollTop < maximum - 0.5 : scroller.scrollTop > 0.5;
+}
+
 // the first page shown after morrow opens also gets its cursor back, the way a document reopens
 let firstPage = true;
 
@@ -110,12 +153,13 @@ function restorePlace(
   editor: Editor,
   scroller: HTMLElement | null,
   id: PageId,
-  side: boolean,
+  context: ReadingPlaceContext,
   focus: boolean,
 ): void {
   // legacy side aliases are only a fallback; new side events use the page's canonical entry
-  const place = readingPlace(id, { side });
+  const place = readingPlace(id, context);
   if (!place || editor.isDestroyed) return;
+  invalidatePendingScrollIntents(scroller);
   const { doc, tr } = editor.state;
   const size = doc.content.size;
   editor.view.dispatch(
@@ -151,9 +195,19 @@ function restorePlace(
 const restoring = new WeakSet<HTMLElement>();
 const STOP_RESTORING = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
 
+interface ReadingWheelIntent {
+  readonly event: WheelEvent;
+  readonly target: Element;
+  readonly before: number;
+  readonly direction: number;
+  readonly context: ReadingPlaceContext;
+  timer: number | null;
+}
+
 export function PageView({ id, find, anchor }: { id: PageId; find: string | null; anchor?: string | null }) {
   const state = useWorkspace();
   const page = state.pages[id];
+  const pageReady = page !== undefined;
   const [editing, setEditing] = useState(false);
   const [coverPicker, setCoverPicker] = useState<HTMLElement | null>(null);
   // the page whose header asked for a first property, so the request does not follow to another page
@@ -166,12 +220,276 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const focusWhenReady = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pane = usePane();
-  const isSidePlace = pane === 'side';
-  // the place is only written down once it has been put back, the empty page loading first is not it
-  const placed = useRef(false);
+  const placeIdentity = readingPlaceIdentityForPane(pane);
+  const isSidePlace = placeIdentity?.side ?? pane === 'side';
+  const sessionGeneration = getWorkspaceSessionGeneration();
+  const placeContext: ReadingPlaceContext | null = placeIdentity
+    ? {
+        side: isSidePlace,
+        instance: {
+          sessionGeneration,
+          instanceId: placeIdentity.instanceId,
+          paneId: placeIdentity.paneId,
+        },
+      }
+    : null;
+  const activeReadingPointers = useRef(new Map<number, number>());
+  const activeReadingTouches = useRef(new Map<number, number>());
+  const wheelIntents = useRef<ReadingWheelIntent[]>([]);
+  const selectionKeyEvent = useRef<KeyboardEvent | null>(null);
+  const selectionChangeAfterKeyEvent = useRef<KeyboardEvent | null>(null);
+  const selectionKeyTimer = useRef<number | null>(null);
   const prefs = usePreferences();
   const reading = prefs.readingMode;
   const ui = useUi();
+
+  const currentReadingView = () => {
+    const scroller = scrollRef.current;
+    const expected = placeIdentity;
+    if (
+      !scroller?.isConnected ||
+      !expected ||
+      !placeContext?.instance ||
+      getWorkspaceSessionGeneration() !== placeContext.instance.sessionGeneration ||
+      !isAvailableForReadingInput(scroller)
+    )
+      return false;
+    const assigned = readingPlaceIdentityForPane(pane);
+    const route = parseRoute(routeHashForPane(pane));
+    return (
+      scroller.closest<HTMLElement>('.pane')?.dataset.pane === expected.paneId &&
+      assigned?.tabId === expected.tabId &&
+      assigned.instanceId === expected.instanceId &&
+      assigned.paneId === expected.paneId &&
+      assigned.side === expected.side &&
+      tabIdForPane(pane) === expected.tabId &&
+      route.name === 'page' &&
+      route.id === id &&
+      !route.find &&
+      !route.anchor
+    );
+  };
+  const readingCaptureState = useRef({ currentReadingView, placeContext });
+  useLayoutEffect(() => {
+    readingCaptureState.current = { currentReadingView, placeContext };
+  });
+
+  const persistScrollFromEvent = (event: Event, expectedDirection?: number, rejectCanceled = false) => {
+    const scroller = scrollRef.current;
+    const target = event.target instanceof Element ? event.target : null;
+    const current = currentReadingView();
+    if (
+      !event.isTrusted ||
+      (rejectCanceled && event.defaultPrevented) ||
+      !scroller?.isConnected ||
+      !target ||
+      !scroller.contains(target) ||
+      !isAvailableForReadingInput(target) ||
+      !current ||
+      !placeContext ||
+      (expectedDirection !== undefined &&
+        (hasNestedScrollConsumer(target, scroller, expectedDirection) ||
+          !canScrollInDirection(scroller, expectedDirection)))
+    )
+      return;
+
+    const before = scroller.scrollTop;
+    queueMicrotask(() => {
+      const microtaskCurrent = currentReadingView();
+      if ((rejectCanceled && event.defaultPrevented) || !microtaskCurrent) return;
+      requestAnimationFrame(() => {
+        const frameCurrent = currentReadingView();
+        if (
+          (rejectCanceled && event.defaultPrevented) ||
+          !scroller.isConnected ||
+          !scroller.contains(target) ||
+          !isAvailableForReadingInput(target) ||
+          !frameCurrent
+        )
+          return;
+        // Some browser scroll updates land after the next frame; the second frame observes them without
+        // keeping a long-lived intent.
+        requestAnimationFrame(() => {
+          const finalCurrent = currentReadingView();
+          const delta = scroller.scrollTop - before;
+          if (
+            (rejectCanceled && event.defaultPrevented) ||
+            !scroller.isConnected ||
+            !scroller.contains(target) ||
+            !isAvailableForReadingInput(target) ||
+            !finalCurrent
+          )
+            return;
+          if (delta === 0 || (expectedDirection !== undefined && Math.sign(delta) !== expectedDirection))
+            return;
+          rememberPlace(id, { scroll: scroller.scrollTop }, placeContext);
+        });
+      });
+    });
+  };
+  const noteSelectionKey = (event: KeyboardEvent) => {
+    if (
+      !event.isTrusted ||
+      ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Tab', 'Escape', 'Fn'].includes(event.key) ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    )
+      return;
+    selectionKeyEvent.current = event;
+    selectionChangeAfterKeyEvent.current = null;
+    if (selectionKeyTimer.current !== null) window.clearTimeout(selectionKeyTimer.current);
+    selectionKeyTimer.current = window.setTimeout(() => clearSelectionKeyIntent(), 100);
+  };
+
+  const clearSelectionKeyIntent = () => {
+    if (selectionKeyTimer.current !== null) window.clearTimeout(selectionKeyTimer.current);
+    selectionKeyTimer.current = null;
+    selectionKeyEvent.current = null;
+    selectionChangeAfterKeyEvent.current = null;
+  };
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const pendingIntents = wheelIntents.current;
+    const activePointers = activeReadingPointers.current;
+    const activeTouches = activeReadingTouches.current;
+    const onSelectionChange = () => {
+      const keyEvent = selectionKeyEvent.current;
+      const active = document.activeElement;
+      if (
+        keyEvent &&
+        performance.now() - keyEvent.timeStamp <= 100 &&
+        active instanceof Element &&
+        scroller.contains(active) &&
+        active.closest('.ProseMirror')
+      )
+        selectionChangeAfterKeyEvent.current = keyEvent;
+    };
+    const removeIntent = (intent: ReadingWheelIntent) => {
+      if (intent.timer !== null) window.clearTimeout(intent.timer);
+      const index = pendingIntents.indexOf(intent);
+      if (index >= 0) pendingIntents.splice(index, 1);
+    };
+    const clearPendingIntents = () => {
+      for (const intent of [...pendingIntents]) removeIntent(intent);
+    };
+    const onWheelCapture = (event: WheelEvent) => {
+      const direction = Math.sign(event.deltaY);
+      const target = event.target instanceof Element ? event.target : null;
+      const context = readingCaptureState.current.placeContext;
+      if (!event.isTrusted) return;
+      if (target && scroller.contains(target) && hasNestedScrollConsumer(target, scroller, direction)) {
+        clearPendingIntents();
+        return;
+      }
+      if (
+        event.defaultPrevented ||
+        !direction ||
+        !target ||
+        !scroller.contains(target) ||
+        !isAvailableForReadingInput(target) ||
+        !readingCaptureState.current.currentReadingView() ||
+        !context ||
+        !canScrollInDirection(scroller, direction)
+      ) {
+        clearPendingIntents();
+        return;
+      }
+
+      const intent: ReadingWheelIntent = {
+        event,
+        target,
+        before: scroller.scrollTop,
+        direction,
+        context,
+        timer: null,
+      };
+      intent.timer = window.setTimeout(() => removeIntent(intent), READING_WHEEL_INTENT_MS);
+      pendingIntents.push(intent);
+      if (pendingIntents.length > 8) removeIntent(pendingIntents[0]!);
+      // Native capture runs before downstream handlers can cancel the wheel.
+      requestAnimationFrame(() => {
+        if (
+          event.defaultPrevented ||
+          !readingCaptureState.current.currentReadingView() ||
+          !isAvailableForReadingInput(target)
+        )
+          removeIntent(intent);
+      });
+    };
+    const onScroll = (event: Event) => {
+      if (
+        !readingCaptureState.current.currentReadingView() ||
+        !isAvailableForReadingInput(scroller) ||
+        restoring.has(scroller)
+      ) {
+        clearPendingIntents();
+        return;
+      }
+
+      const position = scroller.scrollTop;
+      const scrollTime = event.timeStamp;
+      for (const candidate of [...pendingIntents]) {
+        if (
+          candidate.event.defaultPrevented ||
+          !candidate.target.isConnected ||
+          !scroller.contains(candidate.target) ||
+          !isAvailableForReadingInput(candidate.target) ||
+          scrollTime - candidate.event.timeStamp > READING_WHEEL_INTENT_MS
+        )
+          removeIntent(candidate);
+      }
+      const intent = pendingIntents.find((candidate) => {
+        if (scrollTime < candidate.event.timeStamp) return false;
+        const delta = position - candidate.before;
+        return delta !== 0 && Math.sign(delta) === candidate.direction;
+      });
+      if (!intent) return;
+
+      rememberPlace(id, { scroll: position }, intent.context);
+      for (const candidate of [...pendingIntents]) {
+        if (candidate.event.timeStamp <= scrollTime) removeIntent(candidate);
+      }
+    };
+    const invalidateOnUserGesture = (event: Event) => {
+      if (event.isTrusted) clearPendingIntents();
+    };
+    pendingScrollIntentInvalidators.set(scroller, clearPendingIntents);
+    for (const type of ['pointerdown', 'touchstart', 'keydown', 'click'] as const)
+      document.addEventListener(type, invalidateOnUserGesture, true);
+    // Keep wheel delivery on the main thread so the intent is registered before Chromium applies
+    // the compositor scroll. This handler never cancels the event; later listeners still can.
+    scroller.addEventListener('wheel', onWheelCapture, { capture: true, passive: false });
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      scroller.removeEventListener('wheel', onWheelCapture, true);
+      scroller.removeEventListener('scroll', onScroll);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      for (const type of ['pointerdown', 'touchstart', 'keydown', 'click'] as const)
+        document.removeEventListener(type, invalidateOnUserGesture, true);
+      if (pendingScrollIntentInvalidators.get(scroller) === clearPendingIntents)
+        pendingScrollIntentInvalidators.delete(scroller);
+      clearPendingIntents();
+      activePointers.clear();
+      activeTouches.clear();
+      if (selectionKeyTimer.current !== null) window.clearTimeout(selectionKeyTimer.current);
+      selectionKeyTimer.current = null;
+      selectionKeyEvent.current = null;
+      selectionChangeAfterKeyEvent.current = null;
+    };
+  }, [
+    id,
+    pane,
+    pageReady,
+    find,
+    anchor,
+    placeIdentity?.instanceId,
+    placeIdentity?.paneId,
+    sessionGeneration,
+  ]);
 
   useEffect(() => {
     if (state.pages[id]) run({ type: 'page.markOpened', id, now: Date.now() });
@@ -266,11 +584,79 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
       <div
         className="page-scroll"
         ref={scrollRef}
-        onScroll={(event) =>
-          placed.current &&
-          !restoring.has(event.currentTarget) &&
-          rememberPlace(id, { scroll: event.currentTarget.scrollTop }, { side: isSidePlace })
-        }
+        onTouchStartCapture={(event) => {
+          for (const touch of Array.from(event.touches))
+            activeReadingTouches.current.set(touch.identifier, touch.clientY);
+        }}
+        onTouchMoveCapture={(event) => {
+          const touch = event.changedTouches[0];
+          if (!touch) return;
+          const before = activeReadingTouches.current.get(touch.identifier);
+          activeReadingTouches.current.set(touch.identifier, touch.clientY);
+          const direction = before === undefined ? 0 : Math.sign(before - touch.clientY);
+          if (direction) persistScrollFromEvent(event.nativeEvent, direction, true);
+        }}
+        onTouchEndCapture={(event) => {
+          for (const touch of Array.from(event.changedTouches))
+            activeReadingTouches.current.delete(touch.identifier);
+        }}
+        onTouchCancelCapture={(event) => {
+          for (const touch of Array.from(event.changedTouches))
+            activeReadingTouches.current.delete(touch.identifier);
+        }}
+        onPointerDownCapture={(event) => {
+          clearSelectionKeyIntent();
+          if (event.button !== 0 || event.pointerType === 'touch') return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (
+            !target ||
+            target !== event.currentTarget ||
+            !isAvailableForReadingInput(target) ||
+            !currentReadingView()
+          )
+            return;
+          activeReadingPointers.current.set(event.pointerId, event.clientY);
+          // Native scrollbar track clicks can move the thumb without a pointermove.
+          persistScrollFromEvent(event.nativeEvent, undefined, true);
+        }}
+        onPointerMoveCapture={(event) => {
+          if (event.buttons === 0) {
+            activeReadingPointers.current.delete(event.pointerId);
+            return;
+          }
+          const before = activeReadingPointers.current.get(event.pointerId);
+          if (before === undefined) return;
+          activeReadingPointers.current.set(event.pointerId, event.clientY);
+          const direction = Math.sign(event.clientY - before);
+          if (direction) persistScrollFromEvent(event.nativeEvent, direction, true);
+        }}
+        onPointerUpCapture={(event) => activeReadingPointers.current.delete(event.pointerId)}
+        onPointerCancelCapture={(event) => activeReadingPointers.current.delete(event.pointerId)}
+        onKeyDownCapture={(event) => {
+          const target = event.target instanceof Element ? event.target : null;
+          if (
+            !target ||
+            !event.currentTarget.contains(target) ||
+            !isAvailableForReadingInput(target) ||
+            !currentReadingView()
+          )
+            return;
+          if (target.closest('.ProseMirror')) noteSelectionKey(event.nativeEvent);
+          if (
+            ['ArrowDown', 'PageDown', 'End', ' ', 'ArrowUp', 'PageUp', 'Home'].includes(event.key) &&
+            !target.closest('.ProseMirror, input, textarea, select, button, [role="button"]')
+          ) {
+            const down =
+              ['ArrowDown', 'PageDown', 'End'].includes(event.key) || (event.key === ' ' && !event.shiftKey);
+            const direction = down ? 1 : -1;
+            persistScrollFromEvent(event.nativeEvent, direction, true);
+          }
+        }}
+        onKeyPressCapture={(event) => {
+          const target = event.target instanceof Element ? event.target : null;
+          if (target?.closest('.ProseMirror') && isAvailableForReadingInput(target) && currentReadingView())
+            noteSelectionKey(event.nativeEvent);
+        }}
       >
         {trashed && (
           <div className="banner" role="note">
@@ -434,14 +820,26 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                   }}
                   onReady={(editor) => {
                     editorRef.current = editor;
-                    editor.on('selectionUpdate', ({ editor: current }) => {
-                      if (!placed.current) return;
+                    editor.on('selectionUpdate', ({ editor: current, transaction }) => {
+                      const pointerSelection = transaction.getMeta('pointer') === true;
+                      const keyEvent = selectionKeyEvent.current;
+                      const keyboardSelection =
+                        keyEvent !== null &&
+                        selectionChangeAfterKeyEvent.current === keyEvent &&
+                        performance.now() - keyEvent.timeStamp <= 100;
+                      if (
+                        current.isDestroyed ||
+                        !currentReadingView() ||
+                        !placeContext ||
+                        (!pointerSelection && !keyboardSelection)
+                      )
+                        return;
+                      if (keyboardSelection) clearSelectionKeyIntent();
                       const { from, to } = current.state.selection;
-                      rememberPlace(id, { from, to }, { side: isSidePlace });
+                      rememberPlace(id, { from, to }, placeContext);
                     });
                     if (focusWhenReady.current) {
                       firstPage = false;
-                      placed.current = true;
                       focusWhenReady.current = false;
                       requestAnimationFrame(() => focusStart(editor));
                       return;
@@ -509,11 +907,10 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                         !opensAtPlace(editor)
                       ) {
                         const shouldFocus =
-                          startupFocusTarget &&
-                          canFocusRestoredReadingPlace(focusLease, restoreState);
-                        restorePlace(editor, scrollRef.current, id, isSidePlace, shouldFocus);
+                          startupFocusTarget && canFocusRestoredReadingPlace(focusLease, restoreState);
+                        if (placeContext)
+                          restorePlace(editor, scrollRef.current, id, placeContext, shouldFocus);
                       }
-                      placed.current = true;
                     });
                   }}
                 />
@@ -946,7 +1343,14 @@ function Outline({ doc }: { doc: DocNode }) {
   }, [enough, doc]);
   // kept in the page while there are too few headings, so it can find them as they are written
   if (!enough) return <nav ref={ref} hidden />;
-  const jump = (index: number) => elements()[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const jump = (index: number) => {
+    const target = elements()[index];
+    if (!target) return;
+    invalidatePendingScrollIntents(
+      ref.current?.closest('.view')?.querySelector<HTMLElement>('.page-scroll') ?? null,
+    );
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
   // a heading owns the smaller headings after it, up to the next one of its size or bigger
   const hasChildren = (index: number) => (headings[index + 1]?.level ?? 0) > headings[index]!.level;
   const hidden = new Set<number>();

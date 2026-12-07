@@ -51,6 +51,7 @@ import {
   commitPaneResize,
   getTabs,
   PaneContext,
+  readingPlaceIdentityForPane,
   routeHashForPane,
   runStartupNavigation,
   setActivePane,
@@ -60,7 +61,7 @@ import {
 } from './tabs';
 import type { PaneId } from './tabs';
 import { flushPlaces } from './readingPlace';
-import { clearPropertyHistory, getSession, getState } from './workspace';
+import { clearPropertyHistory, getSession, getState, getWorkspaceSessionGeneration } from './workspace';
 
 const AUTO_BACKUP_MS = 10 * 60 * 1000;
 
@@ -303,10 +304,15 @@ function useLifecycle() {
   }, []);
 }
 
-function viewFor(route: Route) {
+function viewFor(route: Route, pane: PaneId) {
   switch (route.name) {
-    case 'page':
-      return <PageView key={route.id} id={route.id} find={route.find} anchor={route.anchor ?? null} />;
+    case 'page': {
+      const identity = readingPlaceIdentityForPane(pane);
+      const pageKey = [route.id, getWorkspaceSessionGeneration(), identity?.instanceId ?? 'unassigned'].join(
+        ':',
+      );
+      return <PageView key={pageKey} id={route.id} find={route.find} anchor={route.anchor ?? null} />;
+    }
     case 'tasks':
       return <TasksView />;
     case 'templates':
@@ -388,7 +394,7 @@ function Pane({
         onFocusCapture={() => setActivePane(pane)}
       >
         <ErrorBoundary resetKey={routeHash(route)}>
-          <Suspense fallback={<div className="view" aria-busy="true" />}>{viewFor(route)}</Suspense>
+          <Suspense fallback={<div className="view" aria-busy="true" />}>{viewFor(route, pane)}</Suspense>
         </ErrorBoundary>
       </section>
     </PaneContext.Provider>
