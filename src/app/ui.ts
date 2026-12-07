@@ -46,7 +46,10 @@ export interface Confirm {
   body: string;
   confirmLabel: string;
   danger?: boolean;
+  /** Return false to keep this confirmation open and skip its action. */
+  onAccept?: () => boolean;
   onConfirm: () => void;
+  onCancel?: () => void;
 }
 
 export interface Toast {
@@ -95,19 +98,18 @@ export function getUi(): UiState {
   return state;
 }
 
+export function subscribeUi(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 export function setUi(patch: Partial<UiState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
 }
 
 export function useUi(): UiState {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => state,
-  );
+  return useSyncExternalStore(subscribeUi, () => state);
 }
 
 export function openDialog(dialog: Dialog): void {

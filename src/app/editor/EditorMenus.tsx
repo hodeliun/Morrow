@@ -64,6 +64,13 @@ import { ListLettered } from './icons';
 import { TEXT_ALIGNS } from './extensions';
 import type { TextAlign } from './extensions';
 import { columnAt, moveColumn } from './ColumnGrip';
+import {
+  columnRemovalTargetAt,
+  createPreservingColumnRemovalTransaction,
+  isDefaultEmptyColumn,
+} from './columnRemoval';
+import type { ColumnRemovalTarget } from './columnRemoval';
+import { closeColumnWidthResizeHistory } from './columnResize';
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { pageIdFromHref } from '../../core/links';
@@ -86,7 +93,8 @@ import { clearBlockSelection, selectedBlocks } from './BlockSelect';
 import type { BlockRange } from './BlockSelect';
 import { turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
-import { openDialog, toast } from '../ui';
+import { closeConfirm, confirmAction, getUi, openDialog, subscribeUi, toast } from '../ui';
+import type { Confirm } from '../ui';
 import { getSession } from '../workspace';
 import { colorLabel } from '../i18n/labels';
 
@@ -1259,6 +1267,236 @@ function currentKind(editor: Editor, pos: number): { kind: string; level: number
   return { kind: name, level: null };
 }
 
+function columnBlockPreview(block: PmNode): string {
+  const headings = [
+    t('slash.items.h1.title'),
+    t('slash.items.h2.title'),
+    t('slash.items.h3.title'),
+    t('slash.items.h4.title'),
+    t('slash.items.h5.title'),
+    t('slash.items.h6.title'),
+  ];
+  const name = block.type.name;
+  const label =
+    name === 'paragraph'
+      ? block.content.size === 0
+        ? t('editor.removeColumnEmptyParagraph')
+        : t('slash.items.text.title')
+      : name === 'heading'
+        ? headings[Math.max(0, Math.min(5, Number(block.attrs.level) - 1))]!
+        : name === 'bulletList'
+          ? t('slash.items.bullet.title')
+          : name === 'orderedList'
+            ? block.attrs.type === 'a'
+              ? t('slash.items.lettered.title')
+              : t('slash.items.ordered.title')
+            : name === 'taskList'
+              ? t('slash.items.task.title')
+              : name === 'blockquote'
+                ? t('slash.items.quote.title')
+                : name === 'codeBlock'
+                  ? t('slash.items.code.title')
+                  : name === 'blockMath'
+                    ? t('slash.items.math.title')
+                    : name === 'image'
+                      ? t('slash.items.image.title')
+                      : name === 'table'
+                        ? t('slash.items.table.title')
+                        : name === 'columns'
+                          ? t('editor.columns')
+                          : name;
+  const text =
+    block.textContent.trim() || (typeof block.attrs.alt === 'string' ? block.attrs.alt.trim() : '');
+  const excerpt = text.replace(/\s+/g, ' ').slice(0, 72);
+  const suffix = text.length > excerpt.length ? '…' : '';
+  const blockId = typeof block.attrs.blockId === 'string' ? block.attrs.blockId : '';
+  const hasOtherAttributes = Object.entries(block.attrs).some(
+    ([key, value]) => key !== 'blockId' && value !== null && value !== undefined,
+  );
+  return [
+    excerpt ? label + ': ' + excerpt + suffix : label,
+    blockId ? '^' + blockId : '',
+    hasOtherAttributes ? '(' + t('editor.removeColumnFormatted') + ')' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function columnRemovalPreview(column: PmNode): string {
+  const blocks: PmNode[] = [];
+  column.forEach((block) => blocks.push(block));
+  const preview = blocks.slice(0, 3).map(columnBlockPreview);
+  if (blocks.length > preview.length)
+    preview.push(t('editor.removeColumnMore', { count: blocks.length - preview.length }));
+  return preview.join('; ');
+}
+
+function removeColumnFromMenu(editor: Editor, position: number, target: ColumnRemovalTarget): void {
+  if (editor.isDestroyed || !editor.isEditable) return;
+  const expectedDoc = editor.state.doc;
+  const expectedSelection = editor.state.selection;
+  const isCurrentTarget = () => {
+    if (
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      editor.state.doc !== expectedDoc ||
+      editor.state.selection !== expectedSelection
+    ) {
+      return false;
+    }
+    const current = columnRemovalTargetAt(editor.state, position);
+    return Boolean(
+      current &&
+      current.columnsPosition === target.columnsPosition &&
+      current.index === target.index &&
+      current.columns === target.columns &&
+      current.column === target.column,
+    );
+  };
+  if (!isCurrentTarget()) return;
+
+  if (isDefaultEmptyColumn(target.column)) {
+    const transaction = createPreservingColumnRemovalTransaction(editor.state, target);
+    if (!transaction) return;
+    editor.view.dispatch(transaction);
+    editor.view.dispatch(closeColumnWidthResizeHistory(editor.state.tr));
+    editor.view.focus();
+    return;
+  }
+
+  // Refuse this action before opening a confirmation when Markdown cannot represent the projection.
+  const transaction = createPreservingColumnRemovalTransaction(editor.state, target);
+  if (!transaction) return;
+
+  const destination =
+    target.columns.childCount === 2
+      ? t('editor.removeColumnAfterSurvivor')
+      : t('editor.removeColumnAfterGroup');
+  let invalidated = false;
+  let accepted = false;
+  let disposed = false;
+  let observer: MutationObserver | null = null;
+  let stopUi = () => {};
+  const flushEditabilityChanges = () => {
+    const records = observer?.takeRecords() ?? [];
+    if (
+      records.some(
+        (record) => record.attributeName === 'contenteditable' && record.oldValue?.toLowerCase() === 'false',
+      ) ||
+      !editor.isEditable
+    ) {
+      invalidated = true;
+    }
+  };
+  const cleanupConfirmation = () => {
+    if (disposed) return;
+    flushEditabilityChanges();
+    disposed = true;
+    observer?.disconnect();
+    observer = null;
+    stopUi();
+    stopUi = () => {};
+    editor.off('transaction', onEditorTransaction);
+    editor.off('update', onEditorUpdate);
+    editor.off('destroy', onEditorDestroy);
+  };
+  const invalidate = () => {
+    invalidated = true;
+    cleanupConfirmation();
+    if (getUi().confirm === confirmation) closeConfirm();
+  };
+  const onEditorTransaction = () => {
+    if (editor.state.doc !== expectedDoc || editor.state.selection !== expectedSelection) invalidate();
+  };
+  const onEditorUpdate = () => {
+    if (!editor.isEditable) invalidate();
+  };
+  const onEditorDestroy = () => {
+    invalidated = true;
+    cleanupConfirmation();
+    if (getUi().confirm === confirmation) closeConfirm();
+  };
+  const commit = (afterDialogClose = false) => {
+    flushEditabilityChanges();
+    if (!accepted || getUi().confirm !== null || invalidated || !isCurrentTarget()) {
+      cleanupConfirmation();
+      if (getUi().confirm === confirmation) closeConfirm();
+      return;
+    }
+    cleanupConfirmation();
+    if (getUi().confirm === confirmation) closeConfirm();
+    editor.view.dispatch(transaction);
+    editor.view.dispatch(closeColumnWidthResizeHistory(editor.state.tr));
+    const restoreEditorFocus = () => {
+      const ui = getUi();
+      if (
+        editor.isDestroyed ||
+        !editor.isEditable ||
+        !editor.view.dom.isConnected ||
+        ui.dialog !== null ||
+        ui.confirm !== null ||
+        Boolean(document.activeElement?.closest('[role="dialog"]'))
+      ) {
+        return;
+      }
+      editor.view.focus();
+    };
+    if (afterDialogClose) requestAnimationFrame(restoreEditorFocus);
+    else restoreEditorFocus();
+  };
+  const confirmation: Confirm = {
+    title: t('editor.removeColumnConfirmTitle'),
+    body: t('editor.removeColumnConfirmBody', {
+      destination,
+      preview: columnRemovalPreview(target.column),
+    }),
+    confirmLabel: t('editor.removeColumnConfirmButton'),
+    danger: true,
+    onAccept: () => {
+      if (getUi().confirm !== confirmation) {
+        invalidated = true;
+        cleanupConfirmation();
+        return false;
+      }
+      flushEditabilityChanges();
+      if (invalidated || !isCurrentTarget()) {
+        invalidate();
+        return false;
+      }
+      accepted = true;
+      return true;
+    },
+    onConfirm: () => commit(true),
+    onCancel: () => {
+      invalidated = true;
+      cleanupConfirmation();
+    },
+  };
+  if (typeof MutationObserver !== 'undefined') {
+    observer = new MutationObserver((records) => {
+      const wasRevoked = records.some(
+        (record) => record.attributeName === 'contenteditable' && record.oldValue?.toLowerCase() === 'false',
+      );
+      if (wasRevoked || !editor.isEditable) invalidate();
+    });
+    observer.observe(editor.view.dom, {
+      attributes: true,
+      attributeFilter: ['contenteditable'],
+      attributeOldValue: true,
+    });
+  }
+  editor.on('transaction', onEditorTransaction);
+  editor.on('update', onEditorUpdate);
+  editor.on('destroy', onEditorDestroy);
+  stopUi = subscribeUi(() => {
+    if (getUi().confirm !== confirmation) {
+      if (!accepted) invalidated = true;
+      cleanupConfirmation();
+    }
+  });
+  confirmAction(confirmation);
+}
+
 export function BlockMenu({
   editor,
   request,
@@ -1305,6 +1543,12 @@ export function BlockMenu({
   const background = range
     ? null
     : ((editor.state.doc.nodeAt(request.pos)?.attrs.backgroundColor as ColorName | null | undefined) ?? null);
+  const columnRemoval = range ? null : columnRemovalTargetAt(editor.state, request.pos);
+  const canRemoveColumn = Boolean(
+    editor.isEditable &&
+    columnRemoval &&
+    createPreservingColumnRemovalTransaction(editor.state, columnRemoval),
+  );
   const entries: MenuEntry[] = [
     { heading: t('editor.turnInto') },
     {
@@ -1462,6 +1706,16 @@ export function BlockMenu({
                 label: t('editor.moveColumnRight'),
                 icon: ArrowRight,
                 onSelect: () => moveColumn(editor.state, editor.view.dispatch, request.pos, column.index + 1),
+              },
+            ]
+          : []),
+        ...(canRemoveColumn && columnRemoval
+          ? [
+              {
+                label: t('editor.removeColumn'),
+                icon: Trash2,
+                danger: true,
+                onSelect: () => removeColumnFromMenu(editor, request.pos, columnRemoval),
               },
             ]
           : []),

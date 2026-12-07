@@ -5,7 +5,7 @@ import { foldText } from '../../core/search';
 import { ancestorsOf, childrenOf, flattenTree, isDescendantOf } from '../../core/tree';
 import { allActions, formatShortcut } from '../actions';
 import { expandPage, movePage } from '../operations';
-import { closeConfirm, closeDialog, useUi } from '../ui';
+import { closeConfirm, closeDialog, getUi, useUi } from '../ui';
 import type { Confirm } from '../ui';
 import { run, useWorkspace } from '../workspace';
 import { CaptureDialog } from './CaptureDialog';
@@ -48,24 +48,33 @@ export function Dialogs() {
 
 function ConfirmDialog({ confirm }: { confirm: Confirm }) {
   const { t } = useTranslation();
+  const cancel = () => {
+    if (getUi().confirm !== confirm) return;
+    closeConfirm();
+    confirm.onCancel?.();
+  };
+  const accept = () => {
+    if (getUi().confirm !== confirm) return;
+    if (confirm.onAccept && !confirm.onAccept()) return;
+    if (getUi().confirm !== confirm) return;
+    closeConfirm();
+    confirm.onConfirm();
+  };
   return (
     <Dialog
       title={confirm.title}
       size="small"
-      onClose={closeConfirm}
+      onClose={cancel}
       footer={
         <>
-          <button type="button" className="button" onClick={closeConfirm}>
+          <button type="button" className="button" onClick={cancel}>
             {t('common.cancel')}
           </button>
           <button
             type="button"
             className={`button ${confirm.danger ? 'danger-solid' : 'primary'}`}
             data-autofocus
-            onClick={() => {
-              closeConfirm();
-              confirm.onConfirm();
-            }}
+            onClick={accept}
           >
             {confirm.confirmLabel}
           </button>
