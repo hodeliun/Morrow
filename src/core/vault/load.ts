@@ -283,6 +283,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     page.cover = read.cover;
     if (read.kind) page.kind = read.kind;
     page.tags = read.tags;
+    page.controls = read.controls;
     page.database = read.database;
     page.extra = read.extra;
     sources.set(id, read.source);

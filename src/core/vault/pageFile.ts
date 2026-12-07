@@ -11,6 +11,7 @@ import { validateVaultFilePath } from '../vaultFiles';
 import { MAX_RICH_CELL_LENGTH } from '../richCell';
 import { isRecord } from '../doc';
 import { normalizeDatabase } from '../migrations';
+import { normalizeNamedControls } from '../controls';
 import {
   COLORS,
   displayTitle,
@@ -27,6 +28,7 @@ import type {
   DatabaseDef,
   PageKind,
   PageMeta,
+  NamedControlDef,
   PropDef,
   PropValue,
   SelectOption,
@@ -44,9 +46,11 @@ import type { NoteStyle } from '../noteStyle';
 
 export { MANAGED_KEYS };
 const FILE_KINDS = new Set<PageKind>(['journal', 'templates', 'database']);
+const RESERVED_MANAGED_PROPERTY_NAMES = new Set([...MANAGED_KEYS].map((key) => key.toLocaleLowerCase()));
 // a database property can not use a name morrow already gives a meaning to
 export function reservedPropertyName(name: string): boolean {
-  return MANAGED_KEYS.has(name.trim()) || name.trim() === 'aliases';
+  const clean = name.trim().toLocaleLowerCase();
+  return RESERVED_MANAGED_PROPERTY_NAMES.has(clean) || clean === 'aliases';
 }
 
 export interface PageSource {
@@ -68,6 +72,7 @@ export interface ReadPage {
   cover: string | null;
   kind: PageKind | null;
   tags: string[];
+  controls: NamedControlDef[];
   database: DatabaseDef | null;
   // every frontmatter value, property values are mapped once the parent database is known
   data: Record<string, unknown>;
@@ -91,6 +96,7 @@ export function readPageText(text: string): ReadPage {
   const extra: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) if (!MANAGED_KEYS.has(key)) extra[key] = value;
   const database = kind === 'database' ? normalizeDatabase(data.database) : null;
+  const controls = normalizeNamedControls(data.morrowControls);
   if (
     database &&
     isRecord(data.polarisDados) &&
@@ -111,6 +117,7 @@ export function readPageText(text: string): ReadPage {
     cover: validCover(data.cover),
     kind,
     tags: readTags(data.tags ?? data.tag),
+    controls: controls ?? [],
     database,
     data,
     extra,
@@ -123,7 +130,7 @@ export function readPageText(text: string): ReadPage {
       aliases,
     },
     body: split.body,
-    error: split.error,
+    error: split.error ?? (controls === null ? 'Named control metadata is invalid.' : null),
   };
 }
 
@@ -143,6 +150,8 @@ export function managedFrontmatter(
   if (title !== impliedTitle(fileBase, page.dailyDate)) out.set('title', title);
   if (page.icon && page.kind !== 'canvas') out.set('icon', page.icon);
   if (page.cover && page.kind !== 'canvas') out.set('cover', page.cover);
+  const controls = page.controls ?? [];
+  if (controls.length > 0 && page.kind !== 'canvas') out.set('morrowControls', controls);
   if (FILE_KINDS.has(page.kind)) out.set('kind', page.kind);
   if (page.tags.length > 0) out.set('tags', [...page.tags]);
   for (const prop of parentDatabase?.properties ?? []) {
@@ -201,6 +210,7 @@ function preserveEquivalentManagedValues(
     { keys: ['icon'], same: sameValue(original.icon, managed.get('icon') ?? null) },
     { keys: ['cover'], same: sameValue(original.cover, validCover(managed.get('cover'))) },
     { keys: ['kind'], same: sameValue(original.kind, managed.get('kind') ?? null) },
+    { keys: ['morrowControls'], same: sameValue(original.controls ?? [], managed.get('morrowControls') ?? []) },
     {
       keys: ['tag', 'tags'],
       same: sameValue(original.tags, readTags(managed.get('tags') ?? managed.get('tag'))),

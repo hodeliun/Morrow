@@ -10,6 +10,7 @@ import { t } from '../i18n';
 import { createPage, openToday } from '../operations';
 import { navigate, openPage } from '../router';
 import { getSession, getState, run } from '../workspace';
+import { registerUndoEditor } from './commits';
 import { createExtensions } from './extensions';
 
 const SAVE_AFTER_MS = 400;
@@ -66,6 +67,11 @@ export function SyncedBlock({
       timer.current = setTimeout(() => save((current.getJSON().content ?? []) as DocNode[]), SAVE_AFTER_MS);
     },
   });
+
+  useEffect(() => {
+    if (!editor) return;
+    return registerUndoEditor(editor);
+  }, [editor]);
 
   const save = (blocks: DocNode[]) => {
     const source = getState().docs[sourceId];
