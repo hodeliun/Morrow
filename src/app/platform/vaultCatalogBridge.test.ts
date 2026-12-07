@@ -67,6 +67,58 @@ describe('vault metadata page session', () => {
     expect(requests).toEqual([{ path: 'Media/Photo.png', generation: 39 }]);
   });
 
+  it('keeps PDF reads bound to the authorized generation and rejects same-path bytes after a vault switch', async () => {
+    const delayedRead = deferred<{ status: 'ready'; data: Uint8Array | null }>();
+    const requests: Array<{ path: string; generation: number }> = [];
+    const session = createVaultFilePageSession(
+      (request) => Promise.resolve(page(request.generation, 'unused')),
+      undefined,
+      undefined,
+      (request) => {
+        requests.push(request);
+        return delayedRead.promise;
+      },
+    );
+    const firstOpen = session.beginTransition();
+    session.acceptTransition(firstOpen, { generation: 39, sessionGeneration: 39 });
+    const delayed = session.readPdfAtGeneration('Media/Official.pdf', 39);
+
+    const secondOpen = session.beginTransition();
+    session.acceptTransition(secondOpen, { generation: 40, sessionGeneration: 40 });
+    delayedRead.resolve({ status: 'ready', data: new Uint8Array([1, 2, 3]) });
+
+    await expect(delayed).resolves.toEqual({ generation: 40, status: 'stale', data: null });
+    await expect(session.readPdfAtGeneration('Media/Photo.png', 40)).resolves.toEqual({
+      generation: 40,
+      status: 'invalidResource',
+      data: null,
+    });
+    await expect(session.readPdfAtGeneration('../outside.pdf', 40)).resolves.toMatchObject({
+      status: 'invalidResource',
+      data: null,
+    });
+    expect(requests).toEqual([{ path: 'Media/Official.pdf', generation: 39 }]);
+  });
+
+  it('preserves exact catalog PDF paths through the limited reader seam', async () => {
+    const requests: Array<{ path: string; generation: number }> = [];
+    const session = createVaultFilePageSession(
+      (request) => Promise.resolve(page(request.generation, 'unused')),
+      undefined,
+      undefined,
+      async (request) => {
+        requests.push(request);
+        return { status: 'ready', data: new Uint8Array([1]) };
+      },
+    );
+    const open = session.beginTransition();
+    session.acceptTransition(open, { generation: 39, sessionGeneration: 39 });
+    const exactPath = ' Manuals/Official Report.PDF';
+
+    await expect(session.readPdfAtGeneration(exactPath, 39)).resolves.toMatchObject({ status: 'ready' });
+    expect(requests).toEqual([{ path: exactPath, generation: 39 }]);
+  });
+
   it('passes exact catalog image paths longer than cell paths through the authorized bridge', async () => {
     const requests: Array<{ path: string; generation: number }> = [];
     const session = createVaultFilePageSession(

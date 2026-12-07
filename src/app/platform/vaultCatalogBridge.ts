@@ -4,9 +4,11 @@ import type {
   VaultFilePage,
   VaultImageReadResult,
   VaultImageReadStatus,
+  VaultPdfReadResult,
+  VaultPdfReadStatus,
 } from './desktop';
 import { internalViewerForExtension } from './fileOpening';
-import { validateVaultCatalogImagePath } from '../../core/vaultFiles';
+import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../../core/vaultFiles';
 
 export interface VaultFilePageRequest {
   directory: string;
@@ -32,6 +34,11 @@ export interface VaultImageReadRequest {
   generation: number;
 }
 
+export interface VaultPdfReadRequest {
+  path: string;
+  generation: number;
+}
+
 export function usesLegacyMobileSystemOpen(
   platform: string,
   action: VaultFileAction,
@@ -45,6 +52,9 @@ type InvokeVaultFileAction = (request: VaultFileActionRequest) => Promise<VaultF
 type InvokeVaultImageRead = (
   request: VaultImageReadRequest,
 ) => Promise<{ status: VaultImageReadStatus; data: Uint8Array | null }>;
+type InvokeVaultPdfRead = (
+  request: VaultPdfReadRequest,
+) => Promise<{ status: VaultPdfReadStatus; data: Uint8Array | null }>;
 
 const stalePage = (generation: number): VaultFilePage => ({
   generation,
@@ -63,6 +73,7 @@ export function createVaultFilePageSession(
   invokePage: InvokeVaultFilePage,
   invokeAction?: InvokeVaultFileAction,
   invokeImageRead?: InvokeVaultImageRead,
+  invokePdfRead?: InvokeVaultPdfRead,
 ) {
   let epoch = 0;
   let generationFloor = 0;
@@ -224,6 +235,43 @@ export function createVaultFilePageSession(
     };
   }
 
+  async function readPdfAtGeneration(path: string, requestedGeneration: number): Promise<VaultPdfReadResult> {
+    const requestEpoch = epoch;
+    const requestGeneration = generation;
+    if (
+      requestGeneration === null ||
+      requestedGeneration !== requestGeneration ||
+      !isSafeGeneration(requestedGeneration)
+    ) {
+      return { generation: requestGeneration ?? generationFloor, status: 'stale', data: null };
+    }
+    if (!validateVaultCatalogPdfPath(path).ok || internalViewerForExtension(path) !== 'pdf') {
+      return { generation: requestGeneration, status: 'invalidResource', data: null };
+    }
+    if (!invokePdfRead) {
+      return { generation: requestGeneration, status: 'unavailable', data: null };
+    }
+
+    let result: Awaited<ReturnType<InvokeVaultPdfRead>>;
+    try {
+      result = await invokePdfRead({ path, generation: requestGeneration });
+    } catch {
+      if (epoch !== requestEpoch || generation !== requestGeneration) {
+        return { generation: generation ?? generationFloor, status: 'stale', data: null };
+      }
+      return { generation: requestGeneration, status: 'failed', data: null };
+    }
+
+    if (epoch !== requestEpoch || generation !== requestGeneration) {
+      return { generation: generation ?? generationFloor, status: 'stale', data: null };
+    }
+    return {
+      generation: requestGeneration,
+      status: result.status,
+      data: result.status === 'ready' ? result.data : null,
+    };
+  }
+
   return {
     beginTransition,
     acceptTransition,
@@ -232,6 +280,7 @@ export function createVaultFilePageSession(
     openFile,
     openFileAtGeneration,
     readImageAtGeneration,
+    readPdfAtGeneration,
     currentGeneration: () => generation,
     subscribeGeneration(listener: () => void) {
       generationListeners.add(listener);

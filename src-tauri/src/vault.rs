@@ -40,6 +40,7 @@ static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 use crate::vault_catalog::VaultFileActionStatus;
 pub use crate::vault_catalog::{
     FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage, VaultImageReadStatus,
+    VaultPdfReadStatus,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -370,6 +371,32 @@ pub fn read_catalog_image(
     let bytes = vault_catalog::read_image(&snapshot, relative)?;
     if session_generation() != generation {
         return Err(VaultImageReadStatus::Stale);
+    }
+    Ok(bytes)
+}
+
+pub fn read_catalog_pdf(
+    generation: u64,
+    relative: &str,
+) -> std::result::Result<Vec<u8>, VaultPdfReadStatus> {
+    let _transition = SESSION_TRANSITION
+        .lock()
+        .map_err(|_| VaultPdfReadStatus::Failed)?;
+    if session_generation() != generation {
+        return Err(VaultPdfReadStatus::Stale);
+    }
+    let snapshot = metadata_snapshot(generation).map_err(|status| match status {
+        FilePageStatus::NotFound => VaultPdfReadStatus::NotFound,
+        FilePageStatus::Blocked => VaultPdfReadStatus::Blocked,
+        FilePageStatus::Unavailable => VaultPdfReadStatus::Unavailable,
+        FilePageStatus::Stale => VaultPdfReadStatus::Stale,
+        FilePageStatus::IoError | FilePageStatus::Ready | FilePageStatus::Empty => {
+            VaultPdfReadStatus::Failed
+        }
+    })?;
+    let bytes = vault_catalog::read_pdf(&snapshot, relative)?;
+    if session_generation() != generation {
+        return Err(VaultPdfReadStatus::Stale);
     }
     Ok(bytes)
 }
@@ -1603,6 +1630,49 @@ mod tests {
         );
         let third_page = list_metadata_page(third_generation, "", None, None);
         assert_eq!(third_page.entries[0].name, "a-1.bin");
+
+        close();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn catalog_pdf_reads_reject_a_stale_path_when_another_vault_has_the_same_name() {
+        let _session = session_guard();
+        let parent = std::env::temp_dir().join(format!(
+            "morrow-catalog-pdf-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let first_root = parent.join("vault-a");
+        let second_root = parent.join("vault-b");
+        fs::create_dir_all(first_root.join("Media")).unwrap();
+        fs::create_dir_all(second_root.join("Media")).unwrap();
+        fs::write(first_root.join("Media/official.pdf"), b"vault a PDF").unwrap();
+        fs::write(second_root.join("Media/official.pdf"), b"vault b PDF").unwrap();
+
+        let first_generation = open(&first_root.to_string_lossy(), |_| {}).unwrap();
+        assert_eq!(
+            read_catalog_pdf(first_generation, "Media/official.pdf").unwrap(),
+            b"vault a PDF"
+        );
+
+        let second_generation = open(&second_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(first_generation, second_generation);
+        assert_eq!(
+            read_catalog_pdf(first_generation, "Media/official.pdf").unwrap_err(),
+            VaultPdfReadStatus::Stale
+        );
+
+        let third_generation = open(&first_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(first_generation, third_generation);
+        assert_ne!(second_generation, third_generation);
+        assert_eq!(
+            read_catalog_pdf(first_generation, "Media/official.pdf").unwrap_err(),
+            VaultPdfReadStatus::Stale
+        );
+        assert_eq!(
+            read_catalog_pdf(third_generation, "Media/official.pdf").unwrap(),
+            b"vault a PDF"
+        );
 
         close();
         fs::remove_dir_all(parent).unwrap();

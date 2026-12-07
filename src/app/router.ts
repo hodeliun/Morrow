@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
-import { validateVaultCatalogImagePath } from '../core/vaultFiles';
+import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../core/vaultFiles';
 import { internalViewerForExtension } from './platform/fileOpening';
 import { activeHash, getTabs, showInMain, showInPane, showInSide, subscribeTabs, targetPane } from './tabs';
 import type { PaneId } from './tabs';
@@ -17,6 +17,7 @@ export type Route =
   | { name: 'files' }
   | { name: 'catalog' }
   | { name: 'image'; path: string; vaultId: string; originTabId?: string }
+  | { name: 'pdf'; path: string; vaultId: string; originTabId?: string }
   | { name: 'tags' }
   | { name: 'tag'; tag: string }
   | { name: 'graph'; focus: PageId | null }
@@ -77,6 +78,34 @@ export function parseRoute(hash: string): Route {
       };
     }
   }
+  if (parts[0] === 'pdf' && parts.length === 1) {
+    const params = new URLSearchParams(query);
+    const path = params.get('path') ?? '';
+    const vaultId = params.get('vault') ?? '';
+    const originTabId = params.get('from');
+    const checked = validateVaultCatalogPdfPath(path);
+    if (
+      checked.ok &&
+      internalViewerForExtension(checked.value) === 'pdf' &&
+      vaultId.trim().length > 0 &&
+      vaultId.length <= 256 &&
+      !hasControlCharacters(vaultId) &&
+      (!params.has('from') ||
+        (Boolean(originTabId) &&
+          originTabId!.length <= 128 &&
+          !hasControlCharacters(originTabId!))) &&
+      [...params.keys()].length === (params.has('from') ? 3 : 2) &&
+      params.has('path') &&
+      params.has('vault')
+    ) {
+      return {
+        name: 'pdf',
+        path: checked.value,
+        vaultId,
+        ...(originTabId ? { originTabId } : {}),
+      };
+    }
+  }
   if (parts[0] === 'tags' && parts[1])
     return { name: 'tag', tag: decodeURIComponent(parts.slice(1).join('/')) };
   if (parts[0] === 'tags') return { name: 'tags' };
@@ -111,6 +140,11 @@ export function routeHash(route: Route): string {
       return '#/files';
     case 'catalog':
       return '#/catalog';
+    case 'pdf': {
+      const params = new URLSearchParams({ path: route.path, vault: route.vaultId });
+      if (route.originTabId) params.set('from', route.originTabId);
+      return '#/pdf?' + params.toString();
+    }
     case 'image': {
       const params = new URLSearchParams({ path: route.path, vault: route.vaultId });
       if (route.originTabId) params.set('from', route.originTabId);

@@ -1038,6 +1038,14 @@ async fn vault_catalog_read_image(generation: u64, path: String) -> Res<Response
 }
 
 #[tauri::command]
+async fn vault_catalog_read_pdf(generation: u64, path: String) -> Res<Response> {
+    blocking(move || vault::read_catalog_pdf(generation, &path))
+        .await?
+        .map(Response::new)
+        .map_err(|status| format!("morrow-pdf:{status:?}"))
+}
+
+#[tauri::command]
 async fn vault_catalog_file_action(
     generation: u64,
     path: String,
@@ -1894,6 +1902,7 @@ pub fn run() {
             vault_list,
             vault_files_page,
             vault_catalog_read_image,
+            vault_catalog_read_pdf,
             vault_catalog_file_action,
             vault_open_applications,
             vault_open_file,

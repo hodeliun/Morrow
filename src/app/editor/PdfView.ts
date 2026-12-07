@@ -1,9 +1,21 @@
 // a pdf shown by morrow itself rather than the system's viewer, which differs on every system and can't be
 // added to. text can be highlighted, and the highlights are saved into the pdf as ordinary pdf highlights, so
 // other apps show them too. this module, and pdf.js with it, only loads once a page shows a pdf
-import { AnnotationEditorType, getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
+import {
+  AnnotationEditorType,
+  AnnotationMode,
+  getDocument,
+  GlobalWorkerOptions,
+  PasswordResponses,
+} from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { EventBus, PDFLinkService, PDFViewer } from 'pdfjs-dist/web/pdf_viewer.mjs';
+import {
+  EventBus,
+  FindState,
+  PDFFindController,
+  PDFLinkService,
+  PDFViewer,
+} from 'pdfjs-dist/web/pdf_viewer.mjs';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { t } from '../i18n';
@@ -68,6 +80,261 @@ const morrowL10n = {
 export interface PdfViewHandle {
   // saves what is left to save and lets the pdf go
   destroy(): Promise<void>;
+}
+
+export interface PdfReaderState {
+  pageNumber: number;
+  pageCount: number;
+  scale: number;
+  rotation: number;
+  matches: { current: number; total: number; state: 'pending' | 'found' | 'notFound' | null };
+}
+
+export interface PdfReaderHandle extends PdfViewHandle {
+  setPage(page: number): void;
+  zoomIn(): void;
+  zoomOut(): void;
+  fitWidth(): void;
+  rotateClockwise(): void;
+  search(query: string, direction?: 'next' | 'previous'): void;
+}
+
+export interface PdfReaderMount {
+  ready: Promise<PdfReaderHandle>;
+  destroy(): Promise<void>;
+}
+
+export interface PdfReaderMountOptions {
+  onPasswordRequest?: (request: { incorrect: boolean; submit(password: string): void }) => void;
+  onStateChange?: (state: PdfReaderState) => void;
+}
+
+/** Starts the dedicated, bounded PDF reader from bytes already authorized by the native catalog. */
+export function mountPdfBytes(
+  shell: HTMLElement,
+  source: Uint8Array,
+  options: PdfReaderMountOptions = {},
+): PdfReaderMount {
+  let disposed = false;
+  let loading: ReturnType<typeof getDocument> | null = null;
+  let frame: HTMLDivElement | null = null;
+  let reader: PdfReaderHandle | null = null;
+  let destroyPromise: Promise<void> | null = null;
+  let loadingDestroyPromise: Promise<void> | null = null;
+  let disposeReader: (() => Promise<void>) | null = null;
+  let cancelReady!: () => void;
+  const readyCancelled = new Promise<null>((resolve) => {
+    cancelReady = () => resolve(null);
+  });
+
+  const destroyLoading = () => {
+    if (!loadingDestroyPromise) {
+      loadingDestroyPromise = Promise.resolve()
+        .then(async () => {
+          await loading?.destroy();
+        })
+        .catch(() => undefined);
+    }
+    return loadingDestroyPromise;
+  };
+
+  const ready = (async (): Promise<PdfReaderHandle> => {
+    const dataUrl = (folder: string) => new URL(`pdfjs/${folder}/`, document.baseURI).href;
+    const task = getDocument({
+      data: new Uint8Array(source.slice()),
+      enableXfa: false,
+      cMapUrl: dataUrl('cmaps'),
+      cMapPacked: true,
+      standardFontDataUrl: dataUrl('standard_fonts'),
+      wasmUrl: dataUrl('wasm'),
+    });
+    loading = task;
+    task.onPassword = (submit: (password: string) => void, reason: number) => {
+      if (disposed) return;
+      options.onPasswordRequest?.({
+        incorrect: reason === PasswordResponses.INCORRECT_PASSWORD,
+        submit,
+      });
+    };
+    const pdf = await Promise.race([task.promise, readyCancelled]);
+    if (!pdf || disposed) throw new Error('stale');
+    const firstPage = await Promise.race([pdf.getPage(1), readyCancelled]);
+    if (!firstPage || disposed) throw new Error('stale');
+
+    const nextFrame = document.createElement('div');
+    nextFrame.className = 'pdf-frame';
+    const container = document.createElement('div');
+    container.className = 'pdf-scroll';
+    const viewerElement = document.createElement('div');
+    viewerElement.className = 'pdfViewer';
+    container.append(viewerElement);
+    nextFrame.append(container);
+    shell.append(nextFrame);
+    frame = nextFrame;
+
+    const eventBus = new EventBus();
+    const linkService = new PDFLinkService({ eventBus });
+    linkService.externalLinkEnabled = false;
+    const findController = new PDFFindController({ eventBus, linkService });
+    const viewer = new PDFViewer({
+      container,
+      viewer: viewerElement,
+      eventBus,
+      linkService,
+      findController,
+      l10n: morrowL10n as never,
+      // ENABLE renders saved markup annotations; ENABLE_FORMS turns annotation widgets into controls.
+      annotationMode: AnnotationMode.ENABLE,
+      annotationEditorMode: AnnotationEditorType.DISABLE,
+      enablePermissions: false,
+    });
+    linkService.setViewer(viewer);
+
+    let findState: PdfReaderState['matches']['state'] = null;
+    let matches = { current: 0, total: 0 };
+    let query = '';
+    const state = (): PdfReaderState => ({
+      pageNumber: viewer.currentPageNumber || 1,
+      pageCount: viewer.pagesCount,
+      scale: viewer.currentScale || 1,
+      rotation: viewer.pagesRotation,
+      matches: { ...matches, state: findState },
+    });
+    const notifyState = () => {
+      if (!disposed) options.onStateChange?.(state());
+    };
+    const onPageChange = () => notifyState();
+    const onScaleChange = () => notifyState();
+    const onRotationChange = () => notifyState();
+    const onMatchesCount = ({ matchesCount }: { matchesCount: { current: number; total: number } }) => {
+      matches = { ...matchesCount };
+      notifyState();
+    };
+    const onFindState = ({
+      state: nextState,
+      matchesCount,
+    }: {
+      state: number;
+      matchesCount: { current: number; total: number };
+    }) => {
+      matches = { ...matchesCount };
+      findState =
+        nextState === FindState.PENDING
+          ? 'pending'
+          : nextState === FindState.FOUND || nextState === FindState.WRAPPED
+            ? 'found'
+            : nextState === FindState.NOT_FOUND
+              ? 'notFound'
+              : null;
+      notifyState();
+    };
+    eventBus.on('pagechanging', onPageChange);
+    eventBus.on('scalechanging', onScaleChange);
+    eventBus.on('rotationchanging', onRotationChange);
+    eventBus.on('updatefindmatchescount', onMatchesCount);
+    eventBus.on('updatefindcontrolstate', onFindState);
+
+    const fit = () => {
+      if (viewer.pagesCount && container.offsetParent && container.clientWidth > 0)
+        viewer.currentScaleValue = 'page-width';
+    };
+    const onPagesInit = () => {
+      fit();
+      notifyState();
+    };
+    eventBus.on('pagesinit', onPagesInit);
+    const resize = new ResizeObserver(fit);
+    resize.observe(container);
+
+    let readerDestroyed: Promise<void> | null = null;
+    const destroyReader = () => {
+      if (!readerDestroyed) {
+        disposed = true;
+        cancelReady();
+        try {
+          resize.disconnect();
+          eventBus.off('pagesinit', onPagesInit);
+          eventBus.off('pagechanging', onPageChange);
+          eventBus.off('scalechanging', onScaleChange);
+          eventBus.off('rotationchanging', onRotationChange);
+          eventBus.off('updatefindmatchescount', onMatchesCount);
+          eventBus.off('updatefindcontrolstate', onFindState);
+          viewer.setDocument(null as never);
+        } finally {
+          try {
+            linkService.setDocument(null, null);
+          } finally {
+            nextFrame.remove();
+            void destroyLoading();
+            readerDestroyed = Promise.resolve();
+          }
+        }
+      }
+      return readerDestroyed;
+    };
+    disposeReader = destroyReader;
+    viewer.setDocument(pdf);
+    linkService.setDocument(pdf, null);
+    notifyState();
+    const handle: PdfReaderHandle = {
+      setPage(page) {
+        if (Number.isSafeInteger(page) && page >= 1 && page <= viewer.pagesCount) linkService.goToPage(page);
+      },
+      zoomIn: () => viewer.increaseScale(),
+      zoomOut: () => viewer.decreaseScale(),
+      fitWidth: () => {
+        viewer.currentScaleValue = 'page-width';
+      },
+      rotateClockwise: () => {
+        viewer.pagesRotation = (viewer.pagesRotation + 90) % 360;
+      },
+      search(nextQuery, direction = 'next') {
+        const isNewQuery = nextQuery !== query;
+        query = nextQuery;
+        eventBus.dispatch('find', {
+          source: findController,
+          type: isNewQuery ? '' : 'again',
+          query,
+          phraseSearch: true,
+          caseSensitive: false,
+          entireWord: false,
+          highlightAll: true,
+          findPrevious: direction === 'previous',
+        });
+      },
+      destroy() {
+        return destroyReader();
+      },
+    };
+    reader = handle;
+    return handle;
+  })();
+
+  return {
+    ready,
+    destroy() {
+      if (!destroyPromise) {
+        disposed = true;
+        cancelReady();
+        destroyPromise = (async () => {
+          try {
+            if (reader)
+              await Promise.resolve()
+                .then(() => reader!.destroy())
+                .catch(() => undefined);
+            else if (disposeReader)
+              await Promise.resolve()
+                .then(() => disposeReader!())
+                .catch(() => undefined);
+          } finally {
+            frame?.remove();
+            void destroyLoading();
+          }
+        })();
+      }
+      return destroyPromise;
+    },
+  };
 }
 
 export async function mountPdf(

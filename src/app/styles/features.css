@@ -783,6 +783,114 @@ td[data-fill-preview-value]::after {
   width: 100%;
   min-height: min(72vh, 760px);
 }
+.view.vault-pdf-view.media-pdf {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.view.vault-pdf-view.media-pdf > .file-preview-pdf {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.view.vault-pdf-view.media-pdf .pdf-frame {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+}
+.vault-pdf-status {
+  flex: 0 0 auto;
+  align-self: center;
+  margin: auto 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.vault-pdf-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.vault-pdf-page-control,
+.vault-pdf-zoom-control,
+.vault-pdf-search-control {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+.vault-pdf-page-control {
+  flex: 0 0 auto;
+}
+.vault-pdf-page-control input[type='number'] {
+  width: 4.25em;
+  min-width: 3em;
+}
+.vault-pdf-zoom-control {
+  flex: 0 0 auto;
+}
+.vault-pdf-search-control {
+  flex: 1 1 15rem;
+  margin-left: auto;
+}
+.vault-pdf-search-control input[type='search'] {
+  flex: 1 1 8rem;
+  min-width: 6rem;
+  width: 100%;
+}
+.vault-pdf-search-count {
+  flex: 0 0 auto;
+  min-width: 3.5em;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+.vault-pdf-password-overlay {
+  position: absolute;
+  z-index: 20;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  backdrop-filter: blur(2px);
+}
+.vault-pdf-password-dialog {
+  width: min(30rem, 100%);
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-dialog);
+}
+.vault-pdf-password-dialog h2 {
+  margin: 0 0 8px;
+  font-size: var(--text-lg);
+}
+.vault-pdf-password-dialog p {
+  margin: 0 0 14px;
+  color: var(--text-muted);
+}
+.vault-pdf-password-dialog form {
+  display: grid;
+  gap: 8px;
+}
+.vault-pdf-password-dialog input {
+  width: 100%;
+}
+@media (max-width: 720px) {
+  .vault-pdf-search-control {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+}
 .vault-image-view {
   min-width: 0;
   min-height: 0;
