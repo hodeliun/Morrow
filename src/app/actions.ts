@@ -82,6 +82,7 @@ import { getPreferences, resolvedTheme, setPreferences } from './platform/prefer
 import { activeRoute, navigate } from './router';
 import { pluginActions } from './plugins/registry';
 import { openBuiltinLinkedViewPicker } from './dados/builtinDados';
+import { webTabIdFromHash } from './routeIds';
 import { getUi, openDialog, setUi, toast } from './ui';
 import { t } from './i18n';
 import { getState } from './workspace';
@@ -146,7 +147,10 @@ export const ACTIONS: Action[] = [
     group: 'View',
     icon: Plus,
     keywords: 'tabs split',
-    run: () => openTab(activeHash()),
+    run: () => {
+      if (webTabIdFromHash(activeHash())) toast(t('browserTab.duplicateSplitUnsupported'));
+      else openTab(activeHash());
+    },
   },
   {
     id: 'tab.reopen',
@@ -192,6 +196,10 @@ export const ACTIONS: Action[] = [
     keywords: 'split pane side by side two pages columns',
     // the new side starts on the same page, with the search open to pick another one for it
     run: () => {
+      if (webTabIdFromHash(activeHash())) {
+        toast(t('browserTab.duplicateSplitUnsupported'));
+        return;
+      }
       openSide();
       setUi({ palette: true, paletteForSide: true });
     },

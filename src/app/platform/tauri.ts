@@ -5,6 +5,8 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   BackgroundSettings,
+  BrowserTabBounds,
+  BrowserTabEvent,
   DesktopBridge,
   VaultFileActionResult,
   VaultFilePage,
@@ -191,6 +193,20 @@ export function tauriBridge(): DesktopBridge | null {
     onZoom(listener) {
       zoomListeners.add(listener);
       return () => zoomListeners.delete(listener);
+    },
+    browserTabs: {
+      open: (tabId: string, address: string, bounds: BrowserTabBounds) =>
+        invoke<{ url: string }>('browser_tab_open', { tabId, address, bounds }),
+      navigate: (tabId: string, address: string) =>
+        invoke<{ url: string }>('browser_tab_navigate', { tabId, address }),
+      show: (tabId: string, bounds: BrowserTabBounds) =>
+        invoke('browser_tab_show', { tabId, bounds }),
+      hide: (tabId: string) => invoke('browser_tab_hide', { tabId }),
+      back: (tabId: string) => invoke('browser_tab_back', { tabId }),
+      forward: (tabId: string) => invoke('browser_tab_forward', { tabId }),
+      reload: (tabId: string) => invoke('browser_tab_reload', { tabId }),
+      close: (tabId: string) => invoke('browser_tab_close', { tabId }),
+      onEvent: (listener: (event: BrowserTabEvent) => void) => subscribe('browser-tab:update', listener),
     },
     setTheme: (theme, color) => void invoke('set_theme', { theme, color: color ?? null }),
     openExternal: (url) => invoke('open_external', { url }),

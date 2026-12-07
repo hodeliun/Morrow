@@ -7,6 +7,7 @@
 mod acp;
 mod ai;
 mod background;
+mod browser_tabs;
 mod cloud;
 #[cfg(target_os = "android")]
 mod device;
@@ -1562,6 +1563,23 @@ fn not_found() -> tauri::http::Response<Vec<u8>> {
         .expect("valid response")
 }
 
+fn file_protocol_webview_allowed(webview_label: &str) -> bool {
+    // Vault and local-media files belong to Morrow's main workspace. The quick-capture window
+    // does not render those resources, and remote child webviews must never reach this handler.
+    webview_label == "main"
+}
+
+fn file_protocol_response_for_webview(
+    webview_label: &str,
+    request: &tauri::http::Request<Vec<u8>>,
+    serve: impl FnOnce(&tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    if !file_protocol_webview_allowed(webview_label) {
+        return not_found();
+    }
+    serve(request)
+}
+
 // pictures, sound and video a page links to elsewhere on the computer play from where they are, without a
 // copy in the vault. only those kinds of file are ever served this way
 fn local_media_path(value: &str) -> Option<PathBuf> {
@@ -1784,8 +1802,17 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
-        .register_asynchronous_uri_scheme_protocol(FILE_SCHEME, |_context, request, responder| {
-            std::thread::spawn(move || responder.respond(serve_file(&request)));
+        .register_asynchronous_uri_scheme_protocol(FILE_SCHEME, |context, request, responder| {
+            // Copy the untrusted caller identity before leaving Tauri's callback. The allowlist
+            // check happens before `serve_file` can resolve a vault path or read any bytes.
+            let webview_label = context.webview_label().to_string();
+            std::thread::spawn(move || {
+                responder.respond(file_protocol_response_for_webview(
+                    &webview_label,
+                    &request,
+                    serve_file,
+                ))
+            });
         })
         .setup(|app| {
             paths::init_data_dir(app.path().app_config_dir().ok());
@@ -1842,6 +1869,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            browser_tabs::browser_tab_open,
+            browser_tabs::browser_tab_navigate,
+            browser_tabs::browser_tab_show,
+            browser_tabs::browser_tab_hide,
+            browser_tabs::browser_tab_back,
+            browser_tabs::browser_tab_forward,
+            browser_tabs::browser_tab_reload,
+            browser_tabs::browser_tab_close,
             close_ready,
             set_theme,
             set_zoom,
@@ -1955,6 +1990,60 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn file_protocol_authorizes_main_before_resolving_or_reading() {
+        let request = tauri::http::Request::builder()
+            .uri("morrow-file://localhost/vault/fixture.md")
+            .body(Vec::new())
+            .unwrap();
+        let served = Cell::new(false);
+        let denied = file_protocol_response_for_webview(
+            "morrow-web-00000000-0000-4000-8000-000000000000",
+            &request,
+            |_| {
+                served.set(true);
+                tauri::http::Response::builder()
+                    .status(200)
+                    .body(b"synthetic fixture".to_vec())
+                    .unwrap()
+            },
+        );
+        assert_eq!(denied.status(), 404);
+        assert!(
+            !served.get(),
+            "unauthorized labels must not call the resolver"
+        );
+        assert!(!file_protocol_webview_allowed("capture"));
+
+        let allowed = file_protocol_response_for_webview("main", &request, |_| {
+            served.set(true);
+            tauri::http::Response::builder()
+                .status(200)
+                .body(b"synthetic fixture".to_vec())
+                .unwrap()
+        });
+        assert_eq!(allowed.status(), 200);
+        assert_eq!(allowed.body(), b"synthetic fixture");
+        assert!(served.get());
+    }
+
+    #[test]
+    fn capabilities_exclude_dynamic_remote_webviews() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let webviews = config["webviews"].as_array().unwrap();
+        assert_eq!(webviews.len(), 2);
+        assert!(webviews.iter().any(|label| label == "main"));
+        assert!(webviews.iter().any(|label| label == "capture"));
+        assert!(config.get("remote").is_none());
+        assert!(!webviews.iter().any(|label| {
+            label
+                .as_str()
+                .is_some_and(|value| value.starts_with("morrow-web-"))
+        }));
+    }
 
     #[test]
     fn serves_local_media_in_parts() {

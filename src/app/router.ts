@@ -4,6 +4,7 @@ import { validateVaultCatalogImagePath } from '../core/vaultFiles';
 import { internalViewerForExtension } from './platform/fileOpening';
 import { activeHash, getTabs, showInMain, showInPane, showInSide, subscribeTabs, targetPane } from './tabs';
 import type { PaneId } from './tabs';
+import { WEB_TAB_ID, parseWebTabHash } from './routeIds';
 
 export type Route =
   | { name: 'home' }
@@ -23,7 +24,9 @@ export type Route =
   // deck is a page whose cards, with those of the pages inside it, are studied on their own
   | { name: 'review'; deck?: PageId | null }
   | { name: 'search'; query: string }
-  | { name: 'agent'; sessionId?: string | null };
+  | { name: 'agent'; sessionId?: string | null }
+  // the URL never goes in a persisted route; only this opaque identity does
+  | { name: 'web'; id: string };
 
 function hasControlCharacters(value: string): boolean {
   for (const character of value) {
@@ -34,6 +37,8 @@ function hasControlCharacters(value: string): boolean {
 }
 
 export function parseRoute(hash: string): Route {
+  const web = parseWebTabHash(hash);
+  if (web) return { name: 'web', id: web.id };
   const [path = '', query = ''] = hash.replace(/^#/, '').split('?');
   const parts = path.split('/').filter(Boolean);
   if (parts[0] === 'page' && parts[1]) {
@@ -128,6 +133,8 @@ export function routeHash(route: Route): string {
       return route.focus ? `#/graph/${encodeURIComponent(route.focus)}` : '#/graph';
     case 'agent':
       return route.sessionId ? `#/agent/${encodeURIComponent(route.sessionId)}` : '#/agent';
+    case 'web':
+      return WEB_TAB_ID.test(route.id) ? `#/web/${route.id}` : '#/';
     default:
       return '#/';
   }
