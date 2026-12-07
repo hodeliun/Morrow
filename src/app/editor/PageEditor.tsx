@@ -38,10 +38,20 @@ import {
   usePane,
 } from '../tabs';
 import { canFocusLaunchPosition } from '../readingFocus';
-import { getSession, getState, getWorkspaceSessionGeneration } from '../workspace';
+import {
+  getSession,
+  getState,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+} from '../workspace';
+import type { WorkspaceSession } from '../../storage/session';
 import type { BlockMenuRequest } from './BlockHandle';
 import { registerUndoEditor, setFocusedEditor } from './commits';
-import { registerPageEditorCoordinator } from './pageEditorCoordination';
+import {
+  isPageEditorInsertionPeerCurrent,
+  pageEditorInsertionPeerFor,
+  registerPageEditorCoordinator,
+} from './pageEditorCoordination';
 import type { PageEditorCoordinator } from './pageEditorCoordination';
 import { revealAt } from './Blocks';
 import { pageIdFromHref } from '../../core/links';
@@ -401,7 +411,13 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
   const [blockMenuOwner, setBlockMenuOwner] = useState<BlockMenuOwner | null>(null);
   const blockMenuRef = useRef<BlockMenuRequest | null>(null);
   const blockMenuOwnerRef = useRef<BlockMenuOwner | null>(null);
-  const editorOwnerRef = useRef<{ editor: Editor; pageId: Props['pageId'] } | null>(null);
+  const editorOwnerRef = useRef<{
+    editor: Editor;
+    pageId: Props['pageId'];
+    session: WorkspaceSession;
+    generation: number;
+    mutationFenceGeneration: number;
+  } | null>(null);
   const paneRef = useRef(pane);
   useLayoutEffect(() => {
     paneRef.current = pane;
@@ -411,13 +427,29 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
 
   const originIsCurrent = useCallback((owner: BlockMenuOwner): boolean => {
     if (owner.editor.isDestroyed) return false;
+    if (
+      owner.session.isClosed ||
+      owner.session.isMutationFenced ||
+      !isCurrentWorkspaceSession(owner.session, owner.generation) ||
+      !owner.editor.isEditable ||
+      !isPageEditorInsertionPeerCurrent(owner.editor, owner.peer)
+    )
+      return false;
     if (getUi().dialog || getUi().confirm || getUi().palette) return false;
     const currentEditorOwner = editorOwnerRef.current;
     if (
       currentEditorOwner?.editor !== owner.editor ||
       currentEditorOwner.pageId !== owner.pageId ||
+      currentEditorOwner.session !== owner.session ||
+      currentEditorOwner.generation !== owner.generation ||
+      currentEditorOwner.mutationFenceGeneration !== owner.mutationFenceGeneration ||
       pageId !== owner.pageId
     ) {
+      return false;
+    }
+    try {
+      if (!owner.session.pathOf(owner.pageId)) return false;
+    } catch {
       return false;
     }
     const editorDom = owner.editor.view.dom;
@@ -474,11 +506,24 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     }
     const paneId =
       sourceEditor.view.dom.closest<HTMLElement>('[data-pane]')?.dataset.pane ?? paneRef.current;
+    const peer = pageEditorInsertionPeerFor(sourceEditor);
+    if (
+      !peer ||
+      peer.session !== currentEditorOwner.session ||
+      peer.pageId !== currentEditorOwner.pageId ||
+      peer.pane !== paneId ||
+      !sourceEditor.isEditable
+    )
+      return;
     const owner: BlockMenuOwner = {
       editor: sourceEditor,
       pageId: currentEditorOwner.pageId,
       paneId,
       tabId: tabIdForPane(paneId),
+      session: currentEditorOwner.session,
+      generation: currentEditorOwner.generation,
+      mutationFenceGeneration: currentEditorOwner.mutationFenceGeneration,
+      peer,
       request,
       doc: sourceEditor.state.doc,
       selection: sourceEditor.state.selection,
@@ -737,9 +782,18 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
       onUpdate: coordinator.handleUpdate,
     });
 
-    const menuOwner = { editor: instance, pageId };
+    const menuOwner = {
+      editor: instance,
+      pageId,
+      session: getSession(),
+      generation: getWorkspaceSessionGeneration(),
+      mutationFenceGeneration: 0,
+    };
     const unregisterUndoEditor = registerUndoEditor(instance);
     editorOwnerRef.current = menuOwner;
+    const unsubscribeMutationFence = menuOwner.session.subscribeMutationFence(() => {
+      if (menuOwner.session.isMutationFenced) menuOwner.mutationFenceGeneration += 1;
+    });
     coordinator.attach(instance);
     instance.on('focus', () => setFocusedEditor(instance));
     setEditor(instance);
@@ -747,6 +801,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
 
     return () => {
       coordinator.dispose();
+      unsubscribeMutationFence();
       if (editorOwnerRef.current === menuOwner) editorOwnerRef.current = null;
       unregisterUndoEditor();
       if (coordinatorRef.current === coordinator) coordinatorRef.current = null;
@@ -972,6 +1027,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           pageTitle={displayTitle(getState().pages[pageId])}
           owner={blockMenuOwner ?? undefined}
           isOwner={() => Boolean(blockMenuOwner && isCurrentBlockMenuOwner(blockMenuOwner))}
+          isOriginCurrent={() => Boolean(blockMenuOwner && originIsCurrent(blockMenuOwner))}
           onClose={() => closeBlockMenu(blockMenuOwner, true)}
         />
       )}

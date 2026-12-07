@@ -8,7 +8,11 @@ import { MAX_ICON_LENGTH, newPageMeta } from '../model';
 import type { DocNode, PageId, PageMeta, WorkspaceState } from '../model';
 import { foldText } from '../search';
 import { compareSiblings } from '../tree';
-import { findUnrepresentablePageContent, hasUnrepresentableDatabaseSchema } from './compatibility';
+import {
+  findUnrepresentablePageContent,
+  hasUnrepresentableDatabaseSchema,
+  localImageAttachmentResolver,
+} from './compatibility';
 import type { Layout, Placement } from './layout';
 import { readPageText, takeProperties } from './pageFile';
 import type { PageSource } from './pageFile';
@@ -262,7 +266,9 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
       pages.set(id, page);
       continue;
     }
-    const protectionReason = findUnrepresentablePageContent(candidate.file.text);
+    const protectionReason = findUnrepresentablePageContent(candidate.file.text, {
+      resolveAttachmentHref: localImageAttachmentResolver(candidate.file.path, scan.others),
+    });
     if (protectionReason) {
       protectedPages.set(id, protectionReason);
       unreadable.push(id);

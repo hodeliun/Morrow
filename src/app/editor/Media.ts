@@ -3,15 +3,68 @@ import type { Editor } from '@tiptap/core';
 import type { Node as ProseNode, Slice } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
-import type { FileMeta } from '../../core/model';
+import type { FileMeta, PageId } from '../../core/model';
 import { mimeType } from '../../core/importer';
+import { imageWidthPercent } from '../../core/imageSizing';
+import { removeLegacyImageCrop } from '../../core/markdown/imageMarker';
+import { isImagePath } from '../../core/vault/paths';
+import { validateVaultFilePath } from '../../core/vaultFiles';
+import type { WorkspaceSession } from '../../storage/session';
 import { downloadFile, fileUrl, formatBytes, storeFiles } from '../platform/attachments';
 import { desktop, nativeFileUrl, openExternal } from '../platform/desktop';
 import { activeRoute } from '../router';
 import { selectedBlocks } from './BlockSelect';
-import { getSession } from '../workspace';
+import { getSession, getWorkspaceSessionGeneration, isCurrentWorkspaceSession } from '../workspace';
+import { canSerializeImageCaption } from './imageActionSafety';
 import { t } from '../i18n';
+import { toast } from '../ui';
 import type { PdfViewHandle } from './PdfView';
+import {
+  clampImagePercent,
+  imagePercentForDrag,
+  imagePercentForKeyboard,
+  imagePercentForWidth,
+  parseImageWidthPercent,
+} from './imageSizing';
+
+interface ImageActionTarget {
+  pageId: PageId | null;
+  session: WorkspaceSession;
+  generation: number;
+  isCurrent?: () => boolean;
+}
+
+function captureImageActionTarget(event: Event): ImageActionTarget | null {
+  const detail = (event as CustomEvent<Partial<ImageActionTarget>>).detail;
+  try {
+    const session = detail?.session ?? getSession();
+    const route = activeRoute();
+    const pageId =
+      typeof detail?.pageId === 'string' ? detail.pageId : route.name === 'page' ? route.id : null;
+    const generation =
+      typeof detail?.generation === 'number' ? detail.generation : getWorkspaceSessionGeneration();
+    return { pageId, session, generation, ...(detail?.isCurrent ? { isCurrent: detail.isCurrent } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+function isCurrentImageActionTarget(
+  target: ImageActionTarget | null,
+): target is ImageActionTarget & { pageId: PageId } {
+  if (
+    !target?.pageId ||
+    target.session.isClosed ||
+    target.session.isMutationFenced ||
+    !isCurrentWorkspaceSession(target.session, target.generation)
+  )
+    return false;
+  try {
+    return Boolean(target.session.pathOf(target.pageId) && (target.isCurrent?.() ?? true));
+  } catch {
+    return false;
+  }
+}
 
 export const Image = Node.create({
   name: 'image',
@@ -26,6 +79,12 @@ export const Image = Node.create({
       // an image on the web or at a path morrow could not find, kept as written
       src: { default: null, parseHTML: (element) => element.getAttribute('data-src') },
       alt: { default: '', parseHTML: (element) => element.getAttribute('alt') ?? '' },
+      caption: {
+        default: '',
+        parseHTML: (element) => element.getAttribute('data-caption') ?? '',
+        renderHTML: (attributes) => (attributes.caption ? { 'data-caption': attributes.caption } : {}),
+      },
+      markerMetadata: { default: null, rendered: false },
       // where a picture narrower than the page sits, null for the middle
       align: {
         default: null,
@@ -40,6 +99,15 @@ export const Image = Node.create({
         default: null,
         parseHTML: (element) => Number(element.getAttribute('width')) || null,
         renderHTML: (attributes) => (attributes.width ? { width: String(attributes.width) } : {}),
+      },
+      // percentages are standard CSS, with the pixel width above retained as a fallback for older readers
+      widthPercent: {
+        default: null,
+        parseHTML: (element) => parseImageWidthPercent(element.style.width),
+        renderHTML: (attributes) => {
+          const percent = imageWidthPercent(attributes.widthPercent);
+          return percent === null ? {} : { style: `width: ${percent}%` };
+        },
       },
     };
   },
@@ -70,6 +138,7 @@ export const Image = Node.create({
         'data-src': node.attrs.src,
         ...(!node.attrs.fileId && /^https?:\/\//i.test(src) ? { src } : {}),
         alt: node.attrs.alt,
+        'data-caption': node.attrs.caption || undefined,
       }),
     ];
   },
@@ -86,44 +155,370 @@ export const Image = Node.create({
       frame.className = 'image-frame';
       frame.appendChild(img);
       dom.appendChild(frame);
+      const captionEl = document.createElement('figcaption');
+      captionEl.className = 'image-caption';
+      const captionText = document.createElement('span');
+      captionText.className = 'image-caption-text';
+      const captionInput = document.createElement('input');
+      captionInput.className = 'image-caption-input';
+      captionInput.type = 'text';
+      captionInput.placeholder = t('editor.imageCaption');
+      captionInput.setAttribute('aria-label', t('editor.imageCaption'));
+      captionInput.style.display = 'none';
+      captionEl.append(captionText, captionInput);
+      dom.appendChild(captionEl);
+      let isDestroyed = false;
+      let replacementRequest = 0;
+      let replacementInput: HTMLInputElement | null = null;
+      let captionActionIsCurrent: () => boolean = () => false;
+      let captionPagePath = '';
+      let captionImagePath = '';
       const width = typeof node.attrs.width === 'number' ? node.attrs.width : null;
-      if (width) img.style.width = `${width}px`;
-      const align = node.attrs.align === 'left' || node.attrs.align === 'right' ? node.attrs.align : null;
+      const widthPercent = imageWidthPercent(node.attrs.widthPercent);
+      if (widthPercent !== null) {
+        frame.style.width = `${widthPercent}%`;
+        img.style.width = '100%';
+      } else if (width) img.style.width = `${width}px`;
+      let align = node.attrs.align === 'left' || node.attrs.align === 'right' ? node.attrs.align : null;
       if (align) dom.classList.add(`is-align-${align}`);
+      const resizeHandles: HTMLSpanElement[] = [];
+      const imagePercent = () => {
+        const pos = getPos();
+        const live = typeof pos === 'number' ? editor.state.doc.nodeAt(pos) : null;
+        const stored = live?.type.name === 'image' ? imageWidthPercent(live.attrs.widthPercent) : null;
+        if (stored !== null) return stored;
+        const availableWidth = dom.getBoundingClientRect().width;
+        const pixelWidth =
+          live?.type.name === 'image' && typeof live.attrs.width === 'number' ? live.attrs.width : null;
+        return imagePercentForWidth(pixelWidth ?? img.getBoundingClientRect().width, availableWidth);
+      };
+      const showValue = (value: number) => {
+        const percent = clampImagePercent(value);
+        for (const handle of resizeHandles) {
+          handle.setAttribute('aria-valuenow', String(percent));
+          handle.setAttribute('aria-valuetext', t('editor.imageWidthValueText', { value: percent }));
+        }
+      };
+      const showPercent = (value: number) => {
+        const percent = clampImagePercent(value);
+        frame.style.width = `${percent}%`;
+        img.style.width = '100%';
+        showValue(percent);
+      };
+      const savePercent = (value: number) => {
+        const pos = getPos();
+        if (typeof pos !== 'number') return;
+        const live = editor.state.doc.nodeAt(pos);
+        if (live?.type.name !== 'image') return;
+        const percent = clampImagePercent(value);
+        const availableWidth = dom.getBoundingClientRect().width;
+        const width =
+          availableWidth > 0
+            ? Math.min(4000, Math.max(40, Math.round((availableWidth * percent) / 100)))
+            : live.attrs.width;
+        editor.view.dispatch(
+          editor.state.tr.setNodeMarkup(pos, undefined, { ...live.attrs, width, widthPercent: percent }),
+        );
+      };
+      const liveImage = () => {
+        const pos = getPos();
+        const live = typeof pos === 'number' ? editor.state.doc.nodeAt(pos) : null;
+        return typeof pos === 'number' && live?.type.name === 'image' ? { pos, live } : null;
+      };
+      const renderCaption = (value: unknown) => {
+        const caption = typeof value === 'string' ? value.trim() : '';
+        captionText.textContent = caption;
+        captionText.style.display = captionInput.style.display === 'none' ? '' : 'none';
+        captionEl.style.display = caption || captionInput.style.display !== 'none' ? '' : 'none';
+        if (captionInput.style.display === 'none') captionInput.value = caption;
+      };
+      const commitCaption = () => {
+        const caption = captionInput.value.trim();
+        const current = liveImage();
+        if (
+          !current ||
+          !editor.isEditable ||
+          !captionActionIsCurrent() ||
+          !canSerializeImageCaption(
+            captionPagePath,
+            captionImagePath,
+            current.live.attrs as Record<string, unknown>,
+            caption,
+          )
+        ) {
+          if (current) captionInput.value = String(current.live.attrs.caption ?? '');
+          captionInput.style.display = 'none';
+          renderCaption(captionInput.value);
+          return;
+        }
+        captionInput.style.display = 'none';
+        renderCaption(caption);
+        if (current.live.attrs.caption === caption) return;
+        editor.view.dispatch(
+          editor.state.tr.setNodeMarkup(current.pos, undefined, { ...current.live.attrs, caption }),
+        );
+      };
+      let ignoreCaptionBlur = false;
+      const hideCaptionEditor = (cancel: boolean) => {
+        if (cancel) {
+          const current = liveImage();
+          captionInput.value =
+            typeof current?.live.attrs.caption === 'string' ? current.live.attrs.caption : '';
+        }
+        captionInput.style.display = 'none';
+        renderCaption(captionInput.value);
+        ignoreCaptionBlur = true;
+        captionInput.blur();
+      };
+      const showCaptionEditor = async (target: ImageActionTarget | null) => {
+        const initial = liveImage();
+        if (!initial || !editor.isEditable || !isCurrentImageActionTarget(target)) return;
+        const rawFileId = initial.live.attrs.fileId;
+        if (typeof rawFileId !== 'string') return;
+        const imagePath = validateVaultFilePath(target.session.currentFileId(rawFileId));
+        const pagePath = target.session.pathOf(target.pageId);
+        if (!imagePath.ok || !isImagePath(imagePath.value) || !pagePath || !pagePath.toLowerCase().endsWith('.md'))
+          return;
+        const isCurrent = () => {
+          const current = liveImage();
+          return (
+            !isDestroyed &&
+            !editor.isDestroyed &&
+            editor.isEditable &&
+            isCurrentImageActionTarget(target) &&
+            current !== null &&
+            current.live.attrs.fileId === rawFileId &&
+            current.live.attrs.src === initial.live.attrs.src
+          );
+        };
+        const exists = await target.session.hasVaultFile(imagePath.value).catch(() => false);
+        if (!exists || !isCurrent()) return;
+        if (
+          !canSerializeImageCaption(
+            pagePath,
+            imagePath.value,
+            initial.live.attrs as Record<string, unknown>,
+          )
+        )
+          return;
+        captionActionIsCurrent = isCurrent;
+        captionPagePath = pagePath;
+        captionImagePath = imagePath.value;
+        const current = liveImage();
+        if (!current) return;
+        captionInput.value =
+          typeof current.live.attrs.caption === 'string' ? current.live.attrs.caption : '';
+        captionInput.style.display = '';
+        renderCaption(captionInput.value);
+        captionInput.focus();
+        captionInput.select();
+      };
+      const onCaptionRequested = (event: Event) => {
+        if (typeof liveImage()?.live.attrs.fileId !== 'string') return;
+        void showCaptionEditor(captureImageActionTarget(event));
+      };
+      const isCurrentReplacement = (
+        request: number,
+        fileId: unknown,
+        src: unknown,
+        target: ImageActionTarget | null,
+      ) => {
+        if (
+          isDestroyed ||
+          editor.isDestroyed ||
+          !editor.isEditable ||
+          request !== replacementRequest ||
+          !isCurrentImageActionTarget(target)
+        )
+          return false;
+        const current = liveImage();
+        return current !== null && current.live.attrs.fileId === fileId && current.live.attrs.src === src;
+      };
+      const triggerReplace = (target: ImageActionTarget | null) => {
+        if (!isCurrentImageActionTarget(target)) return;
+        const initial = liveImage();
+        if (!initial || !editor.isEditable) return;
+        replacementInput?.remove();
+        const request = ++replacementRequest;
+        const fileId = initial.live.attrs.fileId;
+        const src = initial.live.attrs.src;
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.style.display = 'none';
+        replacementInput = input;
+        const removeInput = () => {
+          input.removeEventListener('cancel', cancel);
+          input.remove();
+          if (replacementInput === input) replacementInput = null;
+        };
+        const cancel = () => {
+          if (request === replacementRequest) replacementRequest += 1;
+          removeInput();
+        };
+        input.addEventListener('cancel', cancel, { once: true });
+        input.addEventListener('change', () => {
+          const file = input.files?.[0] ?? null;
+          removeInput();
+          if (!file) {
+            if (request === replacementRequest) replacementRequest += 1;
+            return;
+          }
+          if (!isCurrentReplacement(request, fileId, src, target)) return;
+          if (!file.type.startsWith('image/')) {
+            toast(t('editor.imagesOnly'), { tone: 'error' });
+            if (request === replacementRequest) replacementRequest += 1;
+            return;
+          }
+          void storeFiles([file], target.pageId, {
+            session: target.session,
+            isCurrent: () => isCurrentReplacement(request, fileId, src, target),
+          })
+            .then(([meta]) => {
+              if (!meta) throw new Error('missing');
+              if (!isCurrentReplacement(request, fileId, src, target)) return;
+              const current = liveImage();
+              if (!current) return;
+              editor.view.dispatch(
+                editor.state.tr.setNodeMarkup(current.pos, undefined, {
+                  ...current.live.attrs,
+                  fileId: meta.id,
+                  src: null,
+                  markerMetadata: removeLegacyImageCrop(current.live.attrs.markerMetadata),
+                }),
+              );
+            })
+            .catch(() => {
+              if (isCurrentReplacement(request, fileId, src, target))
+                toast(t('editor.replaceImageFailed'), { tone: 'error' });
+            })
+            .finally(() => {
+              if (request === replacementRequest) replacementRequest += 1;
+            });
+        });
+        document.body.append(input);
+        input.click();
+      };
+      const onReplaceRequested = (event: Event) => triggerReplace(captureImageActionTarget(event));
+      captionInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          event.stopPropagation();
+          commitCaption();
+          hideCaptionEditor(false);
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          hideCaptionEditor(true);
+        }
+      });
+      captionInput.addEventListener('blur', () => {
+        if (ignoreCaptionBlur) {
+          ignoreCaptionBlur = false;
+          return;
+        }
+        commitCaption();
+      });
+      dom.addEventListener('morrow:image-caption', onCaptionRequested);
+      dom.addEventListener('morrow:image-replace', onReplaceRequested);
+      const stopCaptionInput = (event: Event) => event.target === captionInput;
+      const destroy = () => {
+        isDestroyed = true;
+        replacementRequest += 1;
+        replacementInput?.remove();
+        replacementInput = null;
+        dom.removeEventListener('morrow:image-caption', onCaptionRequested);
+        dom.removeEventListener('morrow:image-replace', onReplaceRequested);
+      };
+      renderCaption(node.attrs.caption);
       // the picture's sides drag to make it smaller or larger. a centred one grows both ways, one set to a
       // side grows from that side
       if (editor.isEditable)
         for (const side of ['left', 'right'] as const) {
           const handle = document.createElement('span');
           handle.className = `image-resize is-${side}`;
+          handle.tabIndex = 0;
+          handle.setAttribute('role', 'slider');
+          handle.setAttribute('aria-label', t('editor.imageWidth'));
+          handle.setAttribute('aria-orientation', 'horizontal');
+          handle.setAttribute('aria-valuemin', '1');
+          handle.setAttribute('aria-valuemax', '100');
+          handle.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowDown ArrowRight ArrowUp Home End');
+          resizeHandles.push(handle);
+          showValue(imagePercent());
+          handle.addEventListener('focus', () => showValue(imagePercent()));
+          handle.addEventListener('keydown', (event) => {
+            const next = imagePercentForKeyboard(imagePercent(), event.key, event.shiftKey);
+            if (next === null) return;
+            event.preventDefault();
+            event.stopPropagation();
+            showPercent(next);
+            savePercent(next);
+          });
           handle.addEventListener('pointerdown', (event) => {
             event.preventDefault();
             event.stopPropagation();
+            showPercent(imagePercent());
             const startX = event.clientX;
-            const start = img.getBoundingClientRect().width;
             const most = dom.getBoundingClientRect().width;
+            const start = imagePercent();
             let next = start;
             const onMove = (move: PointerEvent) => {
-              const delta = (move.clientX - startX) * (side === 'right' ? 1 : -1) * (align ? 1 : 2);
-              next = Math.round(Math.min(most, Math.max(60, start + delta)));
-              img.style.width = `${next}px`;
+              next = imagePercentForDrag(start, side, move.clientX - startX, most, !align);
+              showPercent(next);
             };
             const onUp = () => {
               window.removeEventListener('pointermove', onMove);
               window.removeEventListener('pointerup', onUp);
+              window.removeEventListener('pointercancel', onCancel);
+              if (next !== start) savePercent(next);
+            };
+            const onCancel = () => {
+              window.removeEventListener('pointermove', onMove);
+              window.removeEventListener('pointerup', onUp);
+              window.removeEventListener('pointercancel', onCancel);
               const pos = getPos();
-              if (typeof pos !== 'number' || next === start) return;
-              // as wide as the page is the same as no width at all
-              const value = next >= most - 2 ? null : next;
-              editor.view.dispatch(
-                editor.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, width: value }),
-              );
+              const live = typeof pos === 'number' ? editor.state.doc.nodeAt(pos) : null;
+              const percent = live?.type.name === 'image' ? imageWidthPercent(live.attrs.widthPercent) : null;
+              const pixelWidth = live?.type.name === 'image' ? live.attrs.width : null;
+              if (percent !== null) showPercent(percent);
+              else {
+                frame.style.width = '';
+                img.style.width = typeof pixelWidth === 'number' ? `${pixelWidth}px` : '';
+                showValue(imagePercent());
+              }
             };
             window.addEventListener('pointermove', onMove);
             window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointercancel', onCancel);
           });
           frame.appendChild(handle);
         }
+      const update = (nextNode: ProseNode) => {
+        if (
+          nextNode.type.name !== 'image' ||
+          nextNode.attrs.fileId !== node.attrs.fileId ||
+          nextNode.attrs.src !== node.attrs.src
+        )
+          return false;
+        img.alt = String(nextNode.attrs.alt ?? '');
+        dom.classList.remove('is-align-left', 'is-align-right');
+        align =
+          nextNode.attrs.align === 'left' || nextNode.attrs.align === 'right' ? nextNode.attrs.align : null;
+        if (align) dom.classList.add(`is-align-${align}`);
+        renderCaption(nextNode.attrs.caption);
+        const percent = imageWidthPercent(nextNode.attrs.widthPercent);
+        if (percent !== null) {
+          frame.style.width = `${percent}%`;
+          img.style.width = '100%';
+          showValue(percent);
+        } else {
+          frame.style.width = '';
+          img.style.width = typeof nextNode.attrs.width === 'number' ? `${nextNode.attrs.width}px` : '';
+          showValue(imagePercent());
+        }
+        return true;
+      };
       const src = typeof node.attrs.src === 'string' ? node.attrs.src : null;
       const video = src && !node.attrs.fileId ? youtubeId(src) : null;
       if (video) return { dom: youtubeEmbed(dom, video), stopEvent: () => true, ignoreMutation: () => true };
@@ -147,7 +542,7 @@ export const Image = Node.create({
           dom.classList.add('is-missing');
           dom.textContent = t('editor.imageNotFound', { src: src! });
         });
-        return { dom };
+        return { dom, update, stopEvent: stopCaptionInput, destroy };
       }
       if (!node.attrs.fileId && src) {
         // pictures from the web are only fetched when asked, opening a page never contacts anyone
@@ -173,7 +568,7 @@ export const Image = Node.create({
           box.append(load);
         }
         dom.prepend(box);
-        return { dom };
+        return { dom, update, stopEvent: stopCaptionInput, destroy };
       }
       img.addEventListener('error', () => {
         dom.classList.add('is-missing');
@@ -187,7 +582,7 @@ export const Image = Node.create({
           dom.textContent = t('editor.imageMissing');
         }
       });
-      return { dom };
+      return { dom, update, stopEvent: stopCaptionInput, destroy };
     };
   },
 });

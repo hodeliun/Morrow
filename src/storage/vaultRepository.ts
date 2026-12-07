@@ -31,6 +31,7 @@ import {
   findUnrepresentablePageContent,
   findUnrepresentableVaultMetadata,
   hasUnrepresentableDatabaseSchema,
+  localImageAttachmentResolver,
 } from '../core/vault/compatibility';
 import { linkTargets, placePages } from '../core/vault/layout';
 import type { Placement } from '../core/vault/layout';
@@ -136,10 +137,7 @@ function hasChangedNoteStyleFrontmatter(beforeText: string | undefined, currentT
   if (!beforeHasStyle && !currentHasStyle) return false;
   if (!beforeText || currentText === null || !before || !current) return true;
   if (before.error || before.data === null || current.error || current.data === null) return true;
-  return (
-    before.head !== current.head ||
-    beforeText.startsWith('\uFEFF') !== currentText.startsWith('\uFEFF')
-  );
+  return before.head !== current.head || beforeText.startsWith('\uFEFF') !== currentText.startsWith('\uFEFF');
 }
 
 function onlyCalculatedMetadataChanged(
@@ -147,7 +145,14 @@ function onlyCalculatedMetadataChanged(
   after: PageMeta | undefined,
   persistedDatabase: DatabaseDef | null,
 ): boolean {
-  if (!before || !after || before.kind !== 'database' || after.kind !== 'database' || !persistedDatabase || !after.database)
+  if (
+    !before ||
+    !after ||
+    before.kind !== 'database' ||
+    after.kind !== 'database' ||
+    !persistedDatabase ||
+    !after.database
+  )
     return false;
 
   const beforePageFields: Partial<PageMeta> = { ...before };
@@ -160,7 +165,8 @@ function onlyCalculatedMetadataChanged(
 
   const { properties: beforeProperties, ...beforeSettings } = persistedDatabase;
   const { properties: afterProperties, ...afterSettings } = after.database;
-  if (!sameValue(beforeSettings, afterSettings) || beforeProperties.length !== afterProperties.length) return false;
+  if (!sameValue(beforeSettings, afterSettings) || beforeProperties.length !== afterProperties.length)
+    return false;
 
   let calculatedMetadataChanged = false;
   for (let index = 0; index < beforeProperties.length; index++) {
@@ -899,7 +905,11 @@ export class VaultRepository implements WorkspaceRepository {
       const sourceFile = previous.get(batch.rowMoveRecovery.rowId)?.file;
       const destinationFile = next.get(batch.rowMoveRecovery.rowId)?.file;
       if (!sourceFile || !destinationFile)
-        throw new WorkspaceWriteError('row-move-unsupported', 'The row move has no canonical file paths.', false);
+        throw new WorkspaceWriteError(
+          'row-move-unsupported',
+          'The row move has no canonical file paths.',
+          false,
+        );
       const sourceFolder = stripExtension(sourceFile);
       const destinationFolder = stripExtension(destinationFile);
       const optionalFolderMove = ops.filter(
@@ -931,7 +941,12 @@ export class VaultRepository implements WorkspaceRepository {
           );
       }
       transactionOps = ops.filter((op) => {
-        if (op.op === 'rename' && op.from === sourceFolder && op.to === destinationFolder && op.optional === true)
+        if (
+          op.op === 'rename' &&
+          op.from === sourceFolder &&
+          op.to === destinationFolder &&
+          op.optional === true
+        )
           return false;
         return !(op.op === 'write' && op.path === RECENT_PATH);
       });
@@ -951,16 +966,11 @@ export class VaultRepository implements WorkspaceRepository {
               : op,
           ),
         ];
-        transactionOps = this.guardSimpleRowMoveMutations(
-          rowMoveJournal,
-          journalText,
-          transactionOps,
-          {
-            source: rowMoveJournal.beforeText,
-            destination: null,
-            registry: rowMoveJournal.registryBefore,
-          },
-        );
+        transactionOps = this.guardSimpleRowMoveMutations(rowMoveJournal, journalText, transactionOps, {
+          source: rowMoveJournal.beforeText,
+          destination: null,
+          registry: rowMoveJournal.registryBefore,
+        });
       }
       await this.run(
         transactionOps,
@@ -1014,8 +1024,11 @@ export class VaultRepository implements WorkspaceRepository {
     const onlyOrderChanged = (before: PageMeta, after: PageMeta): boolean => {
       const { order: _beforeOrder, ...beforeFields } = before;
       const { order: _afterOrder, ...afterFields } = after;
-      return stableJson(beforeFields) === stableJson(afterFields) &&
-        Number.isFinite(before.order) && Number.isFinite(after.order);
+      return (
+        stableJson(beforeFields) === stableJson(afterFields) &&
+        Number.isFinite(before.order) &&
+        Number.isFinite(after.order)
+      );
     };
     const allowedOrderChanges = batch.pages.every((page) => {
       if (page.id === intent.rowId) return true;
@@ -1023,17 +1036,26 @@ export class VaultRepository implements WorkspaceRepository {
       const placement = previous.get(page.id);
       const isSibling =
         page.parentId === intent.sourceDatabaseId || page.parentId === intent.destinationDatabaseId;
-      const databasePath = page.parentId === intent.sourceDatabaseId
-        ? this.layout.get(intent.sourceDatabaseId)?.file
-        : this.layout.get(intent.destinationDatabaseId)?.file;
-      return !!before && !!placement?.file && !!databasePath && isSibling &&
+      const databasePath =
+        page.parentId === intent.sourceDatabaseId
+          ? this.layout.get(intent.sourceDatabaseId)?.file
+          : this.layout.get(intent.destinationDatabaseId)?.file;
+      return (
+        !!before &&
+        !!placement?.file &&
+        !!databasePath &&
+        isSibling &&
         onlyOrderChanged(before, page) &&
         placement.file.startsWith(`${stripExtension(databasePath)}/`) &&
-        !placement.file.slice(stripExtension(databasePath).length + 1).includes('/');
+        !placement.file.slice(stripExtension(databasePath).length + 1).includes('/')
+      );
     });
     if (
-      !changedIds.has(intent.rowId) || !allowedOrderChanges ||
-      batch.docs.length !== 0 || batch.removed.length !== 0 || (batch.snapshots?.length ?? 0) !== 0
+      !changedIds.has(intent.rowId) ||
+      !allowedOrderChanges ||
+      batch.docs.length !== 0 ||
+      batch.removed.length !== 0 ||
+      (batch.snapshots?.length ?? 0) !== 0
     )
       throw new WorkspaceWriteError(
         'row-move-unsupported',
@@ -1047,8 +1069,11 @@ export class VaultRepository implements WorkspaceRepository {
     const destinationDatabasePath = this.layout.get(intent.destinationDatabaseId)?.file;
     const row = batch.state?.pages[intent.rowId];
     if (
-      !source?.file || !destination?.file || source.file === destination.file ||
-      !sourceDatabasePath || !destinationDatabasePath ||
+      !source?.file ||
+      !destination?.file ||
+      source.file === destination.file ||
+      !sourceDatabasePath ||
+      !destinationDatabasePath ||
       !source.file.toLocaleLowerCase().endsWith('.md') ||
       !destination.file.toLocaleLowerCase().endsWith('.md') ||
       row?.parentId !== intent.destinationDatabaseId
@@ -1110,7 +1135,9 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
 
-    const checkByPath = new Map(checks.flatMap((op) => op.op === 'check' ? [[op.path, op.expect] as const] : []));
+    const checkByPath = new Map(
+      checks.flatMap((op) => (op.op === 'check' ? [[op.path, op.expect] as const] : [])),
+    );
     const rowCheck = checkByPath.get(source.file);
     const destinationCheck = checkByPath.get(destination.file);
     if (rowCheck !== beforeText || destinationCheck !== null)
@@ -1133,9 +1160,17 @@ export class VaultRepository implements WorkspaceRepository {
 
     const registryBefore = await this.bridge.readText(REGISTRY_PATH);
     if (registryBefore !== this.registryText)
-      throw new WorkspaceWriteError('save-conflict', 'The workspace index changed before the row move.', false);
-    if (await this.bridge.readText(RECENT_PATH) !== this.recentText)
-      throw new WorkspaceWriteError('save-conflict', 'Recent workspace metadata changed before the row move.', false);
+      throw new WorkspaceWriteError(
+        'save-conflict',
+        'The workspace index changed before the row move.',
+        false,
+      );
+    if ((await this.bridge.readText(RECENT_PATH)) !== this.recentText)
+      throw new WorkspaceWriteError(
+        'save-conflict',
+        'Recent workspace metadata changed before the row move.',
+        false,
+      );
 
     const guards = checks
       .filter(
@@ -1202,8 +1237,7 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
     const serialized = serializeSimpleRowMoveJournal(journal);
-    if (!serialized.ok)
-      throw new WorkspaceWriteError('row-move-too-large', serialized.error, false);
+    if (!serialized.ok) throw new WorkspaceWriteError('row-move-too-large', serialized.error, false);
     return journal;
   }
 
@@ -1248,9 +1282,10 @@ export class VaultRepository implements WorkspaceRepository {
       for (const guard of journal.guards)
         if ((await this.bridge.readText(guard.path)) !== guard.text) return null;
       for (const databasePath of [journal.sourceDatabasePath, journal.destinationDatabasePath]) {
-        const text = databasePath === journal.sourceDatabasePath
-          ? journal.sourceDatabaseText
-          : journal.destinationDatabaseText;
+        const text =
+          databasePath === journal.sourceDatabasePath
+            ? journal.sourceDatabaseText
+            : journal.destinationDatabaseText;
         if ((await this.bridge.readText(databasePath)) !== text) return null;
         const database = typeof text === 'string' ? readPageText(text) : null;
         if (database?.kind !== 'database' || !database.database) return null;
@@ -1346,13 +1381,7 @@ export class VaultRepository implements WorkspaceRepository {
     return operations.map((operation) => {
       if (operation.op !== 'write' && operation.op !== 'rename' && operation.op !== 'delete')
         return operation;
-      const guards = this.simpleRowMoveMutationGuards(
-        journal,
-        journalText,
-        source,
-        destination,
-        registry,
-      );
+      const guards = this.simpleRowMoveMutationGuards(journal, journalText, source, destination, registry);
       if (operation.op === 'rename') {
         if (operation.from === journal.sourcePath && operation.to === journal.destinationPath) {
           destination = journal.beforeText;
@@ -1433,8 +1462,7 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
     const classified = classifySimpleRowMoveStage(journal, current);
-    if (!classified.ok)
-      throw new WorkspaceWriteError('row-move-recovery-conflict', classified.error, false);
+    if (!classified.ok) throw new WorkspaceWriteError('row-move-recovery-conflict', classified.error, false);
     if (classified.value === 'complete') {
       await this.deleteSimpleRowMoveJournal(journal, text, 'complete');
       return;
@@ -1800,10 +1828,15 @@ export class VaultRepository implements WorkspaceRepository {
             currentSplit.error === null &&
             currentSplit.data !== null &&
             !isUnambiguousFrontmatter(currentSplit.yaml, currentSplit.data);
+          const currentPagePath = this.layout.get(op.id)?.file;
           const reason =
             failed.current === null
               ? null
-              : (findUnrepresentablePageContent(failed.current) ??
+              : (findUnrepresentablePageContent(failed.current, {
+                  resolveAttachmentHref: currentPagePath
+                    ? localImageAttachmentResolver(currentPagePath, this.others)
+                    : () => false,
+                }) ??
                 currentSplit?.error ??
                 (ambiguousFrontmatter ? 'The current file contains ambiguous YAML frontmatter.' : null) ??
                 (isEncryptedText(failed.current) ? 'The current file is encrypted.' : null));
@@ -2715,7 +2748,9 @@ export class VaultRepository implements WorkspaceRepository {
         return { ok: false };
       }
     }
-    const protectionReason = findUnrepresentablePageContent(text);
+    const protectionReason = findUnrepresentablePageContent(text, {
+      resolveAttachmentHref: localImageAttachmentResolver(path, this.others),
+    });
     if (protectionReason) return { ok: false, reason: protectionReason };
     const read = readPageText(text);
     if (read.error) return { ok: false };

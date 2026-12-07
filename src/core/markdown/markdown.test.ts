@@ -138,6 +138,180 @@ describe('markdown import', () => {
     expect(markdownToDoc('![2024 trip](trip.png)\n').content![0]!.attrs?.alt).toBe('2024 trip');
   });
 
+  it('round trips a percentage image width with its pixel fallback', () => {
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'image',
+          attrs: { fileId: null, src: 'cat.png', alt: 'A cat', width: 320, widthPercent: 50 },
+        },
+      ],
+    };
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toBe('<!-- image-width: 50% -->\n![A cat|320](cat.png)\n');
+    expect(markdownToDoc(markdown).content![0]!.attrs).toEqual({
+      fileId: null,
+      src: 'cat.png',
+      alt: 'A cat',
+      width: 320,
+      widthPercent: 50,
+    });
+  });
+
+  it('round trips an image caption separately from alt text and sizing', () => {
+    const caption = 'Figure "one" & another -->';
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'image',
+          attrs: {
+            fileId: null,
+            src: 'cat.png',
+            alt: 'Accessible alt text',
+            caption,
+            align: 'right',
+            width: 320,
+            widthPercent: 50,
+          },
+        },
+      ],
+    };
+
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toBe(
+      '<!-- image-width: 50% -->\n' +
+        '<!-- morrow:image align="right" caption="Figure &quot;one&quot; &amp; another --&gt;" -->\n' +
+        '![Accessible alt text|320](cat.png)\n',
+    );
+    const restored = markdownToDoc(markdown);
+    expect(restored.content![0]!.attrs).toMatchObject({
+      alt: 'Accessible alt text',
+      caption,
+      align: 'right',
+      width: 320,
+      widthPercent: 50,
+    });
+    expect(docToMarkdown(restored)).toBe(markdown);
+  });
+
+  it('keeps opaque fields in a legacy image marker when its caption changes', () => {
+    const source =
+      '<!-- morrow:image align="left" caption="Old caption" crop="0.1,0.2,0.8,0.7" width="50%" custom="opaque" -->\n' +
+      '![Accessible alt text|240](cat.png)\n';
+    const imported = markdownToDoc(source);
+    const image = imported.content![0]!;
+    expect(image.attrs).toMatchObject({
+      align: 'left',
+      alt: 'Accessible alt text',
+      caption: 'Old caption',
+      widthPercent: 50,
+      width: 240,
+    });
+
+    const edited = {
+      ...imported,
+      content: [{ ...image, attrs: { ...image.attrs, caption: 'New "caption"' } }],
+    };
+    const saved = docToMarkdown(edited);
+    expect(saved).toContain('caption="New &quot;caption&quot;"');
+    expect(saved).toContain('crop="0.1,0.2,0.8,0.7"');
+    expect(saved).toContain('custom="opaque"');
+    expect(saved).toContain('![Accessible alt text|240](cat.png)');
+    expect(markdownToDoc(saved).content![0]!.attrs).toMatchObject({
+      align: 'left',
+      alt: 'Accessible alt text',
+      caption: 'New "caption"',
+      widthPercent: 50,
+      width: 240,
+    });
+  });
+
+  it('keeps the fork image percentage separate from the native pixel fallback', () => {
+    const source =
+      '<!-- morrow:image align="left" caption="Legacy caption" width="50%" -->\n' +
+      '![Accessible alt text|320](attachments/cat.png)\n';
+    const imported = markdownToDoc(source);
+    const image = imported.content![0]!;
+
+    expect(image.attrs).toMatchObject({
+      alt: 'Accessible alt text',
+      caption: 'Legacy caption',
+      align: 'left',
+      width: 320,
+      widthPercent: 50,
+    });
+    expect(docToMarkdown(imported)).toBe(
+      '<!-- morrow:image align="left" caption="Legacy caption" width="50%" -->\n' +
+        '![Accessible alt text|320](attachments/cat.png)\n',
+    );
+  });
+
+  it('does not parse attributes inside a quoted caption and preserves quote style on edits', () => {
+    const source =
+      "<!-- morrow:image caption='Mark align=\"right\"' align='left' width='50%' -->\n" +
+      '![Accessible alt text|320](attachments/cat.png)\n';
+    const imported = markdownToDoc(source);
+    expect(imported.content![0]!.attrs).toMatchObject({
+      align: 'left',
+      caption: 'Mark align="right"',
+      widthPercent: 50,
+    });
+
+    const image = imported.content![0]!;
+    const saved = docToMarkdown({
+      ...imported,
+      content: [{ ...image, attrs: { ...image.attrs, caption: 'Keep align="center" literal' } }],
+    });
+    expect(saved).toContain("caption='Keep align=&quot;center&quot; literal'");
+    expect(saved).toContain("align='left' width='50%'");
+    expect(saved).not.toContain('image-width:');
+    expect(markdownToDoc(saved).content![0]!.attrs).toMatchObject({
+      align: 'left',
+      caption: 'Keep align="center" literal',
+      widthPercent: 50,
+    });
+  });
+
+  it('keeps a percentage image aligned inside a shared column', () => {
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            {
+              type: 'column',
+              content: [
+                {
+                  type: 'image',
+                  attrs: {
+                    fileId: null,
+                    src: 'cat.png',
+                    alt: 'A cat',
+                    align: 'right',
+                    width: 320,
+                    widthPercent: 50,
+                  },
+                },
+                p(text('Caption below the image')),
+              ],
+            },
+            { type: 'column', content: [p(text('Other column'))] },
+          ],
+        },
+      ],
+    };
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toContain('<!-- align: right -->\n<!-- image-width: 50% -->\n![A cat|320](cat.png)');
+    const image = markdownToDoc(markdown).content![0]!.content![0]!.content![0]!;
+    expect(image).toMatchObject({
+      type: 'image',
+      attrs: { fileId: null, src: 'cat.png', alt: 'A cat', align: 'right', width: 320, widthPercent: 50 },
+    });
+  });
+
   it('keeps a toggle open or closed through a save and load', () => {
     const toggle = (open: boolean): DocNode => ({
       type: 'doc',

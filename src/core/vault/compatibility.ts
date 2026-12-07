@@ -3,7 +3,8 @@ import MarkdownIt from 'markdown-it';
 import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
-import { markdownToDoc } from '../markdown/parse';
+import { markdownHrefPath, markdownToDoc } from '../markdown/parse';
+import { imageMarkerFromMetadata, isRepresentableLegacyImageMarker } from '../markdown/imageMarker';
 import { toggleLevel } from '../markdown/serialize';
 import {
   COLORS,
@@ -26,6 +27,8 @@ import type { DocNode, DurationUnit, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
 import { normalizeNamedControls } from '../controls';
 import { parseColumnLayoutTag, parseLegacyColumnWidths } from '../columnWidths';
+import { dirname, isImagePath, resolveRelative } from './paths';
+import { validateVaultFilePath } from '../vaultFiles';
 import {
   isUnambiguousFrontmatter,
   MANAGED_KEYS,
@@ -132,8 +135,25 @@ const MAX_ACTIVITY_DAYS = 400;
 const MAX_COLUMNS_IN_GROUP = 7;
 
 export interface PageContentSafetyOptions {
-  /** Reserved hook for attachment-aware representability checks. */
+  /** Confirms that a Markdown image href resolves to an existing safe vault image. */
   resolveAttachmentHref?: (href: string) => boolean;
+}
+
+/** Resolves only existing image files inside the vault, using the Markdown href's path semantics. */
+export function localImageAttachmentResolver(
+  pagePath: string,
+  availablePaths: Iterable<string>,
+): (href: string) => boolean {
+  const available = new Set([...availablePaths].map((path) => path.toLowerCase()));
+  const pageDirectory = dirname(pagePath);
+  return (href) => {
+    const parsed = markdownHrefPath(href);
+    if (!parsed || parsed.path.startsWith('/')) return false;
+    const resolved = resolveRelative(pageDirectory, parsed.path);
+    if (resolved === null) return false;
+    const validated = validateVaultFilePath(resolved);
+    return validated.ok && isImagePath(validated.value) && available.has(validated.value.toLowerCase());
+  };
 }
 
 /**
@@ -142,7 +162,7 @@ export interface PageContentSafetyOptions {
  */
 export function findUnrepresentablePageContent(
   text: string,
-  _options: PageContentSafetyOptions = {},
+  options: PageContentSafetyOptions = {},
 ): string | null {
   const split = splitFrontmatter(text);
   if (split.error) return null; // The normal loader already protects malformed YAML.
@@ -156,7 +176,7 @@ export function findUnrepresentablePageContent(
   }
 
   const controls = normalizeNamedControls(data?.morrowControls);
-  return unsupportedMarkerIssue(split.body, new Set((controls ?? []).map((control) => control.id)));
+  return unsupportedMarkerIssue(split.body, options, new Set((controls ?? []).map((control) => control.id)));
 }
 
 export function hasUnrepresentableDatabaseSchema(text: string): boolean {
@@ -1166,12 +1186,13 @@ function unknownKey(raw: Record<string, unknown>, accepted: ReadonlySet<string>)
   return Object.keys(raw).some((key) => !accepted.has(key));
 }
 
-function unsupportedMarkerIssue(body: string, controlIds: ReadonlySet<string>): string | null {
+function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions, controlIds: ReadonlySet<string>): string | null {
   if (hasOverdeepPolarisDadosView(body)) {
     return 'The page contains a Morrow block marker beyond the supported wrapper depth.';
   }
   const viewIds = new Set<string>();
   const allowedViewMarkers = new Map<string, number>();
+  const allowedImageMarkers = new Map<string, number>();
   for (const token of markerTokens(body)) {
     const markers = /<!--[ \t\r\n]*morrow:([a-z][\w-]*)/gi;
     let match: RegExpExecArray | null;
@@ -1183,10 +1204,17 @@ function unsupportedMarkerIssue(body: string, controlIds: ReadonlySet<string>): 
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       const comment = token.content.slice(commentStart, commentEnd + 3).trim();
-      if (markerName !== 'polaris-dados-view') {
+      if (token.type !== 'html_block' || token.content.trim() !== comment || token.invalidListPosition) {
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
-      if (token.type !== 'html_block' || token.content.trim() !== comment || token.invalidListPosition) {
+      if (markerName === 'image') {
+        if (!token.standaloneImage || !isRepresentableLegacyImageMarker(comment)) {
+          return 'The page contains a Morrow block marker this version cannot safely edit.';
+        }
+        allowedImageMarkers.set(comment, (allowedImageMarkers.get(comment) ?? 0) + 1);
+        continue;
+      }
+      if (markerName !== 'polaris-dados-view') {
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       const view = decodePolarisDadosViewMarker(comment);
@@ -1197,15 +1225,20 @@ function unsupportedMarkerIssue(body: string, controlIds: ReadonlySet<string>): 
       allowedViewMarkers.set(comment, (allowedViewMarkers.get(comment) ?? 0) + 1);
     }
   }
+  const expectedImageMarkers = new Map(allowedImageMarkers);
   for (const marker of rawMorrowComments(body)) {
-    if (marker.name !== 'polaris-dados-view' || !marker.closed) {
+    if (!marker.closed) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
-    const remaining = allowedViewMarkers.get(marker.comment) ?? 0;
+    const allowedMarkers = marker.name === 'image' ? allowedImageMarkers : allowedViewMarkers;
+    if (marker.name !== 'image' && marker.name !== 'polaris-dados-view') {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
+    const remaining = allowedMarkers.get(marker.comment) ?? 0;
     if (remaining === 0) return 'The page contains a Morrow block marker this version cannot safely edit.';
-    allowedViewMarkers.set(marker.comment, remaining - 1);
+    allowedMarkers.set(marker.comment, remaining - 1);
   }
-  if (viewIds.size > 0) {
+  if (viewIds.size > 0 || allowedImageMarkers.size > 0) {
     let parsed: DocNode;
     try {
       parsed = markdownToDoc(body);
@@ -1216,12 +1249,42 @@ function unsupportedMarkerIssue(body: string, controlIds: ReadonlySet<string>): 
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
     const parsedViewIds: string[] = [];
+    const remainingImageMarkers = new Map(expectedImageMarkers);
+    let invalidImageMarker = false;
     walk(parsed, (node) => {
       if (node.type === 'polarisDadosView' && typeof node.attrs?.viewId === 'string') {
         parsedViewIds.push(node.attrs.viewId);
       }
+      if (node.type !== 'image' || !isRecord(node.attrs?.markerMetadata)) return;
+      const metadata = node.attrs.markerMetadata;
+      const raw = metadata.raw;
+      if (
+        typeof raw !== 'string' ||
+        !remainingImageMarkers.has(raw) ||
+        !isRepresentableLegacyImageMarker(raw) ||
+        imageMarkerFromMetadata(metadata, node.attrs ?? {}) !== raw
+      ) {
+        invalidImageMarker = true;
+        return;
+      }
+      const count = remainingImageMarkers.get(raw)!;
+      if (count <= 0) {
+        invalidImageMarker = true;
+        return;
+      }
+      const href = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
+      if (!href || !markdownHrefPath(href) || !options.resolveAttachmentHref?.(href)) {
+        invalidImageMarker = true;
+        return;
+      }
+      remainingImageMarkers.set(raw, count - 1);
     });
-    if (parsedViewIds.length !== viewIds.size || parsedViewIds.some((viewId) => !viewIds.has(viewId))) {
+    if (
+      parsedViewIds.length !== viewIds.size ||
+      parsedViewIds.some((viewId) => !viewIds.has(viewId)) ||
+      invalidImageMarker ||
+      [...remainingImageMarkers.values()].some((count) => count !== 0)
+    ) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
   }
@@ -1691,11 +1754,13 @@ interface MarkerToken {
   type: string;
   content: string;
   invalidListPosition: boolean;
+  standaloneImage: boolean;
 }
 
 function markerTokens(body: string, depth = 0, invalidListAncestor = false): MarkerToken[] {
   const found: MarkerToken[] = [];
   const listItems: Array<{ level: number; hasBlock: boolean; leadingParagraph: boolean }> = [];
+  const tokens = markerMarkdown.parse(body, {});
   const blockTokens = new Set([
     'blockquote_open',
     'bullet_list_open',
@@ -1707,7 +1772,8 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
     'table_open',
     'html_block',
   ]);
-  for (const token of markerMarkdown.parse(body, {})) {
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
     if (token.type === 'list_item_open') {
       listItems.push({ level: token.level, hasBlock: false, leadingParagraph: false });
       continue;
@@ -1728,14 +1794,22 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
       }
       if (directListBlock) listItem!.hasBlock = true;
       const nested = depth < MAX_DOC_DEPTH ? nestedHtmlMarkdown(token.content) : null;
+      const following = tokens.slice(index + 1, index + 4);
+      const standaloneImage =
+        following.length === 3 &&
+        following[0]!.type === 'paragraph_open' &&
+        following[1]!.type === 'inline' &&
+        following[1]!.children?.length === 1 &&
+        following[1]!.children[0]!.type === 'image' &&
+        following[2]!.type === 'paragraph_close';
       if (nested) {
         if (/<!--[ \t\r\n]*morrow:/i.test(nested.outside)) {
-          found.push({ type: token.type, content: token.content, invalidListPosition });
+          found.push({ type: token.type, content: token.content, invalidListPosition, standaloneImage: false });
         } else {
           found.push(...markerTokens(nested.body, depth + 1, invalidListPosition));
         }
       } else {
-        found.push({ type: token.type, content: token.content, invalidListPosition });
+        found.push({ type: token.type, content: token.content, invalidListPosition, standaloneImage });
       }
     }
     if (
@@ -1753,6 +1827,7 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
             type: child.type,
             content: child.content,
             invalidListPosition: invalidListAncestor || listItems.some((item) => !item.leadingParagraph),
+            standaloneImage: false,
           });
         }
       }

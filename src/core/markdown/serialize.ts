@@ -4,6 +4,8 @@ import type { ColorName, DocMark, DocNode, PageId } from '../model';
 import { encodePolarisDadosViewMarker, polarisDadosViewDocIssue } from '../polarisDadosView';
 import { scanMarkdownDestination } from './markdownLinkDestination';
 import { parseLegacyColumnWidths } from '../columnWidths';
+import { imageWidthPercent } from '../imageSizing';
+import { imageMarkerComment, imageMarkerFromMetadata, legacyImageMarkerHasWidth } from './imageMarker';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
@@ -74,13 +76,29 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
     const text = isEmptyParagraph(node) ? '<br>' : block(node, options);
     if (text === null) continue;
     const background = blockBackground(node);
+    const imageMarker =
+      node.type === 'image'
+        ? imageMarkerFromMetadata(node.attrs?.markerMetadata, node.attrs ?? {})
+        : undefined;
+    const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption.trim() : '';
     const notes = [
       ...(background ? [BACKGROUND_COMMENT(background)] : []),
       ...(node.type === 'orderedList' && node.attrs?.type === 'a' ? [LETTERS_COMMENT] : []),
       ...(node.type === 'paragraph' && node.attrs?.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
       ...(node.type === 'codeBlock' && node.attrs?.preview === true ? [PREVIEW_COMMENT] : []),
-      ...(node.type === 'image' && (node.attrs?.align === 'left' || node.attrs?.align === 'right')
+      ...(node.type === 'image' &&
+      imageMarker === undefined &&
+      !caption &&
+      (node.attrs?.align === 'left' || node.attrs?.align === 'right')
         ? [ALIGN_COMMENT(String(node.attrs.align))]
+        : []),
+      ...(node.type === 'image' &&
+      imageWidthPercent(node.attrs?.widthPercent) !== null &&
+      !(imageMarker !== undefined && imageMarker !== null && legacyImageMarkerHasWidth({ raw: imageMarker }))
+        ? [IMAGE_WIDTH_COMMENT(imageWidthPercent(node.attrs?.widthPercent)!)]
+        : []),
+      ...(node.type === 'image' && imageMarker === undefined && caption
+        ? [imageMarkerComment({ align: node.attrs?.align, caption })!]
         : []),
       // words put in the middle, to the right or spread across the line, which markdown has no way to say
       ...((node.type === 'paragraph' || node.type === 'heading') &&
@@ -150,10 +168,12 @@ function block(node: DocNode, options: SerializeOptions): string | null {
       const target =
         typeof node.attrs?.fileId === 'string' ? options.filePath?.(node.attrs.fileId) : undefined;
       const src = target ?? (typeof node.attrs?.src === 'string' ? node.attrs.src : null);
-      // a resized picture keeps its width the way obsidian writes it, ![alt|300](path)
+      // keep the official pixel syntax as the fallback; the comment above carries Morrow's percentage
       const width = imageWidth(node.attrs?.width);
       const label = width ? `${alt}|${width}` : alt;
-      return src ? `![${label}](${formatHref(src)})` : `*[image${alt ? `: ${alt}` : ''}]*`;
+      const markdown = src ? `![${label}](${formatHref(src)})` : `*[image${alt ? `: ${alt}` : ''}]*`;
+      const marker = imageMarkerFromMetadata(node.attrs?.markerMetadata, node.attrs ?? {});
+      return marker === undefined ? markdown : marker === null ? markdown : `${marker}\n${markdown}`;
     }
     case 'fileAttachment': {
       const name = escapeText(String(node.attrs?.name ?? 'file'));
@@ -306,6 +326,9 @@ export const BACKGROUND_PATTERN = /^<!--\s*background:\s*([a-z]+)\s*-->$/;
 // a picture set to one side of the page, a comment above it like the background
 export const ALIGN_COMMENT = (side: string) => `<!-- align: ${side} -->`;
 export const ALIGN_PATTERN = /^<!--\s*align:\s*(left|right|center|justify)\s*-->$/;
+// a percentage alongside the official pixel width preserves rendering in older/shared Markdown readers
+export const IMAGE_WIDTH_COMMENT = (percent: number) => `<!-- image-width: ${percent}% -->`;
+export const IMAGE_WIDTH_PATTERN = /^<!--\s*image-width:\s*(\d{1,3})%\s*-->$/;
 // a link on a line of its own shown as a card with its title and description
 export const BOOKMARK_COMMENT = (description: string) =>
   description ? `<!-- bookmark: ${description} -->` : '<!-- bookmark -->';

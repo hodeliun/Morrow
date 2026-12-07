@@ -86,22 +86,22 @@ async function mountImagePageEditor() {
   const root: Root = createRoot(host);
   cleanups.push(() => act(() => root.unmount()));
   const mountedEditor: { current: Editor | null } = { current: null };
-  await act(async () => {
-    root.render(
-      createElement(
-        PaneContext.Provider,
-        { value: 'main' },
-        createElement(PageEditor, {
-          pageId: 'menu-origin',
-          doc: session.getState().docs['menu-origin']!,
-          editable: true,
-          find: null,
-          onExitTop: () => {},
-          onDirty: () => {},
-          onReady: (editor) => (mountedEditor.current = editor),
-        }),
-      ),
+  const renderEditor = (editable: boolean) =>
+    createElement(
+      PaneContext.Provider,
+      { value: 'main' },
+      createElement(PageEditor, {
+        pageId: 'menu-origin',
+        doc: session.getState().docs['menu-origin']!,
+        editable,
+        find: null,
+        onExitTop: () => {},
+        onDirty: () => {},
+        onReady: (editor) => (mountedEditor.current = editor),
+      }),
     );
+  await act(async () => {
+    root.render(renderEditor(true));
   });
   await flushTicks();
   const editor = mountedEditor.current;
@@ -125,7 +125,27 @@ async function mountImagePageEditor() {
         new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }),
       );
     });
-  return { editor, imagePosition, openContextMenu };
+  const setEditable = async (editable: boolean) => {
+    await act(async () => root.render(renderEditor(editable)));
+    await flushTicks(2);
+  };
+  return { editor, imagePosition, openContextMenu, session, setEditable };
+}
+
+function deferredArrayBufferFile(name: string) {
+  let resolve!: (buffer: ArrayBuffer) => void;
+  let started = false;
+  const buffer = new Uint8Array([17, 23, 31, 47]).buffer;
+  const pending = new Promise<ArrayBuffer>((done) => (resolve = done));
+  const file = new File([buffer.slice(0)], name, { type: 'image/png' });
+  Object.defineProperty(file, 'arrayBuffer', {
+    configurable: true,
+    value: () => {
+      started = true;
+      return pending;
+    },
+  });
+  return { file, resolve: () => resolve(buffer), started: () => started };
 }
 
 describe('block menu origin ownership', () => {
@@ -282,6 +302,184 @@ describe('block menu origin ownership', () => {
     expect(findMenuAction(t('editor.insertParagraphBefore'))).toBeNull();
     expect(findMenuAction(t('editor.insertParagraphAfter'))).toBeNull();
   });
+
+  it('opens caption editing after the real menu closes while resource validation is pending', async () => {
+    const { editor, imagePosition, openContextMenu, session } = await mountImagePageEditor();
+    await openContextMenu();
+    await flushTicks();
+    const editCaption = menuAction(t('editor.editCaption'));
+    let resolveExists!: (exists: boolean) => void;
+    const pendingExists = new Promise<boolean>((resolve) => (resolveExists = resolve));
+    vi.spyOn(session, 'hasVaultFile').mockImplementationOnce(() => pendingExists);
+
+    await act(async () => editCaption.click());
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(editor.isDestroyed).toBe(false);
+    const input = editor.view.dom.querySelector<HTMLInputElement>('.image-caption-input');
+    expect(input?.style.display).toBe('none');
+
+    await act(async () => resolveExists(true));
+    await flushTicks();
+    expect(input?.style.display).not.toBe('none');
+    input!.value = 'Caption committed after menu close';
+    await act(async () =>
+      input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })),
+    );
+    expect(editor.state.doc.nodeAt(imagePosition)?.attrs).toMatchObject({
+      alt: 'Picture',
+      caption: 'Caption committed after menu close',
+    });
+    expect(editor.commands.undo()).toBe(true);
+    expect(editor.state.doc.nodeAt(imagePosition)?.attrs.caption).toBe('');
+  });
+
+  it('rejects caption validation if the mutation fence was activated while it awaited the image', async () => {
+    const { editor, imagePosition, openContextMenu, session } = await mountImagePageEditor();
+    await openContextMenu();
+    await flushTicks();
+    const editCaption = menuAction(t('editor.editCaption'));
+    let resolveExists!: (exists: boolean) => void;
+    const pendingExists = new Promise<boolean>((resolve) => (resolveExists = resolve));
+    vi.spyOn(session, 'hasVaultFile').mockImplementationOnce(() => pendingExists);
+
+    await act(async () => editCaption.click());
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    session.setMutationFenced(true);
+    session.setMutationFenced(false);
+    await act(async () => resolveExists(true));
+    await flushTicks();
+
+    expect(editor.view.dom.querySelector<HTMLInputElement>('.image-caption-input')?.style.display).toBe('none');
+    expect(editor.state.doc.nodeAt(imagePosition)?.attrs.caption).toBe('');
+  });
+
+  it('does not commit an open caption after the PageEditor becomes read-only', async () => {
+    const { editor, imagePosition, openContextMenu, setEditable, session } = await mountImagePageEditor();
+    await openContextMenu();
+    await flushTicks();
+    await act(async () => menuAction(t('editor.editCaption')).click());
+    const input = editor.view.dom.querySelector<HTMLInputElement>('.image-caption-input');
+    await vi.waitFor(() => expect(input?.style.display).not.toBe('none'));
+    input!.value = 'Must not commit read-only';
+    const dispatch = vi.spyOn(editor.view, 'dispatch');
+    await setEditable(false);
+    expect(editor.isEditable).toBe(false);
+
+    await act(async () =>
+      input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })),
+    );
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(input!.value).toBe('');
+    expect(editor.state.doc.nodeAt(imagePosition)?.attrs.caption).toBe('');
+    expect(await session.hasVaultFile('attachments/picture.png')).toBe(true);
+  });
+
+  it('replaces an image after the real menu closes and the picker returns', async () => {
+    const { editor, imagePosition, openContextMenu, session } = await mountImagePageEditor();
+    await openContextMenu();
+    await flushTicks();
+    await act(async () => menuAction(t('editor.replaceImage')).click());
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(input).not.toBeNull();
+    Object.defineProperty(input, 'files', {
+      configurable: true,
+      value: [new File([new Uint8Array([3, 1, 4, 1])], 'picker-return.png', { type: 'image/png' })],
+    });
+
+    await act(async () => input!.dispatchEvent(new Event('change')));
+    await flushTicks(12);
+    expect(await session.hasVaultFile('attachments/picker-return.png')).toBe(true);
+    const image = editor.state.doc.nodeAt(imagePosition);
+    expect(image?.attrs.fileId).toBe('attachments/picker-return.png');
+    expect(image?.attrs.alt).toBe('Picture');
+    expect(await session.hasVaultFile('attachments/picture.png')).toBe(true);
+  });
+
+  it.each(['mutation fence', 'read-only'] as const)(
+    'does not store a replacement if %s changes while arrayBuffer is pending',
+    async (contextChange) => {
+      const { editor, imagePosition, openContextMenu, session, setEditable } = await mountImagePageEditor();
+      await openContextMenu();
+      await flushTicks();
+      await act(async () => menuAction(t('editor.replaceImage')).click());
+      const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+      expect(input).not.toBeNull();
+      const pending = deferredArrayBufferFile(`pending-${contextChange}.png`);
+      Object.defineProperty(input, 'files', { configurable: true, value: [pending.file] });
+      await act(async () => input!.dispatchEvent(new Event('change')));
+      expect(pending.started()).toBe(true);
+
+      if (contextChange === 'mutation fence') {
+        session.setMutationFenced(true);
+        session.setMutationFenced(false);
+      } else {
+        await setEditable(false);
+        expect(editor.isEditable).toBe(false);
+      }
+
+      pending.resolve();
+      await flushTicks(12);
+      expect(await session.hasVaultFile(`attachments/pending-${contextChange}.png`)).toBe(false);
+      expect(editor.state.doc.nodeAt(imagePosition)?.attrs.fileId).toBe('attachments/picture.png');
+      expect(await session.hasVaultFile('attachments/picture.png')).toBe(true);
+    },
+  );
+
+  it.each(['tab', 'workspace session', 'image node'] as const)(
+    'rejects a selected replacement if the originating %s changes before the picker returns',
+    async (originChange) => {
+      const { editor, imagePosition, openContextMenu, session } = await mountImagePageEditor();
+      await openContextMenu();
+      await flushTicks();
+      await act(async () => menuAction(t('editor.replaceImage')).click());
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+      expect(input).not.toBeNull();
+
+      if (originChange === 'tab') {
+        const originalTab = getTabs().active;
+        openTab('#/page/unrelated', { background: true });
+        const otherIndex = getTabs().tabs.findIndex((tab) => tab.id !== originalTab) + 1;
+        if (otherIndex < 1) throw new Error('The synthetic second tab did not open.');
+        await act(async () => activateTabAt(otherIndex));
+        expect(getTabs().active).not.toBe(originalTab);
+      } else if (originChange === 'workspace session') {
+        const nextVault = new MemoryVault({
+          'Other.md': 'Synthetic other vault',
+          '.morrow/workspace.json': JSON.stringify({
+            version: 1,
+            pages: { 'Other.md': { id: 'other-vault-page', created: 1, order: 0 } },
+          }),
+        });
+        const opened = await WorkspaceSession.open(new VaultRepository(nextVault, newId), { delayMs: 0 });
+        if (!opened.ok) throw new Error(opened.error);
+        cleanups.push(() => void opened.value.close());
+        setSession(opened.value);
+      } else {
+        const image = editor.state.doc.nodeAt(imagePosition);
+        if (!image) throw new Error('The source image disappeared.');
+        await act(async () =>
+          editor.view.dispatch(
+            editor.state.tr.setNodeMarkup(imagePosition, undefined, { ...image.attrs, alt: 'Changed while picker was open' }),
+          ),
+        );
+      }
+
+      Object.defineProperty(input, 'files', {
+        configurable: true,
+        value: [new File([new Uint8Array([2, 7, 1, 8])], 'stale-picker.png', { type: 'image/png' })],
+      });
+      await act(async () => input!.dispatchEvent(new Event('change')));
+      await flushTicks(12);
+
+      expect(await session.hasVaultFile('attachments/stale-picker.png')).toBe(false);
+      expect(editor.state.doc.nodeAt(imagePosition)?.attrs.fileId).toBe('attachments/picture.png');
+      if (originChange === 'image node')
+        expect(editor.state.doc.nodeAt(imagePosition)?.attrs.alt).toBe('Changed while picker was open');
+      expect(await session.hasVaultFile('attachments/picture.png')).toBe(true);
+    },
+  );
 
   it('keeps insertion available for an image NodeSelection and a single-paragraph TextSelection', async () => {
     const { editor, imagePosition, openContextMenu } = await mountImagePageEditor();

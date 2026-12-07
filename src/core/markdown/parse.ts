@@ -5,9 +5,12 @@ import { BACKGROUND_HEX, calloutTone, COLORS, emptyDoc, nearestColor, TEXT_HEX }
 import type { DocMark, DocNode, PageId } from '../model';
 import { inlineText } from '../doc';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
+import { imageWidthPercent } from '../imageSizing';
 import { scanMarkdownDestination } from './markdownLinkDestination';
+import { parseLegacyImageMarker } from './imageMarker';
 import {
   ALIGN_PATTERN,
+  IMAGE_WIDTH_PATTERN,
   BOOKMARK_PATTERN,
   MENTION_TITLE,
   BACKGROUND_PATTERN,
@@ -547,6 +550,17 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
           const side = ALIGN_PATTERN.exec(token.content.trim())?.[1];
           if (side) {
             note({ align: side });
+            break;
+          }
+          const imagePercent = IMAGE_WIDTH_PATTERN.exec(token.content.trim())?.[1];
+          const widthPercent = imagePercent === undefined ? null : imageWidthPercent(Number(imagePercent));
+          if (widthPercent !== null) {
+            note({ widthPercent });
+            break;
+          }
+          const imageMarker = parseLegacyImageMarker(token.content.trim());
+          if (imageMarker) {
+            note({ ...imageMarker });
             break;
           }
           const bookmark = BOOKMARK_PATTERN.exec(token.content.trim());
@@ -1346,8 +1360,8 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
         break;
       case 'image': {
         const src = String(token.attrGet('src') ?? '');
-        const { alt, width } = sizedAlt(token.content || String(token.attrGet('alt') ?? ''));
-        const sized = width ? { width } : {};
+        const { alt, width, widthPercent } = sizedAlt(token.content || String(token.attrGet('alt') ?? ''));
+        const sized = { ...(width ? { width } : {}), ...(widthPercent ? { widthPercent } : {}) };
         const file = options.resolveFile?.(src) ?? null;
         if (file?.image) out.push({ type: 'image', attrs: { fileId: file.fileId, alt, ...sized } });
         else if (file) add(alt || file.name, [{ type: 'link', attrs: { href: src, fileRef: file } }]);
@@ -1433,19 +1447,40 @@ export function markdownHrefPath(href: string): MarkdownHrefPath | null {
   };
 }
 
-// obsidian sizes a picture in its alt text: "a cat|300", "a cat|300x200", or just "300" in an embed
-function sizedAlt(text: string): { alt: string; width: number | null } {
+// Obsidian sizes a picture in its alt text with pixels. Morrow adds a percent form and keeps the pixel width
+// after it as a fallback for readers that only understand the official pixel format.
+function sizedAlt(text: string): { alt: string; width?: number; widthPercent?: number } {
+  const percentMatch = /^(?:(.*)\|)?(\d{1,3})%(?:\|(\d{2,4}))?$/.exec(text.trim());
+  const widthPercent = percentMatch ? imageWidthPercent(Number(percentMatch[2])) : null;
+  if (percentMatch && widthPercent !== null) {
+    const width = percentMatch[3] ? imageWidth(Number(percentMatch[3])) : null;
+    return {
+      alt: (percentMatch[1] ?? '').trim(),
+      ...(width ? { width } : {}),
+      widthPercent,
+    };
+  }
   const match = /^(?:(.*)\|)?(\d{2,4})(?:x\d{2,4})?$/.exec(text.trim());
   const width = match ? imageWidth(Number(match[2])) : null;
-  return width ? { alt: (match![1] ?? '').trim(), width } : { alt: text, width: null };
+  return width ? { alt: (match![1] ?? '').trim(), width } : { alt: text };
 }
 
 function wikiNode(link: WikiLink, markup: string, options: ParseOptions, marks: DocMark[]): DocNode[] {
   if (link.embed) {
     const file = link.target ? (options.resolveFile?.(link.target) ?? null) : null;
     if (file?.image) {
-      const { alt, width } = sizedAlt(link.alias ?? '');
-      return [{ type: 'image', attrs: { fileId: file.fileId, alt, ...(width ? { width } : {}) } }];
+      const { alt, width, widthPercent } = sizedAlt(link.alias ?? '');
+      return [
+        {
+          type: 'image',
+          attrs: {
+            fileId: file.fileId,
+            alt,
+            ...(width ? { width } : {}),
+            ...(widthPercent ? { widthPercent } : {}),
+          },
+        },
+      ];
     }
     if (file) {
       const fileMarks = [
@@ -1579,11 +1614,29 @@ function liftMedia(node: DocNode): DocNode[] {
   };
   // a picture set to one side keeps that side once it leaves its paragraph
   const align = node.attrs?.align;
+  const widthPercent = imageWidthPercent(node.attrs?.widthPercent);
+  const imageMetadata = {
+    ...(typeof node.attrs?.caption === 'string' ? { caption: node.attrs.caption } : {}),
+    ...(typeof node.attrs?.width === 'number' ? { width: node.attrs.width } : {}),
+    ...(node.attrs?.markerMetadata ? { markerMetadata: node.attrs.markerMetadata } : {}),
+  };
   for (const child of children) {
     const embed = fileRefOf(child);
     if (child.type === 'image') {
       flush();
-      out.push(align ? { ...child, attrs: { ...child.attrs, align } } : child);
+      out.push(
+        align || widthPercent !== null || Object.keys(imageMetadata).length > 0
+          ? {
+              ...child,
+              attrs: {
+                ...child.attrs,
+                ...(align ? { align } : {}),
+                ...(widthPercent !== null ? { widthPercent } : {}),
+                ...imageMetadata,
+              },
+            }
+          : child,
+      );
     } else if (embed?.embed) {
       flush();
       out.push(mediaBlock(embed));

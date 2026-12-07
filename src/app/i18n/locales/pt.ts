@@ -700,10 +700,13 @@ export const pt: TranslationSchema = {
       unsupported: 'Não é possível estilizar esta página.',
       readOnly: 'Esta página é somente leitura e o estilo não foi alterado.',
       trashed: 'Não é possível estilizar uma página na lixeira.',
-      staleRevision: 'A nota mudou enquanto o editor estava aberto. Abra-a novamente para revisar a versão atual.',
+      staleRevision:
+        'A nota mudou enquanto o editor estava aberto. Abra-a novamente para revisar a versão atual.',
       invalidStyle: 'Os valores de estilo são inválidos. Revise-os e tente de novo.',
-      saveConflict: 'A nota mudou no disco. O conteúdo foi preservado; abra-a novamente para revisar a versão atual.',
-      saveFailed: 'Não foi possível salvar o estilo. Tente novamente depois que as alterações pendentes forem salvas.',
+      saveConflict:
+        'A nota mudou no disco. O conteúdo foi preservado; abra-a novamente para revisar a versão atual.',
+      saveFailed:
+        'Não foi possível salvar o estilo. Tente novamente depois que as alterações pendentes forem salvas.',
     },
   },
   tabs: {
@@ -960,6 +963,13 @@ export const pt: TranslationSchema = {
     removeColumnMore: '{count} blocos adicionais',
     resizeColumnPair: 'Redimensionar colunas {left} e {right}',
     columnPairValueText: 'A coluna {left} ocupa {value}% do layout completo',
+    imageWidth: 'Largura da imagem',
+    imageWidthValueText: 'Largura da imagem: {value}%',
+    imageCaption: 'Legenda da imagem',
+    editCaption: 'Editar legenda',
+    replaceImage: 'Substituir imagem',
+    imagesOnly: 'Escolha um arquivo de imagem.',
+    replaceImageFailed: 'Não foi possível substituir a imagem.',
     restoreEqualColumnWidths: 'Restaurar larguras iguais',
     replaceMatches: 'Ocorrências',
     replaceTo: 'a',
@@ -2168,7 +2178,8 @@ export const pt: TranslationSchema = {
     newRowOn: 'Nova linha em {date}',
     rowCreated: 'Linha criada.',
     rowChangedCannotUndo: 'Esta linha mudou e não pode mais ser desfeita.',
-    rowHasChildrenCannotUndo: 'Esta linha agora tem páginas filhas. Mova-as primeiro; a linha não foi alterada.',
+    rowHasChildrenCannotUndo:
+      'Esta linha agora tem páginas filhas. Mova-as primeiro; a linha não foi alterada.',
     progressBar: 'Barra de progresso',
     firstRow: 'Primeira linha: {value}',
     emptyValue: 'vazio',
@@ -2190,7 +2201,8 @@ export const pt: TranslationSchema = {
     formulaSaveFailed: 'Não foi possível salvar a fórmula.',
     formulaTooLong: 'A fórmula deve ter no máximo 2.000 caracteres.',
     formulaConflict: 'Esta fórmula mudou em outro lugar. Feche e reabra o editor antes de salvar.',
-    formulaTypeFormatHint: 'Alguns tipos de saída estão desativados porque a formatação numérica atual não é compatível.',
+    formulaTypeFormatHint:
+      'Alguns tipos de saída estão desativados porque a formatação numérica atual não é compatível.',
     typeText: 'Texto',
     typeRichText: 'Texto rico',
     typeNumber: 'Número',
@@ -2336,7 +2348,8 @@ export const pt: TranslationSchema = {
     inverseRelationCardinality: 'Limite da relação inversa',
     chooseInverseProperty: 'Escolha uma propriedade do tipo relação',
     inverseNeedsTarget: 'Escolha um banco de dados de destino para configurar uma relação inversa.',
-    inverseTargetChangeNote: 'Ao mudar o destino, os metadados da inversa são desvinculados e as duas colunas e seus valores são preservados.',
+    inverseTargetChangeNote:
+      'Ao mudar o destino, os metadados da inversa são desvinculados e as duas colunas e seus valores são preservados.',
     notifyMe: 'Me avisar',
     notifyWhen: 'Quando mostrar',
     notifyWhenPlaceholder: 'Como Atrasada, ou vazio para verdadeiro',
@@ -2366,7 +2379,8 @@ export const pt: TranslationSchema = {
     rowMovePreview: 'Pré-visualizar transferência…',
     rowMovePreviewTitle: 'Prévia da transferência das linhas selecionadas',
     rowMovePreviewOnly: 'Esta é apenas uma prévia de compatibilidade: nenhuma linha será movida ou alterada.',
-    rowMoveSimpleOnly: 'Esta etapa pode mover uma linha Markdown compatível, sem links ou arquivos filhos que precisem de ajuste. As demais transferências continuam apenas como prévia; nenhuma linha será movida antes da confirmação.',
+    rowMoveSimpleOnly:
+      'Esta etapa pode mover uma linha Markdown compatível, sem links ou arquivos filhos que precisem de ajuste. As demais transferências continuam apenas como prévia; nenhuma linha será movida antes da confirmação.',
     rowMoveConfirm: 'Mover esta linha',
     rowMoveConfirming: 'Movendo…',
     rowMoveComplete: 'Linha movida para a tabela de destino.',
@@ -2431,7 +2445,8 @@ export const pt: TranslationSchema = {
     fillApplied: '{count} célula(s) preenchida(s).',
     fillUnavailable: 'Este intervalo não pode ser preenchido com segurança.',
     fillStale: 'Os dados ou a visualização mudaram. Cancele e refaça a prévia.',
-    protectedRangeRefused: 'Não é possível limpar células porque há uma linha protegida no intervalo selecionado.',
+    protectedRangeRefused:
+      'Não é possível limpar células porque há uma linha protegida no intervalo selecionado.',
     readonlyRangeRefused: 'Não é possível limpar células em modo somente leitura.',
     options: 'Opções',
     tableOptions: 'Opções da visualização',
@@ -2440,7 +2455,8 @@ export const pt: TranslationSchema = {
     searchInactive: 'inativa',
     dependencies: 'Dependências',
     dependenciesTitle: 'Mapa de dependências',
-    dependenciesNone: 'Nenhuma visualização vinculada, incorporação, relação ou fórmula dependente encontrada.',
+    dependenciesNone:
+      'Nenhuma visualização vinculada, incorporação, relação ou fórmula dependente encontrada.',
     dependenciesLinkedViews: 'Visualizações vinculadas',
     dependenciesOfficialEmbeds: 'Incorporações oficiais',
     dependenciesIncomingRelations: 'Relações recebidas',
@@ -2507,7 +2523,8 @@ export const pt: TranslationSchema = {
     conversionEmptyCount: '{count} vazia(s)',
     conversionIncompatibleCount: '{count} incompatível(is)/com perda',
     conversionSampleLost: '(limpo)',
-    conversionBlockedProtected: 'Não é possível converter porque este banco ou uma de suas linhas está protegido.',
+    conversionBlockedProtected:
+      'Não é possível converter porque este banco ou uma de suas linhas está protegido.',
     conversionBlockedAllIncompatible:
       'Não é possível converter: nenhum dos valores preenchidos é compatível com o tipo escolhido.',
     conversionAckLoss: 'Entendo que {count} valor(es) incompatível(is) será(ão) limpo(s).',
@@ -2544,7 +2561,8 @@ export const pt: TranslationSchema = {
     richImageAlt: 'Texto alternativo (opcional)',
     richPreview: 'Pré-visualização',
     richRemoveBlock: 'Remover bloco',
-    richUnsafeLink: 'Apenas links http:, https:, mailto: e tel: são permitidos (javascript:, data: e file: são bloqueados).',
+    richUnsafeLink:
+      'Apenas links http:, https:, mailto: e tel: são permitidos (javascript:, data: e file: são bloqueados).',
     richUnsafeImage: 'A imagem deve ser um caminho válido de imagem dentro do cofre atual.',
     richTooLong: 'O conteúdo rico deve ter no máximo 10.000 caracteres.',
     richUnsupported: 'O conteúdo rico contém um bloco não suportado.',

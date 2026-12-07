@@ -47,6 +47,7 @@ import {
   List,
   ListChecks,
   ListOrdered,
+  MessageSquare,
   Palette,
   Pencil,
   Pilcrow,
@@ -71,10 +72,7 @@ import {
   isDefaultEmptyColumn,
 } from './columnRemoval';
 import type { ColumnRemovalTarget } from './columnRemoval';
-import {
-  createParagraphInsertionTransaction,
-  paragraphInsertionTargetAt,
-} from './paragraphInsertion';
+import { createParagraphInsertionTransaction, paragraphInsertionTargetAt } from './paragraphInsertion';
 import type { ParagraphInsertionTarget } from './paragraphInsertion';
 import { closeColumnWidthResizeHistory } from './columnResize';
 import type { LucideIcon } from 'lucide-react';
@@ -82,6 +80,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { pageIdFromHref } from '../../core/links';
 import { COLORS } from '../../core/model';
 import type { ColorName } from '../../core/model';
+import { isImagePath } from '../../core/vault/paths';
+import { validateVaultFilePath } from '../../core/vaultFiles';
 import { formatShortcut } from '../actions';
 import { Menu } from '../components/Menu';
 import { colourSwatch } from '../components/TagColorMenu';
@@ -101,14 +101,21 @@ import { turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
 import { closeConfirm, confirmAction, getUi, openDialog, subscribeUi, toast } from '../ui';
 import type { Confirm } from '../ui';
-import { getSession } from '../workspace';
+import { getSession, getWorkspaceSessionGeneration, isCurrentWorkspaceSession } from '../workspace';
 import { colorLabel } from '../i18n/labels';
+import { canSerializeImageCaption } from './imageActionSafety';
+import type { WorkspaceSession } from '../../storage/session';
+import type { PageEditorInsertionPeer } from './pageEditorCoordination';
 
 export interface BlockMenuOwner {
   readonly editor: Editor;
   readonly pageId: string;
   readonly paneId: string;
   readonly tabId: string | null;
+  readonly session: WorkspaceSession;
+  readonly generation: number;
+  readonly mutationFenceGeneration: number;
+  readonly peer: PageEditorInsertionPeer;
   readonly request: BlockMenuRequest;
   readonly doc: PmNode;
   readonly selection: Selection;
@@ -1569,6 +1576,7 @@ export function BlockMenu({
   onClose,
   owner,
   isOwner = () => true,
+  isOriginCurrent = isOwner,
 }: {
   editor: Editor;
   request: BlockMenuRequest;
@@ -1576,6 +1584,8 @@ export function BlockMenu({
   onClose: () => void;
   owner?: BlockMenuOwner;
   isOwner?: () => boolean;
+  // Unlike the mounted-menu owner, the editor origin remains valid after a menu action closes the menu.
+  isOriginCurrent?: () => boolean;
 }) {
   const expectedDoc = owner?.doc ?? editor.state.doc;
   const expectedSelection = owner?.selection ?? editor.state.selection;
@@ -1588,6 +1598,93 @@ export function BlockMenu({
   const is = (kind: string, level: number | null = null) =>
     current !== null && current.kind === kind && current.level === level;
   const block = editor.state.doc.nodeAt(request.pos);
+  const imageFileId = block?.type.name === 'image' ? block.attrs.fileId : null;
+  const imageSrc = block?.type.name === 'image' ? block.attrs.src : null;
+  const route = activeRoute();
+  const imagePageId = owner?.pageId ?? (route.name === 'page' ? route.id : null);
+  const workspaceGeneration = owner?.generation ?? getWorkspaceSessionGeneration();
+  const captionCandidateKey = JSON.stringify([
+    imagePageId,
+    request.pos,
+    imageFileId,
+    imageSrc,
+    block?.type.name === 'image' ? block.attrs : null,
+    workspaceGeneration,
+  ]);
+  const [captionCandidate, setCaptionCandidate] = useState<{ key: string; ready: boolean } | null>(null);
+  const canEditImageCaption = captionCandidate?.key === captionCandidateKey && captionCandidate.ready;
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      !editor.isEditable ||
+      block?.type.name !== 'image' ||
+      typeof imageFileId !== 'string' ||
+      !imagePageId
+    )
+      return () => {
+        cancelled = true;
+      };
+
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = owner?.session ?? getSession();
+    } catch {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const generation = owner?.generation ?? getWorkspaceSessionGeneration();
+    const rawImagePath = session.currentFileId(imageFileId);
+    const imagePath = validateVaultFilePath(rawImagePath);
+    const pagePath = session.pathOf(imagePageId);
+    if (!imagePath.ok || !isImagePath(imagePath.value) || !pagePath || !/\.md$/i.test(pagePath))
+      return () => {
+        cancelled = true;
+      };
+
+    const isCurrent = () => {
+      const live = editor.state.doc.nodeAt(request.pos);
+      return (
+        !cancelled &&
+        !editor.isDestroyed &&
+        isOwner() &&
+        !session.isClosed &&
+        isCurrentWorkspaceSession(session, generation) &&
+        live?.type.name === 'image' &&
+        live.attrs.fileId === imageFileId &&
+        live.attrs.src === imageSrc
+      );
+    };
+    void session
+      .hasVaultFile(imagePath.value)
+      .then((exists) => {
+        if (
+          !exists ||
+          !isCurrent() ||
+          !canSerializeImageCaption(
+            pagePath,
+            imagePath.value,
+            block.attrs as Record<string, unknown>,
+          )
+        )
+          return;
+        if (isCurrent()) setCaptionCandidate({ key: captionCandidateKey, ready: true });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    block,
+    captionCandidateKey,
+    editor,
+    imageFileId,
+    imagePageId,
+    imageSrc,
+    isOwner,
+    owner,
+    request.pos,
+  ]);
   // pictures, dividers and other blocks without words have no colour to change
   const colourable = range !== null || (block !== null && block.textContent.trim() !== '');
   // words in lines and headings can be set left, in the middle, right or across the line, also in a list
@@ -1621,22 +1718,23 @@ export function BlockMenu({
     columnRemoval &&
     createPreservingColumnRemovalTransaction(editor.state, columnRemoval),
   );
-  const paragraphInsertions: MenuEntry[] = picked || hasMultiBlockTextSelection
-    ? []
-    : (['before', 'after'] as const).flatMap((side) => {
-        const target = paragraphInsertionTargetAt(editor.state, request.pos, side);
-        if (!editor.isEditable || !target) return [];
-        return [
-          {
-            label: t(side === 'before' ? 'editor.insertParagraphBefore' : 'editor.insertParagraphAfter'),
-            icon: Pilcrow,
-            onSelect: () => {
-              if (owner && (owner.editor !== editor || owner.request !== request)) return;
-              insertParagraphFromMenu(editor, target, isOwner, expectedDoc, expectedSelection);
+  const paragraphInsertions: MenuEntry[] =
+    picked || hasMultiBlockTextSelection
+      ? []
+      : (['before', 'after'] as const).flatMap((side) => {
+          const target = paragraphInsertionTargetAt(editor.state, request.pos, side);
+          if (!editor.isEditable || !target) return [];
+          return [
+            {
+              label: t(side === 'before' ? 'editor.insertParagraphBefore' : 'editor.insertParagraphAfter'),
+              icon: Pilcrow,
+              onSelect: () => {
+                if (owner && (owner.editor !== editor || owner.request !== request)) return;
+                insertParagraphFromMenu(editor, target, isOwner, expectedDoc, expectedSelection);
+              },
             },
-          },
-        ];
-      });
+          ];
+        });
   const entries: MenuEntry[] = [
     ...paragraphInsertions,
     ...(paragraphInsertions.length > 0 ? [{ separator: true as const }] : []),
@@ -1939,44 +2037,103 @@ export function BlockMenu({
           );
       },
     });
-    entries.unshift(
-      { heading: t('editor.alignPicture') },
-      align('left', t('editor.alignLeft'), AlignLeft),
-      align(null, t('editor.alignCentre'), AlignCenter),
-      align('right', t('editor.alignRight'), AlignRight),
-      { separator: true },
-    );
-  }
-  if (blockType === 'image' && fileId) {
+    const dispatchImageAction = (name: string) => {
+      const dom = editor.view.nodeDOM(request.pos);
+      const image = editor.state.doc.nodeAt(request.pos);
+      if (!(dom instanceof HTMLElement) || !imagePageId || image?.type.name !== 'image') return;
+      let session: ReturnType<typeof getSession>;
+      try {
+        session = owner?.session ?? getSession();
+      } catch {
+        return;
+      }
+      const generation = owner?.generation ?? getWorkspaceSessionGeneration();
+      const fileId = image.attrs.fileId;
+      const src = image.attrs.src;
+      const isCurrent = () => {
+        try {
+          const live = editor.state.doc.nodeAt(request.pos);
+          return (
+            !editor.isDestroyed &&
+            editor.isEditable &&
+            isOriginCurrent() &&
+            !session.isClosed &&
+            !session.isMutationFenced &&
+            isCurrentWorkspaceSession(session, generation) &&
+            Boolean(session.pathOf(imagePageId)) &&
+            live === image &&
+            live?.type.name === 'image' &&
+            live.attrs.fileId === fileId &&
+            live.attrs.src === src
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (!isCurrent()) return;
+      dom.dispatchEvent(
+        new CustomEvent(name, {
+          detail: { pageId: imagePageId, session, generation, isCurrent },
+        }),
+      );
+    };
     entries.unshift(
       { heading: t('slash.items.image.title') },
       ...(editor.isEditable
         ? [
             {
-              label: t('editor.crop.title'),
-              icon: Crop,
-              // the page's editor shows the cropping over the page
-              onSelect: () =>
-                editor.view.dom.dispatchEvent(new CustomEvent('morrow:crop', { detail: request.pos })),
+              label: t('editor.replaceImage'),
+              icon: RefreshCw,
+              onSelect: () => dispatchImageAction('morrow:image-replace'),
             },
+            ...(canEditImageCaption
+              ? [
+                  {
+                    label: t('editor.editCaption'),
+                    icon: MessageSquare,
+                    onSelect: () => dispatchImageAction('morrow:image-caption'),
+                  },
+                ]
+              : []),
+            ...(fileId
+              ? [
+                  {
+                    label: t('editor.crop.title'),
+                    icon: Crop,
+                    // the page's editor shows the cropping over the page
+                    onSelect: () =>
+                      editor.view.dom.dispatchEvent(new CustomEvent('morrow:crop', { detail: request.pos })),
+                  },
+                ]
+              : []),
           ]
         : []),
-      { label: t('editor.copyImage'), icon: ImageIcon, onSelect: () => void copyImageFile(fileId) },
-      { label: t('editor.saveACopy'), icon: Download, onSelect: () => void downloadFile(fileId) },
-      ...(vault
+      ...(fileId
         ? [
-            {
-              label: t('editor.openFile'),
-              icon: ExternalLink,
-              onSelect: () => void openVaultFile(fileId),
-            },
-            {
-              label: t('pageMenu.showInFolder'),
-              icon: FolderOpen,
-              onSelect: () => void vault.reveal(fileId),
-            },
+            { separator: true as const },
+            { label: t('editor.copyImage'), icon: ImageIcon, onSelect: () => void copyImageFile(fileId) },
+            { label: t('editor.saveACopy'), icon: Download, onSelect: () => void downloadFile(fileId) },
+            ...(vault
+              ? [
+                  {
+                    label: t('editor.openFile'),
+                    icon: ExternalLink,
+                    onSelect: () => void openVaultFile(fileId),
+                  },
+                  {
+                    label: t('pageMenu.showInFolder'),
+                    icon: FolderOpen,
+                    onSelect: () => void vault.reveal(fileId),
+                  },
+                ]
+              : []),
           ]
         : []),
+      { separator: true },
+      { heading: t('editor.alignPicture') },
+      align('left', t('editor.alignLeft'), AlignLeft),
+      align(null, t('editor.alignCentre'), AlignCenter),
+      align('right', t('editor.alignRight'), AlignRight),
       { separator: true },
     );
   }

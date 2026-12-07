@@ -6,6 +6,7 @@ import {
   findUnrepresentablePageContent,
   findUnrepresentableVaultMetadata,
   hasUnrepresentableDatabaseSchema,
+  localImageAttachmentResolver,
 } from './compatibility';
 
 function columnLayout(count: number, emptyColumn = -1, widths?: string): string {
@@ -243,6 +244,57 @@ describe('vault representability guard for Morrow 2.3.0', () => {
       expect(markdownToDoc(serialized)).toEqual(parsed);
       expect(findUnrepresentablePageContent(serialized), widths).toBeNull();
     }
+  });
+
+  it('allows only round-trippable legacy image markers attached to one resolved local image', () => {
+    const valid =
+      '<!-- morrow:image align="right" caption="Figure one" width="50%" -->\n' +
+      '![Accessible description|320](attachments/picture.png)\n';
+    const localAttachment = {
+      resolveAttachmentHref: localImageAttachmentResolver('Image.md', ['attachments/picture.png']),
+    };
+
+    expect(findUnrepresentablePageContent(valid, localAttachment)).toBeNull();
+    expect(findUnrepresentablePageContent(valid)).toMatch(/Morrow block marker/i);
+
+    const protectedSamples = [
+      '<!-- morrow:image align="right" crop="0.1,0.2,0.8,0.7" -->\n![Alt](attachments/picture.png)\n',
+      '<!-- morrow:image caption="Caption" custom="opaque" -->\n![Alt](attachments/picture.png)\n',
+      '<!-- morrow:image width="50.5%" -->\n![Alt](attachments/picture.png)\n',
+      '<!-- morrow:image width="50.04%" -->\n![Alt](attachments/picture.png)\n',
+      '<!-- morrow:image align="left" align="right" -->\n![Alt](attachments/picture.png)\n',
+      '<!-- morrow:image caption="No target" -->\nA paragraph, not an image.\n',
+      '<!-- morrow:image caption="Inline prose" -->\nSome prose ![Alt](attachments/picture.png) after it.\n',
+      '<!-- morrow:image caption="Two targets" -->\n![One](attachments/picture.png) ![Two](attachments/other.png)\n',
+      '<!-- morrow:image caption="Remote" -->\n![Alt](https://example.invalid/picture.png)\n',
+    ];
+
+    for (const source of protectedSamples) {
+      const reason = findUnrepresentablePageContent(source, { resolveAttachmentHref: () => true });
+      expect(reason, source).toMatch(/Morrow block marker/i);
+    }
+
+    expect(findUnrepresentablePageContent(valid, { resolveAttachmentHref: () => false })).toMatch(
+      /Morrow block marker/i,
+    );
+  });
+
+  it('resolves only existing safe local image paths for legacy marker checks', () => {
+    const resolve = localImageAttachmentResolver('Notes/Images.md', [
+      'attachments/A Cat.png',
+      'Notes/attachments/local.webp',
+      '.morrow/private.png',
+      'attachments/document.pdf',
+    ]);
+
+    expect(resolve('../attachments/A%20Cat.png')).toBe(true);
+    expect(resolve('attachments/local.webp')).toBe(true);
+    expect(resolve('https://example.invalid/photo.png')).toBe(false);
+    expect(resolve('/attachments/A%20Cat.png')).toBe(false);
+    expect(resolve('../../outside.png')).toBe(false);
+    expect(resolve('attachments/missing.png')).toBe(false);
+    expect(resolve('.morrow/private.png')).toBe(false);
+    expect(resolve('attachments/document.pdf')).toBe(false);
   });
 
   it('rejects unsupported fork markers and future fields while accepting bounded scalar metadata', () => {

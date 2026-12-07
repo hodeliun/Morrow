@@ -1,6 +1,7 @@
 import type { FileId, FileMeta, PageId } from '../../core/model';
 import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../core/vaultFiles';
 import type { StoredFile } from '../../storage/repository';
+import type { AttachmentLayout } from '../../core/vault/paths';
 import type { WorkspaceSession } from '../../storage/session';
 import { t } from '../i18n';
 import { openDialog, toast } from '../ui';
@@ -203,7 +204,22 @@ function activePageId(): PageId | null {
 
 // reads and stores files, returns their metadata only once every file is safely saved. they go where the
 // setting says for the page they belong to, the open page unless another is named
-export async function storeFiles(files: File[], pageId: PageId | null = activePageId()): Promise<FileMeta[]> {
+export interface StoreFilesOptions {
+  /** Pins an asynchronous import to the workspace that started it. */
+  session?: WorkspaceSession;
+  /** Rechecked after reading file bytes and immediately before that workspace is mutated. */
+  isCurrent?: () => boolean;
+  /** Optional captured placement preference for the pinned target. */
+  layout?: AttachmentLayout;
+}
+
+export async function storeFiles(
+  files: File[],
+  pageId: PageId | null = activePageId(),
+  options: StoreFilesOptions = {},
+): Promise<FileMeta[]> {
+  const targetSession = options.session ?? getSession();
+  const layout = options.layout ?? getPreferences().attachmentFolder;
   const accepted = files.filter((file) => file.size <= MAX_FILE_BYTES);
   if (accepted.length < files.length) toast(t('toasts.filesTooLarge'), { tone: 'error' });
   if (accepted.length === 0) return [];
@@ -219,7 +235,8 @@ export async function storeFiles(files: File[], pageId: PageId | null = activePa
       data: await file.arrayBuffer(),
     })),
   );
-  const result = await getSession().addFiles(stored, { pageId, layout: getPreferences().attachmentFolder });
+  if (options.isCurrent && !options.isCurrent()) return [];
+  const result = await targetSession.addFiles(stored, { pageId, layout });
   if (!result.ok) {
     toast(result.error, { tone: 'error' });
     return [];

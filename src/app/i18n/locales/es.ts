@@ -700,10 +700,13 @@ export const es: TranslationSchema = {
       unsupported: 'No se puede cambiar el estilo de esta página.',
       readOnly: 'Esta página es de solo lectura y su estilo no se cambió.',
       trashed: 'No se puede cambiar el estilo de una página en la papelera.',
-      staleRevision: 'La nota cambió mientras el editor estaba abierto. Ábrela de nuevo para revisar la versión actual.',
+      staleRevision:
+        'La nota cambió mientras el editor estaba abierto. Ábrela de nuevo para revisar la versión actual.',
       invalidStyle: 'Los valores del estilo no son válidos. Revísalos e inténtalo otra vez.',
-      saveConflict: 'La nota cambió en el disco. Se conservaron sus datos; ábrela de nuevo para revisar la versión actual.',
-      saveFailed: 'No se pudo guardar el estilo. Inténtalo de nuevo cuando se guarden los cambios pendientes.',
+      saveConflict:
+        'La nota cambió en el disco. Se conservaron sus datos; ábrela de nuevo para revisar la versión actual.',
+      saveFailed:
+        'No se pudo guardar el estilo. Inténtalo de nuevo cuando se guarden los cambios pendientes.',
     },
   },
   tabs: {
@@ -960,6 +963,13 @@ export const es: TranslationSchema = {
     removeColumnMore: '{count} bloques adicionales',
     resizeColumnPair: 'Cambiar el tamaño de las columnas {left} y {right}',
     columnPairValueText: 'La columna {left} ocupa el {value}% del diseño completo',
+    imageWidth: 'Ancho de imagen',
+    imageWidthValueText: 'Ancho de imagen: {value}%',
+    imageCaption: 'Pie de foto',
+    editCaption: 'Editar pie de foto',
+    replaceImage: 'Reemplazar imagen',
+    imagesOnly: 'Elige un archivo de imagen.',
+    replaceImageFailed: 'No se pudo reemplazar la imagen.',
     restoreEqualColumnWidths: 'Restablecer anchos iguales',
     replaceMatches: 'Coincidencias',
     replaceTo: 'a',
@@ -2170,7 +2180,8 @@ export const es: TranslationSchema = {
     newRowOn: 'Nueva fila el {date}',
     rowCreated: 'Fila creada.',
     rowChangedCannotUndo: 'Esta fila cambió y ya no se puede deshacer.',
-    rowHasChildrenCannotUndo: 'Esta fila ahora tiene páginas hijas. Muévelas primero; la fila no se modificó.',
+    rowHasChildrenCannotUndo:
+      'Esta fila ahora tiene páginas hijas. Muévelas primero; la fila no se modificó.',
     progressBar: 'Barra de progreso',
     firstRow: 'Primera fila: {value}',
     emptyValue: 'vacío',
@@ -2192,7 +2203,8 @@ export const es: TranslationSchema = {
     formulaSaveFailed: 'No se pudo guardar la fórmula.',
     formulaTooLong: 'La fórmula debe tener 2.000 caracteres o menos.',
     formulaConflict: 'La fórmula cambió en otro lugar. Cierra y vuelve a abrir el editor antes de guardar.',
-    formulaTypeFormatHint: 'Algunos tipos de resultado están desactivados porque el formato numérico actual no es compatible.',
+    formulaTypeFormatHint:
+      'Algunos tipos de resultado están desactivados porque el formato numérico actual no es compatible.',
     typeText: 'Texto',
     typeRichText: 'Texto enriquecido',
     typeNumber: 'Número',
@@ -2338,7 +2350,8 @@ export const es: TranslationSchema = {
     inverseRelationCardinality: 'Límite de la relación inversa',
     chooseInverseProperty: 'Elige una propiedad de relación',
     inverseNeedsTarget: 'Elige una base de datos de destino para configurar una relación inversa.',
-    inverseTargetChangeNote: 'Al cambiar el destino se desvinculan los metadatos inversos y se conservan ambas columnas y sus valores.',
+    inverseTargetChangeNote:
+      'Al cambiar el destino se desvinculan los metadatos inversos y se conservan ambas columnas y sus valores.',
     notifyMe: 'Avisarme',
     notifyWhen: 'Cuando muestre',
     notifyWhenPlaceholder: 'Como Atrasada, o vacío para verdadero',
@@ -2367,8 +2380,10 @@ export const es: TranslationSchema = {
     rowCopy: 'Copiar filas',
     rowMovePreview: 'Previsualizar traslado…',
     rowMovePreviewTitle: 'Vista previa del traslado de las filas seleccionadas',
-    rowMovePreviewOnly: 'Esta es solo una vista previa de compatibilidad: no se moverá ni cambiará ninguna fila.',
-    rowMoveSimpleOnly: 'Esta etapa puede mover una fila Markdown compatible, sin enlaces ni archivos hijos que deban actualizarse. Las demás transferencias siguen siendo solo una vista previa; no se moverá ninguna fila antes de confirmar.',
+    rowMovePreviewOnly:
+      'Esta es solo una vista previa de compatibilidad: no se moverá ni cambiará ninguna fila.',
+    rowMoveSimpleOnly:
+      'Esta etapa puede mover una fila Markdown compatible, sin enlaces ni archivos hijos que deban actualizarse. Las demás transferencias siguen siendo solo una vista previa; no se moverá ninguna fila antes de confirmar.',
     rowMoveConfirm: 'Mover esta fila',
     rowMoveConfirming: 'Moviendo…',
     rowMoveComplete: 'Fila movida a la tabla de destino.',
@@ -2381,7 +2396,8 @@ export const es: TranslationSchema = {
     rowMovePreviewNeedsAttention: 'Revisa las incompatibilidades siguientes.',
     rowMovePreviewIssues: 'Incompatibilidades',
     rowMovePreviewYaml: 'Campos YAML que se conservan en las filas',
-    rowMovePreviewStale: 'El espacio de trabajo o los permisos cambiaron. Cierra y vuelve a abrir la vista previa.',
+    rowMovePreviewStale:
+      'El espacio de trabajo o los permisos cambiaron. Cierra y vuelve a abrir la vista previa.',
     rowMovePreviewConvertedTo: 'Valor previsto:',
     rowMoveValueMissing: 'Ausente',
     rowMoveValueNull: 'Nulo',
@@ -2433,7 +2449,8 @@ export const es: TranslationSchema = {
     fillApplied: '{count} celda(s) rellenada(s).',
     fillUnavailable: 'Este rango no se puede rellenar de forma segura.',
     fillStale: 'Los datos o la vista cambiaron. Cancela y vuelve a previsualizar.',
-    protectedRangeRefused: 'No se pueden limpiar celdas porque hay una fila protegida en el rango seleccionado.',
+    protectedRangeRefused:
+      'No se pueden limpiar celdas porque hay una fila protegida en el rango seleccionado.',
     readonlyRangeRefused: 'No se pueden limpiar celdas en modo de solo lectura.',
     options: 'Opciones',
     tableOptions: 'Opciones de vista',
@@ -2442,7 +2459,8 @@ export const es: TranslationSchema = {
     searchInactive: 'inactiva',
     dependencies: 'Dependencias',
     dependenciesTitle: 'Mapa de dependencias',
-    dependenciesNone: 'No se encontraron vistas vinculadas, incrustaciones, relaciones ni fórmulas dependientes.',
+    dependenciesNone:
+      'No se encontraron vistas vinculadas, incrustaciones, relaciones ni fórmulas dependientes.',
     dependenciesLinkedViews: 'Vistas vinculadas',
     dependenciesOfficialEmbeds: 'Incrustaciones oficiales',
     dependenciesIncomingRelations: 'Relaciones entrantes',
@@ -2546,7 +2564,8 @@ export const es: TranslationSchema = {
     richImageAlt: 'Texto alternativo (opcional)',
     richPreview: 'Vista previa',
     richRemoveBlock: 'Eliminar bloque',
-    richUnsafeLink: 'Solo se permiten enlaces http:, https:, mailto: y tel: (javascript:, data: y file: están bloqueados).',
+    richUnsafeLink:
+      'Solo se permiten enlaces http:, https:, mailto: y tel: (javascript:, data: y file: están bloqueados).',
     richUnsafeImage: 'La imagen debe ser una ruta de imagen válida dentro del cofre actual.',
     richTooLong: 'El contenido enriquecido debe tener como máximo 10.000 caracteres.',
     richUnsupported: 'El contenido enriquecido contiene un bloque no compatible.',

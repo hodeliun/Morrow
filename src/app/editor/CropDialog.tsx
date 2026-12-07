@@ -1,6 +1,8 @@
 import type { Editor } from '@tiptap/core';
 import { RotateCcw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { imageWidthPercent } from '../../core/imageSizing';
+import { removeLegacyImageCrop } from '../../core/markdown/imageMarker';
 import { t } from '../i18n';
 import { fileUrl, storeFiles } from '../platform/attachments';
 import { getSession } from '../workspace';
@@ -27,6 +29,19 @@ type RatioId = (typeof RATIOS)[number]['id'];
 const SMALLEST = 0.04;
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
+
+export function imageSizeAfterCrop(
+  width: unknown,
+  widthPercentValue: unknown,
+  keptWidth: number,
+): { width: number | null; widthPercent: number | null } {
+  const fraction = Number.isFinite(keptWidth) ? clamp(keptWidth, 0, 1) : 1;
+  const percent = imageWidthPercent(widthPercentValue);
+  return {
+    width: typeof width === 'number' ? Math.max(60, Math.round(width * fraction)) : null,
+    widthPercent: percent === null ? null : Math.max(1, Math.round(percent * fraction)),
+  };
+}
 
 // an area of the given shape, as large as fits in the picture and centred, for a ratio picked
 export function areaForRatio(ratio: number | null, natural: { width: number; height: number }): Area {
@@ -168,10 +183,14 @@ export function CropDialog({ editor, pos, onClose }: { editor: Editor; pos: numb
       const live = editor.state.doc.nodeAt(pos);
       if (live?.type.name !== 'image' || live.attrs.fileId !== fileId) throw new Error('moved');
       // a picture given a width keeps showing at the same scale, so the part kept does not grow
-      const width =
-        typeof live.attrs.width === 'number' ? Math.max(60, Math.round(live.attrs.width * area.w)) : null;
+      const size = imageSizeAfterCrop(live.attrs.width, live.attrs.widthPercent, area.w);
       editor.view.dispatch(
-        editor.state.tr.setNodeMarkup(pos, undefined, { ...live.attrs, fileId: meta.id, width }),
+        editor.state.tr.setNodeMarkup(pos, undefined, {
+          ...live.attrs,
+          fileId: meta.id,
+          markerMetadata: removeLegacyImageCrop(live.attrs.markerMetadata),
+          ...size,
+        }),
       );
       onClose();
     } catch {
