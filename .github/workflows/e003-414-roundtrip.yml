@@ -86,11 +86,12 @@ jobs:
           cp "$note" "$e/saved-note.md"
           sha256sum "$note" > "$e/saved-note.sha256"
           
-          palette 'Export page as Markdown' export-action
+          palette '> Export page as Markdown' export-action
           xwininfo -root -tree > "$e/export-windows.txt"
           rootshot export-dialog
           mapfile -t chooser < <(xdotool search --onlyvisible --name '^(Save|Save File|Save file)$' || true)
           if [[ ${#chooser[@]} -lt 1 ]]; then grep -i 'save' "$e/export-windows.txt"; fi
+          if [[ ${#chooser[@]} -ge 1 ]]; then xwd -id "${chooser[0]}" -silent -out "$d/export-dialog-direct.xwd"; xwdtopnm "$d/export-dialog-direct.xwd" | pnmtopng > "$e/export-dialog-direct.png"; fi
           click 400 28
           xdotool key ctrl+a
           xdotool type --delay 40 'Welcome_export_recheck.md'
@@ -106,7 +107,7 @@ jobs:
           cp "$exported" "$e/exported.md"
           sha256sum "$exported" > "$e/exported.sha256"
           
-          palette 'Import Markdown files' import-action
+          palette '> Import Markdown files' import-action
           xwininfo -root -tree > "$e/import-windows.txt"
           rootshot import-dialog
           xdotool mousemove 340 37 click --repeat 2 --delay 120 1
