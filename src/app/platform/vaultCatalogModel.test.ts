@@ -132,6 +132,32 @@ describe('vault catalog model', () => {
     expect(result.entries.map((item) => item.path)).toEqual(['Notas/Relatório.pdf']);
   });
 
+  it('distinguishes an empty folder from filters with no matches and keeps raw entries for filter options', async () => {
+    const entries = [
+      entry('Media/Manual.pdf'),
+      entry('Media/Photo.png'),
+      entry('Media/Reports', 'folder'),
+    ];
+    const model = createVaultCatalogModel(
+      { listFilesPage: async () => page(19, entries) },
+      { storage: () => null },
+    );
+
+    model.activateVault('vault-a1');
+    const loaded = await model.loadNextPage();
+    const filtered = model.setFilters({ search: 'no-such-entry' });
+
+    expect(loaded.status).toBe('ready');
+    expect(filtered).toMatchObject({ status: 'ready', entries: [], availableEntries: entries, hasMore: false });
+
+    const empty = createVaultCatalogModel(
+      { listFilesPage: async () => page(20, [], null, 'empty') },
+      { storage: () => null },
+    );
+    empty.activateVault('vault-b1');
+    expect(await empty.loadNextPage()).toMatchObject({ status: 'empty', entries: [], availableEntries: [] });
+  });
+
   it('keeps local filters, loaded pages, cursor, and in-flight work when switching views', async () => {
     const firstPage = deferred<VaultFilePage>();
     const requests: Array<{ directory: string; cursor: string | null }> = [];

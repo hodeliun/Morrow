@@ -16,6 +16,7 @@ import { ArchiveView, TasksView, TrashView } from './components/Views';
 import { TemplatesView } from './components/TemplatesView';
 import { JournalView } from './components/JournalView';
 import { FilesView } from './components/FilesView';
+import { VaultCatalogView } from './components/VaultCatalogView';
 import { commitEditors, ownsUndo, undoRedo } from './editor/commits';
 import { captureFilesToToday, captureToToday, ensureToday, writeAutoBackup } from './operations';
 import { dateKey, findDailyNote } from '../core/daily';
@@ -318,6 +319,8 @@ function viewFor(route: Route) {
       return <ArchiveView />;
     case 'files':
       return <FilesView />;
+    case 'catalog':
+      return <VaultCatalogView />;
     case 'tags':
       return <TagsView />;
     case 'tag':

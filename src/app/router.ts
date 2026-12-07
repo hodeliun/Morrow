@@ -13,6 +13,7 @@ export type Route =
   | { name: 'trash' }
   | { name: 'archive' }
   | { name: 'files' }
+  | { name: 'catalog' }
   | { name: 'tags' }
   | { name: 'tag'; tag: string }
   | { name: 'graph'; focus: PageId | null }
@@ -36,6 +37,7 @@ export function parseRoute(hash: string): Route {
   if (parts[0] === 'trash') return { name: 'trash' };
   if (parts[0] === 'archive') return { name: 'archive' };
   if (parts[0] === 'files') return { name: 'files' };
+  if (parts[0] === 'catalog') return { name: 'catalog' };
   if (parts[0] === 'tags' && parts[1])
     return { name: 'tag', tag: decodeURIComponent(parts.slice(1).join('/')) };
   if (parts[0] === 'tags') return { name: 'tags' };
@@ -68,6 +70,8 @@ export function routeHash(route: Route): string {
       return '#/archive';
     case 'files':
       return '#/files';
+    case 'catalog':
+      return '#/catalog';
     case 'tags':
       return '#/tags';
     case 'tag':

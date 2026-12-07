@@ -19,6 +19,7 @@ import {
   Paperclip,
   LayoutTemplate,
   BookOpen,
+  FolderOpen,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useDeferredValue, useEffect, useRef, useState } from 'react';
@@ -55,6 +56,7 @@ const VIEW_ICONS: Record<string, LucideIcon> = {
   trash: Trash2,
   archive: Archive,
   files: Paperclip,
+  catalog: FolderOpen,
   tags: Hash,
   review: GraduationCap,
   graph: Network,
@@ -76,6 +78,8 @@ function getViewTitle(name: string): string {
       return t('sidebar.archive');
     case 'files':
       return t('files.title');
+    case 'catalog':
+      return t('vaultCatalog.title');
     case 'tags':
       return t('sidebar.tags');
     case 'review':
@@ -183,6 +187,7 @@ export function TabBar() {
               role="tab"
               tabIndex={0}
               aria-selected={tab.id === active}
+              aria-label={title}
               className={`tab${tab.id === active ? ' is-active' : ''}${tab.pinned ? ' is-pinned' : ''}`}
               title={title}
               draggable={!layoutMode}

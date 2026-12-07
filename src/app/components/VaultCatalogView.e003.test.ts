@@ -1,0 +1,334 @@
+// @vitest-environment happy-dom
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryVault } from '../../storage/memoryVault';
+import { WorkspaceSession } from '../../storage/session';
+import { VaultRepository } from '../../storage/vaultRepository';
+import { setSession } from '../workspace';
+import type { VaultFileMetadata, VaultFilePage } from '../platform/desktop';
+import { VaultCatalogView } from './VaultCatalogView';
+import type { VaultCatalogBridge } from './VaultCatalogView';
+
+function entry(path: string, kind: VaultFileMetadata['kind'] = 'file'): VaultFileMetadata {
+  return { name: path.slice(path.lastIndexOf('/') + 1), path, kind, size: 1, modified: null };
+}
+
+function page(
+  generation: number,
+  entries: VaultFileMetadata[],
+  nextCursor: string | null = null,
+  status: VaultFilePage['status'] = 'ready',
+  error: string | null = null,
+): VaultFilePage {
+  return { generation, entries, nextCursor, status, error };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function mount() {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  return {
+    container,
+    async render(nextVault: VaultCatalogBridge) {
+      await act(async () => {
+        root.render(createElement(VaultCatalogView, { vault: nextVault }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    },
+    unmount() {
+      act(() => root.unmount());
+      container.remove();
+    },
+  };
+}
+
+async function setControlValue(control: HTMLInputElement | HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), 'value')?.set;
+  if (!setter) throw new Error('The control value setter is unavailable.');
+  setter.call(control, value);
+  await act(async () => {
+    control.dispatchEvent(
+      new Event(control instanceof HTMLInputElement ? 'input' : 'change', { bubbles: true }),
+    );
+  });
+}
+
+const mounts: Array<ReturnType<typeof mount>> = [];
+let nextId = 0;
+let session: WorkspaceSession | null = null;
+
+beforeEach(async () => {
+  window.localStorage.clear();
+  const opened = await WorkspaceSession.open(
+    new VaultRepository(
+      new MemoryVault({ 'Catalog test.md': '# Catalog test\n' }),
+      () => `catalog-test-${++nextId}`,
+    ),
+    { delayMs: 0 },
+  );
+  if (!opened.ok) throw new Error(opened.error);
+  session = opened.value;
+  setSession(session);
+});
+
+afterEach(async () => {
+  while (mounts.length > 0) mounts.pop()?.unmount();
+  await session?.close();
+  session = null;
+});
+
+describe('integrated vault catalog view', () => {
+  it('loads 200 + 5 entries through the page bridge and filters loaded results', async () => {
+    const files = Array.from({ length: 205 }, (_, index) => entry(`Media/Item-${index}.pdf`));
+    const requests: Array<[string, string | null, number]> = [];
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-1', name: 'Test vault' }),
+      listFilesPage: async (directory, cursor, limit) => {
+        requests.push([directory, cursor ?? null, limit ?? 0]);
+        return cursor ? page(12, files.slice(200)) : page(12, files.slice(0, 200), 'after-200');
+      },
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-view"]')?.getAttribute('data-status'),
+    ).toBe('ready');
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-entry"]')).toHaveLength(200);
+    expect(view.container.querySelector('[data-testid="vault-catalog-load-more"]')).not.toBeNull();
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-load-more"]')!.click();
+      await Promise.resolve();
+    });
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-entry"]')).toHaveLength(205);
+    expect(
+      new Set(
+        [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')].map(
+          (item) => item.dataset.filePath,
+        ),
+      ).size,
+    ).toBe(205);
+    expect(requests).toEqual([
+      ['', null, 200],
+      ['', 'after-200', 200],
+    ]);
+
+    await setControlValue(
+      view.container.querySelector<HTMLInputElement>('[data-testid="vault-catalog-search"]')!,
+      'item-204',
+    );
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-entry"]')).toHaveLength(1);
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-entry"]')?.getAttribute('data-file-path'),
+    ).toBe('Media/Item-204.pdf');
+    expect(view.container.querySelector('[data-testid="vault-catalog-load-more"]')).toBeNull();
+  });
+
+  it('navigates folders and applies type and text filters without opening a file', async () => {
+    const requests: Array<[string, string | null]> = [];
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-2', name: 'Test vault' }),
+      listFilesPage: async (directory, cursor) => {
+        requests.push([directory, cursor ?? null]);
+        if (directory === 'Media')
+          return page(21, [
+            entry('Media/Photo.png'),
+            entry('Media/Notes.pdf'),
+            entry('Media/Nested', 'folder'),
+          ]);
+        return page(21, [entry('Media', 'folder'), entry('Photo-plan.png')]);
+      },
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await setControlValue(
+      view.container.querySelector<HTMLSelectElement>('[data-testid="vault-catalog-folder-filter"]')!,
+      'Media',
+    );
+    expect(requests).toEqual([
+      ['', null],
+      ['Media', null],
+    ]);
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-entry"]')).toHaveLength(3);
+
+    await setControlValue(
+      view.container.querySelector<HTMLSelectElement>('[data-testid="vault-catalog-type-filter"]')!,
+      'png',
+    );
+    expect(
+      [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')].map(
+        (item) => item.dataset.filePath,
+      ),
+    ).toEqual(['Media/Photo.png', 'Media/Nested']);
+    await setControlValue(
+      view.container.querySelector<HTMLInputElement>('[data-testid="vault-catalog-search"]')!,
+      'PHOTO',
+    );
+    expect(
+      [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')].map(
+        (item) => item.dataset.filePath,
+      ),
+    ).toEqual(['Media/Photo.png']);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-up-folder"]')!.click();
+      await Promise.resolve();
+    });
+    expect(requests).toEqual([
+      ['', null],
+      ['Media', null],
+      ['', null],
+    ]);
+    expect(
+      [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')].map(
+        (item) => item.dataset.filePath,
+      ),
+    ).toEqual(['Photo-plan.png']);
+    expect(view.container.querySelector('[data-testid="vault-catalog-entry"] button')).toBeNull();
+  });
+
+  it('shows no matches instead of an empty folder and keeps available filter choices', async () => {
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-4', name: 'Test vault' }),
+      listFilesPage: async () =>
+        page(22, [entry('Media/Manual.pdf'), entry('Media/Photo.png'), entry('Media/Reports', 'folder')]),
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await setControlValue(
+      view.container.querySelector<HTMLInputElement>('[data-testid="vault-catalog-search"]')!,
+      'no-such-entry',
+    );
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-view"]')?.getAttribute('data-status'),
+    ).toBe('ready');
+    expect(view.container.querySelector('[data-testid="vault-catalog-no-matches"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="vault-catalog-empty"]')).toBeNull();
+    expect(
+      [
+        ...view.container.querySelectorAll<HTMLSelectElement>(
+          '[data-testid="vault-catalog-type-filter"] option',
+        ),
+      ].map((option) => option.value),
+    ).toEqual(['', 'pdf', 'png']);
+    expect(
+      [
+        ...view.container.querySelectorAll<HTMLSelectElement>(
+          '[data-testid="vault-catalog-folder-filter"] option',
+        ),
+      ].map((option) => option.value),
+    ).toEqual(['', 'Media/Reports']);
+
+    await setControlValue(
+      view.container.querySelector<HTMLInputElement>('[data-testid="vault-catalog-search"]')!,
+      '',
+    );
+    await setControlValue(
+      view.container.querySelector<HTMLSelectElement>('[data-testid="vault-catalog-type-filter"]')!,
+      'png',
+    );
+    expect(
+      [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')].map(
+        (item) => item.dataset.filePath,
+      ),
+    ).toEqual(['Media/Photo.png', 'Media/Reports']);
+  });
+
+  it('distinguishes a recoverable error from an empty catalog', async () => {
+    let attempt = 0;
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-3', name: 'Test vault' }),
+      listFilesPage: async () => {
+        attempt += 1;
+        return attempt === 1
+          ? page(30, [], null, 'ioError', 'Temporary catalog failure.')
+          : page(30, [], null, 'empty');
+      },
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-view"]')?.getAttribute('data-status'),
+    ).toBe('error');
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Temporary catalog failure.',
+    );
+    expect(view.container.querySelector('[data-testid="vault-catalog-empty"]')).toBeNull();
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-retry"]')!.click();
+      await Promise.resolve();
+    });
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-view"]')?.getAttribute('data-status'),
+    ).toBe('empty');
+    expect(view.container.querySelector('[data-testid="vault-catalog-empty"]')?.textContent).toBeTruthy();
+    expect(view.container.querySelector('[data-testid="vault-catalog-error"]')).toBeNull();
+  });
+
+  it('restores A filters and ignores an earlier A response after A→B→A', async () => {
+    const delayedA = deferred<VaultFilePage>();
+    const firstA: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-a', name: 'A' }),
+      listFilesPage: vi.fn(() => delayedA.promise),
+    };
+    const vaultB: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-b', name: 'B' }),
+      listFilesPage: async () => page(42, [entry('other-b.pdf')]),
+    };
+    const secondA: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-a', name: 'A' }),
+      listFilesPage: async () => page(43, [entry('keep-current-a.pdf')]),
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(firstA);
+
+    await setControlValue(
+      view.container.querySelector<HTMLInputElement>('[data-testid="vault-catalog-search"]')!,
+      'keep',
+    );
+    await view.render(vaultB);
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-entry"]')?.getAttribute('data-file-path'),
+    ).toBe('other-b.pdf');
+
+    await view.render(secondA);
+    expect(
+      view.container.querySelector<HTMLInputElement>('[data-testid="vault-catalog-search"]')?.value,
+    ).toBe('keep');
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-entry"]')?.getAttribute('data-file-path'),
+    ).toBe('keep-current-a.pdf');
+
+    await act(async () => {
+      delayedA.resolve(page(41, [entry('keep-old-a.pdf')]));
+      await Promise.resolve();
+    });
+    expect(
+      [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')].map(
+        (item) => item.dataset.filePath,
+      ),
+    ).toEqual(['keep-current-a.pdf']);
+    expect(firstA.listFilesPage).toHaveBeenCalledOnce();
+  });
+});

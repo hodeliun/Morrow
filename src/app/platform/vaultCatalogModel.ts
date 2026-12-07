@@ -12,6 +12,7 @@ export type VaultCatalogStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error
 export interface VaultCatalogState {
   vaultIdentity: string | null;
   filters: VaultCatalogFilters;
+  availableEntries: VaultFileMetadata[];
   entries: VaultFileMetadata[];
   status: VaultCatalogStatus;
   cursor: string | null;
@@ -211,6 +212,7 @@ export function createVaultCatalogModel(
   let state: VaultCatalogState = {
     vaultIdentity: null,
     filters: { ...DEFAULT_FILTERS },
+    availableEntries: [],
     entries: [],
     status: 'idle',
     cursor: null,
@@ -229,6 +231,7 @@ export function createVaultCatalogModel(
 
   function publish(patch: Partial<VaultCatalogState>): void {
     const next = { ...state, ...patch };
+    next.availableEntries = [...rawEntries];
     next.entries = rawEntries.filter((entry) => matchesFilters(entry, next.filters));
     next.hasMore =
       next.vaultIdentity !== null &&
@@ -256,6 +259,7 @@ export function createVaultCatalogModel(
     state = {
       vaultIdentity: identity,
       filters: stored.filters,
+      availableEntries: [],
       entries: [],
       status: 'idle',
       cursor: null,
@@ -300,8 +304,7 @@ export function createVaultCatalogModel(
 
     let status = state.status;
     if (status === 'ready' || status === 'empty') {
-      const hasVisibleEntries = rawEntries.some((entry) => matchesFilters(entry, filters));
-      status = hasVisibleEntries || state.cursor !== null ? 'ready' : 'empty';
+      status = rawEntries.length > 0 || state.cursor !== null ? 'ready' : 'empty';
     }
     publish({ filters, status });
     return snapshot();
@@ -351,8 +354,7 @@ export function createVaultCatalogModel(
           seenPaths.add(entry.path);
           rawEntries.push(entry);
         }
-        const hasVisibleEntries = rawEntries.some((entry) => matchesFilters(entry, state.filters));
-        const nextStatus = hasVisibleEntries || page.nextCursor !== null ? 'ready' : 'empty';
+        const nextStatus = rawEntries.length > 0 || page.nextCursor !== null ? 'ready' : 'empty';
         publish({
           status: nextStatus,
           cursor: page.nextCursor,

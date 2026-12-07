@@ -153,7 +153,7 @@ function isLocalRouteHash(hash: string): boolean {
   if (name === 'review') return segments.length <= 2 && onlyQueryKeys([]);
   if (name === 'search') return segments.length === 1 && onlyQueryKeys(['q']);
   if (name === 'graph' || name === 'agent') return segments.length <= 2 && onlyQueryKeys([]);
-  return ['tasks', 'templates', 'journal', 'trash', 'archive', 'files'].includes(name) &&
+  return ['tasks', 'templates', 'journal', 'trash', 'archive', 'files', 'catalog'].includes(name) &&
     segments.length === 1 &&
     onlyQueryKeys([]);
 }

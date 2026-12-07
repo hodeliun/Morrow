@@ -534,6 +534,8 @@ function SidebarSettings() {
         return t('dialogs.templates');
       case 'files':
         return t('files.title');
+      case 'catalog':
+        return t('vaultCatalog.title');
       case 'custom':
         return t('sidebar.customSections');
       case 'pages':

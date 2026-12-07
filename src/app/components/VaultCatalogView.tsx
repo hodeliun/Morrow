@@ -1,0 +1,355 @@
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { t } from '../i18n';
+import { desktop } from '../platform/desktop';
+import type { DesktopVaultApi, VaultFileMetadata } from '../platform/desktop';
+import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
+import { TopBar } from './TopBar';
+
+// Keep the catalog surface deliberately narrow: it can identify the active vault and list metadata,
+// but it cannot open or reveal files through the host bridge.
+export type VaultCatalogBridge = Pick<DesktopVaultApi, 'identity' | 'listFilesPage'>;
+
+export interface VaultCatalogViewProps {
+  // Tests and embedded callers can provide the same two read-only operations as the desktop bridge.
+  vault?: VaultCatalogBridge | null;
+}
+
+type IdentityState = {
+  bridge: VaultCatalogBridge | null;
+  attempt: number;
+  status: 'loading' | 'ready' | 'error';
+  id: string | null;
+  error: string | null;
+};
+
+function extensionOf(path: string): string {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function parentFolder(folder: string): string {
+  const slash = folder.lastIndexOf('/');
+  return slash === -1 ? '' : folder.slice(0, slash);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : t('vaultCatalog.identityError');
+}
+
+export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
+  const bridge = vault === undefined ? (desktop?.vault ?? null) : vault;
+  const model = useMemo(
+    () =>
+      createVaultCatalogModel({
+        listFilesPage: (directory, cursor, limit) => {
+          if (!bridge) throw new Error(t('vaultCatalog.unavailable'));
+          return bridge.listFilesPage(directory, cursor, limit);
+        },
+      }),
+    [bridge],
+  );
+  const catalog = useSyncExternalStore(model.subscribe, model.getState, model.getState);
+  const [identityAttempt, setIdentityAttempt] = useState(0);
+  const [identity, setIdentity] = useState<IdentityState>({
+    bridge: null,
+    attempt: 0,
+    status: 'loading',
+    id: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    let current = true;
+    model.activateVault(null);
+    if (!bridge)
+      return () => {
+        current = false;
+      };
+    void bridge
+      .identity()
+      .then(({ id }) => {
+        if (!current) return;
+        const activated = model.activateVault(id);
+        if (!activated.vaultIdentity) throw new Error(t('vaultCatalog.identityError'));
+        setIdentity({
+          bridge,
+          attempt: identityAttempt,
+          status: 'ready',
+          id: activated.vaultIdentity,
+          error: null,
+        });
+        void model.loadNextPage();
+      })
+      .catch((error: unknown) => {
+        if (!current) return;
+        model.activateVault(null);
+        setIdentity({
+          bridge,
+          attempt: identityAttempt,
+          status: 'error',
+          id: null,
+          error: errorMessage(error),
+        });
+      });
+
+    return () => {
+      current = false;
+    };
+  }, [bridge, identityAttempt, model]);
+
+  const identityStatus = !bridge
+    ? 'unavailable'
+    : identity.bridge === bridge && identity.attempt === identityAttempt
+      ? identity.status
+      : 'loading';
+  const hasCurrentIdentity = identityStatus === 'ready';
+  const activeIdentity = hasCurrentIdentity ? identity : null;
+  const visibleCatalog = hasCurrentIdentity ? catalog : null;
+  const status = visibleCatalog?.status ?? identityStatus;
+  const busy = identityStatus === 'loading' || visibleCatalog?.status === 'loading';
+
+  const extensions = useMemo(() => {
+    if (!visibleCatalog) return [];
+    const values = new Set(
+      visibleCatalog.availableEntries
+        .filter((entry) => entry.kind === 'file')
+        .map((entry) => extensionOf(entry.path))
+        .filter(Boolean),
+    );
+    if (visibleCatalog.filters.type) values.add(visibleCatalog.filters.type);
+    return [...values].sort((a, b) => a.localeCompare(b));
+  }, [visibleCatalog]);
+
+  const folders = useMemo(() => {
+    if (!visibleCatalog) return [];
+    const values = new Set(
+      visibleCatalog.availableEntries.filter((entry) => entry.kind === 'folder').map((entry) => entry.path),
+    );
+    if (visibleCatalog.filters.folder) values.add(visibleCatalog.filters.folder);
+    return [...values].sort((a, b) => a.localeCompare(b));
+  }, [visibleCatalog]);
+
+  const statusText = !bridge
+    ? t('vaultCatalog.unavailable')
+    : identityStatus === 'loading'
+      ? t('vaultCatalog.identityLoading')
+      : identityStatus === 'error'
+        ? t('vaultCatalog.identityError')
+        : visibleCatalog?.status === 'loading'
+          ? t('vaultCatalog.loading')
+          : visibleCatalog?.status === 'ready'
+            ? t('vaultCatalog.loadedCount', { count: visibleCatalog.availableEntries.length })
+            : visibleCatalog?.status === 'empty'
+              ? t('vaultCatalog.empty')
+              : visibleCatalog?.status === 'stale'
+                ? t('vaultCatalog.stale')
+                : visibleCatalog?.status === 'error'
+                  ? t('vaultCatalog.loadError')
+                  : t('vaultCatalog.identityLoading');
+
+  const changeFolder = (folder: string) => {
+    const next = model.setFilters({ folder });
+    if (next.status === 'idle') void model.loadNextPage();
+  };
+
+  const retryIdentity = () => setIdentityAttempt((attempt) => attempt + 1);
+  const retryPage = () => void model.retry();
+  const refreshCatalog = () => {
+    if (!activeIdentity?.id) return;
+    model.activateVault(activeIdentity.id);
+    void model.loadNextPage();
+  };
+
+  return (
+    <div
+      className="view vault-catalog-view"
+      role="region"
+      aria-label={t('vaultCatalog.title')}
+      aria-busy={busy}
+      data-testid="vault-catalog-view"
+      data-status={status}
+    >
+      <TopBar>
+        <span className="topbar-title">{t('vaultCatalog.title')}</span>
+      </TopBar>
+      <div className="page-scroll">
+        <div className="collection">
+          <header className="collection-header">
+            <h1>{t('vaultCatalog.title')}</h1>
+            <p className="muted">{t('vaultCatalog.subtitle')}</p>
+          </header>
+
+          <p
+            className="vault-catalog-status"
+            role="status"
+            aria-live="polite"
+            data-testid="vault-catalog-status"
+            data-status={status}
+          >
+            {statusText}
+          </p>
+
+          {identityStatus === 'ready' && visibleCatalog && (
+            <>
+              <section
+                className="vault-catalog-controls"
+                aria-label={t('vaultCatalog.filters')}
+                data-testid="vault-catalog-filters"
+              >
+                <label className="vault-catalog-control">
+                  <span>{t('vaultCatalog.search')}</span>
+                  <input
+                    type="search"
+                    className="text-input small"
+                    autoComplete="off"
+                    aria-label={t('vaultCatalog.search')}
+                    data-testid="vault-catalog-search"
+                    value={visibleCatalog.filters.search}
+                    onChange={(event) => model.setFilters({ search: event.currentTarget.value })}
+                  />
+                </label>
+                <label className="vault-catalog-control">
+                  <span>{t('vaultCatalog.type')}</span>
+                  <select
+                    className="text-input small"
+                    aria-label={t('vaultCatalog.type')}
+                    data-testid="vault-catalog-type-filter"
+                    value={visibleCatalog.filters.type ?? ''}
+                    onChange={(event) => model.setFilters({ type: event.currentTarget.value || null })}
+                  >
+                    <option value="">{t('vaultCatalog.allTypes')}</option>
+                    {extensions.map((extension) => (
+                      <option key={extension} value={extension}>
+                        .{extension}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="vault-catalog-control">
+                  <span>{t('vaultCatalog.folder')}</span>
+                  <select
+                    className="text-input small"
+                    aria-label={t('vaultCatalog.folder')}
+                    data-testid="vault-catalog-folder-filter"
+                    value={visibleCatalog.filters.folder}
+                    onChange={(event) => changeFolder(event.currentTarget.value)}
+                  >
+                    <option value="">{t('vaultCatalog.vaultRoot')}</option>
+                    {folders.map((folder) => (
+                      <option key={folder} value={folder}>
+                        {folder}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {visibleCatalog.filters.folder && (
+                  <button
+                    type="button"
+                    className="button small vault-catalog-up"
+                    data-testid="vault-catalog-up-folder"
+                    onClick={() => changeFolder(parentFolder(visibleCatalog.filters.folder))}
+                  >
+                    {t('vaultCatalog.upFolder')}
+                  </button>
+                )}
+              </section>
+
+              {visibleCatalog.status === 'error' && (
+                <div className="vault-catalog-error" role="alert" data-testid="vault-catalog-error">
+                  <p>{visibleCatalog.error ?? t('vaultCatalog.loadError')}</p>
+                  <button
+                    type="button"
+                    className="button small"
+                    data-testid="vault-catalog-retry"
+                    onClick={retryPage}
+                  >
+                    {t('vaultCatalog.retry')}
+                  </button>
+                </div>
+              )}
+
+              {visibleCatalog.status === 'stale' && (
+                <div className="vault-catalog-error" role="alert" data-testid="vault-catalog-error">
+                  <p>{t('vaultCatalog.stale')}</p>
+                  <button
+                    type="button"
+                    className="button small"
+                    data-testid="vault-catalog-retry"
+                    onClick={refreshCatalog}
+                  >
+                    {t('vaultCatalog.refreshing')}
+                  </button>
+                </div>
+              )}
+
+              {visibleCatalog.status === 'empty' && (
+                <div className="empty-state compact" data-testid="vault-catalog-empty">
+                  <p>{t('vaultCatalog.empty')}</p>
+                </div>
+              )}
+              {visibleCatalog.status === 'ready' && visibleCatalog.entries.length === 0 && (
+                <div className="empty-state compact" data-testid="vault-catalog-no-matches">
+                  <p>{t('vaultCatalog.noMatches')}</p>
+                </div>
+              )}
+
+              {visibleCatalog.entries.length > 0 && (
+                <ul
+                  className="vault-catalog-entries"
+                  aria-label={t('vaultCatalog.entries')}
+                  aria-busy={visibleCatalog.status === 'loading'}
+                  data-testid="vault-catalog-entries"
+                >
+                  {visibleCatalog.entries.map((entry: VaultFileMetadata) => (
+                    <li
+                      key={entry.path}
+                      className="vault-catalog-entry"
+                      data-testid="vault-catalog-entry"
+                      data-file-path={entry.path}
+                      data-kind={entry.kind}
+                    >
+                      <span className="vault-catalog-entry-name">{entry.name}</span>
+                      <span className="muted small vault-catalog-entry-path">{entry.path}</span>
+                      {entry.kind === 'folder' && (
+                        <span className="vault-catalog-entry-kind">{t('vaultCatalog.folder')}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {visibleCatalog.hasMore &&
+                visibleCatalog.status !== 'error' &&
+                visibleCatalog.status !== 'stale' && (
+                  <button
+                    type="button"
+                    className="button small"
+                    data-testid="vault-catalog-load-more"
+                    disabled={visibleCatalog.status === 'loading'}
+                    onClick={() => void model.loadNextPage()}
+                  >
+                    {t('vaultCatalog.loadMore')}
+                  </button>
+                )}
+            </>
+          )}
+
+          {identityStatus === 'error' && (
+            <div className="vault-catalog-error" role="alert" data-testid="vault-catalog-error">
+              <p>{identity.error ?? t('vaultCatalog.identityError')}</p>
+              <button
+                type="button"
+                className="button small"
+                data-testid="vault-catalog-retry"
+                onClick={retryIdentity}
+              >
+                {t('vaultCatalog.retry')}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

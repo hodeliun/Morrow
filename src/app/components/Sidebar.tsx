@@ -125,6 +125,7 @@ function NavItem({
   onClick,
   hint,
   count,
+  testId,
 }: {
   icon: LucideIcon;
   label: string;
@@ -132,12 +133,14 @@ function NavItem({
   onClick: () => void;
   hint?: string;
   count?: number;
+  testId?: string;
 }) {
   return (
     <button
       type="button"
       className={`nav-item${active ? ' is-active' : ''}`}
       aria-current={active ? 'page' : undefined}
+      data-testid={testId}
       onClick={onClick}
     >
       <Icon size={16} strokeWidth={1.75} />
@@ -296,6 +299,15 @@ export function Sidebar() {
         label={t('files.title')}
         active={route.name === 'files'}
         onClick={go(() => navigate({ name: 'files' }))}
+      />
+    ),
+    catalog: shown('catalog') && (
+      <NavItem
+        icon={FolderOpen}
+        label={t('vaultCatalog.title')}
+        active={route.name === 'catalog'}
+        testId="vault-catalog-nav"
+        onClick={go(() => navigate({ name: 'catalog' }))}
       />
     ),
     assistant: prefs.assistant && (desktop?.assistant || desktop?.acp) && (

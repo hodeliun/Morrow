@@ -1291,6 +1291,97 @@ button.crumb:hover {
   letter-spacing: -0.015em;
 }
 
+.vault-catalog-status {
+  min-height: 20px;
+  margin: -8px 0 16px;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.vault-catalog-controls {
+  display: grid;
+  grid-template-columns: minmax(180px, 2fr) repeat(2, minmax(120px, 1fr)) auto;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.vault-catalog-control {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.vault-catalog-control .text-input {
+  color: var(--text);
+}
+
+.vault-catalog-up {
+  justify-self: start;
+}
+
+.vault-catalog-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0 18px;
+  color: var(--danger);
+}
+
+.vault-catalog-entries {
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.vault-catalog-entry {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 2fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.vault-catalog-entry-name,
+.vault-catalog-entry-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.vault-catalog-entry-kind {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 760px) {
+  .vault-catalog-controls {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .vault-catalog-controls {
+    grid-template-columns: 1fr;
+  }
+
+  .vault-catalog-entry {
+    grid-template-columns: 1fr auto;
+  }
+
+  .vault-catalog-entry-path {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
 .trash-row {
   display: flex;
   align-items: center;

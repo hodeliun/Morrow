@@ -1262,9 +1262,77 @@ describe('saved two-pane session restore', () => {
     expect(storage.setItem).not.toHaveBeenCalled();
   });
 
-  it('accepts official local routes including agent deep links', async () => {
+  it('restores and navigates the catalog in v0/v2 while keeping Files and unsupported routes distinct', async () => {
+    const legacy = legacyFixture();
+    legacy.tabs[0]!.hash = '#/catalog';
+    legacy.closed = ['#/files'];
+    const legacyRaw = JSON.stringify(legacy);
+    storage.values.set(KEY, legacyRaw);
+    let tabs = await loadTabs();
+
+    expect(tabs.getTabs()).toMatchObject({
+      persistenceMode: 'legacy',
+      tabs: [{ hash: '#/catalog' }, { hash: '#/page/other' }],
+      closed: ['#/files'],
+    });
+    const stopLegacy = tabs.startTabs();
+    expect(window.location.hash).toBe('#/catalog');
+    tabs.showInMain('#/files');
+    expect(window.location.hash).toBe('#/files');
+    expect(tabs.getTabs().tabs[0]).toMatchObject({ hash: '#/files', back: ['#/page/alpha-before', '#/catalog'] });
+    stopLegacy();
+
+    setupBrowser();
+    const current = JSON.parse(singlePaneV2Fixture()) as {
+      tabs: Array<{ target: string }>;
+    };
+    current.tabs[0]!.target = '#/catalog';
+    const currentRaw = JSON.stringify(current);
+    storage.values.set(KEY, currentRaw);
+    tabs = await loadTabs();
+
+    expect(tabs.getTabs()).toMatchObject({
+      persistenceMode: 'current',
+      tabs: [{ hash: '#/catalog' }],
+    });
+    const stopCurrent = tabs.startTabs();
+    expect(window.location.hash).toBe('#/catalog');
+    tabs.showInMain('#/files');
+    expect(window.location.hash).toBe('#/files');
+    expect(tabs.getTabs().tabs[0]?.hash).toBe('#/files');
+    stopCurrent();
+  });
+
+  it.each(['v0', 'v2'] as const)('keeps an unsupported local route protected in %s storage', async (version) => {
+    let raw: string;
+    if (version === 'v0') {
+      const snapshot = legacyFixture();
+      snapshot.tabs[0]!.hash = '#/catalogue';
+      raw = JSON.stringify(snapshot);
+    } else {
+      const snapshot = JSON.parse(singlePaneV2Fixture()) as { tabs: Array<{ target: string }> };
+      snapshot.tabs[0]!.target = '#/catalogue';
+      raw = JSON.stringify(snapshot);
+    }
+    storage.values.set(KEY, raw);
     const tabs = await loadTabs();
-    for (const route of ['#/page/a%20b', '#/tags/one/two', '#/search?q=hello', '#/agent/session%20id'])
+
+    expect(tabs.getTabs()).toMatchObject({ persistenceMode: 'temporary', persistenceIssue: 'unsupported-route' });
+    tabs.openTab('#/catalog');
+    expect(storage.values.get(KEY)).toBe(raw);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('accepts official local routes including Files, the catalog, and agent deep links', async () => {
+    const tabs = await loadTabs();
+    for (const route of [
+      '#/page/a%20b',
+      '#/tags/one/two',
+      '#/search?q=hello',
+      '#/files',
+      '#/catalog',
+      '#/agent/session%20id',
+    ])
       tabs.openTab(route);
 
     expect(tabs.getTabs().tabs.map((tab) => tab.hash)).toEqual([
@@ -1272,6 +1340,8 @@ describe('saved two-pane session restore', () => {
       '#/page/a%20b',
       '#/tags/one/two',
       '#/search?q=hello',
+      '#/files',
+      '#/catalog',
       '#/agent/session%20id',
     ]);
   });
