@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import type { DatabaseDef } from '../../../core/model';
 import { formFields, formValues } from './FormView';
-import { rowSpan, shiftSpan } from './TimelineView';
+import { canEditTimelineDates, rowSpan, shiftSpan } from './TimelineView';
 
 const row = (properties: Record<string, unknown>) => ({ id: 'r', title: 'Row', properties }) as never;
 
@@ -12,6 +13,38 @@ describe('a timeline', () => {
     // an end before the start is taken as the start
     expect(rowSpan(row({ s: '2026-11-09', e: '2026-11-05' }), 's', 'e')!.end.getDate()).toBe(9);
     expect(rowSpan(row({}), 's', 'e')).toBeNull();
+  });
+
+  it('reads calculated date values instead of parked row values when a schema is available', () => {
+    const database: DatabaseDef = {
+      properties: [
+        { id: 's', name: 'Start', type: 'date', fillMode: 'calculated', formula: '"2026-11-03"', options: [] },
+      ],
+      views: [],
+    };
+    const timelineRow = row({ s: '2026-10-20' });
+
+    const calculated = rowSpan(timelineRow, 's', null, undefined, undefined, database)?.start;
+    expect(calculated && [calculated.getFullYear(), calculated.getMonth() + 1, calculated.getDate()]).toEqual([
+      2026,
+      11,
+      3,
+    ]);
+    // Callers without schema retain the historic raw-value behavior.
+    const manual = rowSpan(timelineRow, 's', null)?.start;
+    expect(manual && [manual.getFullYear(), manual.getMonth() + 1, manual.getDate()]).toEqual([2026, 10, 20]);
+  });
+
+  it('does not offer timeline writes for calculated date properties', () => {
+    const manualStart = { id: 's', name: 'Start', type: 'date' as const, options: [] };
+    const calculatedStart = { ...manualStart, fillMode: 'calculated' as const };
+    const manualEnd = { id: 'e', name: 'End', type: 'date' as const, options: [] };
+    const calculatedEnd = { ...manualEnd, fillMode: 'calculated' as const };
+
+    expect(canEditTimelineDates(true, manualStart, manualEnd)).toBe(true);
+    expect(canEditTimelineDates(true, calculatedStart, manualEnd)).toBe(false);
+    expect(canEditTimelineDates(true, manualStart, calculatedEnd)).toBe(false);
+    expect(canEditTimelineDates(false, manualStart, manualEnd)).toBe(false);
   });
 
   it('moves a bar whole, or stretches one end without passing the other', () => {

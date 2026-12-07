@@ -20,7 +20,7 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from './dateTimeDuration';
-import { COLORS, displayTitle } from './model';
+import { COLORS, displayTitle, isCalculatedProperty, isCalculatedScalarType } from './model';
 import type {
   ColorName,
   DatabaseDef,
@@ -149,10 +149,10 @@ function defaultWidgets(database: DatabaseDef, newId: () => string): Widget[] {
 }
 
 // what a number tile shows for the rows, null when there is nothing to work it out from
-export function widgetNumber(widget: Widget, rows: PageMeta[]): number | null {
+export function widgetNumber(widget: Widget, rows: PageMeta[], database?: DatabaseDef): number | null {
   if (widget.kind === 'count') return rows.length;
   const values = rows
-    .map((row) => (widget.prop ? row.properties[widget.prop] : null))
+    .map((row) => (widget.prop ? valueOf(row, widget.prop, database) : null))
     .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
   if (values.length === 0) return widget.kind === 'sum' ? 0 : null;
   switch (widget.kind) {
@@ -174,6 +174,7 @@ export function rowsByMonth(
   rows: PageMeta[],
   prop: string | null,
   today = new Date(),
+  database?: DatabaseDef,
 ): Array<{ month: string; count: number }> {
   const months: Array<{ month: string; count: number }> = [];
   for (let back = 11; back >= 0; back--) {
@@ -181,7 +182,7 @@ export function rowsByMonth(
     months.push({ month: `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}`, count: 0 });
   }
   for (const row of rows) {
-    const value = prop ? row.properties[prop] : null;
+    const value = prop ? valueOf(row, prop, database) : null;
     const key =
       typeof value === 'string' && /^\d{4}-\d{2}/.test(value)
         ? value.slice(0, 7)
@@ -232,7 +233,7 @@ export function valueOf(page: PageMeta, propId: string, database?: DatabaseDef):
   if (propId === CREATED_PROP) return page.createdAt;
   if (propId === UPDATED_PROP) return page.updatedAt;
   const prop = database?.properties.find((candidate) => candidate.id === propId);
-  if (prop?.type === 'formula') {
+  if (prop && isCalculatedProperty(prop)) {
     const value = formulaResult(page, prop, database!).value;
     return Array.isArray(value) ? value.map((item) => String(item)) : value;
   }
@@ -430,7 +431,7 @@ function evaluateNativeFormula(
       if (!wanted || ['title', 'name'].includes(wanted)) return displayTitle(other);
       const target = otherDatabase?.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!target) return null;
-      if (target.type === 'formula') {
+      if (isCalculatedProperty(target)) {
         // A rollup target belongs to a different database. It must not inherit the
         // mounted source table's projection context.
         const sameDatabase =
@@ -479,7 +480,7 @@ function evaluateNativeFormula(
         if (wanted === 'updated' || wanted === 'edited') return page.updatedAt;
         return null;
       }
-      if (other.type === 'formula') {
+      if (isCalculatedProperty(other)) {
         const result = formulaResultWithState(
           page,
           other,
@@ -513,7 +514,11 @@ function evaluateNativeFormula(
 }
 
 function isLegacyOrTypedFormulaProperty(property: PropDef, database: DatabaseDef): boolean {
-  if (property.formulaResultType !== undefined || property.format !== undefined) return true;
+  if (
+    property.formulaResultType !== undefined ||
+    property.format !== undefined ||
+    isCalculatedScalarType(property.type) && property.fillMode === 'calculated'
+  ) return true;
   return shouldUseLegacyFormula(property.formula ?? '', {
     hasResultMetadata: property.formulaResultType !== undefined || property.format !== undefined,
     optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
@@ -553,7 +558,7 @@ function evaluateLegacyFormula(
       if (['updated', 'edited'].includes(wanted)) return page.updatedAt;
       throw new Error(`There is no property called “${name}”.`);
     }
-    if (referenced.type === 'formula') {
+    if (isCalculatedProperty(referenced)) {
       const result = formulaResultWithState(
         page,
         referenced,
@@ -603,6 +608,56 @@ function validateFormulaResult(
   error: string | null,
 ): { value: FormulaOutputValue; error: string | null } {
   if (error) return { value: null, error };
+  if (property.type !== 'formula' && property.fillMode === 'calculated' && isCalculatedScalarType(property.type)) {
+    if (value === null) return { value: null, error: null };
+    switch (property.type) {
+      case 'number':
+        if (typeof value !== 'number' || !Number.isFinite(value))
+          return { value: null, error: `Calculated “${property.name}” must return a finite number or null.` };
+        {
+          const constraint = validateNumericConstraint(property, value);
+          return constraint ? { value: null, error: constraint.message } : { value, error: null };
+        }
+      case 'duration':
+        if (typeof value !== 'number' || !validateDurationValue(value).ok)
+          return { value: null, error: `Calculated “${property.name}” must return a valid duration or null.` };
+        return { value, error: null };
+      case 'checkbox':
+        return typeof value === 'boolean'
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return true, false, or null.` };
+      case 'date':
+        return typeof value === 'string' && isValidFormulaDateKey(value)
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return a valid ISO date or null.` };
+      case 'datetime':
+        return typeof value === 'string' && isValidIsoDateTime(value)
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return a valid date and time or null.` };
+      case 'text':
+      case 'richText':
+      case 'url':
+      case 'email':
+      case 'phone':
+        return typeof value === 'string' && value.length <= 10_000
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return text of at most 10000 UTF-16 code units or null.` };
+      case 'select': {
+        if (typeof value !== 'string' || value.length > 10_000) {
+          return {
+            value: null,
+            error: `Calculated “${property.name}” must return a select option ID or unique label, or null.`,
+          };
+        }
+        const resolved = resolveCalculatedSelectLabel(property, value);
+        return resolved.error
+          ? { value: null, error: resolved.error }
+          : { value: resolved.optionId ?? null, error: null };
+      }
+      default:
+        return { value: null, error: `Calculated “${property.name}” has an unsupported scalar type.` };
+    }
+  }
   const resultType = property.formulaResultType;
   if (resultType === 'number' || resultType === 'percent' || resultType === 'currency') {
     if (value === null) return { value: null, error: null };
@@ -670,6 +725,36 @@ function validateFormulaResult(
     return { value, error: null };
   }
   return { value: null, error: 'Formula dependencies must return a scalar value.' };
+}
+
+/** Select formulas use IDs when a value matches an ID; otherwise a unique option label is accepted. */
+export function resolveCalculatedSelectLabel(
+  property: {
+    readonly name: string;
+    readonly options: readonly { readonly id: string; readonly name: string }[];
+  },
+  value: unknown,
+): { readonly label: string; readonly optionId?: string; readonly error: string | null } {
+  if (typeof value !== 'string') {
+    return {
+      label: '',
+      error: `Calculated “${property.name}” must return a select option ID or unique label, or null.`,
+    };
+  }
+  if (value === '') return { label: '', error: null };
+
+  const byId = property.options.find((option) => option.id === value);
+  if (byId) return { label: byId.name, optionId: byId.id, error: null };
+
+  const byLabel = property.options.filter((option) => option.name === value);
+  if (byLabel.length === 1) return { label: byLabel[0]!.name, optionId: byLabel[0]!.id, error: null };
+  return {
+    label: '',
+    error:
+      byLabel.length > 1
+        ? `Calculated “${property.name}” must return an option ID or an unambiguous option label.`
+        : `Calculated “${property.name}” must return a valid select option ID or unique label.`,
+  };
 }
 
 function toFormulaRuntimeValue(value: PropValue): FormulaRuntimeValue {
@@ -1051,18 +1136,19 @@ export function groupRows(rows: PageMeta[], propId: string | null, database: Dat
   const prop = database.properties.find((candidate) => candidate.id === propId);
   if (!prop) return [{ key: null, label: 'All', color: 'gray', rows }];
   if (prop.type === 'checkbox') {
+    const checkedValue = (row: PageMeta) => valueOf(row, prop.id, database);
     return [
       {
         key: 'false',
         label: 'Not checked',
         color: 'gray',
-        rows: rows.filter((row) => row.properties[prop.id] !== true),
+        rows: rows.filter((row) => checkedValue(row) !== true),
       },
       {
         key: 'true',
         label: 'Checked',
         color: 'green',
-        rows: rows.filter((row) => row.properties[prop.id] === true),
+        rows: rows.filter((row) => checkedValue(row) === true),
       },
     ];
   }
@@ -1076,7 +1162,7 @@ export function groupRows(rows: PageMeta[], propId: string | null, database: Dat
     })),
   ];
   for (const row of rows) {
-    const value = row.properties[prop.id];
+    const value = valueOf(row, prop.id, database);
     const keys = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
     const matched = groups.filter((group) => group.key !== null && keys.includes(group.key));
     if (matched.length === 0) groups[0]!.rows.push(row);
@@ -1461,7 +1547,7 @@ export function planDuplicateProperty(
   const commands: Command[] = [
     { type: 'database.set', id: databaseId, database: nextDatabase, now },
   ];
-  if (includeValues && source.type !== 'formula' && !isReadOnlyTimestampPropType(source.type)) {
+  if (includeValues && !isCalculatedProperty(source) && !isReadOnlyTimestampPropType(source.type)) {
     for (const row of rowsOf(state, databaseId)) {
       if (!Object.hasOwn(row.properties, propertyId)) continue;
       const value = row.properties[propertyId];

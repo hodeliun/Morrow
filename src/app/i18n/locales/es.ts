@@ -2068,6 +2068,7 @@ export const es: TranslationSchema = {
     fillMode: 'Modo de relleno',
     manual: 'Manual',
     defaultMode: 'Predeterminado',
+    calculatedMode: 'Calculado',
     defaultValue: 'Valor predeterminado',
     defaultSource: 'Origen del valor',
     literal: 'Literal',

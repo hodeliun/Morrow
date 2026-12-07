@@ -7,6 +7,7 @@ import {
   evaluateSavedFilterGroups,
   filterOperatorsForType,
   legacyFilterToGroupSet,
+  matchesFilterRule,
 } from './linkedViewFilters';
 
 const PROPERTIES: readonly ProviderProperty[] = [
@@ -194,6 +195,108 @@ describe('linkedViewFilters typed AND/OR evaluator and column helpers (#367)', (
     ]);
   });
 
+  it('reads calculated numbers instead of their stored fallback in the legacy numeric filter', () => {
+    const row: DataApiRow = { id: 'calc-row', title: 'Alpha', properties: { total: 123 } };
+    const total: ProviderProperty = {
+      id: 'total',
+      name: 'Total',
+      type: 'number',
+      fillMode: 'calculated',
+      formula: '3 * 2',
+      options: [],
+    };
+
+    const result = evaluateSavedFilterGroups(
+      [row],
+      { filter: { propertyId: 'total', op: 'gte', value: 10 } },
+      [total],
+    );
+
+    expect(result.rows).toEqual([]);
+  });
+
+  it('applies chronological operators to calculated date values', () => {
+    const row: DataApiRow = { id: 'calc-row', title: 'Alpha', properties: { due: '2027-01-01' } };
+    const due: ProviderProperty = {
+      id: 'due',
+      name: 'Due',
+      type: 'date',
+      fillMode: 'calculated',
+      formula: '"2026-01-01"',
+      options: [],
+    };
+
+    expect(matchesFilterRule(row, { propertyId: 'due', op: 'before', value: '2026-12-31' }, [due]).matched).toBe(
+      true,
+    );
+  });
+
+  it('matches calculated select option IDs by the displayed option label', () => {
+    const row: DataApiRow = { id: 'calc-row', title: 'Alpha', properties: { stage: 'fallback-id' } };
+    const stage: ProviderProperty = {
+      id: 'stage',
+      name: 'Stage',
+      type: 'select',
+      fillMode: 'calculated',
+      formula: '"option-a"',
+      options: [{ id: 'option-a', name: 'Alpha', color: 'gray' }],
+    };
+
+    expect(matchesFilterRule(row, { propertyId: 'stage', op: 'eq', value: 'Alpha' }, [stage]).matched).toBe(true);
+  });
+
+  it('searches calculated numbers by their output instead of the parked row value', () => {
+    const properties = [
+      {
+        id: 'total',
+        name: 'Total',
+        type: 'number',
+        fillMode: 'calculated',
+        formula: '3 * 2',
+        options: [],
+      },
+    ] as const satisfies readonly ProviderProperty[];
+    const row: DataApiRow = { id: 'calc-row', title: 'Alpha', properties: { total: 123 } };
+    const snapshot = {
+      version: 1 as const,
+      status: 'ready' as const,
+      databaseId: 'db-calc',
+      revision: 'rev-calc',
+      schema: { properties: properties as never, views: [] },
+      rows: [row],
+      history: { canUndo: false, canRedo: false },
+      readonly: false,
+      diagnostic: null,
+    };
+    const config = { title: 'Calculated', columnOrder: ['total'], filter: null };
+
+    const resultSearch = projectLinkedView(snapshot, { ...config, search: '6' }, 'Title');
+    const fallbackSearch = projectLinkedView(snapshot, { ...config, search: '123' }, 'Title');
+
+    expect(resultSearch.rows.map((candidate) => candidate.id)).toEqual(['calc-row']);
+    expect(fallbackSearch.rows).toEqual([]);
+  });
+
+  it('uses contact label parsing for calculated equality just like manual contact values', () => {
+    const property: ProviderProperty = { id: 'contact', name: 'Contact', type: 'email', options: [] };
+    const rawValue = '[Support](help@example.test)';
+    const rule = { propertyId: 'contact', op: 'eq', value: 'Support' } as const;
+    const manualRow: DataApiRow = { id: 'manual-contact', title: 'Manual', properties: { contact: rawValue } };
+    const calculatedProperty: ProviderProperty = {
+      ...property,
+      fillMode: 'calculated',
+      formula: JSON.stringify(rawValue),
+    };
+    const calculatedRow: DataApiRow = {
+      id: 'calculated-contact',
+      title: 'Calculated',
+      properties: { contact: 'parked@example.test' },
+    };
+
+    expect(matchesFilterRule(manualRow, rule, [property]).matched).toBe(true);
+    expect(matchesFilterRule(calculatedRow, rule, [calculatedProperty]).matched).toBe(true);
+  });
+
   it('evaluates text, number, checkbox, select, multiSelect, date, formula, and row-title operators accurately', () => {
     const run = (
       propertyId: string,
@@ -262,6 +365,41 @@ describe('linkedViewFilters typed AND/OR evaluator and column helpers (#367)', (
 
     // Formula
     expect(run('doubled', 'gte', 20)).toEqual(['r1', 'r3']);
+  });
+
+  it('filters calculated scalar properties by formula output, not stored fallback values', () => {
+    const properties = [
+      ...PROPERTIES,
+      {
+        id: 'tripled',
+        name: 'Tripled',
+        type: 'number',
+        fillMode: 'calculated',
+        options: [],
+        formula: 'prop("Score") * 3',
+      },
+    ] as const satisfies readonly ProviderProperty[];
+    const rows = ROWS.map((row) => ({
+      ...row,
+      properties: {
+        ...row.properties,
+        ...(row.id === 'r1' ? { tripled: 1 } : row.id === 'r3' ? { tripled: 0 } : {}),
+      },
+    }));
+
+    const result = evaluateSavedFilterGroups(
+      rows,
+      {
+        filter: null,
+        filterGroups: {
+          combinator: 'and',
+          groups: [{ id: 'g1', combinator: 'and', rules: [{ propertyId: 'tripled', op: 'gte', value: 30 }] }],
+        },
+      },
+      properties,
+    );
+
+    expect(result.rows.map((row) => row.id)).toEqual(['r1', 'r3']);
   });
 
   it('evaluates nested AND/OR group combinations and preserves legacy filter backward compatibility', () => {

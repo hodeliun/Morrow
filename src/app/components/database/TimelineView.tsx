@@ -7,7 +7,7 @@ import {
   isValidIsoDateTime,
   parseDateTimeInput,
 } from '../../../core/dateTimeDuration';
-import { databaseRowLabel } from '../../../core/database';
+import { databaseRowLabel, valueOf } from '../../../core/database';
 import type { DatabaseDef, PageId, PageMeta, PropDef, ViewDef } from '../../../core/model';
 import { dateLocale, t } from '../../i18n';
 import { openPage } from '../../router';
@@ -35,12 +35,13 @@ export function rowSpan(
   endProp: string | null | undefined,
   startTimezone?: string,
   endTimezone?: string,
+  database?: DatabaseDef,
 ): { start: Date; end: Date } | null {
-  const rawStart = String(row.properties[startProp] ?? '');
+  const rawStart = String(valueOf(row, startProp, database) ?? '');
   const startDay = rawStart.includes('T') ? (dateTimeCalendarDay(rawStart, startTimezone) ?? rawStart) : rawStart;
   const start = parseDateKey(startDay);
   if (!start) return null;
-  const rawEnd = endProp ? String(row.properties[endProp] ?? '') : '';
+  const rawEnd = endProp ? String(valueOf(row, endProp, database) ?? '') : '';
   const endDay = rawEnd && rawEnd.includes('T') ? (dateTimeCalendarDay(rawEnd, endTimezone) ?? rawEnd) : rawEnd;
   const end = endDay ? parseDateKey(endDay) : null;
   return { start, end: end && end >= start ? end : start };
@@ -71,6 +72,10 @@ export function timelineValueForDay(day: Date, prop: PropDef, existingValue?: un
   const timePart = formatted.includes('T') ? formatted.slice(formatted.indexOf('T') + 1) : '09:00';
   const parsed = parseDateTimeInput(`${key}T${timePart}`, prop.timezone);
   return parsed.ok && parsed.value ? parsed.value : key;
+}
+
+export function canEditTimelineDates(editable: boolean, startProp: PropDef, endProp?: PropDef): boolean {
+  return editable && startProp.fillMode !== 'calculated' && endProp?.fillMode !== 'calculated';
 }
 
 // a row's new dates, written into its properties
@@ -118,11 +123,11 @@ export function TimelineView({
     () =>
       startProp
         ? rows.flatMap((row) => {
-            const span = rowSpan(row, startProp.id, endProp?.id, startProp.timezone, endProp?.timezone);
+            const span = rowSpan(row, startProp.id, endProp?.id, startProp.timezone, endProp?.timezone, database);
             return span ? [{ row, span }] : [];
           })
         : [],
-    [rows, startProp, endProp],
+    [rows, startProp, endProp, database],
   );
   // from a little before the earliest row to a little after the last one, and always around today, read
   // once when the timeline is first shown
@@ -141,13 +146,14 @@ export function TimelineView({
   const days = Array.from({ length: count }, (_, index) => addDays(origin, index));
 
   if (!startProp) return <p className="muted db-hint">{t('database.timelineHint')}</p>;
+  const canEditDates = canEditTimelineDates(editable, startProp, endProp);
   const unplaced = rows.filter((row) => !placed.some((item) => item.row.id === row.id));
 
   const save = (row: PageMeta, span: { start: Date; end: Date }) =>
     saveSpan(row, startProp, endProp, span);
 
   const begin = (row: PageMeta, part: 'move' | 'start' | 'end') => (event: React.PointerEvent) => {
-    if (!editable || event.button !== 0) return;
+    if (!canEditDates || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     const span = placed.find((item) => item.row.id === row.id)?.span;
@@ -277,11 +283,11 @@ export function TimelineView({
                     }`}
                     onPointerDown={begin(row, 'move')}
                   >
-                    {editable && endProp && (
+                    {canEditDates && endProp && (
                       <span className="db-timeline-handle is-start" onPointerDown={begin(row, 'start')} />
                     )}
                     <span className="db-timeline-label">{length >= 40 ? label : ''}</span>
-                    {editable && endProp && (
+                    {canEditDates && endProp && (
                       <span className="db-timeline-handle is-end" onPointerDown={begin(row, 'end')} />
                     )}
                   </div>
@@ -301,7 +307,7 @@ export function TimelineView({
                   type="button"
                   className="link-button"
                   onClick={() => {
-                    if (editable) {
+                    if (canEditDates) {
                       // a row without a date is put on today, to be dragged where it belongs
                       run({
                         type: 'page.setProperties',

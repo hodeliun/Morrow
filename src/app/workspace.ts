@@ -3,7 +3,7 @@ import type { Command } from '../core/commands';
 import { noteStyleValue } from '../core/noteStyle';
 import { automationValues } from '../core/automations';
 import { dateKey } from '../core/daily';
-import { rowsOf, setLegacyFormulaContextFactory, setRelatedLookup } from '../core/database';
+import { formulaResult, rowsOf, setLegacyFormulaContextFactory, setRelatedLookup } from '../core/database';
 import type { FormulaDependencyEvaluator } from '../core/database';
 import {
   shouldUseLegacyFormula,
@@ -23,7 +23,7 @@ import {
 import { isEffectivelyTrashed } from '../core/tree';
 import { isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
 import type { RowPropertyMapping } from '../core/rowMovePreview';
-import { displayTitle } from '../core/model';
+import { displayTitle, isCalculatedProperty } from '../core/model';
 import type { PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
@@ -52,7 +52,7 @@ function readRelatedFormulaCell(
   property: PropDef,
   evaluateDependency: FormulaDependencyEvaluator,
 ): FormulaRuntimeValue {
-  if (property.type === 'formula') {
+  if (isCalculatedProperty(property)) {
     const page = state.pages[row.id];
     const databasePage = state.pages[snapshot.databaseId];
     if (!page || page.parentId !== snapshot.databaseId || databasePage?.kind !== 'database' || !databasePage.database) {
@@ -215,7 +215,21 @@ export function setSession(next: WorkspaceSession): void {
         })
       : undefined;
     const localTable = mayProject && projectionEntry.scope
-      ? createLegacyTableProjectionContext(projectionEntry.scope, database.properties, source)
+      ? createLegacyTableProjectionContext(
+          projectionEntry.scope,
+          database.properties,
+          source,
+          (row, projectedProperty) => {
+            const propertyToRead = database.properties.find((candidate) => candidate.id === projectedProperty.id);
+            const pageToRead = state.pages[row.id];
+            if (!propertyToRead || !pageToRead || pageToRead.parentId !== databaseId) {
+              throw new Error(`Calculated column “${projectedProperty.name}” is unavailable for row “${row.id}”.`);
+            }
+            const result = formulaResult(pageToRead, propertyToRead, database);
+            if (result.error) throw new Error(result.error);
+            return result.value;
+          },
+        )
       : undefined;
     if (!relational && !localTable) return undefined;
 

@@ -10,6 +10,7 @@ import type {
   FormulaRuntimeValue,
   FormulaTableRef,
 } from '../../core/legacyFormula';
+import { isCalculatedProperty } from '../../core/model';
 import type { DatabaseDef, PageMeta, PropDef, PropValue } from '../../core/model';
 import {
   createFormulaRelationProjectionContext,
@@ -159,7 +160,7 @@ export function evaluateCell(
   property: ProviderProperty,
   scope?: FormulaEvaluationScope,
 ): EvaluatedCell {
-  if (property.type === 'formula') {
+  if (isCalculatedProperty(property as unknown as PropDef)) {
     return evaluateFormulaProperty(row, properties, property, scope);
   }
 
@@ -293,10 +294,41 @@ function createLegacyFormulaContext(
     readFormulaCell: (targetSnapshot, row, targetProperty) =>
       readFormulaProjectionCell(scope, targetSnapshot, row, targetProperty, evaluateDependency),
   });
+  const tableScope = scope.tableProjectionFor(databaseId);
   const localTable = createLegacyTableProjectionContext(
-    scope.tableProjectionFor(databaseId),
+    tableScope,
     database.properties,
     source,
+    (row, projectedProperty) => {
+      const projectedSnapshot = scope.snapshotFor(tableScope.snapshot.databaseId);
+      const projectedRow = projectedSnapshot.rows.find((candidate) => candidate.id === row.id);
+      const propertyToRead = projectedSnapshot.schema.properties.find(
+        (candidate) => candidate.id === projectedProperty.id,
+      );
+      if (!projectedRow || !propertyToRead) {
+        throw new Error(`Calculated column “${projectedProperty.name}” is unavailable for row “${row.id}”.`);
+      }
+      return readFormulaProjectionCell(
+        scope,
+        projectedSnapshot,
+        projectedRow,
+        propertyToRead,
+        (pageToRead, propertyToReadFromPage, databaseToRead) =>
+          formulaResult(
+            pageToRead,
+            propertyToReadFromPage,
+            databaseToRead,
+            (formulaPage, formulaProperty, formulaDatabase, evaluateDependencyForFormula) =>
+              createLegacyFormulaContext(
+                scope,
+                formulaPage,
+                formulaProperty,
+                formulaDatabase,
+                evaluateDependencyForFormula,
+              ),
+          ),
+      );
+    },
   );
   const relationalTables = new WeakSet<object>();
   const asRelationalTable = (value: FormulaRuntimeValue | undefined): FormulaRuntimeValue | undefined => {
@@ -343,7 +375,7 @@ function readFormulaProjectionCell(
   property: PropDef,
   evaluateDependency: FormulaDependencyEvaluator,
 ): FormulaRuntimeValue {
-  if (property.type === 'formula') {
+  if (isCalculatedProperty(property)) {
     const key = `${snapshot.databaseId}\u0000${row.id}\u0000${property.id}`;
     if (scope.evaluatingFormulaCells.has(key)) {
       throw new Error(`Formula cycle detected at “${property.name}”.`);

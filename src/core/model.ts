@@ -196,6 +196,36 @@ export interface PropDef {
   notifyWhen?: string;
 }
 
+const CALCULATED_SCALAR_TYPES: ReadonlySet<PropType> = new Set([
+  'text',
+  'richText',
+  'number',
+  'select',
+  'date',
+  'datetime',
+  'duration',
+  'checkbox',
+  'url',
+  'email',
+  'phone',
+]);
+
+/** Whether a scalar property type can keep its identity while its value is calculated. */
+export function isCalculatedScalarType(type: PropType): boolean {
+  return CALCULATED_SCALAR_TYPES.has(type);
+}
+
+/** Whether the property's schema can retain an inactive or active scalar expression. */
+export function canStoreFormulaForProperty(property: Pick<PropDef, 'type'>): boolean {
+  return property.type === 'formula' || isCalculatedScalarType(property.type);
+}
+
+/** Whether a property computes a value rather than reading one from a row. */
+export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'>): boolean {
+  return property.type === 'formula' ||
+    (property.fillMode === 'calculated' && isCalculatedScalarType(property.type));
+}
+
 export interface FormulaBindingSpan {
   start: number;
   end: number;

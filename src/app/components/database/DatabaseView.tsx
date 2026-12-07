@@ -102,7 +102,7 @@ import {
   stepProperties,
   useWorkspace,
 } from '../../workspace';
-import { displayTitle, VIEW_TYPES } from '../../../core/model';
+import { displayTitle, isCalculatedProperty, VIEW_TYPES } from '../../../core/model';
 import { formatFormulaPropNumber, formatPropNumber } from '../../../core/numberFormatting';
 import { unclaimedKeys } from '../../../core/properties';
 import { resolveLinkTarget } from '../../../core/search';
@@ -2251,9 +2251,18 @@ function formatOriginCellText(
 ): string {
   if (column === TITLE_PROP) return row.title;
   const locale = dateLocale();
-  if (column.type === 'formula') {
+  if (isCalculatedProperty(column)) {
     const result = formulaResult(row, column, database);
     if (result.error) return t('database.error');
+    if (column.type === 'number' && typeof result.value === 'number')
+      return formatPropNumber(result.value, column, locale);
+    if (column.type === 'date' && typeof result.value === 'string')
+      return formatCivilDate(result.value, locale);
+    if (column.type === 'datetime' && typeof result.value === 'string')
+      return formatTimestampDisplay(result.value, locale, column.timezone);
+    if (column.type === 'duration' && typeof result.value === 'number')
+      return formatDuration(result.value, column.durationUnit);
+    if (column.type === 'select') return formatValue(column, result.value as PropValue);
     if (typeof result.value === 'number') {
       return (
         formatFormulaPropNumber(result.value, column, locale) ??
@@ -2846,7 +2855,11 @@ function TableView({
       const row = rows[r]!;
       for (let c = resolvedRange.bounds.colStart; c <= resolvedRange.bounds.colEnd; c += 1) {
         const column = columns[c]!;
-        if (column === TITLE_PROP || !isEditableCellPropertyType(column.type)) continue;
+        if (
+          column === TITLE_PROP ||
+          !isEditableCellPropertyType(column.type) ||
+          column.fillMode === 'calculated'
+        ) continue;
         const currentValue = row.properties[column.id];
         if (!Object.hasOwn(row.properties, column.id) || currentValue === null || currentValue === undefined) {
           continue;
@@ -3469,7 +3482,7 @@ function TableView({
                         dbId={dbId}
                         prop={column}
                         row={row}
-                        editable={editable}
+                        editable={editable && column.fillMode !== 'calculated'}
                         expanded={isExpanded}
                       />
                       {isFillHandleCell && (
@@ -3781,6 +3794,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
   const { weekStart } = usePreferences();
   const prop = database.properties.find((candidate) => candidate.id === view.dateProp);
   if (!prop) return <p className="muted db-hint">{t('database.calendarHint')}</p>;
+  const canEditDate = editable && prop.fillMode !== 'calculated';
   const shown = props.filter((item) => item.id !== prop.id);
   const start = new Date(month);
   start.setDate(1 - ((month.getDay() - weekStart + 7) % 7));
@@ -3790,7 +3804,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
   );
   const byDay = new Map<string, PageMeta[]>();
   for (const row of rows) {
-    const value = row.properties[prop.id];
+    const value = valueOf(row, prop.id, database);
     if (typeof value === 'string') {
       const dayKey =
         prop.type === 'datetime'
@@ -3846,7 +3860,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
           >
             <Download size={14} /> .ics
           </button>
-          {editable && (
+          {canEditDate && (
             <button
               type="button"
               className="button small"
@@ -3873,13 +3887,14 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
               role="gridcell"
               className={`db-day${inMonth ? '' : ' is-outside'}${key === today ? ' is-today' : ''}${over === key ? ' is-over' : ''}`}
               onDragOver={(event) => {
-                if (!editable || !event.dataTransfer.types.includes(DRAG)) return;
+                if (!canEditDate || !event.dataTransfer.types.includes(DRAG)) return;
                 event.preventDefault();
                 setOver(key);
               }}
               onDragLeave={() => setOver((current) => (current === key ? null : current))}
               onDrop={(event) => {
                 setOver(null);
+                if (!canEditDate) return;
                 const id = event.dataTransfer.getData(DRAG);
                 if (id) setValue(id, prop.id, calendarValueForDay(key));
               }}
@@ -3890,7 +3905,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                   key={row.id}
                   type="button"
                   className="db-event"
-                  draggable={editable}
+                  draggable={canEditDate}
                   onDragStart={(event) => event.dataTransfer.setData(DRAG, row.id)}
                   onClick={() => openPage(row.id)}
                 >
@@ -3907,7 +3922,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                   )}
                 </button>
               ))}
-              {editable && (
+              {canEditDate && (
                 <button
                   type="button"
                   className="db-day-add"

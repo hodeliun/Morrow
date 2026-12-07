@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react';
 import { formatFormulaResultValue, formulaResult, rowsOf } from '../../../core/database';
-import { formatFormulaPropNumber } from '../../../core/numberFormatting';
+import { formatFormulaPropNumber, formatPropNumber } from '../../../core/numberFormatting';
 import type { FormulaOutputValue } from '../../../core/legacyFormula';
-import { newPageMeta } from '../../../core/model';
+import { isCalculatedProperty, newPageMeta } from '../../../core/model';
 import type {
   DatabaseDef,
   FormulaReferenceBinding,
@@ -265,7 +265,7 @@ export function FormulaEditor({
   const formula = prop.formula ?? '';
   const savedBindings = prop.formulaBindings ?? [];
   const savedBindingsKey = JSON.stringify(savedBindings);
-  const explicitTypesAllowed = database.legacyFormulaDialect === 'polaris-dados-v1';
+  const explicitTypesAllowed = prop.type === 'formula' && database.legacyFormulaDialect === 'polaris-dados-v1';
   const [draftState, setDraftState] = useState<FormulaDraftState>(() =>
     createInitialFormulaDraftState(
       formula,
@@ -409,7 +409,7 @@ export function FormulaEditor({
     const latestProp = latestDatabase?.properties.find((item) => item.id === prop.id);
     if (
       !latestProp ||
-      latestProp.type !== 'formula' ||
+      !isCalculatedProperty(latestProp) ||
       (latestProp.formula ?? '') !== draftState.baseFormula ||
       JSON.stringify(latestProp.formulaBindings ?? []) !== draftState.baseBindingsKey ||
       latestProp.formulaResultType !== draftState.baseResultType ||
@@ -538,7 +538,9 @@ export function FormulaEditor({
   };
 
   const formattedNumber = preview && typeof preview.value === 'number'
-    ? formatFormulaPropNumber(preview.value, previewProp, dateLocale())
+    ? previewProp.type === 'formula'
+      ? formatFormulaPropNumber(preview.value, previewProp, dateLocale())
+      : formatPropNumber(preview.value, previewProp, dateLocale())
     : undefined;
   const formatPreview = preview
     ? (formattedNumber ?? formatFormulaResultValue(previewProp, preview.value, dateLocale())) || t('database.emptyValue', undefined, locale)

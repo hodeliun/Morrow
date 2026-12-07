@@ -2049,6 +2049,7 @@ export const en = {
     fillMode: 'Fill mode',
     manual: 'Manual',
     defaultMode: 'Default',
+    calculatedMode: 'Calculated',
     defaultValue: 'Default value',
     defaultSource: 'Default source',
     literal: 'Literal',

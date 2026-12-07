@@ -28,6 +28,7 @@ import type {
   GridFillRow,
 } from '../../core/gridFill';
 import type { PropDef, PropType, PropValue } from '../../core/model';
+import { isCalculatedProperty } from '../../core/model';
 import { resolveRelationTargetRow } from '../../core/relations';
 import {
   isVaultFilePropType,
@@ -513,7 +514,11 @@ interface PendingViewFlush {
   errorDetail: string | null;
 }
 
-type CellDisplay = EvaluatedCell & { readonly text: string; readonly accessibleText: string };
+type CellDisplay = EvaluatedCell & {
+  readonly text: string;
+  readonly accessibleText: string;
+  readonly selectOptionId?: string;
+};
 
 let nextViewFormId = 0;
 let nextCheckboxStatusId = 0;
@@ -5114,7 +5119,7 @@ export function mountPolarisDados(
       projection.allProperties
         .filter(
           (column): column is Extract<PresentedProperty, { readonly kind: 'property' }> =>
-            column.kind === 'property' && column.property.type === 'formula',
+            column.kind === 'property' && isCalculatedProperty(column.property),
         )
         .map((column) => [column.columnId, column]),
     );
@@ -5129,7 +5134,7 @@ export function mountPolarisDados(
         const row = rowId ? rowsById.get(rowId) : undefined;
         if (!row) continue;
         const title = item.querySelector<HTMLElement>('.polaris-dados-record-title');
-        if (title && displayProperty?.type === 'formula') {
+        if (title && displayProperty && isCalculatedProperty(displayProperty)) {
           title.textContent = linkedRowDisplayLabel(snapshot, row, formulaScope);
           updated = true;
         }
@@ -5206,6 +5211,7 @@ export function mountPolarisDados(
   };
 
   const canEditProperty = (property: ProviderProperty): boolean =>
+    !isCalculatedProperty(property) && (
     property.type === 'number' ||
     (property.type === 'text' && typeof data.patchTextCell === 'function') ||
     (property.type === 'checkbox' && typeof data.patchCheckboxCell === 'function') ||
@@ -5216,7 +5222,7 @@ export function mountPolarisDados(
       typeof data.patchDateCell === 'function') ||
     (property.type === 'duration' && typeof data.patchDurationCell === 'function') ||
     (isVaultFilePropType(property.type) && typeof data.patchFileCell === 'function') ||
-    (isRichTextPropType(property.type) && typeof data.patchRichTextCell === 'function');
+    (isRichTextPropType(property.type) && typeof data.patchRichTextCell === 'function'));
 
   const openCellEditor = (
     row: DataApiRow,
@@ -6685,16 +6691,32 @@ export function mountPolarisDados(
         resolveVaultFile: vaultFiles.resolveVaultFile,
         signal,
       });
+      if (value.kind === 'error') {
+        const message = document.createElement('span');
+        message.className = 'formula-error';
+        message.textContent = value.text;
+        const details = document.createElement('details');
+        const heading = document.createElement('summary');
+        heading.textContent = messages.details;
+        const content = document.createElement('code');
+        content.textContent = value.message;
+        details.append(heading, content);
+        preview.replaceChildren(message, details);
+      }
       preview.dataset.valueKind = value.kind;
       preview.dataset.propertyId = property.id;
       preview.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
       return preview;
     } else if (property.type === 'select' && value.kind === 'text' && value.value) {
-      const opt = property.options.find((candidate) => candidate.name === value.value);
+      const label = value.text;
+      const opt =
+        value.selectOptionId
+          ? property.options.find((candidate) => candidate.id === value.selectOptionId)
+          : undefined;
       const chip = document.createElement('span');
       chip.className = `chip color-${opt?.color ?? 'gray'}`;
       if (opt) chip.dataset.optionId = opt.id;
-      chip.textContent = value.value;
+      chip.textContent = label;
       output.append(chip);
       output.setAttribute('aria-label', `${property.name}: ${value.accessibleText}`);
     } else if (property.type === 'multiSelect' && value.kind === 'list') {
@@ -6798,6 +6820,39 @@ export function mountPolarisDados(
         if (property.type === 'formula' && property.formulaResultType === 'date') {
           const text = formatFormulaResultValue(property, evaluated.value, displayLocale);
           return { ...evaluated, text, accessibleText: text || messages.blank };
+        }
+        if (property.type === 'select') {
+          const calculatedOption = isCalculatedProperty(property)
+            ? property.options.find((option) => option.id === evaluated.value)
+            : undefined;
+          const resolved = isCalculatedProperty(property)
+            ? calculatedOption
+              ? { label: calculatedOption.name, optionId: calculatedOption.id, error: null }
+              : {
+                  label: '',
+                  error: `Calculated “${property.name}” did not resolve to an option ID.`,
+                }
+            : {
+                label: evaluated.value,
+                optionId: typeof row.properties[property.id] === 'string'
+                  ? row.properties[property.id] as string
+                  : undefined,
+                error: null,
+              };
+          if (resolved.error) {
+            return {
+              kind: 'error',
+              message: resolved.error,
+              text: messages.formulaError,
+              accessibleText: messages.formulaError,
+            };
+          }
+          return {
+            ...evaluated,
+            text: resolved.label,
+            accessibleText: resolved.label || messages.blank,
+            ...(resolved.optionId ? { selectOptionId: resolved.optionId } : {}),
+          };
         }
         if (property.type === 'date') {
           const text = formatCivilDate(evaluated.value, displayLocale);

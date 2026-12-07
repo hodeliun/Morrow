@@ -8,7 +8,7 @@ import {
   validateDurationValue,
 } from '../../../core/dateTimeDuration';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue } from '../../../core/model';
-import { displayTitle } from '../../../core/model';
+import { displayTitle, isCalculatedProperty } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { findPagesByTitle } from '../../../core/search';
 import { isVaultFilePropType, validateVaultFilePath } from '../../../core/vaultFiles';
@@ -251,7 +251,7 @@ function BulkEditPopover({
 }) {
   const state = useWorkspace();
   const editableProps = database.properties.filter(
-    (prop) => prop.type !== 'formula' && !isReadOnlyTimestampPropType(prop.type),
+    (prop) => !isCalculatedProperty(prop) && !isReadOnlyTimestampPropType(prop.type),
   );
   const [propId, setPropId] = useState<string>(() => editableProps[0]?.id ?? '');
   const prop = editableProps.find((candidate) => candidate.id === propId) ?? editableProps[0] ?? null;

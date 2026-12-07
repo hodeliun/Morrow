@@ -11,7 +11,7 @@ import {
   parseWikiLink,
 } from '../core/markdown/parse';
 import { docToMarkdown, retargetMarkdownHref } from '../core/markdown/serialize';
-import { displayTitle, emptyDoc, newPageMeta } from '../core/model';
+import { displayTitle, emptyDoc, isCalculatedProperty, newPageMeta } from '../core/model';
 import type {
   DatabaseDef,
   DocNode,
@@ -207,7 +207,7 @@ function onlyCalculatedMetadataChanged(
       ],
     );
     if (formulaChanged) {
-      if (beforeProperty.type !== 'formula' || afterProperty.type !== 'formula') return false;
+      if (!isCalculatedProperty(beforeProperty) || !isCalculatedProperty(afterProperty)) return false;
       calculatedMetadataChanged = true;
     }
     if (defaultChanged) calculatedMetadataChanged = true;

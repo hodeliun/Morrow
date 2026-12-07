@@ -10,7 +10,14 @@ import {
   isValidCivilDate,
   parseDateTimeInput,
 } from '../../../core/dateTimeDuration';
-import { COLORS, displayTitle, DURATION_UNITS, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
+import {
+  COLORS,
+  displayTitle,
+  DURATION_UNITS,
+  isCalculatedProperty,
+  isCalculatedScalarType,
+  MAX_PROP_DESCRIPTION_LENGTH,
+} from '../../../core/model';
 import type {
   ColorName,
   DatabaseDef,
@@ -406,7 +413,7 @@ export function PropertySettings({
       anchor={anchor}
       onClose={onClose}
       label={t('database.propertyAria', { name: prop.name })}
-      className={`db-panel${prop.type === 'formula' ? ' is-wide' : ''}`}
+      className={`db-panel${prop.type === 'formula' || prop.fillMode === 'calculated' ? ' is-wide' : ''}`}
     >
       <label className="field">
         <span>{t('database.name')}</span>
@@ -905,7 +912,9 @@ export function PropertySettings({
           />
         </label>
       )}
-      {prop.type === 'formula' && <FormulaEditor dbId={dbId} prop={prop} database={database} />}
+      {(prop.type === 'formula' || (isCalculatedScalarType(prop.type) && prop.fillMode === 'calculated')) && (
+        <FormulaEditor dbId={dbId} prop={prop} database={database} />
+      )}
       {prop.type === 'formula' && (
         <>
           <label className="field-inline">
@@ -1116,7 +1125,7 @@ export function PropertySettings({
         >
           <Copy size={13} /> {t('database.duplicateColumnEmpty')}
         </button>
-        {prop.type !== 'formula' && (
+        {!isCalculatedProperty(prop) && (
           <button
             type="button"
             className="button small"
@@ -1175,14 +1184,21 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
 ]);
 
 function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
-  if (!ROW_DEFAULT_TYPES.has(prop.type)) return null;
-  const mode = prop.fillMode === 'default' ? 'default' : 'manual';
+  const supportsDefault = ROW_DEFAULT_TYPES.has(prop.type);
+  const supportsCalculated = isCalculatedScalarType(prop.type);
+  if (!supportsDefault && !supportsCalculated) return null;
+  const mode = prop.fillMode === 'calculated' ? 'calculated' : prop.fillMode === 'default' ? 'default' : 'manual';
   const source = prop.defaultSequence ? 'sequence' : prop.defaultFormula !== undefined ? 'formula' : 'literal';
+  const modes = [
+    'manual',
+    ...(supportsDefault ? ['default'] : []),
+    ...(supportsCalculated ? ['calculated'] : []),
+  ] as const;
   return (
     <section className="field" data-row-default-settings={prop.id}>
       <span>{t('database.fillMode')}</span>
       <div className="segmented" role="radiogroup" aria-label={t('database.fillMode')}>
-        {(['manual', 'default'] as const).map((next) => (
+        {modes.map((next) => (
           <button
             key={next}
             type="button"
@@ -1193,6 +1209,13 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
             onClick={() =>
               updateProp(dbId, prop.id, (current) => {
                 if (next === 'default') return { ...current, fillMode: 'default' };
+                if (next === 'calculated')
+                  return {
+                    ...current,
+                    fillMode: 'calculated',
+                    formula: current.formula ?? '',
+                    formulaBindings: current.formulaBindings ?? [],
+                  };
                 const {
                   fillMode: _fillMode,
                   defaultValue: _defaultValue,
@@ -1205,7 +1228,7 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
               })
             }
           >
-            {t(next === 'default' ? 'database.defaultMode' : 'database.manual')}
+            {t(next === 'default' ? 'database.defaultMode' : next === 'calculated' ? 'database.calculatedMode' : 'database.manual')}
           </button>
         ))}
       </div>

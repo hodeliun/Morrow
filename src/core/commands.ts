@@ -18,7 +18,7 @@ import { formulaResult } from './database';
 import type { LegacyFormulaContextFactory } from './database';
 import { parseFormula } from './legacyFormula';
 import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
-import { displayTitle, emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
+import { displayTitle, emptyDoc, isCalculatedProperty, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
 import type { DatabaseDef, DocNode, FormulaReferenceBinding, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { validateNumericConstraint } from './numberFormatting';
 import { errorMessage, fail, ok } from './result';
@@ -252,6 +252,10 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       for (const [key, value] of Object.entries(command.values ?? {})) {
         if (!ID_PATTERN.test(key)) return fail('Invalid property.');
         const prop = parentDb?.properties.find((candidate) => candidate.id === key);
+        if (prop && isCalculatedProperty(prop)) {
+          if (JSON.stringify(value) === JSON.stringify(page.value.properties[key])) continue;
+          return fail(`${prop.name} is calculated and cannot be edited.`);
+        }
         if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) {
           delete properties[key];
         } else if (validValue(value)) {
@@ -267,12 +271,26 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!page.ok) return page;
       const next = { ...page.value, updatedAt: command.now };
       if (command.properties !== undefined) {
+        const parentDb = page.value.parentId ? state.pages[page.value.parentId]?.database : null;
         const properties: Record<string, PropValue> = {};
         for (const [key, value] of Object.entries(command.properties ?? {})) {
           if (!ID_PATTERN.test(key)) return fail('Invalid property.');
           if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) continue;
           if (!validValue(value)) return fail('Invalid property value.');
+          const prop = parentDb?.properties.find((candidate) => candidate.id === key);
+          if (
+            prop &&
+            isCalculatedProperty(prop) &&
+            JSON.stringify(value) !== JSON.stringify(page.value.properties[key])
+          ) return fail(`${prop.name} is calculated and cannot be edited.`);
           properties[key] = value;
+        }
+        for (const prop of parentDb?.properties ?? []) {
+          if (
+            isCalculatedProperty(prop) &&
+            Object.hasOwn(page.value.properties, prop.id) &&
+            !Object.hasOwn(properties, prop.id)
+          ) properties[prop.id] = page.value.properties[prop.id]!;
         }
         next.properties = properties;
       }
@@ -515,7 +533,7 @@ function defaultFormulaContext(databaseId: PageId, rowId: PageId): LegacyFormula
     const valueForProperty = (propertyId: string): FormulaRuntimeValue => {
       const referenced = database.properties.find((candidate) => candidate.id === propertyId);
       if (!referenced) throw new Error('A default formula refers to a property that is no longer available.');
-      if (referenced.type === 'formula') {
+      if (isCalculatedProperty(referenced)) {
         const calculated = evaluateDependency(page, referenced, database);
         if (calculated.error) throw new Error(calculated.error);
         return calculated.value as FormulaRuntimeValue;
@@ -677,7 +695,7 @@ function createPage(
         return fail(`Default for ${requestedDefault.name}: a referenced property is no longer available.`);
       }
       if (defaults.has(propertyId)) return evaluateDefault(propertyId);
-      if (property.type !== 'formula' || !property.formula) return ok(null);
+      if (!isCalculatedProperty(property) || !property.formula) return ok(null);
       if (active.has(propertyId)) {
         return fail(`Default for ${requestedDefault.name}: formula dependency cycle at ${property.name}.`);
       }
@@ -919,6 +937,9 @@ function normalizeTags(tags: unknown): string[] {
 }
 
 function validatePropWriteValue(prop: PropDef, value: PropValue): string | null {
+  if (isCalculatedProperty(prop)) {
+    return `${prop.name} is calculated and cannot be edited.`;
+  }
   if (isReadOnlyTimestampPropType(prop.type)) {
     return `${prop.name} is read-only and cannot be edited.`;
   }

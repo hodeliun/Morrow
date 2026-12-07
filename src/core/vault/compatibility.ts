@@ -17,6 +17,7 @@ import {
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
   PROP_TYPES,
+  canStoreFormulaForProperty,
   validCover,
   VIEW_TYPES,
   WIDGET_KINDS,
@@ -346,7 +347,13 @@ function hasFormulaPropertySchema(raw: unknown): boolean {
   return (
     isRecord(raw) &&
     Array.isArray(raw.properties) &&
-    raw.properties.some((property) => isRecord(property) && property.type === 'formula')
+    raw.properties.some(
+      (property) =>
+        isRecord(property) &&
+        (property.type === 'formula' ||
+          (canStoreFormulaForProperty({ type: property.type as PropType }) &&
+            typeof property.formula === 'string')),
+    )
   );
 }
 
@@ -633,13 +640,14 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   if (Object.hasOwn(raw, 'formula')) {
-    if (raw.type !== 'formula' || typeof raw.formula !== 'string' || raw.formula.length > 2000) {
+    if (!canStoreFormulaForProperty({ type: raw.type as PropType }) ||
+        typeof raw.formula !== 'string' || raw.formula.length > 2000) {
       return 'A database property formula uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'formulaBindings')) {
     if (
-      raw.type !== 'formula' ||
+      !canStoreFormulaForProperty({ type: raw.type as PropType }) ||
       typeof raw.formula !== 'string' ||
       !Array.isArray(raw.formulaBindings) ||
       raw.formulaBindings.length > 500

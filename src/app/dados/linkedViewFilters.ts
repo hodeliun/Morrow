@@ -1,4 +1,5 @@
-import { contactDisplayText, contactSearchableText, parseContactValue } from '../../core/contacts';
+import { contactDisplayText, contactSearchableText, isContactPropType, parseContactValue } from '../../core/contacts';
+import type { ContactPropType } from '../../core/contacts';
 import {
   dateTimeCalendarDay,
   isValidCivilDate,
@@ -7,6 +8,7 @@ import {
   parseDurationInput,
 } from '../../core/dateTimeDuration';
 import type { DurationUnit, PropType } from '../../core/model';
+import { isCalculatedProperty } from '../../core/model';
 import { validateVaultFilePath, vaultFileLabel } from '../../core/vaultFiles';
 import { richCellPlainText, richCellSearchableText } from '../../core/richCell';
 import {
@@ -291,6 +293,27 @@ function matchSelectLike(
   }
 }
 
+function matchContactValue(
+  type: ContactPropType,
+  rawText: string,
+  op: PolarisDadosFilterOperator,
+  rawTarget: unknown,
+): boolean {
+  if (op === 'is_empty') return rawText === '';
+  if (op === 'is_not_empty') return rawText !== '';
+  if (op === 'eq' || op === 'neq') {
+    const needle = rawTarget === undefined || rawTarget === null ? '' : String(rawTarget).toLowerCase();
+    const parsed = parseContactValue(type, rawText);
+    const display = contactDisplayText(type, rawText).toLowerCase();
+    const exact =
+      rawText !== '' &&
+      (display === needle || parsed.target.trim().toLowerCase() === needle || rawText.trim().toLowerCase() === needle);
+    return op === 'eq' ? exact : !exact;
+  }
+  const searchable = rawText ? contactSearchableText(type, rawText) : '';
+  return matchText(searchable, op, rawTarget);
+}
+
 export function matchesFilterRule(
   row: DataApiRow,
   rule: LinkedViewDeepReadonly<PolarisDadosFilterRule>,
@@ -305,7 +328,7 @@ export function matchesFilterRule(
   const property = properties.find((candidate) => candidate.id === rule.propertyId);
   if (!property) return { matched: true, unavailable: true };
 
-  if (property.type === 'formula') {
+  if (isCalculatedProperty(property)) {
     const evaluated = evaluateCell(row, properties, property, scope);
     if (evaluated.kind === 'error') {
       return { matched: rule.op === 'is_not_empty', unavailable: false };
@@ -320,6 +343,12 @@ export function matchesFilterRule(
     if (evaluated.kind === 'number') {
       if (rule.op === 'contains' || rule.op === 'not_contains') {
         return { matched: matchText(String(evaluated.value), rule.op, rule.value), unavailable: false };
+      }
+      if (property.type === 'duration') {
+        return {
+          matched: matchDuration(evaluated.value, rule.op, rule.value, property.durationUnit),
+          unavailable: false,
+        };
       }
       return { matched: matchNumber(evaluated.value, rule.op, rule.value), unavailable: false };
     }
@@ -336,6 +365,33 @@ export function matchesFilterRule(
       if (rule.op === 'contains') return { matched: needle !== '' && items.some((i) => i.includes(needle)), unavailable: false };
       if (rule.op === 'not_contains') return { matched: needle !== '' && !items.some((i) => i.includes(needle)), unavailable: false };
       return { matched: false, unavailable: false };
+    }
+    if (property.type === 'date') {
+      return { matched: matchDate(evaluated.value, rule.op, rule.value), unavailable: false };
+    }
+    if (property.type === 'datetime') {
+      return {
+        matched: matchTimestamp(evaluated.value, rule.op, rule.value, property.timezone),
+        unavailable: false,
+      };
+    }
+    if (property.type === 'select') {
+      return { matched: matchSelectLike(property, evaluated.value, rule.op, rule.value), unavailable: false };
+    }
+    if (isContactPropType(property.type)) {
+      return { matched: matchContactValue(property.type, evaluated.value, rule.op, rule.value), unavailable: false };
+    }
+    if (property.type === 'richText') {
+      const rawText = evaluated.value;
+      if (rule.op === 'is_empty') return { matched: rawText.trim() === '', unavailable: false };
+      if (rule.op === 'is_not_empty') return { matched: rawText.trim() !== '', unavailable: false };
+      if (rule.op === 'eq' || rule.op === 'neq') {
+        const needle = rule.value === undefined || rule.value === null ? '' : String(rule.value).trim().toLowerCase();
+        const plain = richCellPlainText(rawText).trim().toLowerCase();
+        const exact = rawText.trim() !== '' && (plain === needle || rawText.trim().toLowerCase() === needle);
+        return { matched: rule.op === 'eq' ? exact : !exact, unavailable: false };
+      }
+      return { matched: matchText(richCellSearchableText(rawText), rule.op, rule.value), unavailable: false };
     }
     return { matched: matchText(evaluated.value, rule.op, rule.value), unavailable: false };
   }
@@ -378,21 +434,7 @@ export function matchesFilterRule(
     case 'email':
     case 'phone': {
       const rawText = raw === undefined || raw === null ? '' : String(raw);
-      if (rule.op === 'is_empty') return { matched: rawText === '', unavailable: false };
-      if (rule.op === 'is_not_empty') return { matched: rawText !== '', unavailable: false };
-      if (rule.op === 'eq' || rule.op === 'neq') {
-        const needle = rule.value === undefined || rule.value === null ? '' : String(rule.value).toLowerCase();
-        const parsed = parseContactValue(property.type, rawText);
-        const display = contactDisplayText(property.type, rawText).toLowerCase();
-        const exact =
-          rawText !== '' &&
-          (display === needle ||
-            parsed.target.trim().toLowerCase() === needle ||
-            rawText.trim().toLowerCase() === needle);
-        return { matched: rule.op === 'eq' ? exact : !exact, unavailable: false };
-      }
-      const searchable = rawText ? contactSearchableText(property.type, rawText) : '';
-      return { matched: matchText(searchable, rule.op, rule.value), unavailable: false };
+      return { matched: matchContactValue(property.type, rawText, rule.op, rule.value), unavailable: false };
     }
     case 'file':
     case 'image': {
@@ -474,7 +516,14 @@ export function evaluateSavedFilterGroups(
       filterUnavailable = true;
     } else {
       currentRows = currentRows.filter((row) => {
-        const value = row.properties[filterProperty.id];
+        const evaluated = isCalculatedProperty(filterProperty)
+          ? evaluateCell(row, properties, filterProperty, scope)
+          : null;
+        const value = evaluated
+          ? evaluated.kind === 'number'
+            ? evaluated.value
+            : null
+          : row.properties[filterProperty.id];
         return typeof value === 'number' && Number.isFinite(value) && value >= config.filter!.value;
       });
     }

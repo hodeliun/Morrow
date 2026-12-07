@@ -15,6 +15,7 @@ export interface LegacyTableProjectionProperty {
   readonly id: string;
   readonly name: string;
   readonly type: string;
+  readonly fillMode?: string;
   readonly options?: readonly { readonly id: string; readonly name: string }[];
 }
 
@@ -103,7 +104,13 @@ export interface LegacyTableProjectionScope {
   readonly projectedArrays: WeakMap<FormulaRuntimeValue[], ProjectedColumn>;
   readonly filteredRowArrays: WeakMap<FormulaRuntimeValue[], FilteredRows>;
   readonly approvedProjectionSpans: Map<string, ApprovedTableProjectionSpans>;
+  readonly evaluatingCells: Set<string>;
 }
+
+export type LegacyCalculatedValueReader = (
+  row: LegacyTableProjectionRow,
+  property: LegacyTableProjectionProperty,
+) => FormulaRuntimeValue;
 
 export function resolveLegacyTableDatabaseTitle(
   databaseId: string,
@@ -141,6 +148,7 @@ export function createLegacyTableProjectionScope(
     projectedArrays: new WeakMap(),
     filteredRowArrays: new WeakMap(),
     approvedProjectionSpans: new Map(),
+    evaluatingCells: new Set(),
   };
 }
 
@@ -185,6 +193,7 @@ export function createLegacyTableProjectionContext(
   scope: LegacyTableProjectionScope,
   properties: readonly LegacyTableProjectionProperty[],
   source: string,
+  readCalculatedValue?: LegacyCalculatedValueReader,
 ): FormulaEvaluationContext {
   const spans = approvedTableProjectionSpans(source, scope);
   const shadowedProjectionRoots = new Set<string>();
@@ -229,7 +238,7 @@ export function createLegacyTableProjectionContext(
             `Table projections only support manual number columns; “${name}” is ${property.type}.`,
           );
         }
-        return projectedColumn(scope, property);
+        return projectedColumn(scope, property, readCalculatedValue);
       }
 
       if (Array.isArray(receiver)) {
@@ -245,7 +254,7 @@ export function createLegacyTableProjectionContext(
               `Table projections only support manual number columns; “${name}” is ${property.type}.`,
             );
           }
-          return projectedFilteredColumn(scope, filtered, property);
+          return projectedFilteredColumn(scope, filtered, property, readCalculatedValue);
         }
       }
 
@@ -284,6 +293,7 @@ export function createLegacyTableProjectionContext(
           spanKey(span),
           arguments_[0]!,
           evaluateArgument,
+          readCalculatedValue,
         );
       }
       return undefined;
@@ -333,6 +343,7 @@ function resolveProjectedProperty(
 function projectedColumn(
   scope: LegacyTableProjectionScope,
   property: LegacyTableProjectionProperty,
+  readCalculatedValue?: LegacyCalculatedValueReader,
 ): FormulaRuntimeValue[] {
   const cached = scope.columns.get(property.id);
   if (cached?.status === 'error') throw new Error(cached.message);
@@ -346,8 +357,7 @@ function projectedColumn(
   const values: FormulaRuntimeValue[] = [];
   try {
     for (const row of scope.snapshot.rows) {
-      const rowProperties = row.properties;
-      values.push(Object.hasOwn(rowProperties, property.id) ? toRuntimeValue(rowProperties[property.id]) : null);
+      values.push(readProjectedValue(scope, row, property, readCalculatedValue));
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -367,6 +377,7 @@ function filteredTableRows(
   filterCallKey: string,
   predicate: Expr,
   evaluate: (expression: Expr, currentValue?: FormulaRuntimeValue) => FormulaRuntimeValue,
+  readCalculatedValue?: LegacyCalculatedValueReader,
 ): FormulaRuntimeValue[] {
   const currentValueExpression = filterCurrentValueExpression(predicate, filter);
   if (!currentValueExpression || currentValueExpression.kind !== 'identifier') {
@@ -427,10 +438,10 @@ function filteredTableRows(
     for (const row of scope.snapshot.rows) {
       const rowProperties = row.properties;
       if (filter.operator === 'checked') {
-        if (!Object.hasOwn(rowProperties, predicateProperty.id)) {
+        if (predicateProperty.fillMode !== 'calculated' && !Object.hasOwn(rowProperties, predicateProperty.id)) {
           throw new Error(`Filter predicate “${filter.predicateName}” is missing for row “${row.id}”.`);
         }
-        const value = rowProperties[predicateProperty.id];
+        const value = readProjectedValue(scope, row, predicateProperty, readCalculatedValue);
         if (typeof value !== 'boolean') {
           throw new Error(
             `Filter predicate “${filter.predicateName}” must be a non-null boolean for row “${row.id}”.`,
@@ -440,8 +451,9 @@ function filteredTableRows(
         continue;
       }
 
-      if (!Object.hasOwn(rowProperties, predicateProperty.id)) continue;
-      const value = rowProperties[predicateProperty.id];
+      if (predicateProperty.fillMode !== 'calculated' && !Object.hasOwn(rowProperties, predicateProperty.id))
+        continue;
+      const value = readProjectedValue(scope, row, predicateProperty, readCalculatedValue);
       if (value === null) continue;
       if (typeof value !== 'string') {
         throw new Error(`Filter predicate “${filter.predicateName}” must contain text for row “${row.id}”.`);
@@ -518,6 +530,7 @@ function projectedFilteredColumn(
   scope: LegacyTableProjectionScope,
   filteredRows: FilteredRows,
   property: LegacyTableProjectionProperty,
+  readCalculatedValue?: LegacyCalculatedValueReader,
 ): FormulaRuntimeValue[] {
   const cacheKey = `${filteredRows.filterIdentity}\u0000${property.id}`;
   const cached = scope.filteredColumns.get(cacheKey);
@@ -532,8 +545,7 @@ function projectedFilteredColumn(
   const values: FormulaRuntimeValue[] = [];
   try {
     for (const row of filteredRows.rows) {
-      const rowProperties = row.properties;
-      values.push(Object.hasOwn(rowProperties, property.id) ? toRuntimeValue(rowProperties[property.id]) : null);
+      values.push(readProjectedValue(scope, row, property, readCalculatedValue));
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -549,6 +561,28 @@ function projectedFilteredColumn(
   scope.filteredColumns.set(cacheKey, { status: 'ready', projection });
   scope.projectedArrays.set(values, projection);
   return values;
+}
+
+function readProjectedValue(
+  scope: LegacyTableProjectionScope,
+  row: LegacyTableProjectionRow,
+  property: LegacyTableProjectionProperty,
+  readCalculatedValue?: LegacyCalculatedValueReader,
+): FormulaRuntimeValue {
+  if (property.fillMode !== 'calculated') {
+    return Object.hasOwn(row.properties, property.id) ? toRuntimeValue(row.properties[property.id]) : null;
+  }
+  if (!readCalculatedValue) {
+    throw new Error(`Calculated column “${property.name}” cannot be evaluated in this table projection.`);
+  }
+  const key = `${scope.snapshot.databaseId}\u0000${row.id}\u0000${property.id}`;
+  if (scope.evaluatingCells.has(key)) throw new Error(`Formula cycle at “${property.name}”.`);
+  scope.evaluatingCells.add(key);
+  try {
+    return readCalculatedValue(row, property);
+  } finally {
+    scope.evaluatingCells.delete(key);
+  }
 }
 
 function aggregateProjection(

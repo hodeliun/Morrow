@@ -22,7 +22,7 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from '../../../core/dateTimeDuration';
-import { displayTitle, DURATION_UNITS } from '../../../core/model';
+import { displayTitle, DURATION_UNITS, isCalculatedScalarType } from '../../../core/model';
 import {
   formatFormulaPropNumber,
   formatPropNumber,
@@ -326,6 +326,9 @@ export function PropertyInput({
   const value = row.properties[prop.id] ?? null;
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const label = t('properties.valueOf', { key: prop.name, title: displayTitle(row) });
+
+  if (isCalculatedScalarType(prop.type) && prop.fillMode === 'calculated')
+    return <FormulaCell dbId={dbId} prop={prop} row={row} />;
 
   switch (prop.type) {
     case 'formula':
@@ -2453,6 +2456,23 @@ function FormulaCell({ dbId, prop, row }: { dbId: PageId; prop: PropDef; row: Pa
         {t('database.error')}
       </span>
     );
+  if (prop.type === 'number' && typeof result.value === 'number') {
+    if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
+    if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;
+    return (
+      <span className="prop-text formula-value" data-value-kind="number">
+        {formatPropNumber(result.value, prop, dateLocale())}
+      </span>
+    );
+  }
+  if (prop.type === 'duration' && typeof result.value === 'number')
+    return <span className="prop-text formula-value">{formatDuration(result.value, prop.durationUnit)}</span>;
+  if (prop.type === 'date' && typeof result.value === 'string')
+    return <span className="prop-text formula-value">{formatCivilDate(result.value, dateLocale())}</span>;
+  if (prop.type === 'datetime' && typeof result.value === 'string')
+    return <span className="prop-text formula-value">{formatTimestampDisplay(result.value, dateLocale(), prop.timezone)}</span>;
+  if (prop.type === 'select')
+    return <span className="prop-text formula-value">{formatValue(prop, result.value as PropValue)}</span>;
   if (typeof result.value === 'number') {
     if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
     if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;

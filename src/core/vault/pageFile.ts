@@ -15,6 +15,7 @@ import {
   COLORS,
   displayTitle,
   DURATION_UNITS,
+  canStoreFormulaForProperty,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
@@ -583,8 +584,8 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(icon && !/[\r\n\t]/.test(icon) && [...icon].length <= MAX_ICON_LENGTH ? { icon } : {}),
         ...(description ? { description } : {}),
         ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),
-        ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
-        ...(prop.type === 'formula' && prop.formulaBindings?.length
+        ...(canStoreFormulaForProperty(prop) && prop.formula !== undefined ? { formula: prop.formula } : {}),
+        ...(canStoreFormulaForProperty(prop) && prop.formulaBindings?.length
           ? { formulaBindings: prop.formulaBindings.map((binding) => ({ ...binding })) }
           : {}),
         ...(prop.type === 'formula' && prop.formulaResultType

@@ -1,5 +1,5 @@
 import { parseFormula } from './formula';
-import { displayTitle } from './model';
+import { displayTitle, isCalculatedProperty } from './model';
 import type { DocNode, PageId, PageMeta, PropDef, WorkspaceState } from './model';
 import {
   isPolarisDadosViewData,
@@ -442,7 +442,7 @@ export function inspectDatabaseDependencies(
       }
 
       for (const prop of dbProps) {
-        if (prop.type !== 'formula' || !prop.formula) continue;
+        if (!isCalculatedProperty(prop) || !prop.formula) continue;
         const { propNames, rollupRefs } = extractFormulaReferences(prop.formula);
         if (page.id === databaseId) {
           formulas.push({

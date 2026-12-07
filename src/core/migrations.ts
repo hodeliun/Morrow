@@ -9,6 +9,7 @@ import {
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
+  canStoreFormulaForProperty,
   MAX_ICON_LENGTH,
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
@@ -236,15 +237,15 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     raw.type === 'formula' && FORMULA_RESULT_TYPES.includes(raw.formulaResultType as FormulaResultType)
       ? (raw.formulaResultType as FormulaResultType)
       : undefined;
-  const formulaBindings =
-    raw.type === 'formula' && typeof raw.formula === 'string'
-      ? normalizeFormulaBindings(raw.formula.slice(0, 2000), raw.formulaBindings)
-      : [];
   const fillMode = ['manual', 'default', 'calculated'].includes(raw.fillMode as string)
     ? (raw.fillMode as PropDef['fillMode'])
     : defaultSequence
       ? 'default'
       : undefined;
+  const formulaBindings =
+    canStoreFormulaForProperty({ type: raw.type as PropType }) && typeof raw.formula === 'string'
+      ? normalizeFormulaBindings(raw.formula.slice(0, 2000), raw.formulaBindings)
+      : [];
   const defaultValue = Object.hasOwn(raw, 'defaultValue') ? normalizeValue(raw.defaultValue) : undefined;
   const defaultFormula =
     raw.type !== 'button' && typeof raw.defaultFormula === 'string'
@@ -381,7 +382,7 @@ function normalizeProp(raw: Record<string, unknown>): PropDef | null {
     ...(sequenceNext !== undefined ? { sequenceNext: sequenceNext as number } : {}),
     ...(defaultFormula !== undefined ? { defaultFormula } : {}),
     ...(defaultFormulaBindings.length ? { defaultFormulaBindings } : {}),
-    ...(raw.type === 'formula' && typeof raw.formula === 'string'
+    ...(canStoreFormulaForProperty({ type: raw.type as PropType }) && typeof raw.formula === 'string'
       ? { formula: raw.formula.slice(0, 2000) }
       : {}),
     ...(formulaBindings.length ? { formulaBindings } : {}),
