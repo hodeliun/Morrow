@@ -144,6 +144,24 @@ async function addDateSequenceCalendar(session: WorkspaceSession): Promise<void>
   if (!(await session.flush())) throw new Error(session.saveStatus.error ?? 'The calendar schema did not save.');
 }
 
+async function addDurationColumn(session: WorkspaceSession): Promise<void> {
+  const page = session.getState().pages['db-records'];
+  if (!page?.database) throw new Error('The database fixture was not opened.');
+  const database: DatabaseDef = {
+    ...page.database,
+    properties: [
+      ...page.database.properties,
+      { id: 'elapsed', name: 'Elapsed', type: 'duration', options: [] },
+    ],
+    views: page.database.views.map((view) =>
+      view.type === 'table' ? { ...view, columns: [...(view.columns ?? []), 'elapsed'] } : view,
+    ),
+  };
+  const result = session.execute({ type: 'database.set', id: page.id, database, now: 10 });
+  if (!result.ok) throw new Error(result.error);
+  if (!(await session.flush())) throw new Error(session.saveStatus.error ?? 'The duration column did not save.');
+}
+
 async function mountDatabase(): Promise<void> {
   if (!activeSession) throw new Error('A workspace session is required');
   activeHost = document.createElement('div');
@@ -153,6 +171,11 @@ async function mountDatabase(): Promise<void> {
     activeRoot!.render(createElement(LiveDatabaseView, { dbId: 'db-records' }));
   });
   await flushTicks();
+}
+
+function removeActiveHost(): void {
+  activeHost?.remove();
+  activeHost = null;
 }
 
 function setInputValue(input: HTMLInputElement, value: string): void {
@@ -292,6 +315,231 @@ describe('row defaults settings (#385)', () => {
         row.properties.active === false,
     );
     expect(created).toBeDefined();
+  });
+
+  it('reopens duration defaults as canonical seconds and preserves explicit overrides (#427)', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const vault = makeVault();
+    const session = await openSession(vault);
+    await addDurationColumn(session);
+    await mountDatabase();
+
+    const durationHeader = await waitForSelector<HTMLButtonElement>(
+      activeHost!,
+      'th[data-col-id="elapsed"] button.db-header',
+    );
+    await act(async () => durationHeader.click());
+    await flushTicks();
+    const unit = await waitForSelector<HTMLSelectElement>(
+      document.body,
+      'select[data-action="prop-duration-unit-select"]',
+    );
+    await act(async () => {
+      unit.value = 'minutes';
+      unit.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushTicks();
+    const defaultMode = await waitForSelector<HTMLButtonElement>(
+      document.body,
+      '[data-action="prop-fill-mode-default"]',
+    );
+    await act(async () => defaultMode.click());
+    await flushTicks();
+    const durationDefault = await waitForSelector<HTMLInputElement>(
+      document.body,
+      'input[data-action="prop-default-value"]',
+    );
+    await act(async () => {
+      durationDefault.focus();
+      setInputValue(durationDefault, '1.5166667');
+      durationDefault.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flushTicks();
+
+    expect(durationDefault.value).toBe('1.51667');
+    await act(async () => {
+      setInputValue(durationDefault, '91s');
+      durationDefault.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flushTicks();
+    expect(durationDefault.value).toBe('1.51667');
+    expect(
+      session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'elapsed')
+        ?.defaultValue,
+    ).toBe(91);
+
+    await act(async () => {
+      unit.value = 'hours';
+      unit.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushTicks();
+    expect(durationDefault.value).toBe('0.0252778');
+    expect(
+      session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'elapsed')
+        ?.defaultValue,
+    ).toBe(91);
+    await act(async () => {
+      durationDefault.focus();
+      durationDefault.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }),
+      );
+    });
+    await flushTicks();
+    expect(durationDefault.value).toBe('1.51667');
+    expect(unit.value).toBe('minutes');
+    expect(
+      session.getState().pages['db-records']?.database?.properties.find((property) => property.id === 'elapsed')
+        ?.defaultValue,
+    ).toBe(91);
+
+    await act(async () => {
+      setInputValue(durationDefault, 'invalid duration');
+      durationDefault.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flushTicks();
+    expect(durationDefault.value).toBe('invalid duration');
+    await act(async () => {
+      durationDefault.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }),
+      );
+    });
+    await flushTicks();
+    expect(durationDefault.value).toBe('1.51667');
+
+    const configuredDuration = session.getState().pages['db-records']?.database?.properties.find(
+      (property) => property.id === 'elapsed',
+    );
+    expect(configuredDuration).toMatchObject({
+      type: 'duration',
+      durationUnit: 'minutes',
+      fillMode: 'default',
+      defaultValue: 91,
+    });
+
+    const addRow = await waitForSelector<HTMLButtonElement>(activeHost!, 'button.db-new-row');
+    await act(async () => addRow.click());
+    for (let attempt = 0; attempt < 20 && rowsOf(session.getState(), 'db-records').length < 1; attempt++) {
+      await flushTicks(1);
+    }
+    const defaultRow = rowsOf(session.getState(), 'db-records').find((row) => row.properties.elapsed === 91);
+    expect(defaultRow).toBeDefined();
+
+    const zeroOverride = session.execute({
+      type: 'page.create',
+      id: 'duration-zero-override',
+      parentId: 'db-records',
+      now: 20,
+      title: 'Explicit zero',
+      properties: { elapsed: 0 },
+    });
+    const emptyOverride = session.execute({
+      type: 'page.create',
+      id: 'duration-empty-override',
+      parentId: 'db-records',
+      now: 21,
+      title: 'Explicit empty',
+      properties: { elapsed: null },
+    });
+    expect(zeroOverride.ok).toBe(true);
+    expect(emptyOverride.ok).toBe(true);
+    expect(
+      zeroOverride.ok && zeroOverride.value.pages['duration-zero-override']?.properties.elapsed,
+    ).toBe(0);
+    expect(
+      emptyOverride.ok && emptyOverride.value.pages['duration-empty-override']?.properties.elapsed,
+    ).toBeNull();
+    expect(await session.flush()).toBe(true);
+
+    const files = textFilesOf(vault);
+    expect(files['Records.md']).toMatch(/durationUnit:\s*minutes/);
+    expect(files['Records.md']).toMatch(/defaultValue:\s*91/);
+    expect(Object.values(files).some((text) => /Elapsed:\s*91/i.test(text))).toBe(true);
+    expect(Object.values(files).some((text) => /Elapsed:\s*0(?:\s|$)/im.test(text))).toBe(true);
+
+    await act(async () => activeRoot?.unmount());
+    activeRoot = null;
+    removeActiveHost();
+    await session.close();
+    activeSession = null;
+    const reopened = await openSession(vault);
+    const reopenedColumn = reopened.getState().pages['db-records']?.database?.properties.find(
+      (property) => property.id === 'elapsed',
+    );
+    expect(reopenedColumn).toMatchObject({
+      durationUnit: 'minutes',
+      fillMode: 'default',
+      defaultValue: 91,
+    });
+    const reopenedRows = rowsOf(reopened.getState(), 'db-records');
+    const reopenedDefaultRow = reopenedRows.find((row) => row.id === defaultRow?.id);
+    const reopenedZeroRow = reopenedRows.find((row) => row.id === 'duration-zero-override');
+    const reopenedEmptyRow = reopenedRows.find((row) => row.id === 'duration-empty-override');
+    expect(reopenedDefaultRow?.properties.elapsed).toBe(91);
+    expect(reopenedZeroRow?.properties.elapsed).toBe(0);
+    expect(reopenedEmptyRow?.properties.elapsed).toBeNull();
+
+    await mountDatabase();
+    const reopenedDurationHeader = await waitForSelector<HTMLButtonElement>(
+      activeHost!,
+      'th[data-col-id="elapsed"] button.db-header',
+    );
+    await act(async () => reopenedDurationHeader.click());
+    await flushTicks();
+    const reopenedDurationDefault = await waitForSelector<HTMLInputElement>(
+      document.body,
+      'input[data-action="prop-default-value"]',
+    );
+    expect(reopenedDurationDefault.value).toBe('1.51667');
+
+    const existingRowIds = new Set(reopenedRows.map((row) => row.id));
+    await act(async () => {
+      reopenedDurationDefault.focus();
+      setInputValue(reopenedDurationDefault, '');
+      reopenedDurationDefault.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    await flushTicks();
+    const clearedColumn = reopened.getState().pages['db-records']?.database?.properties.find(
+      (property) => property.id === 'elapsed',
+    );
+    expect(clearedColumn?.fillMode).toBe('default');
+    expect(clearedColumn ? Object.hasOwn(clearedColumn, 'defaultValue') : true).toBe(false);
+
+    const addRowAfterClear = await waitForSelector<HTMLButtonElement>(activeHost!, 'button.db-new-row');
+    await act(async () => addRowAfterClear.click());
+    for (
+      let attempt = 0;
+      attempt < 20 && rowsOf(reopened.getState(), 'db-records').length <= existingRowIds.size;
+      attempt++
+    ) {
+      await flushTicks(1);
+    }
+    const clearedDefaultRow = rowsOf(reopened.getState(), 'db-records').find(
+      (row) => !existingRowIds.has(row.id),
+    );
+    expect(clearedDefaultRow).toBeDefined();
+    expect(clearedDefaultRow?.properties.elapsed ?? null).toBeNull();
+    expect(await reopened.flush()).toBe(true);
+    const clearedFiles = textFilesOf(vault);
+    expect(clearedFiles['Records.md']).not.toMatch(/defaultValue:\s*\d/);
+
+    await act(async () => activeRoot?.unmount());
+    activeRoot = null;
+    removeActiveHost();
+    await reopened.close();
+    activeSession = null;
+    const afterClear = await openSession(vault);
+    const afterClearColumn = afterClear.getState().pages['db-records']?.database?.properties.find(
+      (property) => property.id === 'elapsed',
+    );
+    expect(afterClearColumn ? Object.hasOwn(afterClearColumn, 'defaultValue') : true).toBe(false);
+    const afterClearRows = rowsOf(afterClear.getState(), 'db-records');
+    expect(afterClearRows.find((row) => row.id === 'duration-zero-override')?.properties.elapsed).toBe(0);
+    expect(afterClearRows.find((row) => row.id === 'duration-empty-override')?.properties.elapsed).toBeNull();
+    expect(
+      afterClearRows.find((row) => row.id === clearedDefaultRow?.id)?.properties.elapsed ?? null,
+    ).toBeNull();
   });
 
   it('configures numeric start and increment separately from format step and creates unique rows', async () => {

@@ -12,6 +12,7 @@ import {
   formatCivilDate,
   formatDateTimeForInput,
   formatDuration,
+  formatDurationInput,
   formatTimestampDisplay,
   isValidCivilDate,
   isValidIsoDateTime,
@@ -432,6 +433,20 @@ describe('E003-G62 (#374 · PAR-016): date, datetime, duration, createdTime and 
         ?.textContent?.trim(),
     ).toBe(tokyoDisplay);
     expect(session.getState().pages[rowAlphaId]!.properties['meeting_at']).toBe('2026-06-15T19:45:00.000Z');
+  });
+
+  it('formats editable durations as exact canonical milliseconds in the selected unit', () => {
+    const cases = [
+      [91, 'minutes'],
+      [1, 'hours'],
+      [0.001, 'days'],
+    ] as const;
+    for (const [seconds, unit] of cases) {
+      const input = formatDurationInput(seconds, unit);
+      expect(input).not.toMatch(/[A-Za-z]/);
+      expect(parseDurationInput(input, unit)).toEqual({ ok: true, value: seconds });
+    }
+    expect(formatDuration(91, 'minutes')).toBe('1.52m');
   });
 
   it('validates boundaries (rejects 2026-02-30 and negative/invalid durations) across core, Origin and PolarisDadosView', async () => {

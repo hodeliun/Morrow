@@ -1842,6 +1842,8 @@ export function DraftInput({
   value,
   editable,
   onCommit,
+  rejectableCommit,
+  recordLocalHistory = true,
   placeholder,
   className,
   dataAction,
@@ -1852,7 +1854,10 @@ export function DraftInput({
   label: string;
   value: string;
   editable: boolean;
-  onCommit: (text: string) => void;
+  onCommit: (text: string) => unknown;
+  // When enabled, a false onCommit result rejects the draft instead of adding it to local undo history.
+  rejectableCommit?: boolean;
+  recordLocalHistory?: boolean;
   placeholder?: string;
   className?: string;
   dataAction?: string;
@@ -1878,19 +1883,27 @@ export function DraftInput({
   const redone = useRef<Array<{ before: string; after: string }>>([]);
   // enter and escape already dealt with the draft, the blur they cause still sees the old one
   const settled = useRef(false);
-  const commit = () => {
+  const commit = (retainRejectedDraft = false): boolean => {
     const currentDraft = draftRef.current;
     if (currentDraft !== null && currentDraft !== value) {
       const count = propertyChangeCount();
-      onCommit(currentDraft);
+      const result = onCommit(currentDraft);
+      if (rejectableCommit && result === false) {
+        if (!retainRejectedDraft) {
+          updateDraft(null);
+          onDone?.();
+        }
+        return false;
+      }
       // property changes join the shared history, anything else, such as a row's title, is kept here
-      if (propertyChangeCount() === count) {
+      if (recordLocalHistory && propertyChangeCount() === count) {
         undone.current.push({ before: value, after: currentDraft });
         redone.current = [];
       }
     }
     updateDraft(null);
     onDone?.();
+    return true;
   };
   const step = (direction: 'undo' | 'redo') => {
     // typing that is not saved yet goes first
@@ -1976,8 +1989,8 @@ export function DraftInput({
         if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
         if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
           event.preventDefault();
-          commit();
-          if (onDone) {
+          const accepted = commit(true);
+          if (accepted && onDone) {
             settled.current = true;
             event.currentTarget.blur();
           }

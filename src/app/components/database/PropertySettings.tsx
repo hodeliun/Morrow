@@ -6,9 +6,12 @@ import { filterOpsFor, rowsOf } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
 import {
   formatDateTimeForInput,
+  formatDurationInput,
   isTimeZoneEligiblePropType,
   isValidCivilDate,
   parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
 } from '../../../core/dateTimeDuration';
 import {
   COLORS,
@@ -1181,6 +1184,7 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
   'checkbox',
   'date',
   'datetime',
+  'duration',
   'select',
   'multiSelect',
   'relation',
@@ -1496,6 +1500,54 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
               if (parsed.ok) setValue(parsed.value);
               else toast(t('database.invalidDateTime', { name: prop.name }), { tone: 'error' });
             }
+          }}
+        />
+      </label>
+    );
+  }
+  if (prop.type === 'duration') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <DraftInput
+          type="text"
+          label={label}
+          dataAction="prop-default-value"
+          className="text-input small"
+          value={typeof value === 'number' ? formatDurationInput(value, prop.durationUnit) : ''}
+          editable
+          rejectableCommit
+          recordLocalHistory={false}
+          placeholder={t('database.durationPlaceholder')}
+          onCommit={(raw) => {
+            const clean = raw.trim();
+            if (!clean) {
+              setValue(undefined);
+              return;
+            }
+            const parsed = parseDurationInput(clean, prop.durationUnit);
+            if (!parsed.ok) {
+              const message =
+                parsed.kind === 'max'
+                  ? t('database.durationTooLarge', { name: prop.name })
+                  : t('database.invalidDuration', { name: prop.name });
+              toast(message, { tone: 'error' });
+              return false;
+            }
+            if (parsed.value === null) {
+              setValue(undefined);
+              return;
+            }
+            const check = validateDurationValue(parsed.value, prop);
+            if (!check.ok) {
+              const message =
+                check.kind === 'max'
+                  ? t('database.durationTooLarge', { name: prop.name })
+                  : t('database.invalidDuration', { name: prop.name });
+              toast(message, { tone: 'error' });
+              return false;
+            }
+            setValue(parsed.value);
           }}
         />
       </label>

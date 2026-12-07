@@ -414,6 +414,19 @@ export function parseDurationInput(raw: string, defaultUnit: DurationUnit = 'sec
     : { ok: false, kind: check.kind === 'min' ? 'invalid' : check.kind, message: check.message };
 }
 
+/** Format a canonical millisecond duration as editable numeric input in the configured unit. */
+export function formatDurationInput(seconds: number, unit?: DurationUnit): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return String(seconds);
+  const scaled = seconds / durationUnitFactor(unit);
+  // Select the shortest decimal value that survives the parser's canonical millisecond rounding.
+  for (let precision = 0; precision <= 12; precision++) {
+    const candidate = scaled.toFixed(precision);
+    const parsed = parseDurationInput(candidate, unit);
+    if (parsed.ok && parsed.value === seconds) return candidate;
+  }
+  return scaled.toFixed(12);
+}
+
 /** Format canonical seconds for human display, optionally in a configured unit. */
 export function formatDuration(seconds: number, unit?: DurationUnit): string {
   if (!Number.isFinite(seconds) || seconds < 0) return String(seconds);
