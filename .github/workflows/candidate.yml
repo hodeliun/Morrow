@@ -1,16 +1,13 @@
-name: Candidate installers
-
+name: E003 455 WebKitGTK validation
 on:
   push:
-    branches: [e003/candidate-installers]
-
+    branches:
+      - e003/validation-g87-455
 permissions:
   contents: read
-
 concurrency:
   group: morrow-candidate-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   candidate-policy:
     runs-on: ubuntu-22.04
@@ -40,7 +37,6 @@ jobs:
         run: |
           cargo fmt --check
           cargo test --features candidate
-
   build:
     needs: candidate-policy
     timeout-minutes: 80
@@ -48,48 +44,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: windows
-            arch: x64
-            os: windows-latest
-            rust_targets: x86_64-pc-windows-msvc
-            target_arg: --target x86_64-pc-windows-msvc
-            bundles: nsis
-            bundle_dirs: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
-          - platform: windows
-            arch: arm64
-            os: windows-latest
-            rust_targets: aarch64-pc-windows-msvc
-            target_arg: --target aarch64-pc-windows-msvc
-            bundles: nsis
-            bundle_dirs: src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis
-          - platform: macos
-            arch: arm64
-            os: macos-latest
-            rust_targets: aarch64-apple-darwin
-            target_arg: --target aarch64-apple-darwin
-            bundles: dmg
-            bundle_dirs: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg
-          - platform: macos
-            arch: x64
-            os: macos-latest
-            rust_targets: x86_64-apple-darwin
-            target_arg: --target x86_64-apple-darwin
-            bundles: dmg
-            bundle_dirs: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg
           - platform: linux
             arch: x64
             os: ubuntu-22.04
             rust_targets: x86_64-unknown-linux-gnu
-            target_arg: ''
+            target_arg: ""
             bundles: appimage,deb
-            bundle_dirs: "src-tauri/target/release/bundle/appimage;src-tauri/target/release/bundle/deb"
-          - platform: android
-            arch: universal
-            os: ubuntu-22.04
-            rust_targets: aarch64-linux-android,armv7-linux-androideabi
-            target_arg: ''
-            bundles: apk
-            bundle_dirs: src-tauri/gen/android/app/build/outputs/apk/universal/release
+            bundle_dirs: src-tauri/target/release/bundle/appimage;src-tauri/target/release/bundle/deb
     runs-on: ${{ matrix.os }}
     env:
       NDK_VERSION: 28.2.13676358
@@ -162,10 +123,7 @@ jobs:
         run: node scripts/candidate/prepare-android.mjs
       - name: Build candidate Android APK
         if: matrix.platform == 'android'
-        run: >-
-          npm run tauri -- android build --apk --target aarch64 armv7 --ci
-          --config src-tauri/tauri.candidate.conf.json
-          --config src-tauri/tauri.android.candidate.conf.json --features candidate
+        run: npm run tauri -- android build --apk --target aarch64 armv7 --ci --config src-tauri/tauri.candidate.conf.json --config src-tauri/tauri.android.candidate.conf.json --features candidate
       - name: Verify candidate Android package identity
         if: matrix.platform == 'android'
         shell: bash
@@ -179,19 +137,12 @@ jobs:
           printf '%s\n' "$badging" | grep -F "application-label:'Morrow Candidate'"
       - name: Build candidate desktop installer
         if: matrix.platform != 'android'
-        run: >-
-          npm run tauri -- build --ci
-          --config src-tauri/tauri.candidate.conf.json --features candidate
-          ${{ matrix.target_arg }} --bundles ${{ matrix.bundles }}
+        run: npm run tauri -- build --ci --config src-tauri/tauri.candidate.conf.json --features candidate ${{ matrix.target_arg }} --bundles ${{ matrix.bundles }}
       - name: Assemble candidate artifact and manifest
         env:
           CANDIDATE_SOURCE_SHA: ${{ steps.source.outputs.sha }}
           CANDIDATE_SOURCE_TREE: ${{ steps.source.outputs.tree }}
-        run: >-
-          node scripts/candidate/package-candidate.mjs
-          --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
-          --output "$RUNNER_TEMP/candidate-package"
-          --bundle-dirs "${{ matrix.bundle_dirs }}"
+        run: node scripts/candidate/package-candidate.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --output "$RUNNER_TEMP/candidate-package" --bundle-dirs "${{ matrix.bundle_dirs }}"
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
