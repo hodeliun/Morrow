@@ -177,8 +177,8 @@ jobs:
           
           select_vault "$d/VaultA"
           launch prepare-late "$d/VaultA"
-          click 400 72; click 90 444
-          click 900 72; click 90 444
+          click 310 350; click 90 444
+          click 840 350; click 90 444
           snap late-prepare-other-note
           snapshot late-prepare > "$e/late-prepare.json"
           close
