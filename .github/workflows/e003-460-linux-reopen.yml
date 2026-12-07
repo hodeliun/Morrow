@@ -40,7 +40,7 @@ jobs:
           deb="$RUNNER_TEMP/morrow-460-download/Installers/Morrow Candidate_2.3.0_amd64.deb"
           app="$scratch/package/usr/bin/morrow"
           dpkg-deb -x "$deb" "$scratch/package"
-          printf '%s  %s\n' '8c021cdec8f117f4e782e8e7128a68cc4a21c163fbf621c5831d1cd81761b536d' "$app" | sha256sum -c -
+          printf '%s  %s\n' '8c021cdec8f117f4e782e8e7128a68cc4a21c163fbf621c5831dcd81761b536d' "$app" | sha256sum -c -
           cat > "$scratch/reopen.sh" <<'REOPEN'
           set -euo pipefail
           scratch="$1"
