@@ -121,7 +121,7 @@ jobs:
           select_vault "$d/VaultA"
           launch initial "$d/VaultA"
           click 879 114
-          click 90 473
+          click 90 414
           snap before-scroll
           wheel 507 505 4
           snap main-after-wheel
@@ -135,22 +135,42 @@ jobs:
           wheel 955 505 3
           snap split-before
           snapshot split-before > "$e/split-before.json"
-          click 310 240; click 79 414; click 90 473
+          click 310 240; click 79 444; click 90 414
           snap left-return
           snapshot left-return > "$e/left-return.json"
-          click 840 240; click 79 414; click 90 473
+          click 840 240; click 79 444; click 90 414
           snap right-return
           snapshot right-return > "$e/right-return.json"
           close
+          /usr/bin/python3 - "$XDG_DATA_HOME/app.morrow.desktop.candidate/localstorage/tauri_localhost_0.localstorage" "$e" <<'PREF'
+          import json, sqlite3, sys
+          from pathlib import Path
+          db, out = sys.argv[1:]
+          conn = sqlite3.connect(db)
+          def raw(key):
+              return conn.execute("select value from ItemTable where key=?", (key,)).fetchone()[0]
+          def utf(v):
+              return v.decode("utf-16-le") if isinstance(v, bytes) else v
+          before = raw("morrow.tabs")
+          tabs = json.loads(utf(before))
+          target = "#/page/identical-welcome"
+          assert tabs["tabs"][0]["hash"] == target, tabs
+          assert tabs["tabs"][0]["side"]["hash"] == target, tabs
+          (Path(out) / "tabs-before-relaunch.json").write_text(utf(before))
+          prefs = raw("morrow.preferences")
+          j = json.loads(utf(prefs))
+          j["startPage"] = "last"
+          after = json.dumps(j, ensure_ascii=False, separators=(",", ":"))
+          conn.execute("update ItemTable set value=? where key=?", (after.encode("utf-16-le") if isinstance(prefs, bytes) else after, "morrow.preferences"))
+          conn.commit()
+          assert raw("morrow.tabs") == before
+          PREF
           launch relaunch-a "$d/VaultA"
-          snap after-restart
-          click 90 473
           snap after-restart-welcome
           snapshot after-restart-welcome > "$e/after-restart-welcome.json"
           close
           select_vault "$d/VaultB"
           launch relaunch-b "$d/VaultB"
-          click 90 473
           snap vault-b-welcome
           snapshot vault-b-welcome > "$e/vault-b-welcome.json"
           close
