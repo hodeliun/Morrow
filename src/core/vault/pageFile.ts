@@ -38,7 +38,9 @@ import {
   readTags,
   splitFrontmatter,
   updateFrontmatter,
+  updateMorrowNoteStyleFile,
 } from './frontmatter';
+import type { NoteStyle } from '../noteStyle';
 
 export { MANAGED_KEYS };
 const FILE_KINDS = new Set<PageKind>(['journal', 'templates', 'database']);
@@ -115,7 +117,7 @@ export function readPageText(text: string): ReadPage {
     source: {
       keyOrder: Object.keys(data),
       rawData: split.data,
-      rawHead: split.head,
+      rawHead: text.startsWith('\uFEFF') ? `\uFEFF${split.head}` : split.head,
       rawYaml: split.yaml,
       body: split.body,
       aliases,
@@ -244,16 +246,35 @@ export function renderPageText(
 ): string {
   if (source?.rawData && source.rawHead && sameValue(frontmatter, source.rawData))
     return source.rawHead + body;
+  const styleKey = Object.keys(frontmatter).find((key) => key.toLowerCase() === 'morrowNoteStyle'.toLowerCase());
+  if (source && styleKey && sameWithoutNoteStyle(frontmatter, source.rawData ?? {})) {
+    const updated = updateMorrowNoteStyleFile(
+      source.rawHead + body,
+      frontmatter[styleKey] as NoteStyle,
+    );
+    if (updated !== null) return updated;
+    throw new UnsafeFrontmatterUpdateError();
+  }
   if (source?.rawHead && source.rawData === null) {
+    // A BOM without a YAML block is part of the Markdown file, not evidence of malformed frontmatter.
+    if (source.rawHead === '\uFEFF') return `${source.rawHead}${joinFrontmatter(frontmatter, body)}`;
     if (Object.keys(frontmatter).length === 0) return source.rawHead + body;
     throw new UnsafeFrontmatterUpdateError();
   }
   if (source?.rawData && source.rawHead) {
     const updated = updateFrontmatter(source.rawYaml, source.rawData, frontmatter, body, true);
-    if (updated !== null) return updated;
+    if (updated !== null) return `${source.rawHead.startsWith('\uFEFF') ? '\uFEFF' : ''}${updated}`;
     throw new UnsafeFrontmatterUpdateError();
   }
   return joinFrontmatter(frontmatter, body);
+}
+
+function sameWithoutNoteStyle(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const withoutStyle = (value: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(value).filter(([key]) => key.toLowerCase() !== 'morrowNoteStyle'.toLowerCase()),
+    );
+  return sameValue(withoutStyle(left), withoutStyle(right));
 }
 
 export function writeProperty(prop: PropDef, value: PropValue | undefined, preserveNull = false): unknown {

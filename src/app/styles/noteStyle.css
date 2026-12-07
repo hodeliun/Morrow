@@ -1,0 +1,280 @@
+/* Styles selected for one note; the same rules power the local dialog preview. */
+.page[data-note-style='saved'] .prose,
+.note-style-preview[data-note-style='preview'] .prose {
+  font-size: calc(var(--note-font-size) * var(--text-scale, 1));
+  line-height: var(--note-line-height);
+}
+
+.page[data-note-style='saved'].font-serif .prose,
+.note-style-preview[data-note-style='preview'].font-serif .prose {
+  font-family: var(--font-serif);
+}
+
+.page[data-note-style='saved'].font-sans .prose,
+.note-style-preview[data-note-style='preview'].font-sans .prose {
+  font-family: var(--font-ui);
+}
+
+.page[data-note-style='saved'].font-mono .prose,
+.note-style-preview[data-note-style='preview'].font-mono .prose {
+  font-family: var(--font-mono);
+}
+
+.page[data-note-style='saved'] .prose > * + *,
+.note-style-preview[data-note-style='preview'] .prose > * + * {
+  margin-top: var(--note-block-spacing);
+}
+
+.page[data-note-style='saved'] .prose :is(h1, h2, h3, h4, h5, h6),
+.note-style-preview[data-note-style='preview'] .prose :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  margin-top: calc(var(--note-block-spacing) * 1.8);
+  margin-bottom: calc(var(--note-block-spacing) * 0.7);
+}
+
+.page[data-note-style='saved'].font-sans .prose :is(h1, h2, h3, h4, h5, h6),
+.note-style-preview[data-note-style='preview'].font-sans .prose :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.page[data-note-style='saved'] .page-title {
+  font-size: calc(40px * var(--text-scale, 1));
+}
+
+.page[data-note-style='saved'].font-serif .page-title,
+.note-style-preview[data-note-style='preview'].font-serif .note-style-preview-title {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  letter-spacing: -0.022em;
+}
+
+.page[data-note-style='saved'].font-sans .page-title,
+.note-style-preview[data-note-style='preview'].font-sans .note-style-preview-title {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.page[data-note-style='saved'].font-mono .page-title,
+.note-style-preview[data-note-style='preview'].font-mono .note-style-preview-title {
+  font-family: var(--font-mono);
+  font-size: calc(32px * var(--text-scale, 1));
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.pane[data-size='narrow'] .page[data-note-style='saved'] {
+  padding-left: 28px;
+  padding-right: 28px;
+}
+
+.pane[data-size='narrow'] .page[data-note-style='saved'] .page-title {
+  font-size: calc(30px * var(--text-scale, 1));
+}
+
+.pane[data-size='narrow'] .page[data-note-style='saved'].font-mono .page-title {
+  font-size: calc(26px * var(--text-scale, 1));
+}
+
+@media (max-width: 800px) {
+  .page[data-note-style='saved'] {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+
+  .page[data-note-style='saved'] .page-title {
+    font-size: calc(32px * var(--text-scale, 1));
+  }
+}
+
+/* Local preview */
+.note-style-dialog .dialog-footer .note-style-dialog-spacer {
+  flex: 1;
+}
+
+.note-style-layout {
+  display: grid;
+  grid-template-columns: minmax(210px, 260px) minmax(0, 1fr);
+  align-items: start;
+  gap: 24px;
+}
+
+.note-style-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.note-style-select,
+.note-style-range {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.note-style-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+}
+
+.note-style-range input {
+  grid-column: 1 / -1;
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.note-style-range output {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.note-style-preview-section {
+  min-width: 0;
+}
+
+.note-style-preview.page {
+  width: 100%;
+  max-width: min(100%, 1192px);
+  min-height: 0;
+  margin: 0 auto;
+  padding: 20px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.note-style-preview.page.width-full {
+  max-width: 100%;
+  padding-left: 20px;
+  padding-right: 20px;
+}
+
+.note-style-preview-title {
+  margin: 0 0 16px;
+  color: var(--text);
+  font-size: calc(30px * var(--text-scale, 1));
+  line-height: 1.18;
+}
+
+.note-style-preview-body {
+  min-height: 0;
+}
+
+.note-style-error {
+  margin: 14px 0 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+/* Keep the restored link presentation inside Documento and its local preview. */
+.page .prose a.page-link,
+.note-style-preview .prose a.page-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.page .prose a.page-link:hover,
+.note-style-preview .prose a.page-link:hover {
+  text-decoration-color: var(--accent);
+  background: transparent;
+}
+
+.page .prose a.page-link.is-missing,
+.note-style-preview .prose a.page-link.is-missing {
+  color: var(--text-faint);
+  background: transparent;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--text-faint);
+  cursor: default;
+}
+
+.page .prose a.page-link.is-unresolved,
+.note-style-preview .prose a.page-link.is-unresolved {
+  color: var(--text-muted);
+  background: transparent;
+  border-bottom: 0;
+  text-decoration-style: dashed;
+  border-radius: 0;
+}
+
+.page .prose a.page-link.is-unresolved:hover,
+.note-style-preview .prose a.page-link.is-unresolved:hover {
+  color: var(--accent-strong);
+  background: transparent;
+  text-decoration-color: var(--accent);
+}
+
+.page .prose a.page-link:focus-visible,
+.note-style-preview .prose a.page-link:focus-visible,
+.page .relation-chip:focus-visible,
+.database .relation-chip:focus-visible,
+.polaris-dados-linked-provider-root .relation-chip:focus-visible,
+.note-style-preview .relation-chip:focus-visible {
+  border-radius: 2px;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.page .relation-chip,
+.database .relation-chip,
+.polaris-dados-linked-provider-root .relation-chip,
+.note-style-preview .relation-chip {
+  max-width: 100%;
+  padding: 0;
+  border-radius: 0;
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--text);
+  background: transparent;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+}
+
+.page .relation-chip:hover,
+.database .relation-chip:hover,
+.polaris-dados-linked-provider-root .relation-chip:hover,
+.note-style-preview .relation-chip:hover {
+  color: var(--accent-strong);
+  background: transparent;
+  text-decoration-color: var(--accent);
+}
+
+.page .relation-chip.is-missing,
+.database .relation-chip.is-missing,
+.polaris-dados-linked-provider-root .relation-chip.is-missing,
+.note-style-preview .relation-chip.is-missing {
+  color: var(--text-faint);
+  cursor: default;
+  text-decoration-style: dotted;
+}
+
+@media (max-width: 760px) {
+  .note-style-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+
+  .note-style-preview.page {
+    padding: 16px;
+  }
+}

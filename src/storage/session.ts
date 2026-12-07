@@ -13,6 +13,8 @@ import { isDocEmpty } from '../core/doc';
 import { snapshotDue } from '../core/history';
 import { emptyWorkspace } from '../core/model';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, Snapshot, WorkspaceState } from '../core/model';
+import { isValidNoteStyleInput, mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
+import type { NoteStyle } from '../core/noteStyle';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { childrenOf, isEffectivelyTrashed } from '../core/tree';
@@ -23,7 +25,7 @@ import type {
   PilotDataHistoryDirection,
   PilotDataHistorySnapshot,
 } from './pilotDataHistory';
-import { openRepository } from './repository';
+import { openRepository, WorkspaceWriteError } from './repository';
 import type { ExternalPatch, FilePlace, StoredFile, WorkspaceRepository, WriteBatch } from './repository';
 import { SaveQueue } from './saveQueue';
 import type { SaveQueueOptions, SaveStatus } from './saveQueue';
@@ -31,6 +33,27 @@ import type { SaveQueueOptions, SaveStatus } from './saveQueue';
 const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
 const MUTATION_FENCE_MESSAGE = 'The workspace is preparing to close; changes are disabled.';
+
+export interface NoteStyleSnapshot {
+  pageId: PageId;
+  revision: string;
+  style: NoteStyle | null;
+}
+
+export type NoteStyleFailureCode =
+  | 'session-closed'
+  | 'page-not-found'
+  | 'unsupported'
+  | 'read-only'
+  | 'trashed'
+  | 'stale-revision'
+  | 'invalid-style'
+  | 'save-conflict'
+  | 'save-failed';
+
+export type NoteStyleResult =
+  | { ok: true; value: NoteStyleSnapshot }
+  | { ok: false; code: NoteStyleFailureCode; message: string };
 
 function sequenceHighWaterKey(databaseId: PageId, propertyId: string): string {
   return `${databaseId}\0${propertyId}`;
@@ -64,6 +87,9 @@ export class WorkspaceSession {
   private readonly closeListeners = new Set<() => void>();
   private readonly mutationFenceListeners = new Set<() => void>();
   private readonly pilotDataSessionId = randomSessionId();
+  private readonly noteStyleSessionId = randomSessionId();
+  private noteStyleRevisionClock = 0;
+  private readonly noteStyleRevisions = new Map<PageId, number>();
   private pilotDataRevisionClock = 0;
   private readonly pilotDataRevisions = new Map<PageId, { fingerprint: string; revision: number }>();
   private readonly pilotDataHistory = new PilotDataHistory();
@@ -94,10 +120,11 @@ export class WorkspaceSession {
     this.state = initial;
     this.rememberSequenceHighWater(initial);
     this.queue = new SaveQueue(
-      { write: (batch) => this.exclusive(() => repository.write(batch)) },
+      { write: (batch) => repository.write(batch) },
       () => this.state,
       {
         ...options,
+        serialize: (write) => this.exclusive(write),
         snapshotsFor: (ids, state) => {
           const now = Date.now();
           return ids
@@ -141,6 +168,7 @@ export class WorkspaceSession {
       pages: { ...this.state.pages, [id]: opened.value.page },
       docs: { ...this.state.docs, [id]: opened.value.doc },
     };
+    this.bumpNoteStyleRevisions([id]);
     for (const listener of this.listeners) listener();
     return ok(this.state);
   }
@@ -154,6 +182,7 @@ export class WorkspaceSession {
     const docs = { ...this.state.docs };
     delete docs[id];
     this.state = { pages: this.state.pages, docs };
+    this.bumpNoteStyleRevisions([id]);
     for (const listener of this.listeners) listener();
   }
 
@@ -177,6 +206,132 @@ export class WorkspaceSession {
 
   readMeta(name: string): Promise<string | null> {
     return this.repository.readMeta?.(name) ?? Promise.resolve(null);
+  }
+
+  /** Reads an ordinary note's saved style and returns a session-local revision for compare-and-save. */
+  readNoteStyle(pageId: PageId): NoteStyleResult {
+    if (this.closed) return noteStyleFailure('session-closed', 'The workspace session is closed.');
+    const page = ownPage(this.state.pages, pageId);
+    if (!page) return noteStyleFailure('page-not-found', 'That page no longer exists.');
+    if (page.kind !== 'page')
+      return noteStyleFailure('unsupported', 'Note styles can only be read on ordinary pages.');
+    return {
+      ok: true,
+      value: {
+        pageId,
+        revision: this.noteStyleRevision(pageId),
+        style: projectNoteStyle(noteStyleValue(page.extra)),
+      },
+    };
+  }
+
+  /** Writes one style after a page revision check and a guarded source write. */
+  async setNoteStyle(input: {
+    pageId: PageId;
+    style: NoteStyle;
+    expectedRevision: string;
+  }): Promise<NoteStyleResult> {
+    const { pageId, expectedRevision } = input;
+    const targetError = this.noteStyleTargetError(pageId);
+    if (targetError) return targetError;
+    if (this.isMutationFenced) return noteStyleFailure('read-only', MUTATION_FENCE_MESSAGE);
+    if (!isValidNoteStyleInput(input.style)) return noteStyleFailure('invalid-style', 'Invalid note style.');
+
+    const style: NoteStyle = {
+      font: input.style.font,
+      fontSize: input.style.fontSize,
+      lineHeight: input.style.lineHeight,
+      blockSpacing: input.style.blockSpacing,
+      width: input.style.width,
+    };
+    if (expectedRevision !== this.noteStyleRevision(pageId))
+      return noteStyleFailure('stale-revision', 'This note changed while its style editor was open. Reopen it to review the latest version.');
+
+    if (!(await this.queue.flush())) {
+      return noteStyleFailure('save-failed', this.queue.status.error ?? 'Pending changes could not be saved.');
+    }
+
+    try {
+      return await this.exclusive(async () => {
+        const latestTargetError = this.noteStyleTargetError(pageId);
+        if (latestTargetError) return latestTargetError;
+        if (this.isMutationFenced) return noteStyleFailure('read-only', MUTATION_FENCE_MESSAGE);
+        if (expectedRevision !== this.noteStyleRevision(pageId))
+          return noteStyleFailure(
+            'stale-revision',
+            'This note changed while its style editor was open. Reopen it to review the latest version.',
+          );
+
+        const current = ownPage(this.state.pages, pageId);
+        if (!current) return noteStyleFailure('page-not-found', 'That page no longer exists.');
+        const beforeStyle = noteStyleValue(current.extra);
+        const applied = applyCommand(this.state, { type: 'page.setNoteStyle', id: pageId, style, now: Date.now() });
+        if (!applied.ok) return noteStyleFailure('unsupported', applied.error);
+        const { state: candidate, changes } = applied.value;
+        const refusal = this.validateChanges(changes, candidate);
+        if (refusal) return noteStyleFailure('read-only', refusal);
+        const page = ownPage(candidate.pages, pageId);
+        if (!page) return noteStyleFailure('page-not-found', 'That page no longer exists.');
+
+        const batch: WriteBatch = {
+          pages: changes.pages.has(pageId) ? [page] : [],
+          docs: [],
+          removed: [],
+          checkPages: [pageId],
+          state: candidate,
+        };
+        await this.repository.markInitialized();
+        await this.repository.write(batch);
+
+        if (changes.pages.has(pageId)) {
+          const latest = ownPage(this.state.pages, pageId);
+          if (!latest || latest.kind !== 'page')
+            return noteStyleFailure('page-not-found', 'That page no longer exists.');
+          const latestStyle = noteStyleValue(latest.extra);
+          const nextStyle = noteStyleValue(page.extra);
+          if (!sameStyleValue(latestStyle, beforeStyle) && !sameStyleValue(latestStyle, nextStyle)) {
+            return noteStyleFailure(
+              'save-conflict',
+              'The note style changed while it was being saved; reopen the editor to review the latest version.',
+            );
+          }
+          const extra = mergeNoteStyleExtra(latest.extra, style);
+          if (!extra)
+            return noteStyleFailure('unsupported', 'This note style uses an unsupported format and was left unchanged.');
+          this.state = {
+            ...this.state,
+            pages: {
+              ...this.state.pages,
+              [pageId]: { ...latest, extra, updatedAt: Math.max(latest.updatedAt, page.updatedAt) },
+            },
+          };
+          this.bumpNoteStyleRevisions([pageId]);
+          this.refreshPilotDataRevisions(this.state);
+          for (const listener of this.listeners) listener();
+        }
+
+        const saved = ownPage(this.state.pages, pageId);
+        if (!saved || saved.kind !== 'page')
+          return noteStyleFailure('page-not-found', 'That page no longer exists.');
+        return {
+          ok: true,
+          value: {
+            pageId,
+            revision: this.noteStyleRevision(pageId),
+            style: projectNoteStyle(noteStyleValue(saved.extra)),
+          },
+        };
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceWriteError && error.code === 'save-conflict')
+        return noteStyleFailure('save-conflict', error.message);
+      if (error instanceof WorkspaceWriteError && error.code === 'unsafe-frontmatter')
+        return noteStyleFailure('save-failed', error.message);
+      return noteStyleFailure(
+        'save-failed',
+        error instanceof Error ? error.message : 'The note style could not be confirmed on disk.',
+      );
+    }
   }
 
   async writeMeta(name: string, text: string): Promise<void> {
@@ -279,6 +434,7 @@ export class WorkspaceSession {
         this.pilotDataHistory.invalidate(databaseId);
       }
       this.state = { pages, docs };
+      this.bumpNoteStyleRevisions(accepted);
       for (const databaseId of pilotDataDatabasesForPages(this.state, accepted)) {
         this.pilotDataHistory.invalidate(databaseId);
       }
@@ -723,6 +879,7 @@ export class WorkspaceSession {
     for (const touchedDbId of touchedDatabaseIds) {
       if (touchedDbId !== database.id) this.pilotDataHistory.invalidate(touchedDbId);
     }
+    this.bumpNoteStyleRevisions(touchedRowIds);
     this.queue.enqueue(stateChanges, false, [...touchedDatabaseIds]);
     for (const listener of this.listeners) listener();
     return { ok: true, status: 'staged', revision: stagedRevision };
@@ -1312,6 +1469,8 @@ export class WorkspaceSession {
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (command.type === 'page.setNoteStyle')
+      return fail('Note styles must be changed through the typed note-style operation.');
     if (
       command.type === 'database.set' &&
       this.activeSequenceReservations.has(command.id) &&
@@ -1345,6 +1504,11 @@ export class WorkspaceSession {
       }
     }
     this.state = state;
+    this.bumpNoteStyleRevisions([
+      ...(command.type === 'page.markOpened' ? [] : changes.pages),
+      ...changes.docs,
+      ...changes.removed,
+    ]);
     this.rememberSequenceHighWater(state);
     this.refreshPilotDataRevisions(this.state);
     beforeQueue?.();
@@ -1375,6 +1539,8 @@ export class WorkspaceSession {
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (commands.some((command) => command.type === 'page.setNoteStyle'))
+      return fail('Note styles must be changed through the typed note-style operation.');
     let draft = this.state;
     const defaultSources = new Set<PageId>();
     const all = { pages: new Set<PageId>(), docs: new Set<PageId>(), removed: new Set<PageId>() };
@@ -1412,6 +1578,7 @@ export class WorkspaceSession {
       }
     }
     this.state = draft;
+    this.bumpNoteStyleRevisions([...all.pages, ...all.docs, ...all.removed]);
     this.rememberSequenceHighWater(draft);
     this.refreshPilotDataRevisions(this.state);
     beforeQueue?.();
@@ -1561,6 +1728,32 @@ export class WorkspaceSession {
     return this.repository.validateWrite?.(batch) ?? null;
   }
 
+  private noteStyleTargetError(pageId: PageId): NoteStyleResult | null {
+    if (this.closed) return noteStyleFailure('session-closed', 'The workspace session is closed.');
+    const page = ownPage(this.state.pages, pageId);
+    if (!page) return noteStyleFailure('page-not-found', 'That page no longer exists.');
+    if (page.kind !== 'page')
+      return noteStyleFailure('unsupported', 'Note styles can only be saved on ordinary pages.');
+    if (isEffectivelyTrashed(this.state.pages, pageId))
+      return noteStyleFailure('trashed', 'A page in the trash cannot be styled.');
+    if (this.unreadable.has(pageId) || this.protectedReasons.has(pageId))
+      return noteStyleFailure('read-only', this.protectionMessage(pageId));
+    return null;
+  }
+
+  private noteStyleRevision(pageId: PageId): string {
+    let revision = this.noteStyleRevisions.get(pageId);
+    if (revision === undefined) {
+      revision = ++this.noteStyleRevisionClock;
+      this.noteStyleRevisions.set(pageId, revision);
+    }
+    return `${this.noteStyleSessionId}:${pageId}:r${revision}`;
+  }
+
+  private bumpNoteStyleRevisions(ids: Iterable<PageId>): void {
+    for (const id of new Set(ids)) this.noteStyleRevisions.set(id, ++this.noteStyleRevisionClock);
+  }
+
   private refreshPilotDataRevisions(state: WorkspaceState): void {
     const databaseIds = new Set<PageId>(this.pilotDataRevisions.keys());
     for (const page of Object.values(state.pages)) {
@@ -1641,6 +1834,8 @@ export class WorkspaceSession {
     this.closeListeners.clear();
     this.mutationFenceListeners.clear();
     await this.queue.flush();
+    await this.writing;
+    await this.queue.flush();
     this.queue.dispose();
     this.repository.close();
   }
@@ -1648,6 +1843,18 @@ export class WorkspaceSession {
 
 function ownPage(pages: Record<PageId, PageMeta>, id: PageId): PageMeta | undefined {
   return Object.hasOwn(pages, id) ? pages[id] : undefined;
+}
+
+function noteStyleFailure(code: NoteStyleFailureCode, message: string): NoteStyleResult {
+  return { ok: false, code, message };
+}
+
+function sameStyleValue(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 function setOwnPropertyValue<T>(record: Record<string, T>, key: string, value: T): void {

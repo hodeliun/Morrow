@@ -23,6 +23,8 @@ export interface SaveQueueOptions {
   quietDelayMs?: number;
   maxRetryMs?: number;
   now?: () => number;
+  // serialize the snapshot and write together when the session has other exclusive writers
+  serialize?: (write: () => Promise<void>) => Promise<void>;
 }
 
 // batches changed records into serialised writes and keeps failed ones until they land
@@ -167,32 +169,40 @@ export class SaveQueue {
     this.writing = new Set([...pages, ...docs, ...removed]);
     if (!quietOnly) this.setStatus({ ...this.current, state: 'saving' });
 
-    const state = this.getState();
-    const batch: WriteBatch = {
-      pages: [],
-      docs: [],
-      removed: [],
-      quietPageIds: [...quietPages].filter((id) => state.pages[id]),
-      ...(checkPages.length > 0 ? { checkPages } : {}),
-      state,
-    };
-    for (const id of pages) {
-      const page = state.pages[id];
-      if (page) batch.pages.push(page);
-    }
-    for (const id of docs) {
-      const doc = state.docs[id];
-      if (doc) batch.docs.push({ id, doc });
-    }
-    for (const id of removed) if (!state.pages[id]) batch.removed.push(id);
-
+    const writtenBatch: { value: WriteBatch | null } = { value: null };
     try {
-      batch.snapshots = this.options.snapshotsFor?.(
-        batch.docs.map((record) => record.id),
-        state,
-      );
-      await this.writer.write(batch);
-      if (batch.snapshots?.length) this.options.onSnapshotsWritten?.(batch.snapshots);
+      const write = async () => {
+        // The session may serialize with another direct write. Capture the latest state only after
+        // acquiring that slot so a queued batch cannot restore metadata from before that write.
+        const state = this.getState();
+        const batch: WriteBatch = {
+          pages: [],
+          docs: [],
+          removed: [],
+          quietPageIds: [...quietPages].filter((id) => state.pages[id]),
+          ...(checkPages.length > 0 ? { checkPages } : {}),
+          state,
+        };
+        for (const id of pages) {
+          const page = state.pages[id];
+          if (page) batch.pages.push(page);
+        }
+        for (const id of docs) {
+          const doc = state.docs[id];
+          if (doc) batch.docs.push({ id, doc });
+        }
+        for (const id of removed) if (!state.pages[id]) batch.removed.push(id);
+        batch.snapshots = this.options.snapshotsFor?.(
+          batch.docs.map((record) => record.id),
+          state,
+        );
+        writtenBatch.value = batch;
+        await this.writer.write(batch);
+      };
+      if (this.options.serialize) await this.options.serialize(write);
+      else await write();
+      const snapshots = writtenBatch.value?.snapshots;
+      if (snapshots?.length) this.options.onSnapshotsWritten?.(snapshots);
       this.writing.clear();
       this.inFlight = null;
       const more = this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0;

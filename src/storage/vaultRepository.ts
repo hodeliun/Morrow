@@ -104,6 +104,26 @@ interface PendingLinkTargets {
   wiki: Map<string, PageId>;
 }
 
+function hasChangedNoteStyleFrontmatter(beforeText: string | undefined, currentText: string | null): boolean {
+  const before = beforeText === undefined ? null : splitFrontmatter(beforeText);
+  const current = currentText === null ? null : splitFrontmatter(currentText);
+  const hasStyle = (split: ReturnType<typeof splitFrontmatter> | null) => {
+    if (!split) return false;
+    if (Object.keys(split.data ?? {}).some((key) => key.toLowerCase() === 'morrownoteStyle'.toLowerCase()))
+      return true;
+    return /^[ \t]*morrowNoteStyle[ \t]*:/im.test(split.yaml);
+  };
+  const beforeHasStyle = hasStyle(before);
+  const currentHasStyle = hasStyle(current);
+  if (!beforeHasStyle && !currentHasStyle) return false;
+  if (!beforeText || currentText === null || !before || !current) return true;
+  if (before.error || before.data === null || current.error || current.data === null) return true;
+  return (
+    before.head !== current.head ||
+    beforeText.startsWith('\uFEFF') !== currentText.startsWith('\uFEFF')
+  );
+}
+
 function onlyCalculatedMetadataChanged(
   before: PageMeta | undefined,
   after: PageMeta | undefined,
@@ -970,7 +990,7 @@ export class VaultRepository implements WorkspaceRepository {
         ...source,
         keyOrder: Object.keys(written.data ?? {}),
         rawData: written.data,
-        rawHead: written.head,
+        rawHead: text.startsWith('\uFEFF') ? `\uFEFF${written.head}` : written.head,
         rawYaml: written.yaml,
       };
     }
@@ -1069,9 +1089,12 @@ export class VaultRepository implements WorkspaceRepository {
           op.id &&
           guardedCheckPages.has(op.id)
         ) {
+          const database = this.lastState?.pages[op.id]?.kind === 'database';
           throw new WorkspaceWriteError(
             'save-conflict',
-            'The source database changed on disk. The staged row was kept in memory and not written; reopen the vault to review the external version.',
+            database
+              ? 'The source database changed on disk. The staged row was kept in memory and not written; reopen the vault to review the external version.'
+              : 'The source page changed on disk. The staged edit was kept in memory and not written; reopen the vault to review the external version.',
             false,
           );
         }
@@ -1088,11 +1111,34 @@ export class VaultRepository implements WorkspaceRepository {
             false,
           );
         }
+        if (
+          !failed.ok &&
+          failed.code === 'conflict' &&
+          op.op === 'write' &&
+          op.id &&
+          guardedCheckPages.has(op.id)
+        ) {
+          const database = this.lastState?.pages[op.id]?.kind === 'database';
+          throw new WorkspaceWriteError(
+            'save-conflict',
+            database
+              ? 'The source database changed during the save; its bytes were preserved and the staged edit was refused. Reopen the vault to review the external version.'
+              : 'The source page changed during the save; its bytes were preserved and the staged edit was refused. Reopen the vault to review the external version.',
+            false,
+          );
+        }
         if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
           if (guardedLinkReferrers.has(op.id)) {
             throw new WorkspaceWriteError(
               'save-conflict',
               'A page-link referrer changed during retargeting; its bytes were preserved and automatic retry was refused. Reopen the vault to review the external version.',
+              false,
+            );
+          }
+          if (hasChangedNoteStyleFrontmatter(this.texts.get(op.id), failed.current)) {
+            throw new WorkspaceWriteError(
+              'save-conflict',
+              'The note style changed on disk; its YAML and the staged edit were kept, and automatic retry was refused. Reopen the note to review the external version.',
               false,
             );
           }

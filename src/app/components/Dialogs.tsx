@@ -13,6 +13,7 @@ import { EmojiPicker } from './EmojiPicker';
 import { EncryptDialog } from './EncryptDialog';
 import { HistoryDialog } from './HistoryDialog';
 import { MathDialog } from './MathDialog';
+import { NoteStyleDialog } from './NoteStyleDialog';
 import { Dialog } from './primitives';
 import { SettingsDialog } from './Settings';
 import { useTranslation } from '../i18n';
@@ -90,6 +91,8 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <HistoryDialog pageId={dialog.pageId} />;
     case 'icon':
       return <PageIconPicker pageId={dialog.pageId} />;
+    case 'noteStyle':
+      return <NoteStyleDialog pageId={dialog.pageId} />;
     case 'emoji':
       return <EmojiPicker title={dialog.title} current={dialog.current} onPick={dialog.onPick} />;
     case 'source':

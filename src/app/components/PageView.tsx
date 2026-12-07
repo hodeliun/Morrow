@@ -71,6 +71,7 @@ import { pageMenuEntries } from './pageMenu';
 import { exactTime, relativeTime, useShowMore } from './primitives';
 import { PageIcon } from './Sidebar';
 import { TopBar } from './TopBar';
+import { readSavedNoteStyle } from './noteStyleProjection';
 
 const EMPTY_DOC = emptyDoc();
 
@@ -193,6 +194,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const protectionReason = getSession().protectedReasons.get(id);
   const isTemplate = page.parentId !== null && page.parentId === findTemplatesPage(state)?.id;
   const doc = state.docs[id] ?? EMPTY_DOC;
+  const savedNoteStyle = page.kind === 'page' ? readSavedNoteStyle(page.extra) : null;
 
   const menu = (): MenuEntry[] => {
     const words = docToPlainText(doc).split(/\s+/).filter(Boolean).length;
@@ -294,7 +296,17 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
         {page.kind !== 'database' && !unreadable && outlineShown(prefs, page.id) && <Outline doc={doc} />}
         <CoverBanner page={page} editable={!trashed && !unreadable && !reading} />
         <article
-          className={`page font-${prefs.font} width-${prefs.pageWidths[page.id] ?? prefs.width}${page.cover ? ' has-cover' : ''}`}
+          className={`page font-${savedNoteStyle?.font ?? prefs.font} width-${savedNoteStyle?.width ?? prefs.pageWidths[page.id] ?? prefs.width}${page.cover ? ' has-cover' : ''}`}
+          data-note-style={savedNoteStyle ? 'saved' : undefined}
+          style={
+            savedNoteStyle
+              ? ({
+                  '--note-font-size': `${savedNoteStyle.fontSize}px`,
+                  '--note-line-height': String(savedNoteStyle.lineHeight),
+                  '--note-block-spacing': `${savedNoteStyle.blockSpacing}px`,
+                } as React.CSSProperties)
+              : undefined
+          }
         >
           {!trashed && <ConflictBanner id={id} />}
           {page.icon && (

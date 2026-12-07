@@ -20,7 +20,6 @@ import {
   History,
   ListChecks,
   ListX,
-  MoveHorizontal,
   Pencil,
   Plus,
   Smile,
@@ -29,6 +28,7 @@ import {
   Trash2,
   ListTree,
   ListPlus,
+  Type,
 } from 'lucide-react';
 import { cardsInDeck, collectCards } from '../../core/flashcards';
 import type { PageId } from '../../core/model';
@@ -53,13 +53,11 @@ import { desktop } from '../platform/desktop';
 import {
   getPreferences,
   outlineShown,
-  PAGE_WIDTHS,
-  setPreferences,
   toggleOutline,
 } from '../platform/preferences';
 import { navigate, openPage } from '../router';
 import { getUi, openDialog, setUi } from '../ui';
-import { childrenOf } from '../../core/tree';
+import { childrenOf, isEffectivelyTrashed } from '../../core/tree';
 import { requestCanvasImage } from '../canvasImage';
 import { getSession, getState, run } from '../workspace';
 import { t } from '../i18n';
@@ -78,6 +76,18 @@ export function pageMenuEntries(pageId: PageId, rename: () => void): MenuEntry[]
       icon: Smile,
       onSelect: () => openDialog({ kind: 'icon', pageId }),
     },
+    ...(page.kind === 'page' &&
+    !getSession().unreadable.has(pageId) &&
+    !getSession().protectedReasons.has(pageId) &&
+    !isEffectivelyTrashed(getState().pages, pageId)
+      ? [
+          {
+            label: t('pageMenu.noteStyle'),
+            icon: Type,
+            onSelect: () => openDialog({ kind: 'noteStyle', pageId }),
+          },
+        ]
+      : []),
     {
       label: t('pageMenu.pageHistory'),
       icon: History,
@@ -224,18 +234,6 @@ export function pageMenuEntries(pageId: PageId, rename: () => void): MenuEntry[]
             checked: outlineShown(getPreferences(), pageId),
             onSelect: () => toggleOutline(pageId),
           },
-          { heading: t('pageMenu.width') },
-          ...PAGE_WIDTHS.map((next) => ({
-            label: t(`settings.appearance.widths.${next}`),
-            icon: MoveHorizontal,
-            checked: (getPreferences().pageWidths[pageId] ?? getPreferences().width) === next,
-            onSelect: () => {
-              const prefs = getPreferences();
-              const { [pageId]: _was, ...others } = prefs.pageWidths;
-              // a page set back to the width every page has needs no width of its own
-              setPreferences({ pageWidths: next === prefs.width ? others : { ...others, [pageId]: next } });
-            },
-          })),
           { separator: true as const },
         ]
       : []),
