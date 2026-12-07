@@ -33,7 +33,7 @@ import { findTemplatesPage, listTemplates } from '../../core/templates';
 import { RepeatBar } from './RepeatBar';
 import { findDatabaseOf } from '../../core/database';
 import { basename, conflictOriginal, stripExtension } from '../../core/vault/paths';
-import { opensAtPlace, PageEditor } from '../editor/PageEditor';
+import { consumeOpenedAtPlace, opensAtPlace, PageEditor } from '../editor/PageEditor';
 import { SourceEditor } from './SourceEditor';
 import { CoverBanner, CoverPicker } from './Cover';
 import { DailyNav, MadeThisDay } from './DailyNav';
@@ -1083,6 +1083,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                     const attemptRestore = () => {
                       requestAnimationFrame(() => {
                         if (!restoreAttemptActive) return;
+                        const openedAtPlaceForRestore = consumeOpenedAtPlace(editor);
                         const locallyInteracted = restoreInteraction.didInteract();
                         const scheduledFocusIsCurrent = scheduledReadingFocusIsCurrent(
                           activeElementAtReady,
@@ -1169,7 +1170,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                           stillShowsPage &&
                           !find &&
                           !anchor &&
-                          !opensAtPlace(editor)
+                          !openedAtPlaceForRestore
                         ) {
                           const shouldFocus =
                             startupFocusTarget && canFocusRestoredReadingPlace(restoreLease, restoreState);
@@ -1192,6 +1193,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                                 currentInstance?.sessionGeneration === expectedInstance?.sessionGeneration &&
                                 currentInstance?.instanceId === expectedInstance?.instanceId &&
                                 currentInstance?.paneId === expectedInstance?.paneId &&
+                                !consumeOpenedAtPlace(editor) &&
                                 current.currentReadingView()
                               );
                             };

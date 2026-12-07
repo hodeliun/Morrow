@@ -365,6 +365,10 @@ export function opensAtPlace(editor: Editor): boolean {
   return openedAtPlace.has(editor);
 }
 
+export function consumeOpenedAtPlace(editor: Editor): boolean {
+  return openedAtPlace.delete(editor);
+}
+
 // scrolls a block to the middle of the page and keeps it there for a moment, as pictures and embeds above it
 // load and push it down. scrolling, a click or a key lets go at once
 function holdInView(dom: HTMLElement): void {

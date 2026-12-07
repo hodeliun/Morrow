@@ -2,6 +2,7 @@
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Editor } from '@tiptap/core';
 import { MemoryVault } from '../../storage/memoryVault';
@@ -9,6 +10,7 @@ import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import type { PageId } from '../../core/model';
 import { PageView } from './PageView';
+import { opensAtPlace } from '../editor/PageEditor';
 import { flushPlaces, readingPlace, rememberPlace, setReadingVaultScope } from '../readingPlace';
 import {
   PaneContext,
@@ -682,7 +684,14 @@ describe('PageView reading place capture', () => {
     expect(alphaScroller.scrollTop).toBe(0);
   });
 
-  it('stops a pending restore when anchor props change before the route settles', async () => {
+  it.each([
+    { kind: 'anchor', query: `${BETA_PAGE_HASH}?anchor=section`, find: null, anchor: 'section' },
+    { kind: 'find', query: `${BETA_PAGE_HASH}?find=missing`, find: 'missing', anchor: null },
+  ])('stops a pending restore when $kind props are consumed before the route settles', async ({
+    query,
+    find,
+    anchor,
+  }) => {
     window.location.hash = BETA_PAGE_HASH;
     const vaultPath = '/vault/reading-place-anchor-during-hold';
     const vault = new MemoryVault({
@@ -743,19 +752,30 @@ describe('PageView reading place capture', () => {
       HTMLElement.prototype.animate = originalAnimate;
     });
 
-    window.history.replaceState(null, '', `${BETA_PAGE_HASH}?anchor=section`);
-    await act(async () =>
-      root.render(readingPanes('same-beta-page', BETA_PAGE_ID, BETA_PAGE_ID, null, 'section')),
+    window.history.replaceState(null, '', query);
+    act(() =>
+      flushSync(() =>
+        root.render(readingPanes('same-beta-page', BETA_PAGE_ID, BETA_PAGE_ID, find, anchor)),
+      ),
     );
     expect(routeHashForPane('main')).toBe(BETA_PAGE_HASH);
     const mainEditorAfter = mainScroller.querySelector('.ProseMirror') as
       | (HTMLElement & { editor: Editor })
       | null;
     expect(mainEditorAfter?.editor).toBe(mainEditorBefore.editor);
-    window.history.replaceState(null, '', `${BETA_PAGE_HASH}?anchor=section`);
+    expect(opensAtPlace(mainEditorBefore.editor)).toBe(true);
+    act(() =>
+      flushSync(() =>
+        root.render(readingPanes('same-beta-page', BETA_PAGE_ID, BETA_PAGE_ID, null, null)),
+      ),
+    );
+    expect(routeHashForPane('main')).toBe(BETA_PAGE_HASH);
+    expect(opensAtPlace(mainEditorBefore.editor)).toBe(true);
+    window.history.replaceState(null, '', BETA_PAGE_HASH);
     mainScroller.scrollTop = 45;
     await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
 
     expect(mainScroller.scrollTop).toBe(45);
+    expect(opensAtPlace(mainEditorBefore.editor)).toBe(false);
   });
 });
