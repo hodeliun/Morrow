@@ -16,6 +16,7 @@ import { ClickBelow } from './ClickBelow';
 import { EmojiSuggest } from './EmojiSuggest';
 import { CodeBlock, Highlight, mathExtensions, MathViewTracker, RawBlock, Tags, TextColor } from './Extras';
 import { FileAttachment, FileDrop, Image } from './Media';
+import type { PageId } from '../../core/model';
 import type { BlockMenuRequest } from './BlockHandle';
 import { CopyFromInside, MarkdownPaste, PasteOnEmptyLine } from './MarkdownPaste';
 import { MultiSelect } from './MultiSelect';
@@ -25,6 +26,8 @@ import { PageLink } from './PageLink';
 import type { PageLinkOptions } from './PageLink';
 import { PolarisDadosView } from './PolarisDadosView';
 import type { PolarisDadosViewMountContext } from './PolarisDadosView';
+import type { WorkspaceSession } from '../../storage/session';
+import { NamedControl } from './NamedControl';
 import { SlashCommand } from './SlashCommand';
 import { Spelling } from './Spelling';
 import { TextDirection } from './TextDirection';
@@ -36,6 +39,9 @@ import type { Node as PMNode } from '@tiptap/pm/model';
 import { Column, Columns, DateMention, RepeatingTasks, TableOfContents } from './Structure';
 
 export interface ExtensionOptions extends PageLinkOptions {
+  hostPageId?: PageId;
+  hostSession?: WorkspaceSession;
+  hostSessionGeneration?: number;
   linkedViewContext?: PolarisDadosViewMountContext;
   onBlockMenu: (request: BlockMenuRequest) => void;
   resolvePage: (title: string) => string | null;
@@ -328,6 +334,11 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
     TextColor,
     RawBlock,
     PolarisDadosView.configure({ mountContext: options.linkedViewContext ?? null }),
+    NamedControl.configure({
+      hostPageId: options.hostPageId ?? '',
+      hostSession: options.hostSession,
+      hostSessionGeneration: options.hostSessionGeneration,
+    }),
     ...mathExtensions(),
     MathViewTracker,
     Tags(options.openTag),
@@ -367,7 +378,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
       renderEmbed: options.renderEmbed,
       ...(options.mountEmbed ? { mountEmbed: options.mountEmbed } : {}),
     }),
-    SlashCommand.configure({ createChild: options.createChild }),
+    SlashCommand.configure({ createChild: options.createChild, hostPageId: options.hostPageId }),
     EmojiSuggest,
     CustomEmojiText,
     Image,

@@ -25,14 +25,25 @@ interface Props {
   // what enter does, shown in the hint along the bottom
   action: string;
   onSelect: (item: MenuItem) => void;
+  isItemCurrent: (item: MenuItem) => boolean;
+  refreshStale: () => void;
 }
 
 export interface SuggestionMenuHandle {
   onKeyDown: (event: KeyboardEvent) => boolean;
 }
 
+export interface SuggestionRenderContext {
+  isItemCurrent?: (item: MenuItem) => boolean;
+  subscribeToContextChanges?: (listener: () => void) => () => void;
+  dismissSuggestion?: (editor: Editor) => void;
+  shouldDismiss?: (suggestion: SuggestionProps<MenuItem, MenuItem>) => boolean;
+  refreshItemsForContext?: (suggestion: SuggestionProps<MenuItem, MenuItem>) => MenuItem[];
+  hideEmpty?: (suggestion: SuggestionProps<MenuItem, MenuItem>) => boolean;
+}
+
 export const SuggestionMenu = forwardRef<SuggestionMenuHandle, Props>(function SuggestionMenu(
-  { items, emptyText, label, action, onSelect },
+  { items, emptyText, label, action, onSelect, isItemCurrent, refreshStale },
   ref,
 ) {
   const [active, setActive] = useState(0);
@@ -71,6 +82,10 @@ export const SuggestionMenu = forwardRef<SuggestionMenuHandle, Props>(function S
       }
       if (event.key === 'Enter' || event.key === 'Tab') {
         const item = items[active];
+        if (item && !isItemCurrent(item)) {
+          refreshStale();
+          return false;
+        }
         if (item) onSelect(item);
         return true;
       }
@@ -101,7 +116,13 @@ export const SuggestionMenu = forwardRef<SuggestionMenuHandle, Props>(function S
                   className="suggestion-item"
                   onMouseMove={() => index !== active && setActive(index)}
                   onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => onSelect(item)}
+                  onClick={() => {
+                    if (!isItemCurrent(item)) {
+                      refreshStale();
+                      return;
+                    }
+                    onSelect(item);
+                  }}
                 >
                   {item.emoji ? (
                     <span className="suggestion-icon">
@@ -148,10 +169,14 @@ export function renderSuggestion(
   label: string | (() => string),
   emptyText: string | (() => string),
   action: string | (() => string) = 'choose',
+  context: SuggestionRenderContext = {},
 ) {
   return () => {
     let renderer: ReactRenderer<SuggestionMenuHandle, Props> | null = null;
     let latest: SuggestionProps<MenuItem, MenuItem> | null = null;
+    let unsubscribeContext: (() => void) | null = null;
+    const isItemCurrent = context.isItemCurrent ?? (() => true);
+    const dismissSuggestion = context.dismissSuggestion ?? (() => {});
 
     const place = () => {
       const rect = latest?.clientRect?.();
@@ -180,15 +205,40 @@ export function renderSuggestion(
 
     const resolveText = (val: string | (() => string)) => (typeof val === 'function' ? val() : val);
 
-    const props = (suggestion: SuggestionProps<MenuItem, MenuItem>): Props => ({
-      items: suggestion.items,
-      emptyText: resolveText(emptyText),
-      label: resolveText(label),
-      action: resolveText(action),
-      onSelect: (item) => suggestion.command(item),
-    });
+    const props = (suggestion: SuggestionProps<MenuItem, MenuItem>): Props => {
+      const items = suggestion.items.filter(isItemCurrent);
+      return {
+        items,
+        emptyText: context.hideEmpty?.(suggestion) ? '' : resolveText(emptyText),
+        label: resolveText(label),
+        action: resolveText(action),
+        isItemCurrent,
+        refreshStale: refreshForContext,
+        onSelect: (item) => {
+          if (!isItemCurrent(item)) {
+            refreshForContext();
+            return;
+          }
+          suggestion.command(item);
+        },
+      };
+    };
+
+    const refreshForContext = () => {
+      if (!latest) return;
+      if (context.shouldDismiss?.(latest)) {
+        dismissSuggestion(latest.editor);
+        return;
+      }
+      if (context.refreshItemsForContext) {
+        latest = { ...latest, items: context.refreshItemsForContext(latest) };
+      }
+      renderer?.updateProps(props(latest));
+    };
 
     const destroy = () => {
+      unsubscribeContext?.();
+      unsubscribeContext = null;
       renderer?.element.remove();
       renderer?.destroy();
       renderer = null;
@@ -197,6 +247,10 @@ export function renderSuggestion(
     return {
       onStart(suggestion: SuggestionProps<MenuItem, MenuItem>) {
         latest = suggestion;
+        if (context.shouldDismiss?.(suggestion)) {
+          dismissSuggestion(suggestion.editor);
+          return;
+        }
         renderer = new ReactRenderer(SuggestionMenu, {
           props: props(suggestion),
           editor: suggestion.editor as Editor,
@@ -205,17 +259,26 @@ export function renderSuggestion(
         element.classList.add('floating-layer');
         element.style.position = 'fixed';
         document.body.appendChild(element);
+        unsubscribeContext = context.subscribeToContextChanges?.(refreshForContext) ?? null;
         place();
         // placed again once the list is drawn, its real height decides above or below
         requestAnimationFrame(place);
       },
       onUpdate(suggestion: SuggestionProps<MenuItem, MenuItem>) {
         latest = suggestion;
+        if (context.shouldDismiss?.(suggestion)) {
+          dismissSuggestion(suggestion.editor);
+          return;
+        }
         renderer?.updateProps(props(suggestion));
         requestAnimationFrame(place);
       },
       onKeyDown({ event }: SuggestionKeyDownProps) {
         if (event.key === 'Escape') {
+          if (latest?.items.some((item) => !isItemCurrent(item))) {
+            dismissSuggestion(latest.editor);
+            return false;
+          }
           destroy();
           return true;
         }

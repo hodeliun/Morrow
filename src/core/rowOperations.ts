@@ -1,5 +1,6 @@
 import { applyCommand, databaseHasSequenceDefaults } from './commands';
 import type { Command } from './commands';
+import { literalizeNamedControls, validateDoc } from './doc';
 import { rowsOf } from './database';
 import { displayTitle, MAX_TITLE_LENGTH } from './model';
 import type { DatabaseDef, DocNode, PageId, PageMeta, PropDef, PropValue, ViewDef, WorkspaceState } from './model';
@@ -12,7 +13,7 @@ import {
 import { fail, ok } from './result';
 import type { Result } from './result';
 import { childrenOf, descendantsOf, isEffectivelyTrashed } from './tree';
-import { createRowClipboardPayload, MAX_ROW_CLIPBOARD_ROWS } from './rowClipboard';
+import { MAX_ROW_CLIPBOARD_ROWS } from './rowClipboard';
 
 export type RowOperationKind = 'insert' | 'duplicate' | 'trash' | 'reorder';
 export type RowPlacement = 'before' | 'after';
@@ -228,14 +229,18 @@ export function planDuplicateRows(
   if (!database.ok) return database;
   if (databaseHasSequenceDefaults(database.value))
     return fail('Batch duplication is unavailable while this table has a numeric sequence. Insert rows one at a time.');
-  const payload = createRowClipboardPayload(state, databaseId, rowIds);
-  if (!payload.ok) return payload;
   const sourceRows = validateRows(state, databaseId, rowIds, protectedIds);
   if (!sourceRows.ok) return sourceRows;
+  const entries: Array<{ page: PageMeta; doc: DocNode }> = [];
+  for (const page of sourceRows.value) {
+    const doc = validateDoc(state.docs[page.id] ?? { type: 'doc' });
+    if (!doc.ok) return fail(`The content of “${page.title || 'Untitled'}” cannot be duplicated: ${doc.error}`);
+    entries.push({ page, doc: doc.value });
+  }
 
   const occupied = new Set(Object.keys(state.pages));
-  const copies: Array<{ source: PageMeta; id: PageId; properties: Record<string, PropValue> }> = [];
-  for (const entry of payload.value.rows) {
+  const copies: Array<{ source: PageMeta; id: PageId; properties: Record<string, PropValue>; doc: DocNode }> = [];
+  for (const entry of entries) {
     let id: PageId | null = null;
     for (let attempt = 0; attempt < 8; attempt++) {
       const candidate = newId();
@@ -275,12 +280,12 @@ export function planDuplicateRows(
       if (!database.value.properties.some((property) => property.id === propertyId))
         properties[propertyId] = structuredClone(value);
     }
-    copies.push({ source: entry.page, id, properties });
+    copies.push({ source: entry.page, id, properties, doc: literalizeNamedControls(entry.doc) });
   }
 
   const insertionIndex = rowInsertionIndex(state, databaseId, rowIds.at(-1) ?? null, 'after');
   if (insertionIndex === null) return fail('A selected row is no longer in this table.');
-  const createCommands: Command[] = copies.map(({ source, id, properties }, index) => ({
+  const createCommands: Command[] = copies.map(({ source, id, properties, doc }, index) => ({
     type: 'page.create',
     id,
     parentId: databaseId,
@@ -293,7 +298,7 @@ export function planDuplicateRows(
     cover: source.cover,
     extra: structuredClone(source.extra),
     properties,
-    doc: structuredClone(state.docs[source.id] ?? { type: 'doc' }),
+    doc: structuredClone(doc),
   }));
   const created = simulate(state, createCommands);
   if (!created.ok) return created;

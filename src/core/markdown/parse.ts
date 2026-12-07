@@ -1232,7 +1232,27 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
     null;
   let mention: { href: string; title: string } | null = null;
 
-  for (const token of tokens) {
+  for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
+    const token = tokens[tokenIndex]!;
+    if (token.type === 'html_inline') {
+      const marker = /^<span\s+data-morrow-control=["']([A-Za-z0-9_-]{1,64})["']\s*>$/i.exec(token.content.trim());
+      if (marker) {
+        let closing = tokenIndex + 1;
+        while (
+          closing < tokens.length &&
+          !(tokens[closing]!.type === 'html_inline' && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim()))
+        ) {
+          if (tokens[closing]!.type === 'html_inline' && /^<[^>]+>$/.test(tokens[closing]!.content.trim())) break;
+          closing++;
+        }
+        if (closing < tokens.length && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim())) {
+          const label = tokens.slice(tokenIndex + 1, closing).map((item) => item.content).join('').slice(0, 100);
+          out.push({ type: 'namedControl', attrs: { controlId: marker[1], label: label || 'Control' } });
+          tokenIndex = closing;
+          continue;
+        }
+      }
+    }
     if (pageTarget && token.type !== 'link_close') {
       pageTarget.label += token.content;
       continue;

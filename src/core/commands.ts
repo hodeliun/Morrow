@@ -7,7 +7,7 @@ import {
 } from './dateTimeDuration';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
-import { validateDoc } from './doc';
+import { literalizeNamedControls, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
 import { bindFormulaReferences } from './formulaBindings';
@@ -19,8 +19,9 @@ import type { LegacyFormulaContextFactory } from './database';
 import { parseFormula } from './legacyFormula';
 import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
 import { displayTitle, emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
-import type { DatabaseDef, DocNode, FormulaReferenceBinding, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import type { DatabaseDef, DocNode, FormulaReferenceBinding, NamedControlDef, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { validateNumericConstraint } from './numberFormatting';
+import { namedControlValueError, normalizeNamedControls } from './controls';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
 import { setTaskChecked } from './tasks';
@@ -74,8 +75,13 @@ export type Command =
       id: PageId;
       properties?: Record<string, PropValue>;
       extra?: Record<string, unknown>;
+      controls?: NamedControlDef[];
       now: number;
     }
+  | { type: 'page.control.configure'; id: PageId; control: NamedControlDef; now: number }
+  | { type: 'page.control.setValue'; id: PageId; controlId: string; value: string | null; now: number }
+  | { type: 'page.control.reset'; id: PageId; controlId: string; now: number }
+  | { type: 'page.control.delete'; id: PageId; controlId: string; now: number }
   | { type: 'database.set'; id: PageId; database: DatabaseDef; now: number }
   | { type: 'pages.insert'; pages: PageMeta[]; docs: Record<PageId, DocNode> };
 
@@ -277,7 +283,71 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
         next.properties = properties;
       }
       if (command.extra !== undefined) next.extra = normalizeExtra(command.extra);
+      if (command.controls !== undefined) {
+        const controls = normalizeNamedControls(command.controls);
+        if (!controls) return fail('Invalid named controls.');
+        next.controls = controls;
+      }
       return updatePage(state, next);
+    }
+    case 'page.control.configure': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind === 'canvas' || page.value.kind === 'database')
+        return fail('Named controls can only be stored in a normal note.');
+      const controls = page.value.controls ?? [];
+      const currentIndex = controls.findIndex((item) => item.id === command.control.id);
+      const current = currentIndex >= 0 ? controls[currentIndex] : undefined;
+      const [normalized] = normalizeNamedControls([command.control]) ?? [];
+      if (!normalized) return fail('Invalid named control.');
+      if (controls.some((item) => item.id !== normalized.id && item.name.toLocaleLowerCase() === normalized.name.toLocaleLowerCase()))
+        return fail('A named control with that name already exists.');
+      const control = { ...normalized, value: current ? current.value : normalized.value };
+      const valueError = namedControlValueError(control, control.value);
+      if (valueError) return fail(`The current value is incompatible: ${valueError}`);
+      const controlsNext = [...controls];
+      if (currentIndex >= 0) controlsNext[currentIndex] = control;
+      else {
+        if (controls.length >= 100) return fail('This page already has the maximum number of named controls.');
+        controlsNext.push(control);
+      }
+      return updatePage(state, { ...page.value, controls: controlsNext, updatedAt: command.now });
+    }
+    case 'page.control.setValue': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind === 'canvas' || page.value.kind === 'database')
+        return fail('Named controls can only be used in a normal note.');
+      const controlsBefore = page.value.controls ?? [];
+      const index = controlsBefore.findIndex((item) => item.id === command.controlId);
+      if (index < 0) return fail('That named control no longer exists.');
+      const current = controlsBefore[index]!;
+      const error = namedControlValueError(current, command.value);
+      if (error) return fail(error);
+      if (current.value === command.value) return unchanged(state);
+      const controls = [...controlsBefore];
+      controls[index] = { ...current, value: command.value };
+      return updatePage(state, { ...page.value, controls, updatedAt: command.now });
+    }
+    case 'page.control.reset': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      const control = (page.value.controls ?? []).find((item) => item.id === command.controlId);
+      if (!control) return fail('That named control no longer exists.');
+      return dispatch(state, {
+        type: 'page.control.setValue', id: command.id, controlId: command.controlId,
+        value: control.defaultValue, now: command.now,
+      });
+    }
+    case 'page.control.delete': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind === 'canvas' || page.value.kind === 'database')
+        return fail('Named controls can only be used in a normal note.');
+      const controlsBefore = page.value.controls ?? [];
+      const controls = controlsBefore.filter((item) => item.id !== command.controlId);
+      if (controls.length === controlsBefore.length) return unchanged(state);
+      return updatePage(state, { ...page.value, controls, updatedAt: command.now });
     }
     case 'database.set': {
       const page = requirePage(state, command.id);
@@ -788,6 +858,7 @@ function duplicatePage(
   const siblings = childrenOf(state.pages, source.parentId);
   const copy: PageMeta = {
     ...source,
+    controls: [],
     id: command.newId,
     title: normalizeTitle(source.title ? `${source.title} (copy)` : ''),
     kind: 'page',
@@ -799,9 +870,9 @@ function duplicatePage(
     trashedAt: null,
   };
   const index = siblings.findIndex((sibling) => sibling.id === source.id) + 1;
-  const doc = state.docs[source.id] ?? emptyDoc();
+  const doc = literalizeNamedControls(state.docs[source.id] ?? emptyDoc());
   return setDocs(withChanges(state, { pages: placeAmong(siblings, copy, index) }), {
-    [copy.id]: JSON.parse(JSON.stringify(doc)) as DocNode,
+    [copy.id]: doc,
   });
 }
 

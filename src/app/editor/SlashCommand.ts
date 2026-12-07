@@ -1,7 +1,7 @@
 import { Extension } from '@tiptap/core';
 import type { Editor, Range } from '@tiptap/core';
-import { PluginKey } from '@tiptap/pm/state';
-import Suggestion from '@tiptap/suggestion';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import Suggestion, { exitSuggestion } from '@tiptap/suggestion';
 import {
   CalendarDays,
   Columns2,
@@ -36,7 +36,7 @@ import { ListLettered } from './icons';
 import { foldText } from '../../core/search';
 import { t } from '../i18n';
 import type { TranslationKey } from '../i18n';
-import { pickFiles } from '../platform/files';
+import { newId, pickFiles } from '../platform/files';
 import { promptEmbed } from './PasteMenu';
 import { editMathNear } from './Extras';
 import { insertFiles } from './Media';
@@ -45,6 +45,15 @@ import { renderSuggestion } from './SuggestionMenu';
 import { listItemAtCursor, turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
 import { columnAnchorPlacement } from './Structure';
+import type { PageId } from '../../core/model';
+import { requestNamedControlConfiguration } from './namedControlRequests';
+import { subscribeWorkspaceSession } from '../workspace';
+import {
+  canInsertPageEditorTarget,
+  canOfferPageEditorTarget,
+  isPageEditorInsertionContextCurrent,
+  pageEditorInsertionPeerFor,
+} from './pageEditorCoordination';
 
 interface BlockItem extends MenuItem {
   keywords: string;
@@ -54,6 +63,8 @@ interface BlockItem extends MenuItem {
 export interface SlashOptions {
   // makes a subpage of the open page and returns its id, used for databases and canvases
   createChild: (kind: 'database' | 'canvas') => string | null;
+  hostPageId?: PageId;
+  canCreateNamedControl?: (editor: Editor, pageId: PageId) => boolean;
 }
 
 const linkChild = (
@@ -499,6 +510,25 @@ export const BLOCK_ITEMS: BlockItem[] = [
     keywords: 'mention reference wiki',
     run: (e, r) => chain(e, r).insertContent('[[').run(),
   },
+  {
+    id: 'namedControl',
+    title: 'Text control',
+    description: 'Insert a named text field',
+    icon: Sigma,
+    keywords: 'control named input field text value default clear reset',
+    run: (editor, range, options) => {
+      const pageId = options.hostPageId;
+      if (!pageId || !options.canCreateNamedControl?.(editor, pageId)) return;
+      const controlId = newId();
+      requestNamedControlConfiguration(editor, pageId, controlId, { type: 'text' });
+      chain(editor, range)
+        .insertContent({
+          type: 'namedControl',
+          attrs: { controlId, pageId, label: t('controls.defaultName'), provisional: true },
+        })
+        .run();
+    },
+  },
 ];
 
 export function getLocalizedBlocks(): BlockItem[] {
@@ -560,7 +590,17 @@ const SECTIONS: Array<[string, string[], TranslationKey]> = [
   ],
   [
     'pagesAndData',
-    ['link', 'embed', 'date', 'database', 'inlineDatabase', 'linkedView', 'canvas', 'inlineCanvas'],
+    [
+      'link',
+      'embed',
+      'date',
+      'database',
+      'inlineDatabase',
+      'linkedView',
+      'canvas',
+      'inlineCanvas',
+      'namedControl',
+    ],
     'slash.sections.pagesAndData',
   ],
   [
@@ -610,20 +650,87 @@ export function filterBlocks(query: string): BlockItem[] {
     .map((entry) => entry.item);
 }
 
-const slashItems = (query: string): MenuItem[] =>
-  query.length > 40 || /^\s|\s{2}/.test(query) ? [] : filterBlocks(query).slice(0, 40);
+export const slashItems = (query: string, canCreateNamedControl = true): MenuItem[] => {
+  if (query.length > 40 || /^\s|\s{2}/.test(query)) return [];
+  const matches = filterBlocks(query).filter((item) => canCreateNamedControl || item.id !== 'namedControl');
+  const visible = matches.slice(0, 40);
+  const namedControl = canCreateNamedControl ? matches.find((item) => item.id === 'namedControl') : undefined;
+  return namedControl && !visible.some((item) => item.id === 'namedControl')
+    ? [...visible, namedControl]
+    : visible;
+};
+
+export function namedControlEligible(editor: Editor, pageId: PageId | undefined): boolean {
+  if (!pageId || editor.isDestroyed || !editor.isEditable) return false;
+  const peer = pageEditorInsertionPeerFor(editor);
+  if (!peer || peer.pageId !== pageId) return false;
+  if (!canOfferPageEditorTarget(editor, peer)) return false;
+  if (!canInsertPageEditorTarget(editor, peer)) return false;
+  const page = peer.session.getState().pages[pageId];
+  return Boolean(page && page.kind !== 'database' && page.kind !== 'canvas');
+}
+
+function namedControlHostContextEligible(editor: Editor, pageId: PageId | undefined): boolean {
+  if (!pageId || editor.isDestroyed || !editor.isEditable) return false;
+  const peer = pageEditorInsertionPeerFor(editor);
+  if (!peer || peer.pageId !== pageId || !isPageEditorInsertionContextCurrent(editor, peer)) return false;
+  const page = peer.session.getState().pages[pageId];
+  return Boolean(page && page.kind !== 'database' && page.kind !== 'canvas');
+}
+
+function namedControlContextEligible(editor: Editor, pageId: PageId | undefined): boolean {
+  if (!pageId || editor.isDestroyed || !editor.isEditable) return false;
+  const peer = pageEditorInsertionPeerFor(editor);
+  if (!peer || peer.pageId !== pageId || !canOfferPageEditorTarget(editor, peer)) return false;
+  const page = peer.session.getState().pages[pageId];
+  return Boolean(page && page.kind !== 'database' && page.kind !== 'canvas');
+}
 
 export const SlashCommand = Extension.create<SlashOptions>({
   name: 'slashCommand',
   addOptions() {
-    return { createChild: () => null };
+    return { createChild: () => null, hostPageId: undefined };
   },
   addProseMirrorPlugins() {
     const options = this.options;
+    const canCreateControl = () => namedControlEligible(this.editor, options.hostPageId);
+    const canOfferControl = () => namedControlContextEligible(this.editor, options.hostPageId);
+    const subscribeToContextChanges = (listener: () => void) => {
+      const peer = pageEditorInsertionPeerFor(this.editor);
+      const unsubscribeWorkspace = subscribeWorkspaceSession(listener);
+      const unsubscribeFence = peer?.session.subscribeMutationFence(listener);
+      return () => {
+        unsubscribeWorkspace();
+        unsubscribeFence?.();
+      };
+    };
+    const pluginKey = new PluginKey('slashCommand');
+    const staleEscapePluginKey = new PluginKey('namedControlSlashEscape');
+    // Tiptap's Suggestion plugin always consumes Escape while active. Let an
+    // otherwise stale named-control-only suggestion exit first so Escape remains
+    // available to the editor's native handlers.
+    const staleNamedControlEscape = new Plugin({
+      key: staleEscapePluginKey,
+      props: {
+        handleKeyDown: (view, event) => {
+          if (event.key !== 'Escape' && event.key !== 'Esc') return false;
+          const state = pluginKey.getState(view.state) as
+            { active?: boolean; range?: { from: number; to: number } } | undefined;
+          if (!state?.active || !state.range || canCreateControl()) return false;
+          const query = view.state.doc.textBetween(state.range.from + 1, state.range.to, ' ');
+          const includesNamedControl = slashItems(query, true).some((item) => item.id === 'namedControl');
+          const hasOtherActions = slashItems(query, false).length > 0;
+          if (!includesNamedControl || hasOtherActions) return false;
+          exitSuggestion(view, pluginKey);
+          return false;
+        },
+      },
+    });
     return [
+      staleNamedControlEscape,
       Suggestion<MenuItem, MenuItem>({
         editor: this.editor,
-        pluginKey: new PluginKey('slashCommand'),
+        pluginKey,
         char: '/',
         startOfLine: false,
         // names like "2 columns" have spaces, a sentence typed after a slash simply finds nothing
@@ -633,17 +740,45 @@ export const SlashCommand = Extension.create<SlashOptions>({
         allow: ({ state, range }) => {
           const parent = state.selection.$from.parent;
           if (parent.type.name === 'codeBlock') return false;
-          return slashItems(state.doc.textBetween(range.from + 1, range.to, ' ')).length > 0;
+          // Keep a matching query active while the page draft catches up, but
+          // only expose page-only actions from the active editable page peer.
+          return (
+            slashItems(state.doc.textBetween(range.from + 1, range.to, ' '), canOfferControl()).length > 0
+          );
         },
-        items: ({ query }) => slashItems(query),
+        items: async ({ query, signal }) => {
+          // Suggestion calls items() from view.updateState, before Tiptap emits update and advances
+          // the page coordinator's draft. Yield one microtask, then evaluate the live peer/context.
+          await Promise.resolve();
+          if (signal.aborted) return [];
+          return slashItems(query, canCreateControl());
+        },
         command: ({ editor, range, props }) => {
+          if (props.id === 'namedControl' && !canCreateControl()) return;
           const item = BLOCK_ITEMS.find((candidate) => candidate.id === props.id);
-          item?.run(editor, range, options);
+          item?.run(editor, range, {
+            ...options,
+            canCreateNamedControl: (target, pageId) => namedControlEligible(target, pageId),
+          });
         },
         render: renderSuggestion(
           () => t('slash.menu.insertBlock'),
           () => t('slash.menu.noMatchingBlocks'),
           'insert',
+          {
+            isItemCurrent: (item) => item.id !== 'namedControl' || canCreateControl(),
+            subscribeToContextChanges,
+            dismissSuggestion: (editor) => exitSuggestion(editor.view, pluginKey),
+            shouldDismiss: (suggestion) =>
+              slashItems(suggestion.query, true).some((item) => item.id === 'namedControl') &&
+              slashItems(suggestion.query, false).length === 0 &&
+              !namedControlHostContextEligible(this.editor, options.hostPageId),
+            refreshItemsForContext: (suggestion) => slashItems(suggestion.query, canCreateControl()),
+            hideEmpty: (suggestion) =>
+              slashItems(suggestion.query, true).some((item) => item.id === 'namedControl') &&
+              slashItems(suggestion.query, false).length === 0 &&
+              !canCreateControl(),
+          },
         ),
       }),
     ];

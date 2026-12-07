@@ -4,7 +4,7 @@ import { isValidNoteStyle } from '../noteStyle';
 import type { NoteStyle } from '../noteStyle';
 
 // frontmatter keys morrow reads and writes, every other key is kept exactly as it was
-export const MANAGED_KEYS = new Set(['title', 'icon', 'kind', 'tags', 'tag', 'database', 'cover']);
+export const MANAGED_KEYS = new Set(['title', 'icon', 'kind', 'tags', 'tag', 'database', 'cover', 'morrowControls']);
 const MAX_KEY_LENGTH = 200;
 const MAX_EXTRA_KEYS = 200;
 

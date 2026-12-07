@@ -171,7 +171,8 @@ describe('row clipboard v1', () => {
         },
       ],
     };
-    const parsed = parseRowClipboardText(`morrow-row-clipboard:v1\n${JSON.stringify(historical)}`);
+    const fixtureBytes = `morrow-row-clipboard:v1\n${JSON.stringify(historical)}`;
+    const parsed = parseRowClipboardText(fixtureBytes);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.value.rows[0]?.page.hideTasks).toBe(false);
@@ -186,6 +187,7 @@ describe('row clipboard v1', () => {
     const reserialized = serializeRowClipboard(parsed.value);
     expect(reserialized.ok).toBe(true);
     if (!reserialized.ok) return;
+    expect(reserialized.value).toBe(fixtureBytes);
     const wirePage = JSON.parse(reserialized.value.slice('morrow-row-clipboard:v1\n'.length)).rows[0].page;
     expect(wirePage).toMatchObject({
       controls: [],
@@ -210,6 +212,9 @@ describe('row clipboard v1', () => {
     const serialized = serializeRowClipboard(payload.value);
     expect(serialized.ok).toBe(true);
     if (!serialized.ok) return;
+    const reopened = parseRowClipboardText(serialized.value);
+    expect(reopened.ok).toBe(true);
+    if (reopened.ok) expect(serializeRowClipboard(reopened.value)).toEqual(serialized);
     const wirePage = JSON.parse(serialized.value.slice('morrow-row-clipboard:v1\n'.length)).rows[0].page;
     expect(Object.hasOwn(wirePage, 'hideTasks')).toBe(false);
 
@@ -219,6 +224,91 @@ describe('row clipboard v1', () => {
     if (!hiddenTasks.ok) return;
     const rejected = serializeRowClipboard(hiddenTasks.value);
     expect(rejected).toMatchObject({ ok: false, error: expect.stringContaining('hide-tasks enabled') });
+  });
+
+  it('does not emit named-control metadata or markers into the v1 row clipboard', () => {
+    const { state } = makeTableState({
+      rows: [{
+        id: 'row-a', title: 'Alpha', properties: { label: 'a' },
+        doc: { type: 'doc', content: [{ type: 'paragraph', content: [{
+          type: 'namedControl', attrs: { controlId: 'owner', label: 'Owner' },
+        }] }] },
+      }],
+    });
+    expect(createRowClipboardPayload(state, 'db-main', ['row-a'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('historical v1 clipboard format'),
+    });
+
+    state.pages['row-a']!.controls = [{
+      id: 'owner', name: 'Owner', type: 'text', value: null, defaultValue: null,
+    }];
+    expect(createRowClipboardPayload(state, 'db-main', ['row-a'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('historical v1 clipboard format'),
+    });
+
+    state.pages['row-a']!.controls = [];
+    state.pages['row-a']!.extra = {
+      controls: [{ id: 'owner', name: 'Owner', type: 'text', value: null, defaultValue: null }],
+    };
+    expect(createRowClipboardPayload(state, 'db-main', ['row-a'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('historical v1 clipboard format'),
+    });
+  });
+
+  it('rejects named-control domains passed directly to the v1 serializer and parser', () => {
+    const { state } = makeTableState();
+    const payload = createRowClipboardPayload(state, 'db-main', ['row-a']);
+    expect(payload.ok).toBe(true);
+    if (!payload.ok) return;
+
+    const markerPayload = {
+      ...payload.value,
+      rows: [{
+        ...payload.value.rows[0]!,
+        doc: {
+          type: 'doc',
+          content: [{
+            type: 'paragraph',
+            content: [{ type: 'namedControl', attrs: { controlId: 'owner', label: 'Owner' } }],
+          }],
+        },
+      }],
+    };
+    const markerError = {
+      ok: false,
+      error: expect.stringContaining('historical v1 clipboard format'),
+    };
+    expect(serializeRowClipboard(markerPayload)).toMatchObject(markerError);
+    expect(parseRowClipboardText(`morrow-row-clipboard:v1\n${JSON.stringify(markerPayload)}`)).toMatchObject(markerError);
+
+    const controlPayload = {
+      ...payload.value,
+      rows: [{
+        ...payload.value.rows[0]!,
+        page: {
+          ...payload.value.rows[0]!.page,
+          controls: [{ id: 'owner', name: 'Owner', type: 'text', value: 'Ada', defaultValue: '' }],
+        },
+      }],
+    };
+    expect(serializeRowClipboard(controlPayload)).toMatchObject(markerError);
+    expect(parseRowClipboardText(`morrow-row-clipboard:v1\n${JSON.stringify(controlPayload)}`)).toMatchObject(markerError);
+
+    const extraControlPayload = {
+      ...payload.value,
+      rows: [{
+        ...payload.value.rows[0]!,
+        page: {
+          ...payload.value.rows[0]!.page,
+          extra: { controls: [{ id: 'owner', name: 'Owner', type: 'text', value: 'Ada', defaultValue: '' }] },
+        },
+      }],
+    };
+    expect(serializeRowClipboard(extraControlPayload)).toMatchObject(markerError);
+    expect(parseRowClipboardText(`morrow-row-clipboard:v1\n${JSON.stringify(extraControlPayload)}`)).toMatchObject(markerError);
   });
 
   it('refuses integrated relation schemas in the historical v1 clipboard format', () => {
@@ -275,6 +365,41 @@ describe('row operation planners', () => {
     const restored = applyAll(after, undo.value);
     expect(rowsOf(restored, 'db-main').map((row) => row.id)).toEqual(['row-a', 'row-b']);
     expect(restored.pages['copy-1']?.trashedAt).not.toBeNull();
+  });
+
+  it('duplicates a controlled row as literal text without copying its definition or changing the source', () => {
+    const { state } = makeTableState({
+      rows: [{
+        id: 'row-control',
+        title: 'Controlled',
+        properties: { label: 'a' },
+        doc: {
+          type: 'doc',
+          content: [{
+            type: 'paragraph',
+            content: [
+              { type: 'namedControl', attrs: { controlId: 'owner', label: 'Project owner' } },
+              { type: 'text', text: ' stays readable' },
+            ],
+          }],
+        },
+      }],
+    });
+    state.pages['row-control']!.controls = [{
+      id: 'owner', name: 'Project owner', type: 'text', options: [], value: 'Ada', defaultValue: '',
+    }];
+
+    const planned = planDuplicateRows(state, 'db-main', ['row-control'], () => 'copy-control', 50, 'copy');
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+
+    const duplicated = applyAll(state, planned.value.commands);
+    expect(duplicated.pages['row-control']!.controls).toHaveLength(1);
+    expect(duplicated.docs['row-control']).toEqual(state.docs['row-control']);
+    expect(duplicated.pages['copy-control']!.controls ?? []).toEqual([]);
+    expect(JSON.stringify(duplicated.docs['copy-control'])).not.toContain('namedControl');
+    expect(JSON.stringify(duplicated.docs['copy-control'])).toContain('Project owner');
+    expect(JSON.stringify(duplicated.docs['copy-control'])).toContain('stays readable');
   });
 
   it('refuses duplicate Undo when a child page was added after the copy', () => {
