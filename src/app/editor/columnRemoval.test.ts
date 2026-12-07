@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DocNode } from '../../core/model';
-import { EditorState, TextSelection } from '@tiptap/pm/state';
+import { EditorState, NodeSelection, TextSelection } from '@tiptap/pm/state';
 import { docToMarkdown } from '../../core/markdown/serialize';
 import { markdownToDoc } from '../../core/markdown/parse';
 import { closeConfirm, confirmAction, getUi, setUi } from '../ui';
@@ -92,6 +92,19 @@ function paragraphPosition(target: Editor, text: string): number {
   return result;
 }
 
+function nodePosition(target: Editor, type: string): number {
+  let result: number | null = null;
+  target.state.doc.descendants((node, pos) => {
+    if (node.type.name === type) {
+      result = pos;
+      return false;
+    }
+    return true;
+  });
+  if (result === null) throw new Error('Node not found: ' + type);
+  return result;
+}
+
 function paragraphPositionInColumn(target: Editor, text: string): number {
   let result: number | null = null;
   target.state.doc.descendants((node, pos) => {
@@ -151,7 +164,11 @@ function buttonWithin(container: ParentNode, label: string): HTMLButtonElement |
   );
 }
 
-async function mountBlockMenu(target: Editor, position: number): Promise<void> {
+async function mountBlockMenu(
+  target: Editor,
+  position: number,
+  options: { range?: { from: number; to: number }; isOwner?: () => boolean } = {},
+): Promise<void> {
   menuHost = document.createElement('div');
   document.body.append(menuHost);
   menuRoot = createRoot(menuHost);
@@ -162,8 +179,13 @@ async function mountBlockMenu(target: Editor, position: number): Promise<void> {
     menuRoot?.render(
       createElement(BlockMenu, {
         editor: target,
-        request: { pos: position, rect: new DOMRect(0, 0, 0, 0) },
+        request: {
+          pos: position,
+          rect: new DOMRect(0, 0, 0, 0),
+          ...(options.range ? { range: options.range } : {}),
+        },
         pageTitle: 'Column removal test',
+        isOwner: options.isOwner,
         onClose: () => menuRoot?.render(null),
       }),
     );
@@ -171,13 +193,30 @@ async function mountBlockMenu(target: Editor, position: number): Promise<void> {
   });
 }
 
-async function renderBlockMenuAgain(target: Editor, position: number): Promise<void> {
+async function clickParagraphInsertion(side: 'before' | 'after'): Promise<void> {
+  const blockMenu = menu(t('editor.blockOptions'));
+  const label = t(side === 'before' ? 'editor.insertParagraphBefore' : 'editor.insertParagraphAfter');
+  const insert = blockMenu && buttonWithin(blockMenu, label);
+  if (!insert) throw new Error('The paragraph insertion action was not rendered: ' + label);
+  await act(async () => insert.click());
+}
+
+async function renderBlockMenuAgain(
+  target: Editor,
+  position: number,
+  options: { range?: { from: number; to: number }; isOwner?: () => boolean } = {},
+): Promise<void> {
   await act(async () => {
     menuRoot?.render(
       createElement(BlockMenu, {
         editor: target,
-        request: { pos: position, rect: new DOMRect(0, 0, 0, 0) },
+        request: {
+          pos: position,
+          rect: new DOMRect(0, 0, 0, 0),
+          ...(options.range ? { range: options.range } : {}),
+        },
         pageTitle: 'Column removal test',
+        isOwner: options.isOwner,
         onClose: () => menuRoot?.render(null),
       }),
     );
@@ -733,5 +772,201 @@ describe('preserve-only column removal', () => {
     expect(target.getJSON()).toEqual(afterRemoval);
     expect(target.commands.redo()).toBe(true);
     expect(target.getJSON()).toEqual(afterTyping);
+  });
+});
+
+describe('paragraph insertion from the block menu', () => {
+  it.each(['before', 'after'] as const)('inserts a paragraph %s an image as one undoable edit', async (side) => {
+    const target = make({
+      type: 'doc',
+      content: [
+        paragraph('Before image', { blockId: 'before-image' }),
+        { type: 'image', attrs: { fileId: 'attachments/picture.png', alt: 'Picture', align: 'right', width: 320 } },
+        paragraph('After image', { blockId: 'after-image', backgroundColor: 'yellow' }),
+      ],
+    });
+    const original = target.getJSON();
+    const imagePosition = nodePosition(target, 'image');
+    target.view.dispatch(target.state.tr.setSelection(NodeSelection.create(target.state.doc, imagePosition)));
+    await mountBlockMenu(target, imagePosition);
+    await clickParagraphInsertion(side);
+
+    const inserted = target.getJSON();
+    const content = (inserted as DocNode).content!;
+    const insertionIndex = side === 'before' ? 1 : 2;
+    const imageIndex = side === 'before' ? 2 : 1;
+    expect(content[insertionIndex]?.type).toBe('paragraph');
+    expect(content[insertionIndex]?.content ?? []).toEqual([]);
+    expect(content[imageIndex]).toEqual((original as DocNode).content![1]);
+    expect(content[0]).toEqual((original as DocNode).content![0]);
+    expect(content[3]).toEqual((original as DocNode).content![2]);
+    expect(target.state.selection.$from.parent.type.name).toBe('paragraph');
+    expect(target.state.selection.$from.parentOffset).toBe(0);
+
+    expect(target.commands.undo()).toBe(true);
+    expect(target.getJSON()).toEqual(original);
+    expect(target.commands.redo()).toBe(true);
+    expect(target.getJSON()).toEqual(inserted);
+  });
+
+  it.each(['before', 'after'] as const)('inserts a paragraph %s a columns group and preserves its weights', async (side) => {
+    const target = make({
+      type: 'doc',
+      content: [
+        paragraph('Before group', { blockId: 'before-group' }),
+        {
+          type: 'columns',
+          attrs: { widths: '35,65' },
+          content: [column(paragraph('Left', { blockId: 'left-column' })), column(paragraph('Right'))],
+        },
+        paragraph('After group', { blockId: 'after-group', align: 'right' }),
+      ],
+    });
+    const original = target.getJSON();
+    const groupPosition = nodePosition(target, 'columns');
+    target.view.dispatch(target.state.tr.setSelection(NodeSelection.create(target.state.doc, groupPosition)));
+    await mountBlockMenu(target, groupPosition);
+    await clickParagraphInsertion(side);
+
+    const inserted = target.getJSON();
+    const content = (inserted as DocNode).content!;
+    const insertionIndex = side === 'before' ? 1 : 2;
+    const groupIndex = side === 'before' ? 2 : 1;
+    expect(content[insertionIndex]?.type).toBe('paragraph');
+    expect(content[insertionIndex]?.content ?? []).toEqual([]);
+    expect(content[groupIndex]).toEqual((original as DocNode).content![1]);
+    expect(content[0]).toEqual((original as DocNode).content![0]);
+    expect(content[3]).toEqual((original as DocNode).content![2]);
+    expect((content[groupIndex] as DocNode).attrs?.widths).toBe('35,65');
+    expect(target.state.selection.$from.parent.type.name).toBe('paragraph');
+
+    expect(target.commands.undo()).toBe(true);
+    expect(target.getJSON()).toEqual(original);
+    expect(target.commands.redo()).toBe(true);
+    expect(target.getJSON()).toEqual(inserted);
+  });
+
+  it.each(['before', 'after'] as const)('inserts beside an image inside its existing column (%s)', async (side) => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          attrs: { widths: '40,60' },
+          content: [
+            column(
+              paragraph('Column lead'),
+              { type: 'image', attrs: { fileId: 'attachments/column.png', alt: 'Column picture', width: 280 } },
+              paragraph('Column tail', { blockId: 'column-tail' }),
+            ),
+            column(paragraph('Other column', { backgroundColor: 'blue' })),
+          ],
+        },
+      ],
+    });
+    const original = target.getJSON();
+    const imagePosition = nodePosition(target, 'image');
+    target.view.dispatch(target.state.tr.setSelection(NodeSelection.create(target.state.doc, imagePosition)));
+    await mountBlockMenu(target, imagePosition);
+    await clickParagraphInsertion(side);
+
+    const inserted = (target.getJSON() as DocNode).content![0]!;
+    const firstColumn = inserted.content![0]!;
+    const columnContent = firstColumn.content!;
+    const insertionIndex = side === 'before' ? 1 : 2;
+    const imageIndex = side === 'before' ? 2 : 1;
+    expect(columnContent[insertionIndex]?.type).toBe('paragraph');
+    expect(columnContent[insertionIndex]?.content ?? []).toEqual([]);
+    expect(columnContent[imageIndex]).toEqual((original as DocNode).content![0]!.content![0]!.content![1]);
+    expect(inserted.attrs?.widths).toBe('40,60');
+    expect(inserted.content![1]).toEqual((original as DocNode).content![0]!.content![1]);
+    expect(target.state.selection.$from.parent.type.name).toBe('paragraph');
+  });
+
+  it('keeps a final empty paragraph editable and restores its position after typing', async () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        paragraph('Before the final group'),
+        {
+          type: 'columns',
+          attrs: { widths: '55,45' },
+          content: [column(paragraph('Left')), column(paragraph('Right'))],
+        },
+      ],
+    });
+    const groupPosition = nodePosition(target, 'columns');
+    target.view.dispatch(target.state.tr.setSelection(NodeSelection.create(target.state.doc, groupPosition)));
+    await mountBlockMenu(target, groupPosition);
+    await clickParagraphInsertion('after');
+
+    const inserted = target.getJSON() as DocNode;
+    expect(inserted.content?.at(-1)?.type).toBe('paragraph');
+    expect(inserted.content?.at(-1)?.content ?? []).toEqual([]);
+    expect(target.state.selection.$from.parent.type.name).toBe('paragraph');
+    expect(markdownToDoc(docToMarkdown(inserted)).content?.at(-1)?.type).toBe('columns');
+
+    target.view.dispatch(target.state.tr.insertText('Written before flush', target.state.selection.from));
+    const written = target.getJSON() as DocNode;
+    const reopened = markdownToDoc(docToMarkdown(written));
+    expect(reopened.content?.map((node) => node.type)).toEqual(['paragraph', 'columns', 'paragraph']);
+    expect(reopened.content?.[1]?.attrs?.widths).toBe('55,45');
+    expect(reopened.content?.[2]?.content?.[0]?.text).toBe('Written before flush');
+
+    expect(target.commands.undo()).toBe(true);
+    expect((target.getJSON() as DocNode).content?.at(-1)?.type).toBe('paragraph');
+    expect((target.getJSON() as DocNode).content?.at(-1)?.content ?? []).toEqual([]);
+    expect(target.commands.redo()).toBe(true);
+    expect((target.getJSON() as DocNode).content?.at(-1)?.content?.[0]?.text).toBe('Written before flush');
+  });
+
+  it('hides the actions for other blocks, multi-selection, and read-only editors', async () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        paragraph('Plain text'),
+        { type: 'image', attrs: { fileId: 'attachments/picture.png', alt: 'Picture' } },
+      ],
+    });
+    const imagePosition = nodePosition(target, 'image');
+    const image = target.state.doc.nodeAt(imagePosition)!;
+    await mountBlockMenu(target, imagePosition, {
+      range: { from: imagePosition, to: imagePosition + image.nodeSize },
+    });
+    expect(buttonWithin(menu(t('editor.blockOptions'))!, t('editor.insertParagraphBefore'))).toBeNull();
+    expect(buttonWithin(menu(t('editor.blockOptions'))!, t('editor.insertParagraphAfter'))).toBeNull();
+
+    await renderBlockMenuAgain(target, paragraphPosition(target, 'Plain text'));
+    const blockMenu = menu(t('editor.blockOptions'))!;
+    expect(buttonWithin(blockMenu, t('editor.insertParagraphBefore'))).toBeNull();
+    expect(buttonWithin(blockMenu, t('editor.insertParagraphAfter'))).toBeNull();
+
+    target.setEditable(false);
+    await renderBlockMenuAgain(target, imagePosition);
+    const readOnlyMenu = menu(t('editor.blockOptions'))!;
+    expect(buttonWithin(readOnlyMenu, t('editor.insertParagraphBefore'))).toBeNull();
+    expect(buttonWithin(readOnlyMenu, t('editor.insertParagraphAfter'))).toBeNull();
+  });
+
+  it('does not write from a stale document or a menu that no longer owns the panel', async () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        paragraph('Neighbor'),
+        { type: 'image', attrs: { fileId: 'attachments/picture.png', alt: 'Picture' } },
+      ],
+    });
+    const imagePosition = nodePosition(target, 'image');
+    await mountBlockMenu(target, imagePosition);
+    const insert = buttonWithin(menu(t('editor.blockOptions'))!, t('editor.insertParagraphAfter'))!;
+    target.view.dispatch(target.state.tr.insertText(' updated', textEnd(target, 'Neighbor')));
+    const afterEdit = target.getJSON();
+    await act(async () => insert.click());
+    expect(target.getJSON()).toEqual(afterEdit);
+
+    await renderBlockMenuAgain(target, nodePosition(target, 'image'), { isOwner: () => false });
+    const unchanged = target.getJSON();
+    await clickParagraphInsertion('before');
+    expect(target.getJSON()).toEqual(unchanged);
   });
 });

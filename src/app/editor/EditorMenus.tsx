@@ -1,9 +1,10 @@
 import type { Editor } from '@tiptap/core';
 import { findParentNode, getMarkRange } from '@tiptap/core';
+import { closeHistory } from '@tiptap/pm/history';
 import { Fragment } from '@tiptap/pm/model';
 import type { Node as PmNode } from '@tiptap/pm/model';
 import { NodeSelection, TextSelection } from '@tiptap/pm/state';
-import type { Transaction } from '@tiptap/pm/state';
+import type { Selection, Transaction } from '@tiptap/pm/state';
 import { useEditorState } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import type { BubbleMenuProps } from '@tiptap/react/menus';
@@ -70,6 +71,11 @@ import {
   isDefaultEmptyColumn,
 } from './columnRemoval';
 import type { ColumnRemovalTarget } from './columnRemoval';
+import {
+  createParagraphInsertionTransaction,
+  paragraphInsertionTargetAt,
+} from './paragraphInsertion';
+import type { ParagraphInsertionTarget } from './paragraphInsertion';
 import { closeColumnWidthResizeHistory } from './columnResize';
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -97,6 +103,16 @@ import { closeConfirm, confirmAction, getUi, openDialog, subscribeUi, toast } fr
 import type { Confirm } from '../ui';
 import { getSession } from '../workspace';
 import { colorLabel } from '../i18n/labels';
+
+export interface BlockMenuOwner {
+  readonly editor: Editor;
+  readonly pageId: string;
+  readonly paneId: string;
+  readonly tabId: string | null;
+  readonly request: BlockMenuRequest;
+  readonly doc: PmNode;
+  readonly selection: Selection;
+}
 
 function ToolButton({
   label,
@@ -1331,6 +1347,54 @@ function columnRemovalPreview(column: PmNode): string {
   return preview.join('; ');
 }
 
+function insertParagraphFromMenu(
+  editor: Editor,
+  target: ParagraphInsertionTarget,
+  isOwner: () => boolean,
+  expectedDoc: PmNode,
+  expectedSelection: Editor['state']['selection'],
+): boolean {
+  if (editor.isDestroyed || !editor.isEditable || !editor.view.dom.isConnected) return false;
+  const isCurrentTarget = () => {
+    if (
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      !editor.view.dom.isConnected ||
+      !isOwner() ||
+      editor.state.doc !== expectedDoc ||
+      editor.state.selection !== expectedSelection
+    ) {
+      return false;
+    }
+    const current = paragraphInsertionTargetAt(editor.state, target.position, target.side);
+    return Boolean(
+      current &&
+      current.node === target.node &&
+      current.parent === target.parent &&
+      current.index === target.index &&
+      current.at === target.at,
+    );
+  };
+  if (!isCurrentTarget()) return false;
+
+  const transaction = createParagraphInsertionTransaction(editor.state, target);
+  if (!transaction || !isCurrentTarget()) return false;
+  editor.view.dispatch(transaction);
+  if (editor.isDestroyed || !editor.view.dom.isConnected) return true;
+  editor.view.dispatch(closeHistory(editor.state.tr));
+  if (
+    !editor.isDestroyed &&
+    editor.view.dom.isConnected &&
+    isOwner() &&
+    !getUi().dialog &&
+    !getUi().confirm &&
+    !getUi().palette
+  ) {
+    editor.view.focus();
+  }
+  return true;
+}
+
 function removeColumnFromMenu(editor: Editor, position: number, target: ColumnRemovalTarget): void {
   if (editor.isDestroyed || !editor.isEditable) return;
   const expectedDoc = editor.state.doc;
@@ -1502,12 +1566,18 @@ export function BlockMenu({
   request,
   pageTitle,
   onClose,
+  owner,
+  isOwner = () => true,
 }: {
   editor: Editor;
   request: BlockMenuRequest;
   pageTitle: string;
   onClose: () => void;
+  owner?: BlockMenuOwner;
+  isOwner?: () => boolean;
 }) {
+  const expectedDoc = owner?.doc ?? editor.state.doc;
+  const expectedSelection = owner?.selection ?? editor.state.selection;
   const picked = request.range ?? selectedBlocks(editor.state);
   const range = picked && request.pos >= picked.from && request.pos < picked.to ? picked : null;
   const turn = (target: TurnTarget) => () =>
@@ -1549,7 +1619,25 @@ export function BlockMenu({
     columnRemoval &&
     createPreservingColumnRemovalTransaction(editor.state, columnRemoval),
   );
+  const paragraphInsertions: MenuEntry[] = picked
+    ? []
+    : (['before', 'after'] as const).flatMap((side) => {
+        const target = paragraphInsertionTargetAt(editor.state, request.pos, side);
+        if (!editor.isEditable || !target) return [];
+        return [
+          {
+            label: t(side === 'before' ? 'editor.insertParagraphBefore' : 'editor.insertParagraphAfter'),
+            icon: Pilcrow,
+            onSelect: () => {
+              if (owner && (owner.editor !== editor || owner.request !== request)) return;
+              insertParagraphFromMenu(editor, target, isOwner, expectedDoc, expectedSelection);
+            },
+          },
+        ];
+      });
   const entries: MenuEntry[] = [
+    ...paragraphInsertions,
+    ...(paragraphInsertions.length > 0 ? [{ separator: true as const }] : []),
     { heading: t('editor.turnInto') },
     {
       label: t('slash.items.text.title'),
@@ -1960,10 +2048,22 @@ export function BlockMenu({
   const shown = textual
     ? entries
     : entries.filter((_entry, index) => index < firstTurnInto || index > afterTurnInto);
+  const guardEntries = (items: MenuEntry[]): MenuEntry[] =>
+    items.map((entry) => {
+      if ('submenu' in entry) return { ...entry, submenu: guardEntries(entry.submenu) };
+      if ('onSelect' in entry)
+        return {
+          ...entry,
+          onSelect: () => {
+            if (isOwner()) entry.onSelect();
+          },
+        };
+      return entry;
+    });
   return (
     <Menu
       anchor={request.rect}
-      entries={shown}
+      entries={guardEntries(shown)}
       onClose={onClose}
       placement="left-start"
       label={t('editor.blockOptions')}

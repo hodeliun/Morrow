@@ -913,6 +913,8 @@ export const es: TranslationSchema = {
     alignLeft: 'Izquierda',
     alignCentre: 'Centro',
     alignRight: 'Derecha',
+    insertParagraphBefore: 'Insertar párrafo antes',
+    insertParagraphAfter: 'Insertar párrafo después',
     dragColumn: 'Arrastra para mover esta columna',
     moveColumnLeft: 'Mover columna a la izquierda',
     moveColumnRight: 'Mover columna a la derecha',
