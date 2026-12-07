@@ -105,6 +105,11 @@ export interface PageEditorRevision {
 export type PageEditorNamedControlChange =
   | { readonly type: 'configure'; readonly control: NamedControlDef }
   | { readonly type: 'configureMany'; readonly controls: readonly NamedControlDef[] }
+  | {
+      readonly type: 'configureAndDeleteMany';
+      readonly controls: readonly NamedControlDef[];
+      readonly controlIds: readonly string[];
+    }
   | { readonly type: 'delete'; readonly controlId: string }
   | { readonly type: 'deleteMany'; readonly controlIds: readonly string[] }
   | null;
@@ -286,7 +291,16 @@ export function commitPageEditorRevision(
 
   const peer = peersByEditor.get(editor)!;
   const entry = peer.entry;
-  const targetDoc = transaction.doc.toJSON() as DocNode;
+  const ownerTransaction = transaction.setMeta(HOST_SYNC, true);
+  let targetDoc: DocNode;
+  peer.hostSyncDepth++;
+  try {
+    targetDoc = editor.state.applyTransaction(ownerTransaction).state.doc.toJSON() as DocNode;
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  } finally {
+    peer.hostSyncDepth--;
+  }
   const persistedDoc = withoutProvisionalNamedControls(targetDoc);
   const currentSessionDoc = revision.session.getState().docs[revision.pageId];
   if (!currentSessionDoc) return fail('The page is no longer available. Review it again before saving this control.');
@@ -300,7 +314,6 @@ export function commitPageEditorRevision(
   )
     return fail('The page changed while this control was being configured. Review it again before saving.');
 
-  const ownerTransaction = transaction.setMeta(HOST_SYNC, true);
   const livePeers = [...entry.peers].filter(
     (item) => item.ready && item.editor && !item.editor.isDestroyed,
   );
@@ -333,11 +346,15 @@ export function commitPageEditorRevision(
     ? [change.control]
     : change?.type === 'configureMany'
       ? change.controls
+      : change?.type === 'configureAndDeleteMany'
+        ? change.controls
       : [];
   const deletedControlIds = change?.type === 'delete'
     ? [change.controlId]
     : change?.type === 'deleteMany'
       ? change.controlIds
+      : change?.type === 'configureAndDeleteMany'
+        ? change.controlIds
       : [];
   const commands: Command[] = [
     ...configuredControls.map((control) => ({ type: 'page.control.configure' as const, id: revision.pageId, control, now })),
@@ -1254,6 +1271,8 @@ function expectedControlDefinitionsSignature(
     ? [change.control]
     : change?.type === 'configureMany'
       ? change.controls
+      : change?.type === 'configureAndDeleteMany'
+        ? change.controls
       : [];
   for (const control of configured) {
     const normalized = normalizeNamedControls([control])?.[0];
@@ -1273,6 +1292,8 @@ function expectedControlDefinitionsSignature(
     ? [change.controlId]
     : change?.type === 'deleteMany'
       ? change.controlIds
+      : change?.type === 'configureAndDeleteMany'
+        ? change.controlIds
       : [];
   if (deleted.length > 0) {
     const deletedIds = new Set(deleted);
@@ -1462,6 +1483,8 @@ function revisionCommandsMatch(
     ? [change.control]
     : change.type === 'configureMany'
       ? change.controls
+      : change.type === 'configureAndDeleteMany'
+        ? change.controls
       : [];
   for (const control of configured) {
     if (!control.id || control.id.length > 64) return false;
@@ -1483,9 +1506,12 @@ function revisionCommandsMatch(
     ? [change.controlId]
     : change.type === 'deleteMany'
       ? change.controlIds
+      : change.type === 'configureAndDeleteMany'
+        ? change.controlIds
       : [];
+  const existingControlIds = new Set((session.getState().pages[pageId]?.controls ?? []).map((control) => control.id));
   for (const controlId of deleted) {
-    if (!controlId || controlId.length > 64) return false;
+    if (!controlId || controlId.length > 64 || !existingControlIds.has(controlId)) return false;
     let nonProvisionalMarker = false;
     walk(targetDoc, (node) => {
       if (

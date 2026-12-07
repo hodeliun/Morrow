@@ -2,6 +2,7 @@ import { Extension } from '@tiptap/core';
 import { Fragment, Slice } from '@tiptap/pm/model';
 import type { Node as PMNode, Schema } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { handleNamedControlPasteBeforeBlocks } from './NamedControl';
 import { markdownToDoc } from '../../core/markdown/parse';
 import { literalizeNamedControls } from '../../core/doc';
 import type { PageId } from '../../core/model';
@@ -133,6 +134,7 @@ export const PasteOnEmptyLine = Extension.create({
         key: new PluginKey('pasteOnEmptyLine'),
         props: {
           handlePaste: (view, _event, slice) => {
+            if (handleNamedControlPasteBeforeBlocks(view, slice)) return true;
             const { $from, empty } = view.state.selection;
             if (!empty || $from.parent.type.name !== 'paragraph' || $from.parent.content.size > 0)
               return false;

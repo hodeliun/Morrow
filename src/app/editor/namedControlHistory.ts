@@ -124,20 +124,27 @@ export function stepNamedControlHistory(editor: Editor, direction: 'undo' | 'red
     const current = (currentPage.controls ?? []).find((control) => control.id === change.controlId) ?? null;
     return target ? { ...target, value: current ? current.value : target.value } : null;
   });
+  const configured = targetControls.filter((control): control is NamedControlDef => control !== null);
+  const deletedControlIds = step.changes
+    .filter((_, index) => targetControls[index] === null)
+    .map((change) => change.controlId);
+  const namedControlChange = configured.length > 0 && deletedControlIds.length > 0
+    ? { type: 'configureAndDeleteMany' as const, controls: configured, controlIds: deletedControlIds }
+    : configured.length === 1
+      ? { type: 'configure' as const, control: configured[0]! }
+      : configured.length > 1
+        ? { type: 'configureMany' as const, controls: configured }
+        : deletedControlIds.length === 1
+          ? { type: 'delete' as const, controlId: deletedControlIds[0]! }
+          : deletedControlIds.length > 1
+            ? { type: 'deleteMany' as const, controlIds: deletedControlIds }
+            : null;
 
   const result = commitPageEditorRevision(
     editor,
     revision,
     transaction,
-    targetControls.every((control): control is NamedControlDef => control !== null)
-      ? targetControls.length === 1
-        ? { type: 'configure', control: targetControls[0]! }
-        : { type: 'configureMany', controls: targetControls }
-      : targetControls.every((control) => control === null)
-        ? step.changes.length === 1
-          ? { type: 'delete', controlId: step.changes[0]!.controlId }
-          : { type: 'deleteMany', controlIds: step.changes.map((change) => change.controlId) }
-        : null,
+    namedControlChange,
   );
   if (!result.ok) {
     toast(result.error, { tone: 'error' });
