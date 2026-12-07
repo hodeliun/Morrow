@@ -273,6 +273,9 @@ export const en = {
       colourfulPages: 'Colourful pages',
       colourfulPagesHelp: 'Coloured headings, lists, icons and tags.',
       writingTitle: 'Writing',
+      defaultNoteStyle: 'Default note style',
+      defaultNoteStyleHelp: 'Used for new notes. A template with its own style keeps that style.',
+      editDefaultNoteStyle: 'Edit default style',
       font: 'Font',
       fonts: {
         serif: 'Serif',
@@ -1561,6 +1564,7 @@ export const en = {
   },
   toasts: {
     sharedSaved: "Saved to today's note.",
+    templateApplyUnsafe: 'This template cannot be applied without losing existing fields.',
     legacyWriteFailed: 'The pages could not be written to the folder.',
     importTooLarge: 'Files larger than 500 MB are not imported.',
     noMarkdownFound: 'No Markdown files were found.',

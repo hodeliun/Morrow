@@ -3,6 +3,8 @@ import { useSyncExternalStore } from 'react';
 import type { SupportedLocale } from '../i18n/types';
 import { COLORS } from '../../core/model';
 import type { ColorName } from '../../core/model';
+import { isValidNoteStyle, projectNoteStyle } from '../../core/noteStyle';
+import type { NoteStyle } from '../../core/noteStyle';
 import { ATTACHMENT_LAYOUTS } from '../../core/vault/paths';
 import type { AttachmentLayout } from '../../core/vault/paths';
 
@@ -108,6 +110,8 @@ export interface Preferences {
   canvasSizes: Record<string, CanvasSize>;
   // pages shown wider or narrower than the width set for every page
   pageWidths: Record<string, PageWidth>;
+  // a profile style copied onto ordinary pages when they are created
+  defaultNoteStyle?: NoteStyle;
   // pages that leave out the On this page list of headings
   hiddenOutlines: string[];
   // whether long pages show their outline beside them unless turned off for one, off shows it only on the
@@ -342,6 +346,9 @@ function read(): Preferences {
     const raw = localStorage.getItem(KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<Preferences>;
+    const defaultNoteStyle = isValidNoteStyle(parsed.defaultNoteStyle)
+      ? projectNoteStyle(parsed.defaultNoteStyle)
+      : null;
     return {
       locale: ['en', 'es', 'pt'].includes(parsed.locale as SupportedLocale)
         ? (parsed.locale as SupportedLocale)
@@ -512,6 +519,7 @@ function read(): Preferences {
         ? SIDEBAR_MODULES.filter((module) => parsed.hiddenModules!.includes(module))
         : [],
       sidebarOrder: readSidebarOrder(parsed.sidebarOrder),
+      ...(defaultNoteStyle ? { defaultNoteStyle } : {}),
     };
   } catch {
     return defaults;
@@ -529,7 +537,13 @@ export function getPreferences(): Preferences {
 }
 
 export function setPreferences(patch: Partial<Preferences>): void {
-  current = { ...current, ...patch };
+  const normalized = { ...patch };
+  if ('defaultNoteStyle' in patch) {
+    normalized.defaultNoteStyle = isValidNoteStyle(patch.defaultNoteStyle)
+      ? projectNoteStyle(patch.defaultNoteStyle) ?? undefined
+      : undefined;
+  }
+  current = { ...current, ...normalized };
   if ('mcpEnabled' in patch && desktop?.mcp?.setEnabled) {
     void desktop.mcp.setEnabled(Boolean(patch.mcpEnabled));
   }

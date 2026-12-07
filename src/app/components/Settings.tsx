@@ -407,6 +407,20 @@ function AppearanceSettings() {
           />
         </SettingRow>
       </SettingsGroup>
+      <SettingsGroup
+        title={t('settings.appearance.defaultNoteStyle')}
+        help={t('settings.appearance.defaultNoteStyleHelp')}
+      >
+        <SettingRow label={t('noteStyle.title')}>
+          <button
+            type="button"
+            className="button"
+            onClick={() => openDialog({ kind: 'defaultNoteStyle' })}
+          >
+            {t('settings.appearance.editDefaultNoteStyle')}
+          </button>
+        </SettingRow>
+      </SettingsGroup>
       <PageParts />
       <SidebarSettings />
       <CustomCss />

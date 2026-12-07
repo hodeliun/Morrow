@@ -12,6 +12,7 @@ export type Dialog =
   | { kind: 'history'; pageId: PageId }
   | { kind: 'icon'; pageId: PageId }
   | { kind: 'noteStyle'; pageId: PageId }
+  | { kind: 'defaultNoteStyle' }
   // an emoji for something other than a page, such as a callout
   | { kind: 'emoji'; title: string; current: string | null; onPick: (icon: string | null) => void }
   // edit a formula or markdown kept as written, with a live preview for formulas

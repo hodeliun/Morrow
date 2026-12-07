@@ -11,15 +11,18 @@ import {
   findJournal,
   JOURNAL_TITLE,
 } from '../core/daily';
-import { fileIdsInDoc, remapFileIds } from '../core/doc';
+import { fileIdsInDoc, isRecord, remapFileIds } from '../core/doc';
 import { planArchiveImport } from '../core/importer';
 import type { ArchiveEntry } from '../core/importer';
 import { canvasDoc, emptyCanvas } from '../core/canvas';
+import { applyCommand } from '../core/commands';
 import type { Command } from '../core/commands';
 import { defaultDatabase } from '../core/database';
-import { displayTitle } from '../core/model';
+import { displayTitle, newPageMeta } from '../core/model';
 import type { FileId, FileMeta, PageId, PageKind, PageMeta, PropValue, Snapshot } from '../core/model';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
+import { mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
+import type { NoteStyle } from '../core/noteStyle';
 import { buildSite, docToHtml, standalonePage } from '../core/site';
 import {
   applyTemplate,
@@ -43,6 +46,8 @@ import {
   workspaceMarkdownFiles,
 } from '../core/portability';
 import { inspectDatabaseDependencies } from '../core/databaseDependencies';
+import { normalizeExtra } from '../core/vault/frontmatter';
+import { sameValue } from '../core/vault/pageFile';
 import type { BackupFile } from '../core/portability';
 import { childrenOf, descendantsOf, isEffectivelyTrashed, livePages } from '../core/tree';
 import { commitEditors } from './editor/commits';
@@ -56,7 +61,7 @@ import { getTabs } from './tabs';
 import type { PaneId } from './tabs';
 import { dateLocale, t } from './i18n';
 import { confirmAction, setUi, toast } from './ui';
-import { getSession, getState, getWorkspaceSessionGeneration, run, runAll } from './workspace';
+import { getSession, getState, getWorkspaceSessionGeneration, run, runAll, runTemplateBatch } from './workspace';
 
 export function expandPage(id: PageId | null): void {
   if (!id) return;
@@ -177,40 +182,84 @@ export function ensureToday(date = new Date()): PageId | null {
       run({ type: 'page.rename', id: existing.id, title, now: Date.now() });
     return existing.id;
   }
-  let journal = findJournal(state);
   const now = Date.now();
-  if (!journal) {
-    const journalId = newId();
-    const created = run({
-      type: 'page.create',
-      id: journalId,
-      parentId: null,
-      now,
-      title: JOURNAL_TITLE,
-      kind: 'journal',
-    });
-    if (!created.ok) return null;
-    journal = created.value.pages[journalId]!;
-  }
+  const journal = findJournal(state);
+  const journalId = journal?.id ?? newId();
   const id = newId();
-  const siblings = childrenOf(getState().pages, journal.id);
   const title = dailyTitle(date, dateLocale());
-  const template = dailyTemplate(getState());
-  const templateDoc = template ? getState().docs[template.id] : undefined;
-  const result = run({
+  const template = dailyTemplate(state);
+  const planningState = journal
+    ? state
+    : {
+        ...state,
+        pages: {
+          ...state.pages,
+          [journalId]: newPageMeta({
+            id: journalId,
+            parentId: null,
+            title: JOURNAL_TITLE,
+            kind: 'journal',
+            createdAt: now,
+          }),
+        },
+      };
+  const values = { title, date };
+  const templatePlan = template
+    ? planTemplateCreation(
+        newPageMeta({ id, parentId: journalId, title, kind: 'page', dailyDate: key, createdAt: now }),
+        template,
+        values,
+        planningState,
+      )
+    : null;
+  if (template && !templatePlan) {
+    toast(t('toasts.templateApplyUnsafe'), { tone: 'error' });
+    return null;
+  }
+  const siblings = childrenOf(planningState.pages, journalId);
+  const templateDoc = template ? planningState.docs[template.id] : undefined;
+  const dailyCommand: Command = {
     type: 'page.create',
     id,
-    parentId: journal.id,
+    parentId: journalId,
     now,
     title,
     dailyDate: key,
     index: dailyInsertIndex(siblings, key),
     ...(template ? { tags: template.tags, icon: template.icon } : {}),
-    ...(templateDoc ? { doc: applyTemplate(templateDoc, { title, date }) } : {}),
-  });
+    ...(templateDoc ? { doc: applyTemplate(templateDoc, values) } : {}),
+    ...(templatePlan
+      ? {
+          extra: templatePlan.extra,
+          ...(templatePlan.noteStyle ? { noteStyle: templatePlan.noteStyle } : {}),
+          ...(Object.keys(templatePlan.properties).length ? { properties: templatePlan.properties } : {}),
+          ...(templatePlan.cover ? { cover: templatePlan.cover } : {}),
+        }
+      : {}),
+  };
+  const preflight = applyCommand(planningState, dailyCommand);
+  if (!preflight.ok) {
+    toast(preflight.error, { tone: 'error' });
+    return null;
+  }
+  const commands: Command[] = [
+    ...(journal
+      ? []
+      : [
+          {
+            type: 'page.create' as const,
+            id: journalId,
+            parentId: null,
+            now,
+            title: JOURNAL_TITLE,
+            kind: 'journal' as const,
+          },
+        ]),
+    dailyCommand,
+  ];
+  const result = runAll(commands);
   if (!result.ok) return null;
-  if (template) carryTemplateFields(id, template.id, { title, date });
-  expandPage(journal.id);
+  expandPage(journalId);
   return id;
 }
 
@@ -309,25 +358,70 @@ export function createTemplatesPage(): PageId | null {
   return id;
 }
 
-// a template's other properties, its frontmatter and its cover, go to a page made from it. text in them
-// fills in {{date}} and {{title}} like the body does. what the page already has is kept
-function carryTemplateFields(
-  pageId: PageId,
-  templateId: PageId,
+interface TemplateFieldsPlan {
+  extra: Record<string, unknown>;
+  pageExtraAdditions: Record<string, unknown>;
+  noteStyle: NoteStyle | null;
+  noteStyleExtra: Record<string, unknown>;
+  properties: Record<string, PropValue>;
+  extraChanged: boolean;
+  propertiesChanged: boolean;
+  cover: string | null;
+}
+
+const NOTE_STYLE_FIELDS = new Set(['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width']);
+
+// Plan all copied fields before any command can alter the target. Styles own five fields; vendor fields
+// from both pages survive if they agree, and a conflict means the template is unsafe to apply.
+function planTemplateFields(
+  page: PageMeta,
+  template: PageMeta,
   values: { title: string; date: Date },
-): void {
-  const state = getState();
-  const page = state.pages[pageId];
-  const template = state.pages[templateId];
-  if (!page || !template) return;
-  const now = Date.now();
-  const fill = (value: unknown): unknown =>
-    typeof value === 'string' ? fillTemplate(value, values) : Array.isArray(value) ? value.map(fill) : value;
-  const extra = {
-    ...Object.fromEntries(Object.entries(template.extra).map(([key, value]) => [key, fill(value)])),
-    ...page.extra,
-  };
-  // database values only mean something in the same database, a template kept beside its rows
+  state: ReturnType<typeof getState>,
+): TemplateFieldsPlan | null {
+  const templateStyleKey = noteStyleExtraKey(template.extra);
+  const filledTemplateExtra = Object.fromEntries(
+    Object.entries(template.extra).map(([key, value]) => [
+      key,
+      key === templateStyleKey ? value : fillTemplateValue(value, values),
+    ]),
+  );
+  const extra: Record<string, unknown> = { ...filledTemplateExtra, ...page.extra };
+  const noteStyleExtra: Record<string, unknown> = {};
+  let noteStyle: NoteStyle | null = null;
+  if (templateStyleKey !== undefined) {
+    const templateStyle = template.extra[templateStyleKey];
+    if (!isRecord(templateStyle)) return null;
+    noteStyle = projectNoteStyle(templateStyle);
+    if (!noteStyle) return null;
+    const currentStyle = noteStyleValue(page.extra);
+    if (currentStyle !== undefined && !isRecord(currentStyle)) return null;
+    const currentStyleRecord = isRecord(currentStyle) ? currentStyle : {};
+    for (const [key, value] of Object.entries(templateStyle)) {
+      if (NOTE_STYLE_FIELDS.has(key)) continue;
+      if (Object.hasOwn(currentStyleRecord, key)) {
+        if (!sameTemplateValue(currentStyleRecord[key], value)) return null;
+      } else {
+        noteStyleExtra[key] = value;
+      }
+    }
+    const styleKey = noteStyleExtraKey(page.extra) ?? templateStyleKey;
+    const mergedStyle = { ...currentStyleRecord, ...noteStyleExtra, ...noteStyle };
+    for (const key of Object.keys(extra)) {
+      if (key.toLowerCase() === 'morrownoteStyle'.toLowerCase()) delete extra[key];
+    }
+    extra[styleKey] = mergedStyle;
+  }
+
+  const normalizedExtra = normalizeExtra(extra);
+  if (!sameTemplateValue(normalizedExtra, extra)) return null;
+  const pageExtraAdditions = Object.fromEntries(
+    Object.entries(filledTemplateExtra).filter(
+      ([key]) =>
+        key.toLowerCase() !== 'morrownoteStyle'.toLowerCase() && !Object.hasOwn(page.extra, key),
+    ),
+  );
+  // Database values only mean something in the same database, a template kept beside its rows.
   const parent = page.parentId ? state.pages[page.parentId] : null;
   const known = new Set(parent?.database?.properties.map((property) => property.id) ?? []);
   const carried = Object.fromEntries(
@@ -336,39 +430,157 @@ function carryTemplateFields(
     ),
   );
   const properties = { ...carried, ...page.properties };
-  const extraChanged = Object.keys(extra).length !== Object.keys(page.extra).length;
-  const propertiesChanged = Object.keys(carried).length > 0;
-  if (extraChanged || propertiesChanged)
-    run({
-      type: 'page.setFields',
-      id: pageId,
-      ...(extraChanged ? { extra } : {}),
-      ...(propertiesChanged ? { properties: properties as Record<string, PropValue> } : {}),
-      now,
-    });
-  if (!page.cover && template.cover) run({ type: 'page.setCover', id: pageId, cover: template.cover, now });
+  return {
+    extra: normalizedExtra,
+    pageExtraAdditions,
+    noteStyle,
+    noteStyleExtra,
+    properties,
+    extraChanged: !sameTemplateValue(normalizedExtra, page.extra),
+    propertiesChanged: !sameTemplateValue(properties, page.properties),
+    cover: !page.cover && template.cover ? template.cover : null,
+  };
 }
 
-// a new page that starts as a copy of a template, with its date and title fields filled in
-// an empty page takes on a template, its text and its icon and tags where it has none of its own
-export function applyTemplateTo(pageId: PageId, templateId: PageId): boolean {
+interface TemplateCreationPlan {
+  extra: Record<string, unknown>;
+  noteStyle: NoteStyle | null;
+  properties: Record<string, PropValue>;
+  cover: string | null;
+}
+
+function planTemplateCreation(
+  target: PageMeta,
+  template: PageMeta,
+  values: { title: string; date: Date },
+  state: ReturnType<typeof getState>,
+): TemplateCreationPlan | null {
+  const plan = planTemplateFields(target, template, values, state);
+  if (!plan) return null;
+  let extra = plan.extra;
+  let noteStyle = target.kind === 'page' ? plan.noteStyle : null;
+  const parent = target.parentId ? state.pages[target.parentId] : null;
+  if (
+    target.kind === 'page' &&
+    noteStyle === null &&
+    parent?.kind !== 'database' &&
+    noteStyleExtraKey(extra) === undefined
+  ) {
+    const profileStyle = getPreferences().defaultNoteStyle;
+    if (profileStyle) {
+      const withDefault = mergeNoteStyleExtra(extra, profileStyle);
+      if (!withDefault) return null;
+      const normalized = normalizeExtra(withDefault);
+      if (!sameTemplateValue(normalized, withDefault)) return null;
+      extra = normalized;
+      noteStyle = profileStyle;
+    }
+  }
+  const fillProperties = (value: PropValue): PropValue =>
+    fillTemplateValue(value, values) as PropValue;
+  const properties = Object.fromEntries(
+    Object.entries(plan.properties).map(([key, value]) => [key, fillProperties(value)]),
+  );
+  return { extra, noteStyle, properties, cover: plan.cover };
+}
+
+function fillTemplateValue(value: unknown, values: { title: string; date: Date }): unknown {
+  return typeof value === 'string'
+    ? fillTemplate(value, values)
+    : Array.isArray(value)
+      ? value.map((item) => fillTemplateValue(item, values))
+      : value;
+}
+
+function noteStyleExtraKey(extra: Readonly<Record<string, unknown>>): string | undefined {
+  return Object.keys(extra).find((key) => key.toLowerCase() === 'morrownoteStyle'.toLowerCase());
+}
+
+function sameTemplateValue(a: unknown, b: unknown): boolean {
+  return sameValue(a, b);
+}
+
+function preflightTemplateCommands(state: ReturnType<typeof getState>, commands: Command[]): string | null {
+  let draft = state;
+  for (const command of commands) {
+    const result = applyCommand(draft, command);
+    if (!result.ok) return result.error;
+    draft = result.value.state;
+  }
+  return null;
+}
+
+// An explicit template style goes through the typed compare-and-save path; all predictable failures are
+// checked before any of the template body or fields are applied.
+export async function applyTemplateTo(pageId: PageId, templateId: PageId): Promise<boolean> {
   commitEditors();
-  const state = getState();
+  const session = getSession();
+  const state = session.getState();
   const page = state.pages[pageId];
   const template = state.pages[templateId];
   if (!page || !template) return false;
+  const expectedRevision = session.readPageRevision(pageId);
+  if (!expectedRevision) return false;
   const values = { title: displayTitle(page), date: new Date() };
+  const plan = planTemplateFields(page, template, values, state);
+  if (!plan) {
+    toast(t('toasts.templateApplyUnsafe'), { tone: 'error' });
+    return false;
+  }
   const doc = applyTemplate(
     state.docs[templateId] ?? { type: 'doc', content: [{ type: 'paragraph' }] },
     values,
   );
   const now = Date.now();
-  if (!run({ type: 'page.setDoc', id: pageId, doc, now }).ok) return false;
-  if (!page.icon && template.icon) run({ type: 'page.setIcon', id: pageId, icon: template.icon, now });
+  const commands: Command[] = [{ type: 'page.setDoc', id: pageId, doc, now }];
+  if (!page.icon && template.icon)
+    commands.push({ type: 'page.setIcon', id: pageId, icon: template.icon, now });
   if (page.tags.length === 0 && template.tags.length)
-    run({ type: 'page.setTags', id: pageId, tags: template.tags, now });
-  carryTemplateFields(pageId, templateId, values);
-  return true;
+    commands.push({ type: 'page.setTags', id: pageId, tags: template.tags, now });
+  const fields: { extra?: Record<string, unknown>; properties?: Record<string, PropValue> } = {};
+  if (plan.extraChanged) fields.extra = plan.extra;
+  if (plan.propertiesChanged) fields.properties = plan.properties;
+  if (Object.keys(fields).length)
+    commands.push({ type: 'page.setFields', id: pageId, ...fields, now });
+  if (plan.cover) commands.push({ type: 'page.setCover', id: pageId, cover: plan.cover, now });
+
+  const styleCommand: Command | null = plan.noteStyle
+    ? { type: 'page.setNoteStyle', id: pageId, style: plan.noteStyle, now }
+    : null;
+  const simulatedCommands = styleCommand
+    ? [
+        styleCommand,
+        {
+          type: 'page.setFields' as const,
+          id: pageId,
+          extra: plan.extra,
+          ...(plan.propertiesChanged ? { properties: plan.properties } : {}),
+          now,
+        },
+        ...commands.filter((command) => command.type !== 'page.setFields'),
+      ]
+    : commands;
+  const invalid = preflightTemplateCommands(state, simulatedCommands);
+  if (invalid) {
+    toast(invalid, { tone: 'error' });
+    return false;
+  }
+
+  const applied = await runTemplateBatch({
+    pageId,
+    expectedRevision,
+    ...(plan.noteStyle
+      ? {
+          style: plan.noteStyle,
+          templateFields: {
+            pageExtra: plan.pageExtraAdditions,
+            noteStyleExtra: plan.noteStyleExtra,
+          },
+        }
+      : {}),
+    commands,
+  });
+  return applied.ok;
 }
 
 export function createFromTemplate(templateId: PageId, parentId: PageId | null): PageId | null {
@@ -383,21 +595,22 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
     ? fillTemplate(template.title, { title: '', date: now }).trim()
     : '';
   const values = { title: displayTitle({ title }), date: now };
-  const fill = (value: unknown): unknown =>
-    typeof value === 'string' ? fillTemplate(value, values) : Array.isArray(value) ? value.map(fill) : value;
   const doc = applyTemplate(
     state.docs[templateId] ?? { type: 'doc', content: [{ type: 'paragraph' }] },
     values,
   );
-  const knownProperties = new Set(
-    (parentId ? state.pages[parentId]?.database?.properties : undefined)?.map((property) => property.id) ?? [],
+  const kind = template.kind === 'database' ? 'database' : 'page';
+  const plan = planTemplateCreation(
+    newPageMeta({ id, parentId, title, kind, createdAt: now.getTime() }),
+    template,
+    values,
+    state,
   );
-  const properties = Object.fromEntries(
-    Object.entries(template.properties)
-      .filter(([propertyId]) => knownProperties.has(propertyId))
-      .map(([propertyId, value]) => [propertyId, fill(value) as PropValue]),
-  );
-  const result = run({
+  if (!plan) {
+    toast(t('toasts.templateApplyUnsafe'), { tone: 'error' });
+    return null;
+  }
+  const command: Command = {
     type: 'page.create',
     id,
     parentId,
@@ -406,13 +619,21 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
     icon: template.icon,
     tags: template.tags,
     doc,
-    ...(Object.keys(properties).length ? { properties } : {}),
+    extra: plan.extra,
+    ...(Object.keys(plan.properties).length ? { properties: plan.properties } : {}),
+    ...(plan.noteStyle ? { noteStyle: plan.noteStyle } : {}),
+    ...(plan.cover ? { cover: plan.cover } : {}),
     ...(template.kind === 'database' && template.database
       ? { kind: 'database' as const, database: template.database }
       : {}),
-  });
+  };
+  const preflight = applyCommand(state, command);
+  if (!preflight.ok) {
+    toast(preflight.error, { tone: 'error' });
+    return null;
+  }
+  const result = run(command);
   if (!result.ok) return null;
-  carryTemplateFields(id, templateId, { title: displayTitle({ title }), date: now });
   expandPage(parentId);
   setUi({ focusTitle: id, mobileSidebar: false });
   openPage(id);
@@ -440,7 +661,15 @@ export function saveAsTemplate(id: PageId): void {
   // the template keeps the page's other properties and cover as they are, filled in when it's used
   if (result.ok) {
     const now = Date.now();
-    if (Object.keys(page.extra).length) run({ type: 'page.setFields', id: copy, extra: page.extra, now });
+    if (Object.keys(page.extra).length) {
+      const extra = { ...page.extra };
+      const createdExtra = result.value.pages[copy]!.extra;
+      const sourceNoteStyleKey = noteStyleExtraKey(extra);
+      const createdNoteStyleKey = noteStyleExtraKey(createdExtra);
+      if (sourceNoteStyleKey === undefined && createdNoteStyleKey !== undefined)
+        extra[createdNoteStyleKey] = createdExtra[createdNoteStyleKey];
+      run({ type: 'page.setFields', id: copy, extra, now });
+    }
     if (page.cover) run({ type: 'page.setCover', id: copy, cover: page.cover, now });
   }
   if (result.ok)

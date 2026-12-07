@@ -278,6 +278,9 @@ export const pt: TranslationSchema = {
       colourfulPages: 'Páginas coloridas',
       colourfulPagesHelp: 'Títulos, listas, ícones e etiquetas coloridos.',
       writingTitle: 'Escrita',
+      defaultNoteStyle: 'Estilo padrão das notas',
+      defaultNoteStyleHelp: 'Usado em notas novas. Um modelo com estilo próprio mantém esse estilo.',
+      editDefaultNoteStyle: 'Editar estilo padrão',
       font: 'Fonte',
       fonts: {
         serif: 'Serif',
@@ -1573,6 +1576,7 @@ export const pt: TranslationSchema = {
   },
   toasts: {
     sharedSaved: 'Salvo na nota de hoje.',
+    templateApplyUnsafe: 'Não é possível aplicar este modelo sem perder campos existentes.',
     legacyWriteFailed: 'Não foi possível gravar as páginas na pasta.',
     importTooLarge: 'Arquivos maiores que 500 MB não são importados.',
     noMarkdownFound: 'Nenhum arquivo Markdown foi encontrado.',

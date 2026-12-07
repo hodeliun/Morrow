@@ -8,7 +8,7 @@ import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
 import { setSession } from '../workspace';
 import { closeDialog, openDialog } from '../ui';
-import { setPreferences } from '../platform/preferences';
+import { getPreferences, setPreferences } from '../platform/preferences';
 import { Dialogs } from './Dialogs';
 
 let seq = 0;
@@ -17,7 +17,7 @@ const cleanups: Array<() => void> = [];
 
 afterEach(() => {
   closeDialog();
-  setPreferences({ locale: 'en' });
+  setPreferences({ locale: 'en', defaultNoteStyle: undefined });
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
@@ -118,6 +118,62 @@ describe('note style dialog', () => {
     });
     expect(vault.text('Note.md')).toContain('morrowNoteStyle:');
     expect(document.body.querySelector('.note-style-dialog')).toBeNull();
+  });
+
+  it('saves and resets the default style from its settings dialog without editing existing notes', async () => {
+    setPreferences({ locale: 'en', defaultNoteStyle: undefined });
+    const vault = new MemoryVault({ 'Note.md': '# Body\n' });
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    const session = opened.value;
+    setSession(session);
+    const pageId = Object.keys(session.getState().pages)[0]!;
+    const original = vault.text('Note.md');
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    cleanups.push(() => {
+      act(() => root.unmount());
+      container.remove();
+      void session.close();
+    });
+
+    openDialog({ kind: 'defaultNoteStyle' });
+    await act(async () => root.render(createElement(Dialogs)));
+    const dialog = document.body.querySelector<HTMLElement>('.note-style-dialog')!;
+    const selects = dialog.querySelectorAll<HTMLSelectElement>('select');
+    const setSelectValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+    setSelectValue.call(selects[0], 'serif');
+    await act(async () => selects[0]!.dispatchEvent(new Event('change', { bubbles: true })));
+    setSelectValue.call(selects[1], 'wide');
+    await act(async () => selects[1]!.dispatchEvent(new Event('change', { bubbles: true })));
+    const ranges = dialog.querySelectorAll<HTMLInputElement>('input[type="range"]');
+    const setRangeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    for (const [index, value] of ['20', '1.9', '15'].entries()) {
+      setRangeValue.call(ranges[index], value);
+      await act(async () => ranges[index]!.dispatchEvent(new Event('change', { bubbles: true })));
+    }
+    const save = dialog.querySelector<HTMLButtonElement>('.button.primary')!;
+    await act(async () => save.click());
+    expect(getPreferences().defaultNoteStyle).toEqual({
+      font: 'serif',
+      fontSize: 20,
+      lineHeight: 1.9,
+      blockSpacing: 15,
+      width: 'wide',
+    });
+    expect(session.getState().pages[pageId]?.extra.morrowNoteStyle).toBeUndefined();
+    expect(vault.text('Note.md')).toBe(original);
+
+    openDialog({ kind: 'defaultNoteStyle' });
+    await act(async () => root.render(createElement(Dialogs)));
+    const reopened = document.body.querySelector<HTMLElement>('.note-style-dialog')!;
+    await act(async () => reopened.querySelector<HTMLButtonElement>('.link-button')!.click());
+    await act(async () => reopened.querySelector<HTMLButtonElement>('.button.primary')!.click());
+    expect(getPreferences().defaultNoteStyle).toBeUndefined();
+    expect(session.getState().pages[pageId]?.extra.morrowNoteStyle).toBeUndefined();
+    expect(vault.text('Note.md')).toBe(original);
   });
 
   it.each([

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { Command } from '../core/commands';
+import { noteStyleValue } from '../core/noteStyle';
 import { automationValues } from '../core/automations';
 import { dateKey } from '../core/daily';
 import { rowsOf, setLegacyFormulaContextFactory, setRelatedLookup } from '../core/database';
@@ -26,7 +27,8 @@ import { displayTitle } from '../core/model';
 import type { PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
-import type { WorkspaceSession } from '../storage/session';
+import type { TemplateBatchInput, WorkspaceSession } from '../storage/session';
+import { getPreferences } from './platform/preferences';
 import { createPilotDataBackend } from '../storage/pilotData';
 import type { DataApiRow } from './plugins/dataApi';
 import { createFormulaRelationProjectionContext } from './dados/formulaRelationProjection';
@@ -303,16 +305,59 @@ export function run(command: Command): Result<WorkspaceState> {
 }
 
 export function runAll(commands: Command[]): Result<WorkspaceState> {
-  const before = propertySnapshots(commands);
+  const prepared = commands.map(withNoteDefaults);
+  const before = propertySnapshots(prepared);
   const prior = getState();
   const result =
-    commands.length === 1 ? getSession().execute(commands[0]!) : getSession().executeAll(commands);
+    prepared.length === 1 ? getSession().execute(prepared[0]!) : getSession().executeAll(prepared);
   if (!result.ok) toast(result.error, { tone: 'error' });
   else {
     if (before) recordProperties(before);
-    runAutomations(prior, result.value, commands);
+    runAutomations(prior, result.value, prepared);
   }
   return result;
+}
+
+/** Flushes first, then applies one target-revision-checked template batch to the captured session. */
+export async function runTemplateBatch(input: TemplateBatchInput): Promise<Result<WorkspaceState>> {
+  const capturedSession = getSession();
+  const generation = sessionGeneration;
+  const prior = capturedSession.getState();
+  const before = propertySnapshots(input.commands);
+  let flushed = await capturedSession.flush();
+  while (!flushed && capturedSession.queue.status.state !== 'error' && capturedSession.queue.hasPending())
+    flushed = await capturedSession.flush();
+  if (!isCurrentWorkspaceSession(capturedSession, generation))
+    return { ok: false, error: 'The workspace changed while the template was being prepared.' };
+  if (!flushed) {
+    const error = capturedSession.queue.status.error ?? 'Pending changes could not be saved.';
+    toast(error, { tone: 'error' });
+    return { ok: false, error };
+  }
+
+  const result = capturedSession.applyTemplateBatch(input);
+  if (!result.ok) {
+    toast(result.error, { tone: 'error' });
+    return result;
+  }
+  if (before) recordProperties(before);
+  runAutomations(prior, result.value, input.commands);
+  return result;
+}
+
+function withNoteDefaults(command: Command): Command {
+  if (
+    command.type !== 'page.create' ||
+    (command.kind !== undefined && command.kind !== 'page') ||
+    command.noteStyle !== undefined ||
+    noteStyleValue(command.extra ?? {}) !== undefined
+  )
+    return command;
+  const preferences = getPreferences();
+  if (!preferences.defaultNoteStyle) return command;
+  const parent = command.parentId ? getState().pages[command.parentId] : undefined;
+  if (parent?.kind === 'database') return command;
+  return { ...command, noteStyle: preferences.defaultNoteStyle };
 }
 
 /** Runs one structural row batch without adding a partial property-only Ctrl+Z entry. */

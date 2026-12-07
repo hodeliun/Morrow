@@ -93,6 +93,8 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <PageIconPicker pageId={dialog.pageId} />;
     case 'noteStyle':
       return <NoteStyleDialog pageId={dialog.pageId} />;
+    case 'defaultNoteStyle':
+      return <NoteStyleDialog />;
     case 'emoji':
       return <EmojiPicker title={dialog.title} current={dialog.current} onPick={dialog.onPick} />;
     case 'source':

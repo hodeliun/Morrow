@@ -9,12 +9,14 @@ import { isVaultFilePropType, validateVaultFilePath } from '../core/vaultFiles';
 import { isRichTextPropType, MAX_RICH_CELL_LENGTH, validateRichCellMarkdown } from '../core/richCell';
 import { validateNumericConstraint } from '../core/numberFormatting';
 import type { Command } from '../core/commands';
-import { isDocEmpty } from '../core/doc';
+import { isDocEmpty, isRecord } from '../core/doc';
 import { snapshotDue } from '../core/history';
 import { emptyWorkspace } from '../core/model';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, Snapshot, WorkspaceState } from '../core/model';
 import { isValidNoteStyleInput, mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
 import type { NoteStyle } from '../core/noteStyle';
+import { normalizeExtra } from '../core/vault/frontmatter';
+import { sameValue } from '../core/vault/pageFile';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
 import { childrenOf, descendantsOf, isEffectivelyTrashed } from '../core/tree';
@@ -54,6 +56,17 @@ export type NoteStyleFailureCode =
 export type NoteStyleResult =
   | { ok: true; value: NoteStyleSnapshot }
   | { ok: false; code: NoteStyleFailureCode; message: string };
+
+export interface TemplateBatchInput {
+  pageId: PageId;
+  expectedRevision: string;
+  style?: NoteStyle;
+  templateFields?: {
+    pageExtra?: Readonly<Record<string, unknown>>;
+    noteStyleExtra?: Readonly<Record<string, unknown>>;
+  };
+  commands: Command[];
+}
 
 function sequenceHighWaterKey(databaseId: PageId, propertyId: string): string {
   return `${databaseId}\0${propertyId}`;
@@ -227,6 +240,45 @@ export class WorkspaceSession {
         style: projectNoteStyle(noteStyleValue(page.extra)),
       },
     };
+  }
+
+  /** A session-local revision shared by note content and page metadata. */
+  readPageRevision(pageId: PageId): string | null {
+    if (this.closed || !ownPage(this.state.pages, pageId)) return null;
+    return this.noteStyleRevision(pageId);
+  }
+
+  /** Applies the complete preplanned template mutation under one target revision check. */
+  applyTemplateBatch(input: TemplateBatchInput): Result<WorkspaceState> {
+    const { pageId, expectedRevision } = input;
+    if (this.closed) return fail('The workspace session is closed.');
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (!ownPage(this.state.pages, pageId)) return fail('That page no longer exists.');
+    if (expectedRevision !== this.noteStyleRevision(pageId))
+      return fail('The target page changed while this template was being prepared. Review it and try again.');
+    if (input.style !== undefined) {
+      const targetError = this.noteStyleTargetError(pageId);
+      if (targetError && !targetError.ok) return fail(targetError.message);
+      if (!isValidNoteStyleInput(input.style)) return fail('Invalid note style.');
+      if (input.templateFields === undefined) return fail('Template style fields were not preplanned.');
+    } else if (input.templateFields !== undefined) {
+      return fail('Template style fields require an explicit template style.');
+    }
+    if (input.commands.some((command) => !isTemplatePageCommand(command, pageId)))
+      return fail('A template batch can only change fields on its target page.');
+
+    const commands: Command[] = [
+      ...(input.style
+        ? [{ type: 'page.setNoteStyle' as const, id: pageId, style: input.style, now: Date.now() }]
+        : []),
+      ...input.commands,
+    ];
+    return this.executeBatch(commands, undefined, undefined, {
+      expectedPageRevision: { pageId, revision: expectedRevision },
+      templateStylePageId: input.style ? pageId : undefined,
+      templateFields: input.templateFields,
+      checkPages: [pageId],
+    });
   }
 
   /** Writes one style after a page revision check and a guarded source write. */
@@ -1617,18 +1669,20 @@ export class WorkspaceSession {
         undefined,
         undefined,
         {
-          rowId: input.rowId,
-          sourceDatabaseId: input.sourceDatabaseId,
-          destinationDatabaseId: input.destinationDatabaseId,
-          mappings: input.mappings,
+          rowMoveRecovery: {
+            rowId: input.rowId,
+            sourceDatabaseId: input.sourceDatabaseId,
+            destinationDatabaseId: input.destinationDatabaseId,
+            mappings: input.mappings,
+          },
+          checkPages: [
+            input.rowId,
+            ...Object.values(this.state.pages)
+              .filter((page) => page.kind === 'database')
+              .map((page) => page.id),
+          ],
+          allowWhenFenced: true,
         },
-        [
-          input.rowId,
-          ...Object.values(this.state.pages)
-            .filter((page) => page.kind === 'database')
-            .map((page) => page.id),
-        ],
-        true,
       );
       if (!stagedResult.ok) {
         this.setMutationFenced(false);
@@ -1652,14 +1706,30 @@ export class WorkspaceSession {
     commands: Command[],
     pilotDataDatabaseId?: PageId,
     beforeQueue?: () => void,
-    rowMoveRecovery?: NonNullable<WriteBatch['rowMoveRecovery']>,
-    checkPages: PageId[] = [],
-    allowWhenFenced = false,
+    options: {
+      expectedPageRevision?: { pageId: PageId; revision: string };
+      templateStylePageId?: PageId;
+      templateFields?: TemplateBatchInput['templateFields'];
+      checkPages?: PageId[];
+      rowMoveRecovery?: NonNullable<WriteBatch['rowMoveRecovery']>;
+      allowWhenFenced?: boolean;
+    } = {},
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
-    if (this.isMutationFenced && !allowWhenFenced) return fail(MUTATION_FENCE_MESSAGE);
-    if (commands.some((command) => command.type === 'page.setNoteStyle'))
+    if (this.isMutationFenced && !options.allowWhenFenced) return fail(MUTATION_FENCE_MESSAGE);
+    const styleCommands = commands.filter((command) => command.type === 'page.setNoteStyle');
+    if (
+      styleCommands.some((command) => command.id !== options.templateStylePageId) ||
+      (styleCommands.length > 0 && options.templateStylePageId === undefined)
+    )
       return fail('Note styles must be changed through the typed note-style operation.');
+    if (options.templateFields && (styleCommands.length !== 1 || !options.templateStylePageId))
+      return fail('Template style fields require one typed note-style change.');
+    if (
+      options.expectedPageRevision &&
+      options.expectedPageRevision.revision !== this.noteStyleRevision(options.expectedPageRevision.pageId)
+    )
+      return fail('The target page changed while this template was being prepared. Review it and try again.');
     let draft = this.state;
     const defaultSources = new Set<PageId>();
     const all = { pages: new Set<PageId>(), docs: new Set<PageId>(), removed: new Set<PageId>() };
@@ -1683,6 +1753,23 @@ export class WorkspaceSession {
       for (const id of result.value.changes.pages) all.pages.add(id);
       for (const id of result.value.changes.docs) all.docs.add(id);
       for (const id of result.value.changes.removed) all.removed.add(id);
+      if (command.type === 'page.setNoteStyle' && options.templateFields) {
+        const styledPage = ownPage(draft.pages, command.id);
+        if (!styledPage) return fail('That page no longer exists.');
+        const merged = mergeNoteStyleTemplateFields(styledPage.extra, options.templateFields);
+        if (!merged.ok) return fail(merged.error);
+        const fieldsApplied = applyCommand(draft, {
+          type: 'page.setFields',
+          id: command.id,
+          extra: merged.value,
+          now: command.now,
+        });
+        if (!fieldsApplied.ok) return fieldsApplied;
+        draft = fieldsApplied.value.state;
+        for (const id of fieldsApplied.value.changes.pages) all.pages.add(id);
+        for (const id of fieldsApplied.value.changes.docs) all.docs.add(id);
+        for (const id of fieldsApplied.value.changes.removed) all.removed.add(id);
+      }
     }
     if (draft === this.state) return ok(draft);
     const refusal = this.validateChanges(all, draft);
@@ -1708,10 +1795,10 @@ export class WorkspaceSession {
         ...new Set([
           ...(pilotDataDatabaseId ? [pilotDataDatabaseId] : []),
           ...defaultSources,
-          ...checkPages,
+          ...(options.checkPages ?? []),
         ]),
       ],
-      rowMoveRecovery,
+      options.rowMoveRecovery,
     );
     for (const listener of this.listeners) listener();
     return ok(draft);
@@ -1976,10 +2063,69 @@ function noteStyleFailure(code: NoteStyleFailureCode, message: string): NoteStyl
 }
 
 function sameStyleValue(a: unknown, b: unknown): boolean {
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
+  return sameValue(a, b);
+}
+
+function mergeNoteStyleTemplateFields(
+  extra: Readonly<Record<string, unknown>>,
+  fields?: {
+    pageExtra?: Readonly<Record<string, unknown>>;
+    noteStyleExtra?: Readonly<Record<string, unknown>>;
+  },
+): Result<Record<string, unknown>> {
+  if (!fields) return ok({ ...extra });
+  if (
+    !isRecord(fields) ||
+    (fields.pageExtra !== undefined && !isRecord(fields.pageExtra)) ||
+    (fields.noteStyleExtra !== undefined && !isRecord(fields.noteStyleExtra))
+  )
+    return fail('Template fields use an unsupported format.');
+
+  const merged: Record<string, unknown> = { ...extra };
+  for (const [key, value] of Object.entries(fields.pageExtra ?? {})) {
+    if (Object.hasOwn(merged, key)) {
+      if (!sameStyleValue(merged[key], value))
+        return fail(`The template field “${key}” conflicts with a value already on this note.`);
+      continue;
+    }
+    setOwnPropertyValue(merged, key, value);
+  }
+
+  const styleKey =
+    Object.keys(merged).find((key) => key.toLowerCase() === 'morrownoteStyle'.toLowerCase()) ??
+    'morrowNoteStyle';
+  const currentStyle = merged[styleKey];
+  if (currentStyle !== undefined && !isRecord(currentStyle))
+    return fail('This note style uses an unsupported format and was left unchanged.');
+  const style: Record<string, unknown> = isRecord(currentStyle) ? { ...currentStyle } : {};
+  const ownedStyleFields = new Set(['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width']);
+  for (const [key, value] of Object.entries(fields.noteStyleExtra ?? {})) {
+    if (ownedStyleFields.has(key)) return fail('Template style extras cannot replace fields owned by Morrow.');
+    if (Object.hasOwn(style, key)) {
+      if (!sameStyleValue(style[key], value))
+        return fail(`The template style field “${key}” conflicts with a value already on this note.`);
+      continue;
+    }
+    setOwnPropertyValue(style, key, value);
+  }
+  if (Object.keys(fields.noteStyleExtra ?? {}).length > 0) setOwnPropertyValue(merged, styleKey, style);
+
+  const normalized = normalizeExtra(merged);
+  if (!sameStyleValue(normalized, merged))
+    return fail('The template fields exceed the metadata limit or cannot be preserved exactly.');
+  return ok(normalized);
+}
+
+function isTemplatePageCommand(command: Command, pageId: PageId): boolean {
+  switch (command.type) {
+    case 'page.setDoc':
+    case 'page.setIcon':
+    case 'page.setTags':
+    case 'page.setCover':
+    case 'page.setFields':
+      return command.id === pageId;
+    default:
+      return false;
   }
 }
 

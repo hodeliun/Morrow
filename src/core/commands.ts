@@ -44,6 +44,7 @@ export type Command =
       cover?: string | null;
       properties?: Record<string, PropValue>;
       database?: DatabaseDef | null;
+      noteStyle?: NoteStyle;
     }
   | { type: 'page.rename'; id: PageId; title: string; now: number }
   | { type: 'page.setIcon'; id: PageId; icon: string | null; now: number }
@@ -570,6 +571,14 @@ function createPage(
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
+  let extra = normalizeExtra(command.extra ?? {});
+  if (command.noteStyle !== undefined) {
+    if (kind !== 'page') return fail('Note styles can only be saved on ordinary pages.');
+    if (!isValidNoteStyleInput(command.noteStyle)) return fail('Invalid note style.');
+    const merged = mergeNoteStyleExtra(extra, command.noteStyle);
+    if (!merged) return fail('This note style uses an unsupported format and was left unchanged.');
+    extra = normalizeExtra(merged);
+  }
   const parentDb = command.parentId ? state.pages[command.parentId]?.database : null;
   const properties = { ...(command.properties ?? {}) };
   if (parentDb) {
@@ -592,7 +601,7 @@ function createPage(
     dailyDate: command.dailyDate ?? null,
     tags: normalizeTags(command.tags ?? []),
     hideTasks: command.hideTasks === true,
-    extra: normalizeExtra(command.extra ?? {}),
+    extra,
     cover,
     properties,
     database:

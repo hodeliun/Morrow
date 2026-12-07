@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { legacyNoteStyle } from '../../core/noteStyle';
+import { legacyNoteStyle, resolveDefaultNoteStyle } from '../../core/noteStyle';
 import type { NoteStyle, NoteStyleFont, NoteStyleWidth } from '../../core/noteStyle';
 import type { PageId } from '../../core/model';
 import type { NoteStyleFailureCode } from '../../storage/session';
-import { usePreferences } from '../platform/preferences';
+import { setPreferences, usePreferences } from '../platform/preferences';
 import { closeDialog } from '../ui';
 import { getSession, useWorkspace } from '../workspace';
 import { useTranslation } from '../i18n';
@@ -22,28 +22,39 @@ const FAILURE_KEYS: Record<NoteStyleFailureCode, TranslationKey> = {
   'save-failed': 'noteStyle.errors.saveFailed',
 };
 
-export function NoteStyleDialog({ pageId }: { pageId: PageId }) {
+export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
   const { t } = useTranslation();
   const state = useWorkspace();
   const prefs = usePreferences();
-  const page = state.pages[pageId];
-  const [snapshot] = useState(() => getSession().readNoteStyle(pageId));
+  const isDefault = pageId === undefined;
+  const page = pageId ? state.pages[pageId] : undefined;
+  const [snapshot] = useState(() => (pageId ? getSession().readNoteStyle(pageId) : null));
+  const [resetDefault, setResetDefault] = useState(false);
   const [draft, setDraft] = useState<NoteStyle>(() => {
-    if (snapshot.ok && snapshot.value.style) return snapshot.value.style;
-    return legacyNoteStyle(prefs.font, prefs.pageWidths[pageId] ?? prefs.width);
+    if (isDefault) return resolveDefaultNoteStyle(prefs.defaultNoteStyle, prefs.font, prefs.width);
+    if (snapshot?.ok && snapshot.value.style) return snapshot.value.style;
+    return legacyNoteStyle(prefs.font, pageId ? prefs.pageWidths[pageId] ?? prefs.width : prefs.width);
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const update = <K extends keyof NoteStyle>(field: K, value: NoteStyle[K]) =>
+  const update = <K extends keyof NoteStyle>(field: K, value: NoteStyle[K]) => {
     setDraft((current) => ({ ...current, [field]: value }));
+    setResetDefault(false);
+  };
 
   const cancel = () => {
     if (!saving) closeDialog();
   };
 
   const save = async () => {
-    if (!snapshot.ok || saving) return;
+    if (saving) return;
+    if (isDefault) {
+      setPreferences({ defaultNoteStyle: resetDefault ? undefined : draft });
+      closeDialog();
+      return;
+    }
+    if (!pageId || !snapshot?.ok) return;
     setSaving(true);
     setError('');
     try {
@@ -65,9 +76,12 @@ export function NoteStyleDialog({ pageId }: { pageId: PageId }) {
   };
 
   const reset = () => {
-    setDraft(legacyNoteStyle(prefs.font, prefs.pageWidths[pageId] ?? prefs.width));
+    setDraft(legacyNoteStyle(prefs.font, pageId ? prefs.pageWidths[pageId] ?? prefs.width : prefs.width));
+    setResetDefault(isDefault);
     setError('');
   };
+
+  const unavailable = !isDefault && (!snapshot?.ok || !page || page.kind !== 'page');
 
   const root = `note-style-preview font-${draft.font} width-${draft.width}`;
   const styleVars = {
@@ -79,7 +93,7 @@ export function NoteStyleDialog({ pageId }: { pageId: PageId }) {
 
   return (
     <Dialog
-      title={t('noteStyle.title')}
+      title={isDefault ? t('settings.appearance.defaultNoteStyle') : t('noteStyle.title')}
       onClose={cancel}
       size="large"
       className="note-style-dialog"
@@ -97,16 +111,16 @@ export function NoteStyleDialog({ pageId }: { pageId: PageId }) {
             className="button primary"
             data-autofocus
             onClick={() => void save()}
-            disabled={saving || !snapshot.ok || !page || page.kind !== 'page'}
+            disabled={saving || (!isDefault && (!snapshot?.ok || !page || page.kind !== 'page'))}
           >
             {saving ? t('noteStyle.saving') : t('common.save')}
           </button>
         </>
       }
     >
-      {!snapshot.ok || !page || page.kind !== 'page' ? (
+      {unavailable ? (
         <p className="banner is-error" role="alert">
-          {!snapshot.ok ? t(FAILURE_KEYS[snapshot.code]) : t('noteStyle.unsupported')}
+          {snapshot && !snapshot.ok ? t(FAILURE_KEYS[snapshot.code]) : t('noteStyle.unsupported')}
         </p>
       ) : (
         <div className="note-style-layout">
