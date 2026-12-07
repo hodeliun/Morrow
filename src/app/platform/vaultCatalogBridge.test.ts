@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { VaultFileActionResult, VaultFilePage } from './desktop';
 import {
   createVaultFilePageSession,
@@ -35,6 +35,76 @@ function page(generation: number, name: string): VaultFilePage {
 }
 
 describe('vault metadata page session', () => {
+  it('keeps image reads bound to the authorized generation and discards stale bytes', async () => {
+    const delayedRead = deferred<{ status: 'ready'; data: Uint8Array | null }>();
+    const requests: Array<{ path: string; generation: number }> = [];
+    const session = createVaultFilePageSession(
+      (request) => Promise.resolve(page(request.generation, 'unused')),
+      undefined,
+      (request) => {
+        requests.push(request);
+        return delayedRead.promise;
+      },
+    );
+    const firstOpen = session.beginTransition();
+    session.acceptTransition(firstOpen, { generation: 39, sessionGeneration: 39 });
+    const delayed = session.readImageAtGeneration('Media/Photo.png', 39);
+
+    const secondOpen = session.beginTransition();
+    session.acceptTransition(secondOpen, { generation: 40, sessionGeneration: 40 });
+    delayedRead.resolve({ status: 'ready', data: new Uint8Array([1, 2, 3]) });
+
+    await expect(delayed).resolves.toEqual({ generation: 40, status: 'stale', data: null });
+    await expect(session.readImageAtGeneration('Media/manual.pdf', 40)).resolves.toEqual({
+      generation: 40,
+      status: 'invalidResource',
+      data: null,
+    });
+    await expect(session.readImageAtGeneration('../outside.png', 40)).resolves.toMatchObject({
+      status: 'invalidResource',
+      data: null,
+    });
+    expect(requests).toEqual([{ path: 'Media/Photo.png', generation: 39 }]);
+  });
+
+  it('passes exact catalog image paths longer than cell paths through the authorized bridge', async () => {
+    const requests: Array<{ path: string; generation: number }> = [];
+    const session = createVaultFilePageSession(
+      (request) => Promise.resolve(page(request.generation, 'unused')),
+      undefined,
+      async (request) => {
+        requests.push(request);
+        return { status: 'ready', data: new Uint8Array([1]) };
+      },
+    );
+    const open = session.beginTransition();
+    session.acceptTransition(open, { generation: 39, sessionGeneration: 39 });
+    const exactPath = ' Photo.png';
+    const longPath = `${'x'.repeat(600)}.png`;
+
+    await expect(session.readImageAtGeneration(exactPath, 39)).resolves.toMatchObject({ status: 'ready' });
+    await expect(session.readImageAtGeneration(longPath, 39)).resolves.toMatchObject({ status: 'ready' });
+    expect(requests).toEqual([
+      { path: exactPath, generation: 39 },
+      { path: longPath, generation: 39 },
+    ]);
+  });
+
+  it('notifies image resources when the current vault generation changes', () => {
+    const session = createVaultFilePageSession((request) =>
+      Promise.resolve(page(request.generation, 'unused')),
+    );
+    const changed = vi.fn();
+    session.subscribeGeneration(changed);
+    const firstOpen = session.beginTransition();
+    session.acceptTransition(firstOpen, { generation: 45, sessionGeneration: 45 });
+    const secondOpen = session.beginTransition();
+    session.acceptTransition(secondOpen, { generation: 46, sessionGeneration: 46 });
+
+    expect(changed).toHaveBeenCalledTimes(3);
+    expect(session.currentGeneration()).toBe(46);
+  });
+
   it('discards a delayed page after switching A→B→A', async () => {
     const firstPage = deferred<VaultFilePage>();
     const requests: VaultFilePageRequest[] = [];

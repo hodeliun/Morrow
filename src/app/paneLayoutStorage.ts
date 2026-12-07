@@ -14,7 +14,8 @@ export const MAX_PANE_TAB_INSTANCES = MAX_LEGACY_GROUPS * 2;
 export const MAX_PERSISTED_HISTORY = 50;
 export const MAX_CLOSED_TABS = 10;
 export const MAX_PERSISTED_ID_LENGTH = 128;
-export const MAX_PERSISTED_TARGET_LENGTH = 8192;
+// Encoded image paths can use roughly three characters per byte of the native 4096-byte limit.
+export const MAX_PERSISTED_TARGET_LENGTH = 16_384;
 export const MAX_PANE_NODES = 7;
 export const MAX_PANE_DEPTH = 3;
 export const PANE_TABS_STORAGE_KEY = 'morrow.tabs';

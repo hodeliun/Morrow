@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as StdMetadataExt;
 #[cfg(windows)]
@@ -31,6 +31,7 @@ const DEFAULT_PAGE_SIZE: usize = 100;
 const MAX_CURSOR_BYTES: usize = 8192;
 const MAX_CURSOR_NAME_BYTES: usize = 1024;
 const MAX_RELATIVE_PATH_BYTES: usize = 4096;
+const MAX_CATALOG_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
 const TEMP_MARK: &str = ".morrow-tmp-";
 const MOVE_MARK: &str = ".morrow-move-";
 #[cfg(windows)]
@@ -85,6 +86,17 @@ pub enum VaultFileActionStatus {
 pub struct VaultFileActionResult {
     pub generation: u64,
     pub status: VaultFileActionStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultImageReadStatus {
+    NotFound,
+    Blocked,
+    InvalidResource,
+    Stale,
+    TooLarge,
+    Unavailable,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -690,6 +702,94 @@ fn action_page_status(status: FilePageStatus) -> VaultFileActionStatus {
     }
 }
 
+fn image_read_action_status(status: VaultFileActionStatus) -> VaultImageReadStatus {
+    match status {
+        VaultFileActionStatus::NotFound => VaultImageReadStatus::NotFound,
+        VaultFileActionStatus::Blocked => VaultImageReadStatus::Blocked,
+        VaultFileActionStatus::InvalidResource => VaultImageReadStatus::InvalidResource,
+        VaultFileActionStatus::Stale => VaultImageReadStatus::Stale,
+        VaultFileActionStatus::Unavailable => VaultImageReadStatus::Unavailable,
+        VaultFileActionStatus::Opened
+        | VaultFileActionStatus::Revealed
+        | VaultFileActionStatus::NoAssociation
+        | VaultFileActionStatus::Failed => VaultImageReadStatus::Failed,
+    }
+}
+
+fn is_image_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "svg"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "heic"
+    )
+}
+
+fn image_read_io_status(error: &io::Error) -> VaultImageReadStatus {
+    match error.kind() {
+        io::ErrorKind::NotFound => VaultImageReadStatus::NotFound,
+        io::ErrorKind::PermissionDenied => VaultImageReadStatus::Blocked,
+        _ => VaultImageReadStatus::Failed,
+    }
+}
+
+/// Reads one image through the same pinned, generation-authorized target used by catalog actions.
+/// The renderer always receives image bytes and never a filesystem URL or document markup.
+pub(crate) fn read_image(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+) -> Result<Vec<u8>, VaultImageReadStatus> {
+    let name = requested
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(VaultImageReadStatus::InvalidResource)?;
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !is_image_extension(&extension) {
+        return Err(VaultImageReadStatus::InvalidResource);
+    }
+
+    let mut target = action_target(snapshot, requested, VaultFileAction::Open)
+        .map_err(image_read_action_status)?;
+    #[cfg(any(unix, windows))]
+    {
+        let file = &mut target._pin._file;
+        let size = file
+            .metadata()
+            .map_err(|error| image_read_io_status(&error))?
+            .len();
+        if size > MAX_CATALOG_IMAGE_BYTES {
+            return Err(VaultImageReadStatus::TooLarge);
+        }
+        let mut data = Vec::with_capacity(size.min(MAX_CATALOG_IMAGE_BYTES) as usize);
+        file.take(MAX_CATALOG_IMAGE_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| image_read_io_status(&error))?;
+        if data.len() as u64 > MAX_CATALOG_IMAGE_BYTES {
+            return Err(VaultImageReadStatus::TooLarge);
+        }
+        Ok(data)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        Err(VaultImageReadStatus::Unavailable)
+    }
+}
+
 #[cfg(unix)]
 fn pin_portable_action_target(
     snapshot: &CatalogSnapshot,
@@ -1053,6 +1153,41 @@ mod tests {
         assert!(!supports_open_extension("exe"));
         assert!(!supports_open_extension("bat"));
         assert!(!supports_open_extension("unknown"));
+    }
+
+    #[test]
+    fn image_reads_are_generation_scoped_path_safe_and_bounded() {
+        let root = test_root("image-read");
+        fs::create_dir_all(root.join("Media")).unwrap();
+        fs::write(root.join("Media/photo.png"), b"image bytes").unwrap();
+        fs::write(root.join("Media/manual.pdf"), b"not an image").unwrap();
+        let huge = fs::File::create(root.join("Media/huge.jpg")).unwrap();
+        huge.set_len(MAX_CATALOG_IMAGE_BYTES + 1).unwrap();
+        let snapshot = snapshot_for(&root, 115);
+
+        assert_eq!(
+            read_image(&snapshot, "Media/photo.png").unwrap(),
+            b"image bytes"
+        );
+        assert_eq!(
+            read_image(&snapshot, "Media/manual.pdf").unwrap_err(),
+            VaultImageReadStatus::InvalidResource
+        );
+        assert_eq!(
+            read_image(&snapshot, "Media/missing.png").unwrap_err(),
+            VaultImageReadStatus::NotFound
+        );
+        assert_eq!(
+            read_image(&snapshot, "../outside.png").unwrap_err(),
+            VaultImageReadStatus::Blocked
+        );
+        assert_eq!(
+            read_image(&snapshot, "Media/huge.jpg").unwrap_err(),
+            VaultImageReadStatus::TooLarge
+        );
+
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn snapshot_for(root: &Path, generation: u64) -> CatalogSnapshot {

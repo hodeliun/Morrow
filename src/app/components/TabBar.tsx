@@ -20,6 +20,7 @@ import {
   LayoutTemplate,
   BookOpen,
   FolderOpen,
+  Image as ImageIcon,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useDeferredValue, useEffect, useRef, useState } from 'react';
@@ -57,6 +58,7 @@ const VIEW_ICONS: Record<string, LucideIcon> = {
   archive: Archive,
   files: Paperclip,
   catalog: FolderOpen,
+  image: ImageIcon,
   tags: Hash,
   review: GraduationCap,
   graph: Network,
@@ -104,6 +106,8 @@ function describe(hash: string, state: WorkspaceState): { title: string; icon: R
   const page = route.name === 'page' ? state.pages[route.id] : undefined;
   if (page) return { title: displayTitle(page), icon: <PageIcon page={page} /> };
   if (route.name === 'page') return { title: t('tabs.missingPage'), icon: <Home size={14} /> };
+  if (route.name === 'image')
+    return { title: route.path.split('/').at(-1) || t('vaultImage.invalid'), icon: <ImageIcon size={14} /> };
   if (route.name === 'tag') return { title: `#${route.tag}`, icon: <Hash size={14} /> };
   if (route.name === 'search' && route.query)
     return { title: `“${route.query}”`, icon: <Search size={14} /> };
@@ -179,6 +183,7 @@ export function TabBar() {
       <div ref={strip} className="tab-strip" role="tablist" aria-label={t('tabs.openTabsAria')}>
         {tabs.map((tab, index) => {
           const main = describe(tab.hash, state);
+          const imageResource = parseRoute(tab.hash).name === 'image';
           const side = tab.side ? describe(tab.side.hash, state) : null;
           const title = side ? `${main.title} | ${side.title}` : main.title;
           return (
@@ -216,7 +221,7 @@ export function TabBar() {
                   <Columns2 size={12} />
                 </span>
               )}
-              {!layoutMode && tabs.length > 1 && !tab.pinned && (
+              {((!layoutMode && tabs.length > 1) || (layoutMode && imageResource)) && !tab.pinned && (
                 <button
                   type="button"
                   className="tab-close"

@@ -552,6 +552,46 @@ describe('saved two-pane session restore', () => {
     expect(storage.setItem).not.toHaveBeenCalled();
   });
 
+  it('opens and closes an image tab in its selected v2 pane while restoring that pane source', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const beforeLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }));
+    const firstRoute = tabs.routeHashForPane('first');
+    const exactLongPath = `${'界'.repeat(1364)}.png`;
+    const { parseRoute, routeHash } = await import('./router');
+    const result = tabs.openImageResourceTab(
+      routeHash({ name: 'image', path: exactLongPath, vaultId: 'image-vault' }),
+      'second',
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const image = state.tabs.find((tab) => tab.hash.startsWith('#/image?'))!;
+    expect(leaves.map(({ id }) => id)).toEqual(beforeLeaves.map(({ id }) => id));
+    expect(leaves.find((leaf) => leaf.id === 'first')?.tabId).toBe('legacy-one');
+    expect(tabs.routeHashForPane('first')).toBe(firstRoute);
+    expect(tabs.routeHashForPane('second')).toBe(image.hash);
+    expect(parseRoute(image.hash)).toMatchObject({
+      name: 'image',
+      path: exactLongPath,
+      vaultId: 'image-vault',
+      originTabId: 'legacy-two',
+    });
+    expect(state.layoutTemplate?.tabs.find((tab) => tab.id === image.id)?.groupId).not.toBe('legacy-two');
+    expect(JSON.parse(storage.values.get(KEY)!).tabs.some((tab: { target: string }) => tab.target === image.hash)).toBe(true);
+
+    tabs.closeTab(image.id);
+    state = tabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(leaves.map(({ id, tabId }) => ({ id, tabId }))).toEqual(beforeLeaves);
+    expect(state.tabs.some((tab) => tab.id === image.id)).toBe(false);
+    expect(state.closed.at(-1)).toBe(image.hash);
+    expect(JSON.parse(storage.values.get(KEY)!).tabs.some((tab: { target: string }) => tab.target === image.hash)).toBe(false);
+  });
+
   it('reopens a v0 single-tab two-column layout with an empty pane, then persists a new group in it', async () => {
     const source = legacyFixture();
     source.tabs.splice(1);
@@ -1327,6 +1367,7 @@ describe('saved two-pane session restore', () => {
 
   it('accepts official local routes including Files, the catalog, and agent deep links', async () => {
     const tabs = await loadTabs();
+    const imageRoute = '#/image?path=Media%2FPhoto.png&vault=vault-test-1';
     for (const route of [
       '#/page/a%20b',
       '#/tags/one/two',
@@ -1334,6 +1375,7 @@ describe('saved two-pane session restore', () => {
       '#/files',
       '#/catalog',
       '#/agent/session%20id',
+      imageRoute,
     ])
       tabs.openTab(route);
 
@@ -1345,6 +1387,7 @@ describe('saved two-pane session restore', () => {
       '#/files',
       '#/catalog',
       '#/agent/session%20id',
+      imageRoute,
     ]);
   });
 

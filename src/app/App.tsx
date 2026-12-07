@@ -17,6 +17,7 @@ import { TemplatesView } from './components/TemplatesView';
 import { JournalView } from './components/JournalView';
 import { FilesView } from './components/FilesView';
 import { VaultCatalogView } from './components/VaultCatalogView';
+import { VaultImageView } from './components/VaultImageView';
 import { commitEditors, ownsUndo, undoRedo } from './editor/commits';
 import { captureFilesToToday, captureToToday, ensureToday, writeAutoBackup } from './operations';
 import { dateKey, findDailyNote } from '../core/daily';
@@ -334,6 +335,8 @@ function viewFor(route: Route, pane: PaneId) {
       return <FilesView />;
     case 'catalog':
       return <VaultCatalogView />;
+    case 'image':
+      return <VaultImageView key={`${route.vaultId}:${route.path}`} path={route.path} vaultId={route.vaultId} />;
     case 'tags':
       return <TagsView />;
     case 'tag':

@@ -39,7 +39,7 @@ static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 #[cfg(test)]
 use crate::vault_catalog::VaultFileActionStatus;
 pub use crate::vault_catalog::{
-    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage,
+    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage, VaultImageReadStatus,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -346,6 +346,32 @@ pub fn list_metadata_page(
     } else {
         vault_catalog::file_page(actual_generation, FilePageStatus::Stale, None)
     }
+}
+
+pub fn read_catalog_image(
+    generation: u64,
+    relative: &str,
+) -> std::result::Result<Vec<u8>, VaultImageReadStatus> {
+    let _transition = SESSION_TRANSITION
+        .lock()
+        .map_err(|_| VaultImageReadStatus::Failed)?;
+    if session_generation() != generation {
+        return Err(VaultImageReadStatus::Stale);
+    }
+    let snapshot = metadata_snapshot(generation).map_err(|status| match status {
+        FilePageStatus::NotFound => VaultImageReadStatus::NotFound,
+        FilePageStatus::Blocked => VaultImageReadStatus::Blocked,
+        FilePageStatus::Unavailable => VaultImageReadStatus::Unavailable,
+        FilePageStatus::Stale => VaultImageReadStatus::Stale,
+        FilePageStatus::IoError | FilePageStatus::Ready | FilePageStatus::Empty => {
+            VaultImageReadStatus::Failed
+        }
+    })?;
+    let bytes = vault_catalog::read_image(&snapshot, relative)?;
+    if session_generation() != generation {
+        return Err(VaultImageReadStatus::Stale);
+    }
+    Ok(bytes)
 }
 
 pub fn act_on_catalog_file(

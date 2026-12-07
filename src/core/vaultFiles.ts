@@ -4,6 +4,7 @@ import { basename, isHiddenPath, isImagePath, isInTrash } from './vault/paths';
 export type VaultFilePropType = 'file' | 'image';
 
 export const MAX_VAULT_FILE_PATH_LENGTH = 500;
+export const MAX_VAULT_CATALOG_IMAGE_PATH_BYTES = 4096;
 
 const SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:/i;
 const WINDOWS_DRIVE_PREFIX = /^[a-z]:/i;
@@ -21,27 +22,31 @@ export type VaultFilePathCheck =
  * Rejects path traversal (`../`), absolute paths (`C:\...`, `/etc/...`), URL schemes (`file://`,
  * `javascript:`, `https:`), backslashes, control characters, and hidden `.morrow`/`.trash` paths.
  */
-export function validateVaultFilePath(raw: string): VaultFilePathCheck {
+function validateRelativeVaultFilePath(
+  raw: string,
+  options: { readonly trim: boolean; readonly maxLength: number; readonly measureBytes?: boolean },
+): VaultFilePathCheck {
   if (/[\0\r\n\t]/.test(raw)) return { ok: false, reason: 'unsafe' };
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false, reason: 'empty' };
-  if (trimmed.length > MAX_VAULT_FILE_PATH_LENGTH) return { ok: false, reason: 'too-long' };
+  const value = options.trim ? raw.trim() : raw;
+  if (!value) return { ok: false, reason: 'empty' };
+  const length = options.measureBytes ? new TextEncoder().encode(value).byteLength : value.length;
+  if (length > options.maxLength) return { ok: false, reason: 'too-long' };
   if (
-    trimmed.includes('\\') ||
-    trimmed.startsWith('/') ||
-    SCHEME_PREFIX.test(trimmed) ||
-    WINDOWS_DRIVE_PREFIX.test(trimmed)
+    value.includes('\\') ||
+    value.startsWith('/') ||
+    SCHEME_PREFIX.test(value) ||
+    WINDOWS_DRIVE_PREFIX.test(value)
   ) {
     return { ok: false, reason: 'unsafe' };
   }
-  const segments = trimmed.split('/');
+  const segments = value.split('/');
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
     return { ok: false, reason: 'unsafe' };
   }
-  if (isHiddenPath(trimmed) || isInTrash(trimmed)) return { ok: false, reason: 'unsafe' };
+  if (isHiddenPath(value) || isInTrash(value)) return { ok: false, reason: 'unsafe' };
 
   try {
-    const decoded = decodeURIComponent(trimmed);
+    const decoded = decodeURIComponent(value);
     if (
       /[\0\r\n\t\\]/.test(decoded) ||
       decoded.startsWith('/') ||
@@ -57,7 +62,20 @@ export function validateVaultFilePath(raw: string): VaultFilePathCheck {
     // Non-URI percent characters in literal file names stay valid as long as raw segments are safe.
   }
 
-  return { ok: true, value: trimmed };
+  return { ok: true, value };
+}
+
+export function validateVaultFilePath(raw: string): VaultFilePathCheck {
+  return validateRelativeVaultFilePath(raw, { trim: true, maxLength: MAX_VAULT_FILE_PATH_LENGTH });
+}
+
+/** Validate an exact catalog image path against the native bridge's UTF-8 byte limit. */
+export function validateVaultCatalogImagePath(raw: string): VaultFilePathCheck {
+  return validateRelativeVaultFilePath(raw, {
+    trim: false,
+    maxLength: MAX_VAULT_CATALOG_IMAGE_PATH_BYTES,
+    measureBytes: true,
+  });
 }
 
 export function vaultFileLabel(path: string): string {

@@ -8,6 +8,7 @@ import type {
   DesktopBridge,
   VaultFileActionResult,
   VaultFilePage,
+  VaultImageReadStatus,
 } from './desktop';
 import type { OpenApplication } from './fileOpening';
 import { createVaultFilePageSession, usesLegacyMobileSystemOpen } from './vaultCatalogBridge';
@@ -70,6 +71,16 @@ const MIME: Record<string, string> = {
 const mimeOfName = (name: string) =>
   MIME[name.split('.').pop()?.toLowerCase() ?? ''] ?? 'application/octet-stream';
 
+function imageReadStatus(error: unknown): VaultImageReadStatus {
+  const message = String(error).toLowerCase();
+  for (const status of ['notfound', 'blocked', 'invalidresource', 'stale', 'toolarge', 'unavailable'] as const) {
+    if (message.includes(`morrow-image:${status}`))
+      return status === 'notfound' ? 'notFound' : status === 'invalidresource' ? 'invalidResource' :
+        status === 'toolarge' ? 'tooLarge' : status;
+  }
+  return 'failed';
+}
+
 async function bytesOrNull(command: string, args: Record<string, unknown>): Promise<Uint8Array | null> {
   try {
     return new Uint8Array(await invoke<ArrayBuffer>(command, args));
@@ -112,6 +123,17 @@ export function tauriBridge(): DesktopBridge | null {
             action: request.action,
             applicationId: request.applicationId,
           }),
+    async (request) => {
+      try {
+        const data = await invoke<ArrayBuffer>('vault_catalog_read_image', {
+          path: request.path,
+          generation: request.generation,
+        });
+        return { status: 'ready', data: new Uint8Array(data) };
+      } catch (error) {
+        return { status: imageReadStatus(error), data: null };
+      }
+    },
   );
   const run = (id: string) =>
     Promise.all([...listeners].map((listener) => Promise.resolve(listener(id)).catch(() => undefined)));
@@ -330,6 +352,8 @@ export function tauriBridge(): DesktopBridge | null {
         vaultFilePages.listFilesPage(directory, cursor, limit),
       actOnFile: (path, generation, action, applicationId) =>
         vaultFilePages.actOnFile(path, generation, action, applicationId),
+      readCatalogImage: (path, generation) => vaultFilePages.readImageAtGeneration(path, generation),
+      subscribeGeneration: (listener) => vaultFilePages.subscribeGeneration(listener),
       listOpenApplications: (extension) => invoke<OpenApplication[]>('vault_open_applications', { extension }),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing
       reveal: (path) =>

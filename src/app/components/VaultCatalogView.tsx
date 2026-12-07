@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { validateVaultCatalogImagePath } from '../../core/vaultFiles';
 import { t } from '../i18n';
 import { desktop } from '../platform/desktop';
 import type {
@@ -8,8 +9,10 @@ import type {
   VaultFileMetadata,
 } from '../platform/desktop';
 import { getPreferences } from '../platform/preferences';
-import { resolveFileOpenRoute } from '../platform/fileOpening';
+import { internalViewerForExtension, resolveFileOpenRoute } from '../platform/fileOpening';
 import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
+import { routeHash } from '../router';
+import { openImageResourceTab, usePane } from '../tabs';
 import { TopBar } from './TopBar';
 
 // The catalog acts on listed files only through the generation-bound host capability.
@@ -34,6 +37,7 @@ type FileActionState = {
   action: VaultFileAction;
   status: VaultFileActionStatus | 'running';
   applicationUnavailable?: boolean;
+  invalidImagePath?: boolean;
   identity: string;
   generation: number;
 };
@@ -57,7 +61,15 @@ function supportsFileActions(entry: VaultFileMetadata): boolean {
   return entry.kind === 'file' && ['docx', 'psd'].includes(extensionOf(entry.path));
 }
 
-function actionStatusText(status: FileActionState['status'], applicationUnavailable = false): string {
+function supportsOpenAction(entry: VaultFileMetadata): boolean {
+  return supportsFileActions(entry) || (entry.kind === 'file' && internalViewerForExtension(entry.path) === 'image');
+}
+
+function actionStatusText(
+  status: FileActionState['status'],
+  applicationUnavailable = false,
+  invalidImagePath = false,
+): string {
   switch (status) {
     case 'running':
       return t('vaultCatalog.actionRunning');
@@ -66,7 +78,7 @@ function actionStatusText(status: FileActionState['status'], applicationUnavaila
     case 'blocked':
       return t('vaultCatalog.actionBlocked');
     case 'invalidResource':
-      return t('vaultCatalog.invalidResource');
+      return invalidImagePath ? t('vaultCatalog.invalidImagePath') : t('vaultCatalog.invalidResource');
     case 'stale':
       return t('vaultCatalog.actionStale');
     case 'noAssociation':
@@ -84,6 +96,7 @@ function actionStatusText(status: FileActionState['status'], applicationUnavaila
 }
 
 export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
+  const pane = usePane();
   const bridge = vault === undefined ? (desktop?.vault ?? null) : vault;
   const model = useMemo(
     () =>
@@ -227,13 +240,17 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
     const entry = visibleCatalog?.availableEntries.find((candidate) => candidate.path === path);
     const identityId = activeIdentity?.id;
     const act = bridge?.actOnFile;
+    const route = action === 'open'
+      ? resolveFileOpenRoute(path, getPreferences().fileOpenPreferences)
+      : null;
+    const opensInternalImage = route?.preference.mode === 'internal' && route.internalViewer === 'image';
     if (
-      !act ||
       !identityId ||
       generation === null ||
       generation === undefined ||
       !entry ||
-      !supportsFileActions(entry)
+      (action === 'open' ? !supportsOpenAction(entry) : !supportsFileActions(entry)) ||
+      (!act && !opensInternalImage)
     ) {
       setFileAction({
         path,
@@ -245,11 +262,38 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
       return;
     }
 
+    if (opensInternalImage) {
+      const checkedPath = validateVaultCatalogImagePath(path);
+      if (!checkedPath.ok) {
+        setFileAction({
+          path,
+          action,
+          status: 'invalidResource',
+          invalidImagePath: true,
+          identity: identityId,
+          generation,
+        });
+        return;
+      }
+      const hash = routeHash({ name: 'image', path: checkedPath.value, vaultId: identityId });
+      const result = openImageResourceTab(hash, pane);
+      if (result !== 'opened') {
+        setFileAction({
+          path,
+          action,
+          status: result === 'invalid' ? 'invalidResource' : 'unavailable',
+          ...(result === 'invalid' ? { invalidImagePath: true } : {}),
+          identity: identityId,
+          generation,
+        });
+        return;
+      }
+      setFileAction(null);
+      return;
+    }
+
     const token = ++fileActionToken.current;
     setFileAction({ path, action, status: 'running', identity: identityId, generation });
-    const route = action === 'open'
-      ? resolveFileOpenRoute(path, getPreferences().fileOpenPreferences)
-      : null;
     const preference = route?.preference ?? null;
     let result: Awaited<ReturnType<NonNullable<VaultCatalogBridge['actOnFile']>>>;
     if (route?.preference.mode === 'internal') {
@@ -257,6 +301,8 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
       // attachment router, which has a WorkspaceSession and can bind reads to that session.
       result = { generation, status: 'unavailable' };
     } else if (preference?.mode === 'application' && !preference.applicationId) {
+      result = { generation, status: 'unavailable' };
+    } else if (!act) {
       result = { generation, status: 'unavailable' };
     } else {
       try {
@@ -419,10 +465,10 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                 >
                   <p>
                     {currentFileAction.path.slice(currentFileAction.path.lastIndexOf('/') + 1)}:{' '}
-                    {actionStatusText(currentFileAction.status, currentFileAction.applicationUnavailable)}
+                    {actionStatusText(currentFileAction.status, currentFileAction.applicationUnavailable, currentFileAction.invalidImagePath)}
                   </p>
                   {(currentFileAction.status === 'notFound' ||
-                    currentFileAction.status === 'invalidResource' ||
+                    (currentFileAction.status === 'invalidResource' && !currentFileAction.invalidImagePath) ||
                     currentFileAction.status === 'stale') && (
                     <button
                       type="button"
@@ -461,7 +507,7 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                       {entry.kind === 'folder' && (
                         <span className="vault-catalog-entry-kind">{t('vaultCatalog.folder')}</span>
                       )}
-                      {supportsFileActions(entry) && (
+                      {supportsOpenAction(entry) && (
                         <span className="vault-catalog-entry-actions">
                           <button
                             type="button"
@@ -473,16 +519,18 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                           >
                             {t('vaultCatalog.openFile')}
                           </button>
-                          <button
-                            type="button"
-                            className="button small"
-                            data-testid="vault-catalog-reveal-file"
-                            aria-label={`${t('vaultCatalog.revealFile')}: ${entry.name}`}
-                            disabled={currentFileAction?.status === 'running'}
-                            onClick={() => void runFileAction(entry.path, 'reveal')}
-                          >
-                            {t('vaultCatalog.revealFile')}
-                          </button>
+                          {supportsFileActions(entry) && (
+                            <button
+                              type="button"
+                              className="button small"
+                              data-testid="vault-catalog-reveal-file"
+                              aria-label={`${t('vaultCatalog.revealFile')}: ${entry.name}`}
+                              disabled={currentFileAction?.status === 'running'}
+                              onClick={() => void runFileAction(entry.path, 'reveal')}
+                            >
+                              {t('vaultCatalog.revealFile')}
+                            </button>
+                          )}
                         </span>
                       )}
                     </li>

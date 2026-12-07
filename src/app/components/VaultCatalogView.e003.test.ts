@@ -15,6 +15,8 @@ import type {
   VaultFilePage,
 } from '../platform/desktop';
 import { getPreferences, setPreferences } from '../platform/preferences';
+import { parseRoute } from '../router';
+import { getTabs } from '../tabs';
 import { VaultCatalogView } from './VaultCatalogView';
 import type { VaultCatalogBridge } from './VaultCatalogView';
 
@@ -207,7 +209,7 @@ describe('integrated vault catalog view', () => {
         (item) => item.dataset.filePath,
       ),
     ).toEqual(['Photo-plan.png']);
-    expect(view.container.querySelector('[data-testid="vault-catalog-entry"] button')).toBeNull();
+    expect(view.container.querySelector('[data-testid="vault-catalog-open-file"]')).not.toBeNull();
   });
 
   it('shows no matches instead of an empty folder and keeps available filter choices', async () => {
@@ -434,6 +436,97 @@ describe('integrated vault catalog view', () => {
       .toBe('unavailable');
     expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.textContent)
       .toContain(t('vaultCatalog.actionUnavailable'));
+  });
+
+  it('opens an internal image as its own tab while keeping the catalog file outside note storage', async () => {
+    setPreferences({ fileOpenPreferences: { png: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-image-vault', name: 'Image vault' }),
+      listFilesPage: async () => page(61, [entry(' Photo.png')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const storedFilesBefore = await session!.listVaultFiles();
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    const tabs = getTabs();
+    const activeTab = tabs.tabs.find((tab) => tab.id === tabs.active);
+    expect(tabs.tabs).toHaveLength(tabsBefore + 1);
+    expect(parseRoute(activeTab?.hash ?? '')).toEqual({
+      name: 'image',
+      path: ' Photo.png',
+      vaultId: 'catalog-image-vault',
+    });
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('shows an invalid image path in the catalog instead of silently navigating home', async () => {
+    setPreferences({ fileOpenPreferences: { png: { mode: 'internal' } } });
+    const path = `Media/${'x'.repeat(4096)}.png`;
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-image-too-long', name: 'Image vault' }),
+      listFilesPage: async () => page(63, [entry(path)]),
+      actOnFile: vi.fn(async (_path: string, generation: number) => ({
+        generation,
+        status: 'opened' as const,
+      })),
+    };
+    const tabsBefore = getTabs();
+    const activeBefore = tabsBefore.tabs.find((tab) => tab.id === tabsBefore.active)?.hash;
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    const status = view.container.querySelector('[data-testid="vault-catalog-file-action-status"]');
+    expect(status?.getAttribute('data-action-status')).toBe('invalidResource');
+    expect(status?.textContent).toContain(t('vaultCatalog.invalidImagePath'));
+    expect(getTabs().tabs).toHaveLength(tabsBefore.tabs.length);
+    expect(getTabs().tabs.find((tab) => tab.id === getTabs().active)?.hash).toBe(activeBefore);
+    expect(vault.actOnFile).not.toHaveBeenCalled();
+  });
+
+  it('preserves a saved application route for images instead of forcing the internal viewer', async () => {
+    const applicationId = 'OpenWith.ImageEditor';
+    setPreferences({ fileOpenPreferences: { png: { mode: 'application', applicationId } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-image-app', name: 'Image vault' }),
+      listFilesPage: async () => page(62, [entry('Media/Photo.png')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).toHaveBeenCalledWith('Media/Photo.png', 62, 'open', applicationId);
+    expect(getTabs().tabs).toHaveLength(tabsBefore);
+    expect(getPreferences().fileOpenPreferences.png).toEqual({ mode: 'application', applicationId });
   });
 
   it('keeps session-unavailable feedback for a system open route', async () => {

@@ -49,6 +49,22 @@ export interface VaultFileActionResult {
   status: VaultFileActionStatus;
 }
 
+export type VaultImageReadStatus =
+  | 'ready'
+  | 'notFound'
+  | 'blocked'
+  | 'invalidResource'
+  | 'stale'
+  | 'tooLarge'
+  | 'unavailable'
+  | 'failed';
+
+export interface VaultImageReadResult {
+  generation: number;
+  status: VaultImageReadStatus;
+  data: Uint8Array | null;
+}
+
 export interface DesktopVaultApi {
   state(): Promise<{
     current: string | null;
@@ -83,6 +99,9 @@ export interface DesktopVaultApi {
     action: VaultFileAction,
     applicationId?: string,
   ): Promise<VaultFileActionResult>;
+  // Reads one supported image from the catalog capability bound to the listed generation.
+  readCatalogImage?(path: string, generation: number): Promise<VaultImageReadResult>;
+  subscribeGeneration?(listener: () => void): () => void;
   listOpenApplications?(extension: string): Promise<OpenApplication[]>;
   reveal(path?: string): Promise<void>;
   currentGeneration?(): number | null;
