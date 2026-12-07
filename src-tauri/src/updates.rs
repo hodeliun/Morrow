@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 const LATEST: &str = "https://api.github.com/repos/Aarav2709/Morrow/releases/latest";
+const AUTOMATIC_UPDATES_ENABLED: bool = !cfg!(feature = "candidate");
 
 #[derive(Clone)]
 struct Asset {
@@ -99,6 +100,10 @@ fn client() -> reqwest::Client {
 }
 
 pub async fn check() -> Result<Value, String> {
+    if !AUTOMATIC_UPDATES_ENABLED {
+        *LATEST_ASSET.lock().map_err(|e| e.to_string())? = None;
+        return Err("Automatic updates are disabled for candidate builds.".into());
+    }
     let response = client()
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
@@ -143,6 +148,9 @@ pub async fn install<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     on_progress: impl Fn(f64),
 ) -> Result<(), String> {
+    if !AUTOMATIC_UPDATES_ENABLED {
+        return Err("Candidate builds do not install updates automatically.".into());
+    }
     let asset = LATEST_ASSET
         .lock()
         .map_err(|e| e.to_string())?
@@ -215,7 +223,12 @@ pub async fn install<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{is_newer, AUTOMATIC_UPDATES_ENABLED};
+
+    #[test]
+    fn candidate_builds_do_not_follow_the_stable_update_channel() {
+        assert_eq!(AUTOMATIC_UPDATES_ENABLED, !cfg!(feature = "candidate"));
+    }
 
     #[test]
     fn compares_versions() {

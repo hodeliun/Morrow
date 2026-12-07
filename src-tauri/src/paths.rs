@@ -16,16 +16,42 @@ pub fn set_documents_dir(dir: Option<PathBuf>) {
 }
 
 pub fn init_data_dir(fallback: Option<PathBuf>) {
-    let dir = (cfg!(debug_assertions))
+    let debug_override = (cfg!(debug_assertions))
         .then(|| std::env::var_os("MORROW_USER_DATA").map(PathBuf::from))
-        .flatten()
-        // a phone has no home folder an app may write to, only the place the system gives the app
-        .or_else(|| if cfg!(mobile) { fallback.clone() } else { None })
-        .or_else(|| dirs::config_dir().map(|dir| dir.join("Morrow")))
-        .or(fallback)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .flatten();
+    let dir = select_data_dir(
+        debug_override,
+        fallback,
+        dirs::config_dir(),
+        cfg!(mobile),
+        cfg!(feature = "candidate"),
+    );
     let _ = std::fs::create_dir_all(&dir);
     let _ = DATA_DIR.set(dir);
+}
+
+fn select_data_dir(
+    debug_override: Option<PathBuf>,
+    fallback: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    mobile: bool,
+    candidate: bool,
+) -> PathBuf {
+    if candidate {
+        return debug_override
+            .or_else(|| fallback.map(|dir| dir.join("Morrow Candidate")))
+            .or_else(|| config_dir.map(|dir| dir.join("Morrow Candidate")))
+            .or_else(|| dirs::home_dir().map(|dir| dir.join(".morrow-candidate")))
+            .unwrap_or_else(|| std::env::temp_dir().join("morrow-candidate"));
+    }
+
+    debug_override
+        // Stable mobile uses Tauri's app-scoped location; stable desktop keeps the legacy Morrow
+        // directory so existing settings and vault lists carry over.
+        .or_else(|| mobile.then(|| fallback.clone()).flatten())
+        .or_else(|| config_dir.map(|dir| dir.join("Morrow")))
+        .or(fallback)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn data_dir() -> PathBuf {
@@ -33,6 +59,11 @@ pub fn data_dir() -> PathBuf {
         .get()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(any(feature = "candidate", test))]
+pub fn candidate_documents_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("Morrow Candidate").join("Vaults")
 }
 
 pub fn documents_dir() -> PathBuf {
@@ -103,6 +134,62 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_data_dir;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn candidate_uses_identifier_scoped_config_dir() {
+        let selected = select_data_dir(
+            None,
+            Some(PathBuf::from("candidate-config")),
+            Some(PathBuf::from("legacy-config")),
+            false,
+            true,
+        );
+        assert_eq!(selected, PathBuf::from("candidate-config/Morrow Candidate"));
+    }
+
+    #[test]
+    fn candidate_falls_back_to_a_separate_directory_when_tauri_path_is_unavailable() {
+        let selected = select_data_dir(None, None, Some(PathBuf::from("user-config")), false, true);
+        assert_eq!(selected, PathBuf::from("user-config/Morrow Candidate"));
+    }
+
+    #[test]
+    fn stable_desktop_keeps_legacy_config_dir() {
+        let selected = select_data_dir(
+            None,
+            Some(PathBuf::from("stable-tauri-config")),
+            Some(PathBuf::from("legacy-config")),
+            false,
+            false,
+        );
+        assert_eq!(selected, PathBuf::from("legacy-config/Morrow"));
+    }
+
+    #[test]
+    fn debug_override_still_takes_precedence() {
+        let selected = select_data_dir(
+            Some(PathBuf::from("synthetic-profile")),
+            Some(PathBuf::from("candidate-config")),
+            Some(PathBuf::from("legacy-config")),
+            false,
+            true,
+        );
+        assert_eq!(selected, PathBuf::from("synthetic-profile"));
+    }
+
+    #[test]
+    fn candidate_default_vaults_stay_below_the_app_data_folder() {
+        assert_eq!(
+            super::candidate_documents_dir(Path::new("app-data")),
+            PathBuf::from("app-data/Morrow Candidate/Vaults")
+        );
+    }
 }
 
 // a name safe to save as a file on every system
