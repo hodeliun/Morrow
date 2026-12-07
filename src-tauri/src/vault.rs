@@ -36,8 +36,10 @@ static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
 type HashCache = HashMap<PathBuf, (u64, f64, String)>;
 static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 
+#[cfg(test)]
+use crate::vault_catalog::VaultFileActionStatus;
 pub use crate::vault_catalog::{
-    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFileActionStatus, VaultFilePage,
+    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -1587,11 +1589,26 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(first_action.status, VaultFileActionStatus::Opened);
-        assert_eq!(launched.len(), 1);
+        #[cfg(windows)]
+        {
+            assert_eq!(first_action.status, VaultFileActionStatus::Opened);
+            assert_eq!(
+                launched,
+                vec![(first_root.join("Manual.docx"), VaultFileAction::Open)]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(first_action.status, VaultFileActionStatus::Unavailable);
+            assert!(
+                launched.is_empty(),
+                "unsupported platforms never call the launcher"
+            );
+        }
 
         let second_generation = open(&second_root.to_string_lossy(), |_| {}).unwrap();
         assert_ne!(first_generation, second_generation);
+        let launched_before_stale = launched.len();
         let stale_on_b = act_on_catalog_file(
             first_generation,
             "Manual.docx",
@@ -1616,7 +1633,11 @@ mod tests {
             },
         );
         assert_eq!(stale_after_return_to_a.status, VaultFileActionStatus::Stale);
-        assert_eq!(launched.len(), 1, "stale requests never reach the launcher");
+        assert_eq!(
+            launched.len(),
+            launched_before_stale,
+            "stale requests never reach the launcher"
+        );
 
         close();
         fs::remove_dir_all(parent).unwrap();
