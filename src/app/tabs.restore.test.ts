@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PageId } from '../core/model';
+import { webTabIdFromHash } from './routeIds';
 
 const KEY = 'morrow.tabs';
 
@@ -1954,5 +1955,150 @@ describe('saved two-pane session restore', () => {
     expect(readingPlaces.readingPlace('A' as PageId, context(movedOwner))?.scroll).toBe(99);
     expect(readingPlaces.readingPlace('A' as PageId, context(movedDuplicate))?.scroll).toBe(74);
     expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(74);
+  });
+
+  it('restores repeated web handles as distinct pane identities while preserving each history', async () => {
+    const identity = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const webHash = `#/web/${identity}`;
+    const encodedHash = `#/web/%30${identity.slice(1)}`;
+    const emptyQueryHash = `${webHash}?`;
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [
+          {
+            id: 'tab-one',
+            hash: webHash,
+            back: ['#/page/before-main', encodedHash],
+            forward: ['#/page/after-main'],
+            side: { hash: emptyQueryHash, back: [webHash], forward: ['#/page/after-side'] },
+          },
+          { id: 'tab-two', hash: emptyQueryHash, back: ['#/page/before-other'], forward: [], side: null },
+        ],
+        active: 'tab-one',
+        pane: 'main',
+        closed: [webHash],
+      }),
+    );
+
+    const tabs = await loadTabs();
+    const restored = tabs.getTabs().tabs;
+    const main = restored.find((tab) => tab.id === 'tab-one')!;
+    const sideId = main.side!.hash.slice('#/web/'.length);
+    const otherId = restored.find((tab) => tab.id === 'tab-two')!.hash.slice('#/web/'.length);
+
+    expect(main.hash).toBe(webHash);
+    expect(main.back).toEqual(['#/page/before-main', webHash]);
+    expect(main.forward).toEqual(['#/page/after-main']);
+    expect(main.side).toEqual({
+      hash: `#/web/${sideId}`,
+      back: [`#/web/${sideId}`],
+      forward: ['#/page/after-side'],
+    });
+    expect(sideId).not.toBe(identity);
+    expect(sideId).not.toContain('?');
+    expect(otherId).not.toBe(identity);
+    expect(otherId).not.toContain('?');
+    expect(otherId).not.toBe(sideId);
+    expect(new Set([main.hash, ...main.back].map(webTabIdFromHash).filter(Boolean)).size).toBe(1);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('canonicalizes encoded web handles in v1 and v2 histories without changing non-web routes', async () => {
+    const identity = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const webHash = `#/web/${identity}`;
+    const emptyQueryHash = `${webHash}?`;
+
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [{ id: 'v1-tab', hash: emptyQueryHash, back: [webHash], forward: ['#/page/v1-kept'], side: null }],
+        active: 'v1-tab',
+        pane: 'main',
+        closed: [],
+      }),
+    );
+    let tabs = await loadTabs();
+    let restored = tabs.getTabs().tabs[0]!;
+    expect(restored.hash).toBe(webHash);
+    expect(restored.back).toEqual([webHash]);
+    expect(restored.forward).toEqual(['#/page/v1-kept']);
+    expect(new Set([restored.hash, ...restored.back].map(webTabIdFromHash).filter(Boolean)).size).toBe(1);
+
+    const v2 = JSON.parse(singlePaneV2Fixture()) as {
+      tabs: Array<{ target: string; back: string[] }>;
+    };
+    v2.tabs[0]!.target = emptyQueryHash;
+    v2.tabs[0]!.back = [webHash, '#/page/v2-kept'];
+    storage.values.set(KEY, JSON.stringify(v2));
+    tabs = await loadTabs();
+    restored = tabs.getTabs().tabs[0]!;
+    expect(restored.hash).toBe(webHash);
+    expect(restored.back).toEqual([webHash, '#/page/v2-kept']);
+    expect(tabs.getTabs().layoutTemplate?.tabs[0]?.target).toBe(webHash);
+    expect(new Set([restored.hash, ...restored.back].map(webTabIdFromHash).filter(Boolean)).size).toBe(1);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('refuses duplicate and split requests that would share a web child, including history handles', async () => {
+    const tabs = await loadTabs();
+    const stop = tabs.startTabs();
+    const webHash = '#/web/0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+
+    expect(tabs.openTab(webHash)).toBe(true);
+    const active = tabs.getTabs().tabs.find((tab) => tab.id === tabs.getTabs().active)!;
+    expect(active.hash).toBe(webHash);
+    expect(tabs.openTab(webHash)).toBe(false);
+    expect(tabs.openSide()).toBe(false);
+    expect(active.side).toBeNull();
+
+    tabs.showInMain('#/page/after-web');
+    expect(tabs.getTabs().tabs.find((tab) => tab.id === tabs.getTabs().active)?.back).toContain(webHash);
+    expect(tabs.openTab(webHash)).toBe(false);
+
+    expect(tabs.openTab('#/page/normal-page')).toBe(true);
+    expect(tabs.openSide('#/page/normal-side')).toBe(true);
+    stop();
+  });
+
+  it('reopens a closed web handle with a fresh identity when its old history is still live', async () => {
+    const identity = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const webHash = `#/web/${identity}`;
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [{ id: 'active', hash: '#/page/current', back: [webHash], forward: [], side: null }],
+        active: 'active',
+        pane: 'main',
+        closed: [webHash],
+      }),
+    );
+
+    const tabs = await loadTabs();
+    tabs.reopenClosedTab();
+    const reopened = tabs.getTabs().tabs.find((tab) => tab.id === tabs.getTabs().active)!;
+    expect(reopened.hash.startsWith('#/web/')).toBe(true);
+    expect(reopened.hash).not.toBe(webHash);
+    expect(tabs.getTabs().tabs.find((tab) => tab.id === 'active')?.back).toContain(webHash);
+    expect(tabs.getTabs().closed).toEqual([]);
+  });
+
+  it('normalizes repeated web handles across a restored multi-pane tree', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      tabs: Array<{ id: string; target: string }>;
+    };
+    const webHash = '#/web/0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    snapshot.tabs[0]!.target = webHash;
+    snapshot.tabs[1]!.target = webHash.replace('/web/0', '/web/%30');
+    snapshot.tabs[2]!.target = webHash;
+    storage.values.set(KEY, JSON.stringify(snapshot));
+
+    const tabs = await loadTabs();
+    const identities = tabs.getTabs().layoutTemplate!.tabs.map((tab) =>
+      tab.target.slice('#/web/'.length),
+    );
+    expect(new Set(identities).size).toBe(4);
+    expect(identities[0]).toBe('0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1');
+    expect(storage.setItem).not.toHaveBeenCalled();
   });
 });

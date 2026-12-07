@@ -415,9 +415,35 @@ export interface DesktopAcpApi {
   onEvent(listener: (event: AcpEvent) => void): () => void;
 }
 
+export interface BrowserTabBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserTabEvent {
+  tabId: string;
+  url: string | null;
+  title: string | null;
+}
+
+export interface DesktopBrowserTabsApi {
+  open(tabId: string, address: string, bounds: BrowserTabBounds): Promise<{ url: string }>;
+  navigate(tabId: string, address: string): Promise<{ url: string }>;
+  show(tabId: string, bounds: BrowserTabBounds): Promise<void>;
+  hide(tabId: string): Promise<void>;
+  back(tabId: string): Promise<void>;
+  forward(tabId: string): Promise<void>;
+  reload(tabId: string): Promise<void>;
+  close(tabId: string): Promise<void>;
+  onEvent(listener: (event: BrowserTabEvent) => void): () => void;
+}
+
 export interface DesktopBridge {
   assistant?: DesktopAssistantApi;
   acp?: DesktopAcpApi;
+  browserTabs?: DesktopBrowserTabsApi;
   updates?: DesktopUpdatesApi;
   mcp?: DesktopMcpApi;
   vault?: DesktopVaultApi;

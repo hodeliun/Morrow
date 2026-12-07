@@ -33,6 +33,7 @@ import type { CurrentTabsSnapshot, LegacyTabsSnapshot, PaneTabsWriteResult } fro
 import { clearReadingPlaceInstances, setReadingPlaceInstanceTargets } from './readingPlace';
 import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../core/vaultFiles';
 import { internalViewerForExtension } from './platform/fileOpening';
+import { canonicalizeWebTabHash, parseWebTabHash, webTabIdFromHash } from './routeIds';
 
 export type PaneId = string;
 
@@ -135,19 +136,26 @@ function stateMetadata(
   };
 }
 
-function isLocalRouteHash(hash: string): boolean {
+export function isLocalRouteHash(hash: string): boolean {
   if (!hash.startsWith('#/') || hash.includes('#', 1)) return false;
-  try {
-    decodeURIComponent(hash);
-  } catch {
-    return false;
-  }
 
   const queryAt = hash.indexOf('?');
   const path = queryAt < 0 ? hash.slice(2) : hash.slice(2, queryAt);
   const query = queryAt < 0 ? '' : hash.slice(queryAt + 1);
   const rawSegments = path ? path.split('/') : [];
   if (rawSegments.some((segment) => !segment)) return false;
+  let rawName: string;
+  try {
+    rawName = decodeURIComponent(rawSegments[0] ?? '');
+  } catch {
+    return false;
+  }
+  if (rawName === 'web') return parseWebTabHash(hash) !== null;
+  try {
+    decodeURIComponent(hash);
+  } catch {
+    return false;
+  }
   const segments = rawSegments.map((segment) => decodeURIComponent(segment));
   const name = segments[0];
   const params = new URLSearchParams(query);
@@ -256,6 +264,134 @@ function validCurrentTargets(snapshot: CurrentTabsSnapshot): boolean {
       validHistoryTargets({ hash: tab.target, back: [...tab.back], forward: [...tab.forward] }),
     ) && snapshot.closed.every(isLocalRouteHash)
   );
+}
+
+function normalizeWebHistory(
+  history: PaneHistory,
+  usedIds: Set<string>,
+): PaneHistory {
+  const canonical: PaneHistory = {
+    ...history,
+    hash: canonicalizeWebTabHash(history.hash),
+    back: history.back.map(canonicalizeWebTabHash),
+    forward: history.forward.map(canonicalizeWebTabHash),
+  };
+  const ids = [...new Set([canonical.hash, ...canonical.back, ...canonical.forward]
+    .map(webTabIdFromHash)
+    .filter((id): id is string => id !== null))];
+  const reservedIds = new Set(ids);
+  const replacements = new Map<string, string>();
+  for (const id of ids) {
+    if (!usedIds.has(id)) {
+      usedIds.add(id);
+      continue;
+    }
+    let replacement = crypto.randomUUID().toLowerCase();
+    while (usedIds.has(replacement) || reservedIds.has(replacement))
+      replacement = crypto.randomUUID().toLowerCase();
+    replacements.set(id, replacement);
+    usedIds.add(replacement);
+    reservedIds.add(replacement);
+  }
+  if (replacements.size === 0) return canonical;
+  const remap = (hash: string) => {
+    const value = canonicalizeWebTabHash(hash);
+    const id = webTabIdFromHash(value);
+    const replacement = id ? replacements.get(id) : undefined;
+    return id && replacement ? value.replace(id, replacement) : value;
+  };
+  return {
+    ...canonical,
+    hash: remap(canonical.hash),
+    back: canonical.back.map(remap),
+    forward: canonical.forward.map(remap),
+  };
+}
+
+function normalizeUniqueWebTabIds(value: TabState): TabState {
+  const primaryId = value.layoutMode && value.layoutTemplate
+    ? visiblePaneLeaves(value.layoutTemplate).find((leaf) => leaf.id === layoutPrimaryPane(value))?.tabId
+    : value.active;
+  const orderedTabs = [...value.tabs].sort((left, right) =>
+    left.id === primaryId ? -1 : right.id === primaryId ? 1 : 0,
+  );
+  const usedIds = new Set<string>();
+  const normalizedById = new Map<string, Tab>();
+  for (const tab of orderedTabs) {
+    const main = normalizeWebHistory(tab, usedIds);
+    const side = tab.side ? normalizeWebHistory(tab.side, usedIds) : null;
+    normalizedById.set(tab.id, { ...tab, ...main, side });
+  }
+  const tabs = value.tabs.map((tab) => normalizedById.get(tab.id) ?? tab);
+  const normalizeLayoutTabs = (layout: PaneLayout<PaneTabInstance<string>>) => layout.tabs.map((instance) => {
+    const tab = normalizedById.get(instance.id);
+    if (tab)
+      return {
+        ...instance,
+        target: tab.hash,
+        back: [...tab.back],
+        forward: [...tab.forward],
+      };
+    const history = normalizeWebHistory(instanceHistory(instance), usedIds);
+    return {
+      ...instance,
+      target: history.hash,
+      back: [...history.back],
+      forward: [...history.forward],
+    };
+  });
+  if (!value.layoutMode) {
+    return {
+      ...value,
+      tabs,
+      layoutTemplate: value.layoutTemplate
+        ? { ...value.layoutTemplate, tabs: normalizeLayoutTabs(value.layoutTemplate) }
+        : null,
+    };
+  }
+  if (!value.layoutTemplate) return { ...value, tabs };
+
+  const layoutTabs = normalizeLayoutTabs(value.layoutTemplate);
+  const runtimePaneTargets = Object.fromEntries(
+    Object.entries(value.runtimePaneTargets).map(([paneId, target]) => {
+      const normalized = normalizedById.get(target.id) ?? {
+        ...target,
+        ...normalizeWebHistory(target, usedIds),
+      };
+      normalizedById.set(target.id, normalized);
+      return [paneId, normalized];
+    }),
+  );
+  const synchronizedTabs = tabs.map((tab) => normalizedById.get(tab.id) ?? tab);
+  return {
+    ...value,
+    tabs: synchronizedTabs,
+    runtimePaneTargets,
+    layoutTemplate: { ...value.layoutTemplate, tabs: layoutTabs },
+  };
+}
+
+function historyUsesWebTabId(history: PaneHistory, id: string): boolean {
+  return [history.hash, ...history.back, ...history.forward].some(
+    (hash) => webTabIdFromHash(hash) === id,
+  );
+}
+
+function webTabIdUsedByAnotherTrack(
+  value: TabState,
+  id: string,
+  owner: { readonly tabId: string; readonly side?: boolean } | null = null,
+): boolean {
+  for (const tab of value.tabs) {
+    if (value.layoutMode) {
+      if (tab.id !== owner?.tabId && historyUsesWebTabId(tab, id)) return true;
+      continue;
+    }
+    if (!(tab.id === owner?.tabId && owner.side !== true) && historyUsesWebTabId(tab, id)) return true;
+    if (tab.side && !(tab.id === owner?.tabId && owner.side === true) && historyUsesWebTabId(tab.side, id))
+      return true;
+  }
+  return false;
 }
 
 function freshState(
@@ -525,7 +661,7 @@ function load(): TabState {
 let state: TabState | null = null;
 const current = (): TabState => {
   if (state) return state;
-  state = load();
+  state = normalizeUniqueWebTabIds(load());
   setReadingPlaceInstanceTargets(readingPlaceTargets(state));
   const primaryPane = layoutPrimaryPane(state);
   const launchOwner = state.layoutMode && primaryPane
@@ -542,6 +678,7 @@ function set(
     readonly closed?: readonly string[];
   } = {},
 ): void {
+  next = normalizeUniqueWebTabIds(next);
   if (next.layoutMode && next.layoutTemplate && Object.keys(next.runtimePaneTargets).length > 0) {
     const leaves = visiblePaneLeaves(next.layoutTemplate);
     const runtimePaneTargets = Object.fromEntries(
@@ -1434,6 +1571,9 @@ export function showInMain(hash: string, replace = false): void {
     showInPane(hash, layoutPrimaryPane() ?? 'main', replace);
     return;
   }
+  const now = current();
+  const webId = webTabIdFromHash(hash);
+  if (webId && webTabIdUsedByAnotherTrack(now, webId, { tabId: now.active })) return;
   if (window.location.hash === hash) {
     if (replace && activeTab().hash !== hash) updateActive((item) => ({ ...item, hash }));
     return;
@@ -1462,6 +1602,8 @@ export function showInSide(hash: string, replace = false): void {
   }
   const tab = activeTab();
   if (!tab.side) return;
+  const webId = webTabIdFromHash(hash);
+  if (webId && webTabIdUsedByAnotherTrack(current(), webId, { tabId: tab.id, side: true })) return;
   updateActive((item) => ({ ...item, side: visit(item.side!, hash, replace) }));
 }
 
@@ -1475,6 +1617,10 @@ export function showInPane(hash: string, pane: PaneId = targetPane(), replace = 
     return;
   }
   if (!now.layoutTemplate) return;
+  const webId = webTabIdFromHash(hash);
+  const assignedTab = layoutTabForPane(pane, now);
+  if (webId && webTabIdUsedByAnotherTrack(now, webId, assignedTab ? { tabId: assignedTab.id } : null))
+    return;
   const shouldFocus = startupNavigationSuppressionDepth === 0;
   if (shouldFocus && routeHashForPane(pane) !== hash) startupWorkCancelled = true;
   const paneId = paneIdInLayout(pane, now.layoutTemplate);
@@ -1545,10 +1691,10 @@ export function showInPane(hash: string, pane: PaneId = targetPane(), replace = 
 }
 
 // splits the tab, the new side shows the given place and becomes where navigation goes
-export function openSide(hash = activeHash()): void {
-  if (!isLocalRouteHash(hash)) return;
+export function openSide(hash = activeHash()): boolean {
+  if (!isLocalRouteHash(hash) || webTabIdFromHash(hash)) return false;
   const now = current();
-  if (now.layoutMode) return;
+  if (now.layoutMode) return false;
   const tab = activeTab(now);
   let extra: Partial<TabState> = { pane: 'side' };
   if (!tab.side) {
@@ -1563,6 +1709,7 @@ export function openSide(hash = activeHash()): void {
       };
   }
   updateActive((item) => ({ ...item, side: { hash, back: [], forward: [] } }), extra);
+  return true;
 }
 
 export function closeSide(): void {
@@ -1641,13 +1788,15 @@ export function goForward(pane: PaneId = targetPane()): void {
 // a tab opened in the background waits beside the one you are on, which stays in front. tabs opened that
 // way one after another line up in the order they were opened
 let backgroundRun: { from: string; last: string } | null = null;
-export function openTab(hash = '#/', options: { background?: boolean } = {}): void {
-  if (!isLocalRouteHash(hash)) return;
+export function openTab(hash = '#/', options: { background?: boolean } = {}): boolean {
+  if (!isLocalRouteHash(hash)) return false;
   const now = current();
-  if (now.layoutMode) return;
+  const webId = webTabIdFromHash(hash);
+  if (webId && webTabIdUsedByAnotherTrack(now, webId)) return false;
+  if (now.layoutMode) return false;
   if (now.tabs.length >= MAX_TABS) {
     if (!options.background) go(hash);
-    return;
+    return !options.background;
   }
   const tab: Tab = { id: newTabId(), hash, back: [], forward: [], side: null };
   const after = backgroundRun?.from === now.active ? backgroundRun.last : now.active;
@@ -1660,11 +1809,12 @@ export function openTab(hash = '#/', options: { background?: boolean } = {}): vo
   if (options.background) {
     backgroundRun = { from: now.active, last: tab.id };
     set({ ...now, tabs });
-    return;
+    return true;
   }
   backgroundRun = null;
   set({ ...now, tabs, active: tab.id, pane: 'main' });
   go(hash);
+  return true;
 }
 
 export type OpenResourceTabResult = 'opened' | 'invalid' | 'unavailable';
@@ -2014,8 +2164,10 @@ export function closeTabsToRight(id = current().active): void {
 export function reopenClosedTab(): void {
   const now = current();
   if (now.layoutMode) return;
-  const hash = now.closed[now.closed.length - 1];
+  let hash = now.closed[now.closed.length - 1];
   if (!hash) return;
+  const webId = webTabIdFromHash(hash);
+  if (webId && webTabIdUsedByAnotherTrack(now, webId)) hash = `#/web/${crypto.randomUUID().toLowerCase()}`;
   set({ ...now, closed: now.closed.slice(0, -1) });
   openTab(hash);
 }

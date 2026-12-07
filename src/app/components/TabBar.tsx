@@ -22,6 +22,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   FileText,
+  Globe,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useDeferredValue, useEffect, useRef, useState } from 'react';
@@ -29,7 +30,8 @@ import { displayTitle } from '../../core/model';
 import type { WorkspaceState } from '../../core/model';
 import { formatShortcut } from '../actions';
 import { t } from '../i18n';
-import { parseRoute } from '../router';
+import { parseRoute, routeHash } from '../router';
+import { desktop } from '../platform/desktop';
 import {
   activateTab,
   closeOtherTabs,
@@ -68,6 +70,7 @@ const VIEW_ICONS: Record<string, LucideIcon> = {
   templates: LayoutTemplate,
   journal: BookOpen,
   agent: Bot,
+  web: Globe,
 };
 
 function getViewTitle(name: string): string {
@@ -98,6 +101,8 @@ function getViewTitle(name: string): string {
       return t('journal.title');
     case 'agent':
       return t('acp.tabTitle');
+    case 'web':
+      return t('browserTab.tabTitle');
     default:
       return t('settings.general.startPages.home');
   }
@@ -134,6 +139,8 @@ export function TabBar() {
     : tabs.find((tab) => tab.id === active)?.side
       ? 'two-columns'
       : 'single';
+  const canOpenBrowserTabs =
+    Boolean(desktop?.browserTabs) && ['win32', 'darwin', 'linux'].includes(desktop?.platform ?? '');
   // the tab being shown stays in view when there are more tabs than room
   useEffect(() => {
     strip.current
@@ -143,20 +150,26 @@ export function TabBar() {
 
   const entries = (tab: Tab): MenuEntry[] => {
     const index = tabs.findIndex((item) => item.id === tab.id);
+    const includesWeb =
+      parseRoute(tab.hash).name === 'web' || Boolean(tab.side && parseRoute(tab.side.hash).name === 'web');
     return [
       { label: t('tabs.newTab'), icon: Plus, shortcut: formatShortcut('Mod+T'), onSelect: () => openTab() },
       tab.pinned
         ? { label: t('tabs.unpinTab'), icon: PinOff, onSelect: () => setTabPinned(tab.id, false) }
         : { label: t('tabs.pinTab'), icon: Pin, onSelect: () => setTabPinned(tab.id, true) },
-      { label: t('tabs.duplicateTab'), icon: Copy, onSelect: () => openTab(tab.hash) },
-      {
-        label: t('tabs.openSplit'),
-        icon: Columns2,
-        onSelect: () => {
-          activateTab(tab.id);
-          openSide(tab.hash);
-        },
-      },
+      ...(!includesWeb
+        ? [
+            { label: t('tabs.duplicateTab'), icon: Copy, onSelect: () => openTab(tab.hash) },
+            {
+              label: t('tabs.openSplit'),
+              icon: Columns2,
+              onSelect: () => {
+                activateTab(tab.id);
+                openSide(tab.hash);
+              },
+            },
+          ]
+        : []),
       { separator: true },
       {
         label: t('tabs.closeTab'),
@@ -252,6 +265,19 @@ export function TabBar() {
       >
         <LayoutGrid size={14} />
       </button>
+      {!layoutMode && <button
+        type="button"
+        className="icon-button tab-web"
+        title={t('browserTab.newTab')}
+        aria-label={t('browserTab.newTab')}
+        disabled={!canOpenBrowserTabs}
+        onClick={() => {
+          if (!canOpenBrowserTabs) return;
+          openTab(routeHash({ name: 'web', id: crypto.randomUUID() }));
+        }}
+      >
+        <Globe size={14} />
+      </button>}
       {!layoutMode && <button
         type="button"
         className="icon-button tab-new"

@@ -9,6 +9,8 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { PageView } from './components/PageView';
 import { Toasts } from './components/primitives';
 import { TabBar } from './components/TabBar';
+import { BrowserTab } from './components/BrowserTab';
+import { browserTabLifecycle } from './browserTabLifecycle';
 import { SearchView } from './components/SearchView';
 import { Sidebar } from './components/Sidebar';
 import { HomeView } from './components/Home';
@@ -63,6 +65,7 @@ import {
 } from './tabs';
 import type { PaneId } from './tabs';
 import { flushPlaces } from './readingPlace';
+import { forgetBrowserTabState } from './browserTabState';
 import { clearPropertyHistory, getSession, getState, getWorkspaceSessionGeneration } from './workspace';
 
 const AUTO_BACKUP_MS = 10 * 60 * 1000;
@@ -359,6 +362,8 @@ function viewFor(route: Route, pane: PaneId) {
           onOpenSettings={() => openDialog({ kind: 'settings', section: 'assistant' })}
         />
       );
+    case 'web':
+      return <BrowserTab key={route.id} id={route.id} />;
     default:
       return <HomeView />;
   }
@@ -913,6 +918,59 @@ export function App() {
   useLifecycle();
   useHidePointerWhileTyping();
   useSharedText();
+  const retainedBrowserTabs = useMemo(() => {
+    const ids = new Set<string>();
+    const visit = (hash: string) => {
+      const target = parseRoute(hash);
+      if (target.name === 'web') ids.add(target.id);
+    };
+    for (const tab of tabs.tabs) {
+      visit(tab.hash);
+      tab.back.forEach(visit);
+      tab.forward.forEach(visit);
+      if (tab.side) {
+        visit(tab.side.hash);
+        tab.side.back.forEach(visit);
+        tab.side.forward.forEach(visit);
+      }
+    }
+    for (const tab of tabs.layoutTemplate?.tabs ?? []) {
+      visit(tab.target);
+      tab.back.forEach(visit);
+      tab.forward.forEach(visit);
+    }
+    for (const tab of Object.values(tabs.runtimePaneTargets)) {
+      visit(tab.hash);
+      tab.back.forEach(visit);
+      tab.forward.forEach(visit);
+      if (tab.side) {
+        visit(tab.side.hash);
+        tab.side.back.forEach(visit);
+        tab.side.forward.forEach(visit);
+      }
+    }
+    return ids;
+  }, [tabs.tabs, tabs.layoutTemplate, tabs.runtimePaneTargets]);
+  const previousBrowserTabs = useRef(retainedBrowserTabs);
+  useEffect(() => {
+    for (const id of previousBrowserTabs.current) {
+      if (!retainedBrowserTabs.has(id)) {
+        const api = desktop?.browserTabs;
+        if (!api) {
+          forgetBrowserTabState(id);
+          continue;
+        }
+        const close = browserTabLifecycle.close(api, id);
+        void close.done.then(
+          () => {
+            if (close.isCurrent()) forgetBrowserTabState(id);
+          },
+          () => undefined,
+        );
+      }
+    }
+    previousBrowserTabs.current = retainedBrowserTabs;
+  }, [retainedBrowserTabs]);
   // the first time morrow opens on this computer it says hello and asks how it should look
   useEffect(() => {
     if (!getPreferences().onboarded) openDialog({ kind: 'welcome' });
