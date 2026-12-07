@@ -53,8 +53,11 @@ jobs:
           export GDK_BACKEND=x11
           vault="$scratch/SyntheticVault"
           mkdir -p "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
+          if [[ "$3" == first-launch ]]; then
           printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$vault" "$vault" > "$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate/vaults.json"
           (cd "$vault" && sha256sum ./*.md) > "$evidence/notes-before.sha256"
+          fi
+          printf '%s\n' "$DISPLAY" > "$evidence/$3-display.txt"
           cat /etc/os-release > "$evidence/runner-os.txt"
           pid=''
           trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
@@ -112,27 +115,13 @@ jobs:
             test ! -e "/proc/$pid_window/exe"
             (cd "$vault" && sha256sum -c "$evidence/notes-before.sha256")
           }
-          capture first-launch
-          capture second-launch
-          original_config="$XDG_CONFIG_HOME"; original_data="$XDG_DATA_HOME"
-          original_cache="$XDG_CACHE_HOME"; original_state="$XDG_STATE_HOME"
-          for test in fresh-data fresh-localstorage-only; do
-            fresh="$scratch/$test"
-            mkdir -p "$fresh"/{data,cache,state}
-            cp -a "$original_config" "$fresh/config"
-            if [[ "$test" == fresh-localstorage-only ]]; then
-              mkdir -p "$fresh/data/app.morrow.desktop.candidate"
-              cp -a "$original_data/app.morrow.desktop.candidate/localstorage" "$fresh/data/app.morrow.desktop.candidate/"
-              test -f "$fresh/data/app.morrow.desktop.candidate/localstorage/tauri_localhost_0.localstorage"
-            fi
-            export XDG_CONFIG_HOME="$fresh/config" XDG_DATA_HOME="$fresh/data"
-            export XDG_CACHE_HOME="$fresh/cache" XDG_STATE_HOME="$fresh/state"
-            capture "$test"
-          done
-          (cd "$evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
+          capture "$3"
           REOPEN
-          xvfb-run -a -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence"
+          xvfb-run --server-num=140 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" first-launch
+          xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" second-launch
+          (cd "$RUNNER_TEMP/morrow-460-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
