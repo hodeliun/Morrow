@@ -58,6 +58,19 @@ jobs:
             test -f "$vault/.morrow/$target.json"
             mv -- "$vault/.morrow/$target.json" "$scratch/withheld-$target.json"
           fi
+          if [[ "$3" == without-journal ]]; then
+            test -d "$vault/Journal"
+            mv -- "$vault/Journal" "$scratch/withheld-journal"
+          fi
+          if [[ "$3" == without-metadata ]]; then
+            test -d "$vault/.morrow"
+            mv -- "$vault/.morrow" "$scratch/withheld-metadata"
+          fi
+          if [[ "$3" == pristine-same-path ]]; then
+            mv -- "$vault" "$scratch/withheld-vault"
+            mkdir "$vault"
+            cp -a "$RUNNER_TEMP/morrow-460-download/DemoVault/." "$vault/"
+          fi
           if [[ "$3" == fresh-vault ]]; then
             mkdir -p "$scratch/new-cohort/SyntheticVault"
             cp -a "$RUNNER_TEMP/morrow-460-download/DemoVault/." "$scratch/new-cohort/SyntheticVault/"
@@ -152,12 +165,15 @@ jobs:
           (cd "$scratch/persisted-vault-copy" && find . -type f -print | LC_ALL=C sort) > "$RUNNER_TEMP/morrow-460-evidence/persisted-vault-files.txt"
           xvfb-run --server-num=141 -s '-screen 0 1320x850x24 -nolisten tcp' \
             bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" second-launch
-          restore_snapshot workspace
+          restore_snapshot journal
           xvfb-run --server-num=142 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-workspace
-          restore_snapshot recent
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-journal
+          restore_snapshot metadata
           xvfb-run --server-num=143 -s '-screen 0 1320x850x24 -nolisten tcp' \
-            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-recent
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" without-metadata
+          restore_snapshot pristine
+          xvfb-run --server-num=144 -s '-screen 0 1320x850x24 -nolisten tcp' \
+            bash "$scratch/reopen.sh" "$scratch" "$RUNNER_TEMP/morrow-460-evidence" pristine-same-path
           (cd "$RUNNER_TEMP/morrow-460-evidence" && sha256sum ./*-client.png ./*-window.txt > capture.sha256)
       - uses: actions/upload-artifact@v4
         if: always()
