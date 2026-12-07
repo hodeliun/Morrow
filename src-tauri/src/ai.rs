@@ -9,7 +9,11 @@ use tokio::sync::oneshot;
 
 const MAX_TOKENS: u64 = 16000;
 const ANTHROPIC: &str = "https://api.anthropic.com/v1";
-const KEYCHAIN_SERVICE: &str = "Morrow";
+const KEYCHAIN_SERVICE: &str = if cfg!(feature = "candidate") {
+    "Morrow Candidate"
+} else {
+    "Morrow"
+};
 const KEYCHAIN_USER: &str = "assistant";
 
 struct Provider {

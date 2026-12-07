@@ -68,6 +68,7 @@ pub enum VaultFileAction {
 pub enum VaultFileActionStatus {
     Opened,
     Revealed,
+    #[cfg_attr(not(windows), allow(dead_code))]
     NotFound,
     Blocked,
     InvalidResource,

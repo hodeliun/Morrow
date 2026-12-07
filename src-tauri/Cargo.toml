@@ -8,6 +8,9 @@ repository = "https://github.com/Aarav2709/Morrow"
 edition = "2021"
 rust-version = "1.82"
 
+[features]
+candidate = []
+
 # a library as well as a binary, so the same code builds the android and ios apps
 [lib]
 name = "morrow_lib"

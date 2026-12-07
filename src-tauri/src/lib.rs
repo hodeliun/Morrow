@@ -899,9 +899,8 @@ async fn vault_copy_into(dir: String) -> Res<Value> {
 
 #[tauri::command]
 async fn vault_create_default<R: Runtime>(app: AppHandle<R>) -> Res<String> {
-    // on a phone a new vault goes in its documents folder, where a file manager and a computer can reach it,
-    // once morrow is allowed files outside its own storage. it asks, and keeps to its own storage if not
-    #[cfg(target_os = "android")]
+    // Stable Android can put a new vault in the public Documents folder. Candidates always keep it private.
+    #[cfg(all(target_os = "android", not(feature = "candidate")))]
     if device::storage_access(&app, true).await.unwrap_or(false) {
         if let Some(documents) = device::documents_folder(&app).await {
             return blocking(move || vault::create_default_in(&documents)).await?;
@@ -1619,8 +1618,13 @@ fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<
 // ---- the window
 
 fn info_script() -> String {
+    let version = if cfg!(feature = "candidate") {
+        format!("{} (candidate)", env!("CARGO_PKG_VERSION"))
+    } else {
+        env!("CARGO_PKG_VERSION").to_string()
+    };
     let info = json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": version,
         "dataPath": paths::data_dir().to_string_lossy(),
         "platform": platform(),
         "capturesWindow": native::CAPTURES,
@@ -1631,7 +1635,11 @@ fn info_script() -> String {
 fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let handle = app.clone();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Morrow")
+        .title(if cfg!(feature = "candidate") {
+            "Morrow Candidate"
+        } else {
+            "Morrow"
+        })
         .inner_size(1280.0, 820.0)
         .min_inner_size(520.0, 420.0)
         .visible(false)
@@ -1731,8 +1739,14 @@ pub fn run() {
         })
         .setup(|app| {
             paths::init_data_dir(app.path().app_config_dir().ok());
-            // a phone keeps vaults in the app's own storage, synced with a computer over the network
-            #[cfg(mobile)]
+            // Mobile and candidate builds keep newly-created vaults in this app's own storage.
+            // Candidate builds must never default to the user's shared Documents/Morrow folder.
+            #[cfg(feature = "candidate")]
+            {
+                let app_data_dir = app.path().app_data_dir()?;
+                paths::set_documents_dir(Some(paths::candidate_documents_dir(&app_data_dir)));
+            }
+            #[cfg(all(mobile, not(feature = "candidate")))]
             paths::set_documents_dir(app.path().app_data_dir().ok().map(|dir| dir.join("Vaults")));
             #[cfg(target_os = "android")]
             {
