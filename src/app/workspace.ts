@@ -32,6 +32,7 @@ import type { DataApiRow } from './plugins/dataApi';
 import { createFormulaRelationProjectionContext } from './dados/formulaRelationProjection';
 import type { FormulaProjectionDatabaseSnapshot, FormulaProjectionSnapshotResult } from './dados/formulaRelationProjection';
 import { readFormulaDatabaseSnapshot } from './dados/formulaDatabaseSnapshot';
+import { setReadingVaultScope } from './readingPlace';
 import { toast } from './ui';
 
 let session: WorkspaceSession | null = null;
@@ -92,6 +93,7 @@ function toFormulaProjectionRuntimeValue(value: unknown): FormulaRuntimeValue {
 
 export function setSession(next: WorkspaceSession): void {
   if (session === next) return;
+  setReadingVaultScope(next.location, next, Object.keys(next.getState().pages));
   session = next;
   sessionGeneration += 1;
 

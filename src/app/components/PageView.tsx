@@ -106,9 +106,15 @@ let firstPage = true;
 
 // puts the page back where it was left: scrolled as far down, the cursor where it was. the page can still be
 // growing as images load, so the scroll is set again for a moment until it holds
-function restorePlace(editor: Editor, scroller: HTMLElement | null, id: string, focus: boolean): void {
-  // the second side of a split has a place of its own, the same page open on both sides keeps both
-  const place = readingPlace(id) ?? readingPlace(id.replace(/@side$/, ''));
+function restorePlace(
+  editor: Editor,
+  scroller: HTMLElement | null,
+  id: PageId,
+  side: boolean,
+  focus: boolean,
+): void {
+  // legacy side aliases are only a fallback; new side events use the page's canonical entry
+  const place = readingPlace(id, { side });
   if (!place || editor.isDestroyed) return;
   const { doc, tr } = editor.state;
   const size = doc.content.size;
@@ -160,7 +166,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const focusWhenReady = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pane = usePane();
-  const placeKey = pane === 'side' ? `${id}@side` : id;
+  const isSidePlace = pane === 'side';
   // the place is only written down once it has been put back, the empty page loading first is not it
   const placed = useRef(false);
   const prefs = usePreferences();
@@ -263,7 +269,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
         onScroll={(event) =>
           placed.current &&
           !restoring.has(event.currentTarget) &&
-          rememberPlace(placeKey, { scroll: event.currentTarget.scrollTop })
+          rememberPlace(id, { scroll: event.currentTarget.scrollTop }, { side: isSidePlace })
         }
       >
         {trashed && (
@@ -431,7 +437,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                     editor.on('selectionUpdate', ({ editor: current }) => {
                       if (!placed.current) return;
                       const { from, to } = current.state.selection;
-                      rememberPlace(placeKey, { from, to });
+                      rememberPlace(id, { from, to }, { side: isSidePlace });
                     });
                     if (focusWhenReady.current) {
                       firstPage = false;
@@ -505,7 +511,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                         const shouldFocus =
                           startupFocusTarget &&
                           canFocusRestoredReadingPlace(focusLease, restoreState);
-                        restorePlace(editor, scrollRef.current, placeKey, shouldFocus);
+                        restorePlace(editor, scrollRef.current, id, isSidePlace, shouldFocus);
                       }
                       placed.current = true;
                     });

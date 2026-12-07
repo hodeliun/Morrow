@@ -8,56 +8,336 @@ export interface ReadingPlace {
   to: number;
 }
 
-const KEY = 'morrow.readingPlaces';
-const MAX_PAGES = 300;
-let places: Map<PageId, ReadingPlace> | null = null;
-let timer: ReturnType<typeof setTimeout> | null = null;
+export interface ReadingPlaceContext {
+  side?: boolean;
+}
 
-function load(): Map<PageId, ReadingPlace> {
+const KEY = 'morrow.readingPlaces.v2';
+const LEGACY_KEY = 'morrow.readingPlaces';
+const MAX_PAGES = 300;
+
+interface ReadingPlaceStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+type StoreStatus = 'unloaded' | 'ready' | 'missing' | 'protected' | 'unavailable';
+
+let places: Map<string, ReadingPlace> | null = null;
+let storeStatus: StoreStatus = 'unloaded';
+let writable = false;
+let legacyPending = false;
+let dirty = false;
+let timer: ReturnType<typeof setTimeout> | null = null;
+let vaultKey: string | null = null;
+let memoryScope = 'session:initial';
+let pageIds = new Set<PageId>();
+const sessionScopes = new WeakMap<object, string>();
+const memoryPlaces = new Map<string, { pages: Map<PageId, ReadingPlace>; sides: Map<PageId, ReadingPlace> }>();
+const legacySideKeys = new Set<string>();
+let nextSessionScope = 1;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  const actual = Object.keys(value);
+  return actual.length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+function storage(): ReadingPlaceStorage | null {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function pageKey(location: string, id: PageId): string {
+  // persist the ID as supplied; PageView passes side context separately
+  return JSON.stringify([location, id]);
+}
+
+function validPlace(value: unknown): value is ReadingPlace {
+  if (!isRecord(value) || !hasExactKeys(value, ['scroll', 'from', 'to'])) return false;
+  const { scroll, from, to } = value;
+  return (
+    typeof scroll === 'number' &&
+    Number.isFinite(scroll) &&
+    scroll >= 0 &&
+    typeof from === 'number' &&
+    Number.isSafeInteger(from) &&
+    from >= 0 &&
+    typeof to === 'number' &&
+    Number.isSafeInteger(to) &&
+    to >= 0
+  );
+}
+
+function durableKeyParts(key: string): [string, string] | null {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string' &&
+      parsed[1].length > 0
+    )
+      return [parsed[0], parsed[1]];
+  } catch {
+    // malformed keys keep the complete store protected
+  }
+  return null;
+}
+
+function load(): Map<string, ReadingPlace> {
   if (places) return places;
   places = new Map();
-  try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Record<string, Partial<ReadingPlace>>;
-    for (const [id, place] of Object.entries(raw)) {
-      const { scroll, from, to } = place;
-      if (
-        [scroll, from, to].every((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0)
-      )
-        places.set(id, { scroll: scroll!, from: from!, to: to! });
-    }
-  } catch {
-    // a broken entry only means pages open at the top
+  const source = storage();
+  if (!source) {
+    storeStatus = 'unavailable';
+    return places;
   }
+
+  let text: string | null;
+  try {
+    text = source.getItem(KEY);
+  } catch {
+    storeStatus = 'unavailable';
+    return places;
+  }
+  if (text === null) {
+    storeStatus = 'missing';
+    writable = true;
+    legacyPending = true;
+    return places;
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    storeStatus = 'protected';
+    return places;
+  }
+  if (
+    !isRecord(raw) ||
+    !hasExactKeys(raw, ['version', 'entries']) ||
+    raw.version !== 2 ||
+    !Array.isArray(raw.entries)
+  ) {
+    storeStatus = 'protected';
+    return places;
+  }
+
+  const decoded: Array<[string, ReadingPlace]> = [];
+  const seen = new Set<string>();
+  for (const entry of raw.entries) {
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || !validPlace(entry[1])) {
+      storeStatus = 'protected';
+      places.clear();
+      return places;
+    }
+    const parts = durableKeyParts(entry[0]);
+    if (!parts) {
+      storeStatus = 'protected';
+      places.clear();
+      return places;
+    }
+    const key = pageKey(parts[0], parts[1] as PageId);
+    if (seen.has(key)) {
+      storeStatus = 'protected';
+      places.clear();
+      return places;
+    }
+    seen.add(key);
+    decoded.push([key, { ...entry[1] }]);
+  }
+
+  for (const [key, place] of decoded.slice(-MAX_PAGES)) places.set(key, place);
+  storeStatus = 'ready';
+  writable = true;
   return places;
+}
+
+function memoryMap(): Map<PageId, ReadingPlace> {
+  let scoped = memoryPlaces.get(memoryScope);
+  if (!scoped) {
+    scoped = { pages: new Map(), sides: new Map() };
+    memoryPlaces.set(memoryScope, scoped);
+  }
+  return scoped.pages;
+}
+
+function legacySideBase(id: PageId): PageId | null {
+  if (!id.endsWith('@side') || pageIds.has(id)) return null;
+  const base = id.slice(0, -'@side'.length);
+  return base && pageIds.has(base) ? base : null;
+}
+
+function collectVersionedSidePlaces(location: string): void {
+  legacySideKeys.clear();
+  if (storeStatus !== 'ready') return;
+  for (const [key, place] of load()) {
+    const parts = durableKeyParts(key);
+    if (!parts || parts[0] !== location) continue;
+    const id = parts[1] as PageId;
+    if (!id.endsWith('@side') || pageIds.has(id)) continue;
+    legacySideKeys.add(key);
+    const base = legacySideBase(id);
+    if (base && !sideMemoryMap().has(base)) sideMemoryMap().set(base, { ...place });
+  }
+}
+
+function sideMemoryMap(): Map<PageId, ReadingPlace> {
+  let scoped = memoryPlaces.get(memoryScope);
+  if (!scoped) {
+    scoped = { pages: new Map(), sides: new Map() };
+    memoryPlaces.set(memoryScope, scoped);
+  }
+  return scoped.sides;
+}
+
+function sessionScope(identity?: object): string {
+  if (!identity) return `session:${nextSessionScope++}`;
+  const existing = sessionScopes.get(identity);
+  if (existing) return existing;
+  const created = `session:${nextSessionScope++}`;
+  sessionScopes.set(identity, created);
+  return created;
 }
 
 function save(): void {
   if (timer) clearTimeout(timer);
   timer = null;
+  if (!dirty || !writable) return;
+  const all = load();
+  const target = storage();
+  if (!target) {
+    storeStatus = 'unavailable';
+    return;
+  }
   try {
-    localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(load())));
+    target.setItem(KEY, JSON.stringify({ version: 2, entries: [...all] }));
+    dirty = false;
+    storeStatus = 'ready';
+    legacyPending = false;
   } catch {
-    // storage can be unavailable, places are kept for this session
+    // storage errors leave the current reading position usable in memory
   }
 }
 
-export function readingPlace(id: PageId): ReadingPlace | null {
-  return load().get(id) ?? null;
+function migrateLegacy(location: string): void {
+  if (!legacyPending || storeStatus !== 'missing' || !writable) return;
+  legacyPending = false;
+  const source = storage();
+  if (!source) {
+    storeStatus = 'unavailable';
+    return;
+  }
+
+  let text: string | null;
+  try {
+    text = source.getItem(LEGACY_KEY);
+  } catch {
+    storeStatus = 'unavailable';
+    writable = false;
+    return;
+  }
+
+  if (text !== null) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      storeStatus = 'protected';
+      writable = false;
+      return;
+    }
+    if (!isRecord(raw)) {
+      storeStatus = 'protected';
+      writable = false;
+      return;
+    }
+    for (const [id, place] of Object.entries(raw).slice(-MAX_PAGES)) {
+      if (!id || !validPlace(place)) continue;
+      const pageId = id as PageId;
+      if (pageId.endsWith('@side')) {
+        if (pageIds.has(pageId)) places!.set(pageKey(location, pageId), { ...place });
+        else {
+          const base = legacySideBase(pageId);
+          if (base && !sideMemoryMap().has(base)) sideMemoryMap().set(base, { ...place });
+        }
+        continue;
+      }
+      places!.set(pageKey(location, pageId), { ...place });
+    }
+  }
+
+  dirty = true;
+  save();
 }
 
-export function rememberPlace(id: PageId, change: Partial<ReadingPlace>): void {
+// install the vault identity before PageView reads a place; unknown locations stay in this session's memory
+export function setReadingVaultScope(
+  location: string | null,
+  identity?: object,
+  knownPageIds: Iterable<PageId> = [],
+): void {
+  flushPlaces();
+  vaultKey = typeof location === 'string' && location.length > 0 ? location : null;
+  memoryScope = vaultKey === null ? sessionScope(identity) : JSON.stringify(['location', vaultKey]);
+  pageIds = new Set(knownPageIds);
+  legacySideKeys.clear();
+  if (vaultKey === null) return;
+  load();
+  if (storeStatus === 'missing') migrateLegacy(vaultKey);
+  else collectVersionedSidePlaces(vaultKey);
+}
+
+export function readingPlace(id: PageId, context: ReadingPlaceContext = {}): ReadingPlace | null {
+  const canonical = canonicalPlace(id);
+  if (canonical) return canonical;
+  return context.side ? sideMemoryMap().get(id) ?? null : null;
+}
+
+function canonicalPlace(id: PageId): ReadingPlace | null {
+  const cached = memoryMap().get(id);
+  if (cached) return cached;
+  if (vaultKey === null) return null;
+  const key = pageKey(vaultKey, id);
+  return legacySideKeys.has(key) ? null : load().get(key) ?? null;
+}
+
+export function rememberPlace(
+  id: PageId,
+  change: Partial<ReadingPlace>,
+  context: ReadingPlaceContext = {},
+): void {
+  // Legacy side aliases are read-only fallbacks; every new event updates the canonical page entry.
+  const previous = canonicalPlace(id) ?? (context.side ? sideMemoryMap().get(id) : null);
+  const next = { scroll: 0, from: 0, to: 0, ...previous, ...change };
+  if (!validPlace(next)) return;
+
+  memoryMap().set(id, next);
+  if (vaultKey === null) return;
+
   const all = load();
-  const next = { scroll: 0, from: 0, to: 0, ...all.get(id), ...change };
-  // the most recent page goes last, the oldest are forgotten first
-  all.delete(id);
-  all.set(id, next);
+  if (!writable) return;
+  const key = pageKey(vaultKey, id);
+  legacySideKeys.delete(key);
+  all.delete(key);
+  all.set(key, next);
   while (all.size > MAX_PAGES) all.delete(all.keys().next().value!);
+  dirty = true;
   timer ??= setTimeout(save, 400);
 }
 
 // writes what is still waiting, morrow calls this as it closes
 export function flushPlaces(): void {
-  if (timer) save();
+  if (timer || dirty) save();
 }
 
 if (typeof window !== 'undefined') window.addEventListener('pagehide', flushPlaces);
