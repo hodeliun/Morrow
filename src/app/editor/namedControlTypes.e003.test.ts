@@ -25,7 +25,7 @@ afterEach(async () => {
   activeSession = null;
 });
 
-it('discovers and inserts each supported scalar type through its guarded slash action', async () => {
+it('discovers and inserts each supported named-control type through its guarded slash action', async () => {
   const opened = await WorkspaceSession.open(new VaultRepository(new MemoryVault(), () => 'generated'), {
     delayMs: 0,
   });
@@ -39,6 +39,9 @@ it('discovers and inserts each supported scalar type through its guarded slash a
     { type: 'slider', id: 'namedControlSlider', query: 'slider control' },
     { type: 'checkbox', id: 'namedControlCheckbox', query: 'checkbox control' },
     { type: 'date', id: 'namedControlDate', query: 'date control' },
+    { type: 'select', id: 'namedControlSelect', query: 'select control' },
+    { type: 'multiSelect', id: 'namedControlMultiSelect', query: 'multi-select control' },
+    { type: 'relation', id: 'namedControlRelation', query: 'relation control' },
   ] as const;
   expect(
     slashItems('control')

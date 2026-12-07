@@ -1,12 +1,32 @@
 import { isValidCivilDate } from './dateTimeDuration';
 import { isRecord } from './doc';
-import type { NamedControlDef, NamedControlFormat, NamedControlType, NamedControlValue } from './model';
+import type {
+  NamedControlDef,
+  NamedControlFormat,
+  NamedControlType,
+  NamedControlValue,
+  SelectOption,
+  WorkspaceState,
+} from './model';
+import { COLORS } from './model';
 import { validateNumericConstraint } from './numberFormatting';
+import { isEffectivelyTrashed } from './tree';
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-const CONTROL_TYPES = new Set<NamedControlType>(['text', 'number', 'slider', 'checkbox', 'date']);
+const CONTROL_TYPES = new Set<NamedControlType>([
+  'text',
+  'number',
+  'slider',
+  'checkbox',
+  'date',
+  'select',
+  'multiSelect',
+  'relation',
+]);
 const MAX_CONTROLS = 100;
 const MAX_VALUE_LENGTH = 20_000;
+const MAX_OPTIONS = 100;
+const MAX_RELATION_ROWS = 500;
 
 export function namedControlValueError(control: NamedControlDef, value: unknown): string | null {
   const configurationError = namedControlConfigurationError(control);
@@ -28,7 +48,7 @@ export function namedControlValueError(control: NamedControlDef, value: unknown)
         control.type === 'slider'
           ? { min: format.min ?? 0, max: format.max ?? 100, step: format.step }
           : format;
-      return validateNumericConstraint({ name: control.name, ...bounds }, value as number)?.message ?? null;
+      return validateNumericConstraint({ name: control.name, ...bounds }, value)?.message ?? null;
     }
     case 'checkbox':
       return typeof value === 'boolean' ? null : 'Checkbox controls need true, false, or blank.';
@@ -36,18 +56,98 @@ export function namedControlValueError(control: NamedControlDef, value: unknown)
       return typeof value === 'string' && (value === '' || isValidCivilDate(value))
         ? null
         : 'Date controls need a real date.';
+    case 'select':
+      return typeof value === 'string' && (control.options ?? []).some((option) => option.id === value)
+        ? null
+        : 'Select controls need one of their configured option IDs.';
+    case 'multiSelect':
+      return Array.isArray(value) &&
+        value.length <= MAX_OPTIONS &&
+        new Set(value).size === value.length &&
+        value.every(
+          (id) => typeof id === 'string' && (control.options ?? []).some((option) => option.id === id),
+        )
+        ? null
+        : 'Multi-select controls need a unique list of configured option IDs.';
+    case 'relation': {
+      const multiple = control.relation?.multiple === true;
+      const ids = Array.isArray(value) ? value : typeof value === 'string' ? [value] : null;
+      if (
+        !ids ||
+        (!multiple && ids.length > 1) ||
+        ids.length > MAX_RELATION_ROWS ||
+        new Set(ids).size !== ids.length ||
+        ids.some((id) => typeof id !== 'string' || !ID_PATTERN.test(id))
+      )
+        return multiple ? 'Relation controls need a list of row IDs.' : 'Relation controls need one row ID.';
+      return null;
+    }
   }
 }
-
-/** Validates the effective bounds even when a scalar control has no current value yet. */
+/** Validates the effective bounds and metadata even when a control has no current value yet. */
 export function namedControlConfigurationError(control: NamedControlDef): string | null {
+  const optionsError = namedControlOptionsError(control.options);
+  if (optionsError) return optionsError;
+  if (control.type !== 'select' && control.type !== 'multiSelect' && (control.options ?? []).length > 0)
+    return 'Only select controls can have configured options.';
+  if (control.type === 'relation') {
+    const relation = control.relation;
+    if (
+      !relation ||
+      (relation.targetDatabaseId !== null && !ID_PATTERN.test(relation.targetDatabaseId)) ||
+      typeof relation.multiple !== 'boolean'
+    )
+      return 'Relation controls need a valid target database and cardinality.';
+  } else if (control.relation !== undefined) {
+    return 'Only relation controls can have a target database.';
+  }
+  if (control.type !== 'number' && control.type !== 'slider' && control.format !== undefined)
+    return 'Only numeric controls can have numeric format constraints.';
   if (control.type !== 'slider') return null;
   const min = control.format?.min ?? 0;
   const max = control.format?.max ?? 100;
   return min <= max ? null : `${control.name} must have a maximum greater than or equal to its minimum.`;
 }
 
-/** Accept the scalar controls from T23, including its inert empty options array. */
+/** State-aware relation validation uses database and row IDs, never their display names. */
+export function namedControlValueErrorInState(
+  control: NamedControlDef,
+  value: unknown,
+  state: WorkspaceState,
+): string | null {
+  const error = namedControlValueError(control, value);
+  if (error || control.type !== 'relation' || value === null) return error;
+  const targetId = control.relation?.targetDatabaseId;
+  const target = targetId ? state.pages[targetId] : undefined;
+  if (
+    !targetId ||
+    !target ||
+    target.kind !== 'database' ||
+    !target.database ||
+    isEffectivelyTrashed(state.pages, targetId)
+  )
+    return 'Choose an available database for this relation control.';
+  const ids = Array.isArray(value) ? value : [value];
+  if (
+    ids.some(
+      (id) =>
+        typeof id !== 'string' ||
+        !state.pages[id] ||
+        state.pages[id]!.parentId !== targetId ||
+        isEffectivelyTrashed(state.pages, id),
+    )
+  )
+    return 'Relation control values must be rows in their selected database.';
+  return null;
+}
+
+export function namedControlValuesEqual(first: NamedControlValue, second: NamedControlValue): boolean {
+  if (first === second) return true;
+  if (!Array.isArray(first) || !Array.isArray(second) || first.length !== second.length) return false;
+  return first.every((value, index) => value === second[index]);
+}
+
+/** Accept the scalar controls from T23, including their inert empty options array. */
 export function normalizeNamedControls(raw: unknown): NamedControlDef[] | null {
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || raw.length > MAX_CONTROLS) return null;
@@ -58,7 +158,17 @@ export function normalizeNamedControls(raw: unknown): NamedControlDef[] | null {
     if (
       Object.keys(item).some(
         (key) =>
-          !['id', 'name', 'type', 'textFormat', 'value', 'defaultValue', 'options', 'format'].includes(key),
+          ![
+            'id',
+            'name',
+            'type',
+            'textFormat',
+            'value',
+            'defaultValue',
+            'options',
+            'format',
+            'relation',
+          ].includes(key),
       )
     )
       return null;
@@ -71,10 +181,14 @@ export function normalizeNamedControls(raw: unknown): NamedControlDef[] | null {
       (type !== 'text' || (item.textFormat !== 'plain' && item.textFormat !== 'email'))
     )
       return null;
-    if (item.options !== undefined && (!Array.isArray(item.options) || item.options.length !== 0))
-      return null;
+    const options = item.options === undefined ? undefined : normalizeNamedControlOptions(item.options);
+    if (item.options !== undefined && options === null) return null;
     const format = normalizeNamedControlFormat(item.format);
     if (item.format !== undefined && format === null) return null;
+    const relation =
+      item.relation === undefined ? undefined : normalizeNamedControlRelation(item.relation);
+    if (type === 'relation' && relation === undefined) return null;
+    if (item.relation !== undefined && relation === undefined) return null;
     const value = normalizeNamedControlValue(type, item.value);
     const defaultValue = normalizeNamedControlValue(type, item.defaultValue);
     if (value === undefined || defaultValue === undefined) return null;
@@ -83,9 +197,10 @@ export function normalizeNamedControls(raw: unknown): NamedControlDef[] | null {
       id: item.id,
       name: item.name.trim(),
       type,
-      ...(item.options !== undefined ? { options: [] } : {}),
+      ...(options ? { options } : {}),
       ...(item.textFormat !== undefined ? { textFormat: item.textFormat } : {}),
       ...(format !== null ? { format } : {}),
+      ...(relation !== undefined ? { relation } : {}),
       value,
       defaultValue,
     };
@@ -112,7 +227,68 @@ function normalizeNamedControlValue(type: NamedControlType, value: unknown): Nam
       return typeof value === 'boolean' ? value : undefined;
     case 'date':
       return typeof value === 'string' ? value : undefined;
+    case 'select':
+      return typeof value === 'string' && ID_PATTERN.test(value) ? value : undefined;
+    case 'multiSelect':
+      return isIdList(value, MAX_OPTIONS) ? [...value] : undefined;
+    case 'relation':
+      if (typeof value === 'string') return ID_PATTERN.test(value) ? value : undefined;
+      return isIdList(value, MAX_RELATION_ROWS) ? [...value] : undefined;
   }
+}
+
+function isIdList(value: unknown, maximum: number): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= maximum &&
+    value.every((item) => typeof item === 'string' && ID_PATTERN.test(item)) &&
+    new Set(value).size === value.length
+  );
+}
+
+function normalizeNamedControlOptions(raw: unknown): SelectOption[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_OPTIONS) return null;
+  const options: SelectOption[] = [];
+  const ids = new Set<string>();
+  const names = new Set<string>();
+  for (const item of raw) {
+    if (
+      !isRecord(item) ||
+      Object.keys(item).some((key) => !['id', 'name', 'color'].includes(key)) ||
+      typeof item.id !== 'string' ||
+      !ID_PATTERN.test(item.id) ||
+      ids.has(item.id) ||
+      typeof item.name !== 'string' ||
+      !item.name.trim() ||
+      item.name.trim().length > 100 ||
+      !COLORS.includes(item.color as (typeof COLORS)[number])
+    )
+      return null;
+    const name = item.name.trim();
+    const foldedName = name.toLocaleLowerCase();
+    if (names.has(foldedName)) return null;
+    options.push({ id: item.id, name, color: item.color as SelectOption['color'] });
+    ids.add(item.id);
+    names.add(foldedName);
+  }
+  return options;
+}
+
+function namedControlOptionsError(options: NamedControlDef['options']): string | null {
+  if (options === undefined) return null;
+  return normalizeNamedControlOptions(options) ? null : 'Select controls need valid, uniquely named options.';
+}
+
+function normalizeNamedControlRelation(raw: unknown): NamedControlDef['relation'] | undefined {
+  if (
+    !isRecord(raw) ||
+    Object.keys(raw).some((key) => !['targetDatabaseId', 'multiple'].includes(key)) ||
+    (raw.targetDatabaseId !== null &&
+      (typeof raw.targetDatabaseId !== 'string' || !ID_PATTERN.test(raw.targetDatabaseId))) ||
+    typeof raw.multiple !== 'boolean'
+  )
+    return undefined;
+  return { targetDatabaseId: raw.targetDatabaseId as string | null, multiple: raw.multiple };
 }
 
 function normalizeNamedControlFormat(raw: unknown): NamedControlFormat | null {

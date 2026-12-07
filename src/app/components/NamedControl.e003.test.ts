@@ -6,9 +6,11 @@ import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import { EditorContent } from '@tiptap/react';
 import type { DocNode, NamedControlDef } from '../../core/model';
+import type { Command } from '../../core/commands';
 import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
+import { undoRedo } from '../editor/commits';
 import { NamedControl } from '../editor/NamedControl';
 import { t } from '../i18n';
 import {
@@ -49,6 +51,12 @@ function nativeInputValue(input: HTMLInputElement, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
   setter?.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function nativeSelectValue(select: HTMLSelectElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  setter?.call(select, value);
+  select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 function typeByCharacter(input: HTMLInputElement, value: string): void {
@@ -366,4 +374,435 @@ it('renders, edits, configures and histories supported scalar controls in the co
     value: 3,
     defaultValue: 3.5,
   });
+});
+
+it('keeps option and relation IDs stable across edits, defaults, clear, reset, undo and protected removal', async () => {
+  const vault = new MemoryVault();
+  const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), {
+    delayMs: 0,
+  });
+  if (!opened.ok) throw new Error(opened.error);
+  activeSession = opened.value;
+  setSession(activeSession);
+  clearPropertyHistory();
+
+  const controls: NamedControlDef[] = [
+    {
+      id: 'status',
+      name: 'Status',
+      type: 'select',
+      options: [
+        { id: 'ready-id', name: 'Ready', color: 'green' },
+        { id: 'later-id', name: 'Later', color: 'blue' },
+      ],
+      value: 'later-id',
+      defaultValue: 'ready-id',
+    },
+    {
+      id: 'labels',
+      name: 'Labels',
+      type: 'multiSelect',
+      options: [
+        { id: 'label-a-id', name: 'Label A', color: 'purple' },
+        { id: 'label-b-id', name: 'Label B', color: 'orange' },
+      ],
+      value: ['label-a-id', 'label-b-id'],
+      defaultValue: ['label-a-id'],
+    },
+    {
+      id: 'related-one',
+      name: 'Related record',
+      type: 'relation',
+      relation: { targetDatabaseId: 'target-table', multiple: false },
+      value: 'target-row-b',
+      defaultValue: 'target-row-a',
+    },
+    {
+      id: 'related-many',
+      name: 'Related records',
+      type: 'relation',
+      relation: { targetDatabaseId: 'target-table', multiple: true },
+      value: ['target-row-b'],
+      defaultValue: ['target-row-a'],
+    },
+  ];
+  const markerContent: DocNode[] = controls.flatMap((control, index): DocNode[] => [
+    ...(index > 0 ? [{ type: 'text', text: ' ' }] : []),
+    {
+      type: 'namedControl',
+      attrs: { controlId: control.id, pageId: PAGE_ID, label: control.name, provisional: false },
+    },
+  ]);
+  const commands: Command[] = [
+    {
+      type: 'page.create',
+      id: 'target-table',
+      parentId: null,
+      title: 'Target table',
+      kind: 'database',
+      database: { properties: [], views: [] },
+      now: 1,
+    },
+    {
+      type: 'page.create',
+      id: 'target-table-homonym',
+      parentId: null,
+      title: 'Target table',
+      kind: 'database',
+      database: { properties: [], views: [] },
+      now: 1,
+    },
+    { type: 'page.create', id: 'target-row-a', parentId: 'target-table', title: 'Same title', now: 1 },
+    { type: 'page.create', id: 'target-row-b', parentId: 'target-table', title: 'Same title', now: 1 },
+    { type: 'page.create', id: PAGE_ID, parentId: null, title: 'Choices and relations', now: 1 },
+    ...controls.map((control) => ({ type: 'page.control.configure' as const, id: PAGE_ID, control, now: 2 })),
+    {
+      type: 'page.setDoc',
+      id: PAGE_ID,
+      doc: { type: 'doc', content: [{ type: 'paragraph', content: markerContent }] },
+      now: 2,
+    },
+  ];
+  const setup = activeSession.executeAll(commands);
+  if (!setup.ok) throw new Error(setup.error);
+
+  coordinator = registerPageEditorCoordinator(
+    activeSession,
+    PAGE_ID,
+    activeSession.getState().docs[PAGE_ID]!,
+    true,
+    () => {},
+  );
+  activeEditor = new Editor({
+    element: document.createElement('div'),
+    content: activeSession.getState().docs[PAGE_ID],
+    extensions: [
+      StarterKit,
+      NamedControl.configure({
+        hostPageId: PAGE_ID,
+        hostSession: activeSession,
+        hostSessionGeneration: getWorkspaceSessionGeneration(),
+      }),
+      coordinator.extension,
+    ],
+    onUpdate: coordinator.handleUpdate,
+  });
+  coordinator.attach(activeEditor);
+  coordinator.ready();
+  const host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  await act(async () => root!.render(createElement(EditorContent, { editor: activeEditor! })));
+
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Status"]');
+  if (!select) throw new Error('The single choice control did not render.');
+  await act(async () => nativeSelectValue(select, ''));
+  expect(controlValue('status')).toBeNull();
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'status')?.defaultValue,
+  ).toBe('ready-id');
+
+  const labelA = [...host.querySelectorAll<HTMLLabelElement>('.named-control-current-choices label')].find(
+    (candidate) => candidate.textContent?.includes('Label A'),
+  );
+  const labelACheckbox = labelA?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!labelACheckbox) throw new Error('The multi-select option checkbox did not render.');
+  await act(async () => labelACheckbox.click());
+  expect(controlValue('labels')).toEqual(['label-b-id']);
+  labelACheckbox.focus();
+  expect(document.activeElement).toBe(labelACheckbox);
+  const unsubscribeUndoFailure = activeSession.subscribe(() => {
+    throw new Error('listener failure after accepting multi-select Undo');
+  });
+  try {
+    await act(async () => undoRedo('undo'));
+  } finally {
+    unsubscribeUndoFailure();
+  }
+  expect(controlValue('labels')).toEqual(['label-a-id', 'label-b-id']);
+  await act(async () => undoRedo('redo'));
+  expect(controlValue('labels')).toEqual(['label-b-id']);
+
+  const labelsLine = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('[aria-label="Labels"]'),
+  );
+  const historyButtons = labelsLine?.querySelectorAll<HTMLButtonElement>('.named-control-history');
+  await act(async () => historyButtons?.[0]?.click());
+  expect(controlValue('labels')).toBeNull();
+  let undone = false;
+  await act(async () => {
+    undone = stepProperties('undo');
+  });
+  expect(undone).toBe(true);
+  expect(controlValue('labels')).toEqual(['label-b-id']);
+  await act(async () => historyButtons?.[1]?.click());
+  expect(controlValue('labels')).toEqual(['label-a-id']);
+
+  const labelsSettingsLine = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('[aria-label="Labels"]'),
+  );
+  await act(async () => {
+    labelsSettingsLine?.querySelector<HTMLButtonElement>('.named-control-action')?.click();
+  });
+  const labelsPopover = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!labelsPopover) throw new Error('The multi-select settings did not open.');
+  const defaultLabelB = [...labelsPopover.querySelectorAll<HTMLLabelElement>('.named-control-choice-list label')].find(
+    (candidate) => candidate.textContent?.includes('Label B'),
+  );
+  const defaultLabelBCheckbox = defaultLabelB?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!defaultLabelBCheckbox) throw new Error('The multi-select default option did not render.');
+  await act(async () => defaultLabelBCheckbox.click());
+  await act(async () => {
+    [...labelsPopover.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+    value: ['label-a-id'],
+    defaultValue: ['label-a-id', 'label-b-id'],
+  });
+  let settingsUndo = false;
+  await act(async () => {
+    settingsUndo = stepNamedControlHistory(activeEditor!, 'undo');
+  });
+  expect(settingsUndo).toBe(true);
+  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+    value: ['label-a-id'],
+    defaultValue: ['label-a-id'],
+  });
+  let settingsRedo = false;
+  await act(async () => {
+    settingsRedo = stepNamedControlHistory(activeEditor!, 'redo');
+  });
+  expect(settingsRedo).toBe(true);
+  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+    value: ['label-a-id'],
+    defaultValue: ['label-a-id', 'label-b-id'],
+  });
+
+  const labelsLineForRemoval = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('[aria-label="Labels"]'),
+  );
+  await act(async () => {
+    labelsLineForRemoval?.querySelector<HTMLButtonElement>('.named-control-action')?.click();
+  });
+  const removalPopover = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!removalPopover) throw new Error('The multi-select option settings did not open.');
+  const removeLabelA = removalPopover.querySelector<HTMLButtonElement>(
+    `button[aria-label="${t('controls.removeOption', { name: 'Label A' })}"]`,
+  );
+  if (!removeLabelA) throw new Error('The in-use option removal action did not render.');
+  await act(async () => removeLabelA.click());
+  await act(async () => {
+    [...removalPopover.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  expect(removalPopover.textContent).toContain(t('controls.optionResolutionRequired', { name: 'Label A' }));
+  const resolveCurrent = removalPopover.querySelector<HTMLSelectElement>(
+    `.named-control-option-resolution select[aria-label="${t('controls.currentValue')}"]`,
+  );
+  const resolveDefault = removalPopover.querySelector<HTMLSelectElement>(
+    `.named-control-option-resolution select[aria-label="${t('controls.defaultValue')}"]`,
+  );
+  if (!resolveCurrent || !resolveDefault) throw new Error('Separate current and default resolutions did not render.');
+  await act(async () => nativeSelectValue(resolveCurrent, 'label-b-id'));
+  await act(async () => nativeSelectValue(resolveDefault, '$clear'));
+  await act(async () => {
+    [...removalPopover.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  const resolvedLabels = activeSession.getState().pages[PAGE_ID]!.controls?.find(
+    (control) => control.id === 'labels',
+  );
+  expect(resolvedLabels).toMatchObject({ value: ['label-b-id'], defaultValue: null });
+  expect(resolvedLabels?.options).toEqual([{ id: 'label-b-id', name: 'Label B', color: 'orange' }]);
+  let removalUndo = false;
+  await act(async () => {
+    removalUndo = stepNamedControlHistory(activeEditor!, 'undo');
+  });
+  expect(removalUndo).toBe(true);
+  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+    value: ['label-a-id'],
+    defaultValue: ['label-a-id', 'label-b-id'],
+    options: [
+      { id: 'label-a-id', name: 'Label A' },
+      { id: 'label-b-id', name: 'Label B' },
+    ],
+  });
+  let removalRedo = false;
+  await act(async () => {
+    removalRedo = stepNamedControlHistory(activeEditor!, 'redo');
+  });
+  expect(removalRedo).toBe(true);
+  expect(activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'labels')).toMatchObject({
+    value: ['label-b-id'],
+    defaultValue: null,
+    options: [{ id: 'label-b-id', name: 'Label B' }],
+  });
+
+  const relatedOneLine = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('select[aria-label="Related record"]'),
+  );
+  await act(async () => relatedOneLine?.querySelector<HTMLButtonElement>('.named-control-action')?.click());
+  const relationSettings = host.querySelector<HTMLElement>('.named-control-popover');
+  const tablePicker = relationSettings?.querySelector<HTMLSelectElement>(
+    `select[aria-label="${t('controls.relationTable')}"]`,
+  );
+  if (!relationSettings || !tablePicker) throw new Error('The relation table picker did not open.');
+  expect(tablePicker.value).toBe('target-table');
+  expect([...tablePicker.options].find((option) => option.value === 'target-table')?.textContent)
+    .toContain('target-table');
+  expect([...tablePicker.options].find((option) => option.value === 'target-table-homonym')?.textContent)
+    .toContain('target-table-homonym');
+  await act(async () => {
+    [...relationSettings.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.cancel'))
+      ?.click();
+  });
+
+  const singleRelation = host.querySelector<HTMLSelectElement>('select[aria-label="Related record"]');
+  if (!singleRelation) throw new Error('The single relation control did not render.');
+  await act(async () => nativeSelectValue(singleRelation, ''));
+  expect(controlValue('related-one')).toBeNull();
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'related-one')?.defaultValue,
+  ).toBe('target-row-a');
+
+  const relatedChecks = host.querySelectorAll<HTMLInputElement>(
+    '.named-control-current-choices[aria-label="Related records"] input[type="checkbox"]',
+  );
+  expect([...relatedChecks].filter((checkbox) => checkbox.checked)).toHaveLength(1);
+  expect(controlValue('related-many')).toEqual(['target-row-b']);
+  const relatedGroup = host.querySelector<HTMLElement>(
+    '.named-control-current-choices[aria-label="Related records"]',
+  );
+  const relationLabels = [...(relatedGroup?.querySelectorAll<HTMLLabelElement>('label') ?? [])];
+  expect(relationLabels.map((candidate) => candidate.textContent)).toEqual([
+    expect.stringContaining('target-row-a'),
+    expect.stringContaining('target-row-b'),
+  ]);
+  const relationA = relationLabels[0]?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!relationA) throw new Error('The relation row picker did not render.');
+  await act(async () => relationA.click());
+  expect(controlValue('related-many')).toEqual(['target-row-b', 'target-row-a']);
+  relationA.focus();
+  expect(document.activeElement).toBe(relationA);
+  await act(async () => undoRedo('undo'));
+  expect(controlValue('related-many')).toEqual(['target-row-b']);
+  await act(async () => undoRedo('redo'));
+  expect(controlValue('related-many')).toEqual(['target-row-b', 'target-row-a']);
+
+  await act(async () => {
+    const trashed = run({ type: 'page.trash', id: 'target-row-a', now: 10 });
+    expect(trashed.ok).toBe(true);
+  });
+  const relatedManyLine = host.querySelector<HTMLElement>(
+    '.named-control-line:has(.named-control-current-choices[aria-label="Related records"])',
+  );
+  await act(async () => {
+    relatedManyLine?.querySelectorAll<HTMLButtonElement>('.named-control-history')[1]?.click();
+  });
+  expect(controlValue('related-many')).toEqual(['target-row-b', 'target-row-a']);
+  expect(relatedManyLine?.textContent).toContain(t('controls.resetUnavailable'));
+  const relationGroupAfterTrash = host.querySelector<HTMLElement>(
+    '.named-control-current-choices[aria-label="Related records"]',
+  );
+  const unavailableRowLabel = [...(relationGroupAfterTrash?.querySelectorAll<HTMLLabelElement>('label') ?? [])].find(
+    (candidate) => candidate.textContent?.includes('target-row-a'),
+  );
+  const unavailableRowCheckbox = unavailableRowLabel?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!unavailableRowCheckbox) throw new Error('The trashed relation row was not shown as unavailable.');
+  await act(async () => unavailableRowCheckbox.click());
+  expect(controlValue('related-many')).toEqual(['target-row-b']);
+  const remainingRowCheckbox = relationGroupAfterTrash?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!remainingRowCheckbox) throw new Error('The available relation row disappeared after clearing the trashed ID.');
+  remainingRowCheckbox.focus();
+  expect(document.activeElement).toBe(remainingRowCheckbox);
+  const normalRestore = run({
+    type: 'page.control.setValue',
+    id: PAGE_ID,
+    controlId: 'related-many',
+    value: ['target-row-b', 'target-row-a'],
+    now: 11,
+  });
+  expect(normalRestore.ok).toBe(false);
+  expect(controlValue('related-many')).toEqual(['target-row-b']);
+  await act(async () => undoRedo('undo'));
+  expect(controlValue('related-many')).toEqual(['target-row-b', 'target-row-a']);
+
+  const statusLine = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('select[aria-label="Status"]'),
+  );
+  await act(async () => {
+    statusLine?.querySelector<HTMLButtonElement>('.named-control-action')?.click();
+  });
+  const popover = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!popover) throw new Error('The choice settings did not open.');
+  const savedBeforeRemoval = activeSession.getState().pages[PAGE_ID]!.controls?.find(
+    (control) => control.id === 'status',
+  );
+  const removeReady = popover.querySelector<HTMLButtonElement>(
+    `button[aria-label="${t('controls.removeOption', { name: 'Ready' })}"]`,
+  );
+  if (!removeReady) throw new Error('The option removal action did not render.');
+  await act(async () => removeReady.click());
+  await act(async () => {
+    [...popover.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  expect(popover.textContent).toContain(t('controls.optionResolutionRequired', { name: 'Ready' }));
+  expect(
+    activeSession.getState().pages[PAGE_ID]!.controls?.find((control) => control.id === 'status'),
+  ).toEqual(savedBeforeRemoval);
+  const statusDefaultResolution = popover.querySelector<HTMLSelectElement>(
+    `.named-control-option-resolution select[aria-label="${t('controls.defaultValue')}"]`,
+  );
+  if (!statusDefaultResolution) throw new Error('The default value did not get its own resolution.');
+  await act(async () => nativeSelectValue(statusDefaultResolution, 'later-id'));
+  await act(async () => {
+    [...popover.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  const resolvedStatus = activeSession.getState().pages[PAGE_ID]!.controls?.find(
+    (control) => control.id === 'status',
+  );
+  expect(resolvedStatus).toMatchObject({ value: null, defaultValue: 'later-id' });
+  expect(resolvedStatus?.options).toEqual([{ id: 'later-id', name: 'Later', color: 'blue' }]);
+
+  const statusLineAgain = [...host.querySelectorAll<HTMLElement>('.named-control-line')].find((line) =>
+    line.querySelector('select[aria-label="Status"]'),
+  );
+  await act(async () => {
+    statusLineAgain?.querySelector<HTMLButtonElement>('.named-control-action')?.click();
+  });
+  const optionPopover = host.querySelector<HTMLElement>('.named-control-popover');
+  if (!optionPopover) throw new Error('The choice settings did not reopen.');
+  const laterName = [...optionPopover.querySelectorAll<HTMLInputElement>('.named-control-option-row input')].find(
+    (candidate) => candidate.value === 'Later',
+  );
+  if (!laterName) throw new Error('The remapped option identity did not reopen.');
+  await act(async () => nativeInputValue(laterName, 'Ready'));
+  await act(async () => {
+    [...optionPopover.querySelectorAll<HTMLButtonElement>('.named-control-option-editor > button')]
+      .find((button) => button.textContent === t('controls.addOption'))
+      ?.click();
+  });
+  const addedOptionName = [...optionPopover.querySelectorAll<HTMLInputElement>('.named-control-option-row input')].at(-1);
+  if (!addedOptionName) throw new Error('The new choice did not render.');
+  await act(async () => nativeInputValue(addedOptionName, 'On hold'));
+  await act(async () => {
+    [...optionPopover.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === t('controls.save'))
+      ?.click();
+  });
+  const savedOptionsControl = activeSession.getState().pages[PAGE_ID]!.controls?.find(
+    (control) => control.id === 'status',
+  );
+  expect(savedOptionsControl?.options?.[0]).toEqual({ id: 'later-id', name: 'Ready', color: 'blue' });
+  expect(savedOptionsControl?.options?.[1]).toMatchObject({ name: 'On hold', color: 'gray' });
+  expect(savedOptionsControl?.options?.[1]?.id).not.toBe('ready-id');
+  expect(savedOptionsControl).toMatchObject({ value: null, defaultValue: 'later-id' });
 });

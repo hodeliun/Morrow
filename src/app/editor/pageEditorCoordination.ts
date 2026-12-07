@@ -103,12 +103,13 @@ export interface PageEditorRevision {
 }
 
 export type PageEditorNamedControlChange =
-  | { readonly type: 'configure'; readonly control: NamedControlDef }
-  | { readonly type: 'configureMany'; readonly controls: readonly NamedControlDef[] }
+  | { readonly type: 'configure'; readonly control: NamedControlDef; readonly includeValue?: boolean }
+  | { readonly type: 'configureMany'; readonly controls: readonly NamedControlDef[]; readonly includeValue?: boolean }
   | {
       readonly type: 'configureAndDeleteMany';
       readonly controls: readonly NamedControlDef[];
       readonly controlIds: readonly string[];
+      readonly includeValue?: boolean;
     }
   | { readonly type: 'delete'; readonly controlId: string }
   | { readonly type: 'deleteMany'; readonly controlIds: readonly string[] }
@@ -304,8 +305,9 @@ export function commitPageEditorRevision(
   const persistedDoc = withoutProvisionalNamedControls(targetDoc);
   const currentSessionDoc = revision.session.getState().docs[revision.pageId];
   if (!currentSessionDoc) return fail('The page is no longer available. Review it again before saving this control.');
-  const writePage = change !== null || !samePageContent(currentSessionDoc, persistedDoc);
-  const persistedBaselineDoc = writePage ? persistedDoc : currentSessionDoc;
+  const writeDocument = !samePersistedPageBody(editor, currentSessionDoc, persistedDoc);
+  const writePage = change !== null || writeDocument;
+  const expectedSessionDoc = writeDocument ? persistedDoc : currentSessionDoc;
   if (
     !transaction.docChanged ||
     !jsonEqual(transaction.before.toJSON(), revision.editorDoc) ||
@@ -330,8 +332,8 @@ export function commitPageEditorRevision(
       preflightHostSync(item, nextTransaction, targetDoc);
       prepared.push({ peer: item, transaction: nextTransaction });
     }
-    const projected = livePeers.map((item) => projectDoc(item.editor!, persistedBaselineDoc));
-    projectedBaseline = projected[0] ?? persistedBaselineDoc;
+    const projected = livePeers.map((item) => projectDoc(item.editor!, persistedDoc));
+    projectedBaseline = projected[0] ?? projectDoc(editor, persistedDoc);
     if (projected.some((doc) => !jsonEqual(doc, projectedBaseline)))
       return fail('The saved page cannot be represented consistently in all open views.');
   } catch (error) {
@@ -356,10 +358,19 @@ export function commitPageEditorRevision(
       : change?.type === 'configureAndDeleteMany'
         ? change.controlIds
       : [];
+  const includeValue = change?.type === 'configure' || change?.type === 'configureMany' || change?.type === 'configureAndDeleteMany'
+    ? change.includeValue === true
+    : false;
   const commands: Command[] = [
-    ...configuredControls.map((control) => ({ type: 'page.control.configure' as const, id: revision.pageId, control, now })),
+    ...configuredControls.map((control) => ({
+      type: 'page.control.configure' as const,
+      id: revision.pageId,
+      control,
+      ...(includeValue ? { includeValue: true } : {}),
+      now,
+    })),
     ...deletedControlIds.map((controlId) => ({ type: 'page.control.delete' as const, id: revision.pageId, controlId, now })),
-    { type: 'page.setDoc', id: revision.pageId, doc: persistedDoc, now },
+    ...(writeDocument ? [{ type: 'page.setDoc' as const, id: revision.pageId, doc: persistedDoc, now }] : []),
   ];
 
   const previousStates = prepared.map(({ peer: preparedPeer }) => ({
@@ -395,7 +406,7 @@ export function commitPageEditorRevision(
   }
 
   entry.commitInProgress = writePage;
-  entry.pendingCommitDoc = writePage ? persistedDoc : null;
+  entry.pendingCommitDoc = writePage ? expectedSessionDoc : null;
   entry.pendingAckDoc = null;
   let result: Result<WorkspaceState>;
   try {
@@ -405,7 +416,7 @@ export function commitPageEditorRevision(
       revision,
       editor,
       targetDoc,
-      persistedDoc,
+      expectedSessionDoc,
       change,
       prepared.map(({ peer: preparedPeer }) => preparedPeer),
     );
@@ -532,6 +543,30 @@ function withoutTrailingEmpty(doc: DocNode): DocNode {
 
 function samePageContent(first: DocNode, second: DocNode): boolean {
   return jsonEqual(withoutTrailingEmpty(first), withoutTrailingEmpty(second));
+}
+
+/** Compares Markdown-visible content while ignoring editor-only routing flags on control markers. */
+function samePersistedPageBody(editor: Editor, first: DocNode, second: DocNode): boolean {
+  const markdownShape = (doc: DocNode): DocNode => {
+    const normalize = (node: DocNode): DocNode => {
+      let attrs = node.attrs;
+      if (node.type === 'namedControl' && attrs) {
+        const { pageId: _pageId, provisional: _provisional, ...persistedAttrs } = attrs;
+        attrs = persistedAttrs;
+      }
+      return {
+        ...node,
+        ...(attrs ? { attrs } : {}),
+        ...(node.content ? { content: node.content.map(normalize) } : {}),
+      };
+    };
+    return normalize(projectDoc(editor, withoutProvisionalNamedControls(doc)));
+  };
+  try {
+    return samePageContent(markdownShape(first), markdownShape(second));
+  } catch {
+    return false;
+  }
 }
 
 function trailingEmptyParagraphs(doc: DocNode): DocNode[] {
@@ -1257,6 +1292,7 @@ function expectedControlDefinitionsSignature(
     name: string;
     type: string;
     options: unknown;
+    relation: unknown;
     textFormat: unknown;
     format: NamedControlDef['format'] | null;
     defaultValue: unknown;
@@ -1283,6 +1319,7 @@ function expectedControlDefinitionsSignature(
       name: normalized.name,
       type: normalized.type,
       options: normalized.options ?? null,
+      relation: normalized.relation ?? null,
       textFormat: normalized.textFormat ?? null,
       format: canonicalControlFormat(normalized.format),
       defaultValue: normalized.defaultValue,
@@ -1540,6 +1577,7 @@ function controlDefinitionsSignature(page: { controls?: NamedControlDef[] }): st
         name: control.name,
         type: control.type,
         options: control.options ?? null,
+        relation: control.relation ?? null,
         textFormat: control.textFormat ?? null,
         format: canonicalControlFormat(control.format),
         defaultValue: control.defaultValue,

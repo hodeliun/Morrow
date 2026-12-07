@@ -21,7 +21,12 @@ import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan }
 import { displayTitle, emptyDoc, isCalculatedProperty, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
 import type { DatabaseDef, DocNode, FormulaReferenceBinding, NamedControlDef, NamedControlValue, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { validateNumericConstraint } from './numberFormatting';
-import { namedControlValueError, normalizeNamedControls } from './controls';
+import {
+  namedControlValueError,
+  namedControlValueErrorInState,
+  namedControlValuesEqual,
+  normalizeNamedControls,
+} from './controls';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
 import { setTaskChecked } from './tasks';
@@ -78,12 +83,43 @@ export type Command =
       controls?: NamedControlDef[];
       now: number;
     }
-  | { type: 'page.control.configure'; id: PageId; control: NamedControlDef; now: number }
+  | { type: 'page.control.configure'; id: PageId; control: NamedControlDef; includeValue?: boolean; now: number }
   | { type: 'page.control.setValue'; id: PageId; controlId: string; value: NamedControlValue; now: number }
   | { type: 'page.control.reset'; id: PageId; controlId: string; now: number }
   | { type: 'page.control.delete'; id: PageId; controlId: string; now: number }
   | { type: 'database.set'; id: PageId; database: DatabaseDef; now: number }
   | { type: 'pages.insert'; pages: PageMeta[]; docs: Record<PageId, DocNode> };
+
+interface NamedControlHistoryReplayMetadata {
+  pageId: PageId;
+  controlId: string;
+  schemaSignature: string;
+  expectedValue: NamedControlValue;
+  targetValue: NamedControlValue;
+}
+
+const namedControlHistoryReplayCommands = new WeakMap<object, NamedControlHistoryReplayMetadata>();
+
+/** Creates an unforgeable value command for replaying one accepted workspace-history step. */
+export function createNamedControlHistoryReplayCommand(
+  command: Extract<Command, { type: 'page.control.setValue' }>,
+  expectedControl: NamedControlDef,
+  expectedValue: NamedControlValue,
+): Command {
+  const replay = Object.freeze({
+    ...command,
+    value: Array.isArray(command.value) ? [...command.value] : command.value,
+  });
+  const { value: _value, ...configuration } = expectedControl;
+  namedControlHistoryReplayCommands.set(replay, {
+    pageId: command.id,
+    controlId: command.controlId,
+    schemaSignature: JSON.stringify(configuration),
+    expectedValue: Array.isArray(expectedValue) ? [...expectedValue] : expectedValue,
+    targetValue: Array.isArray(command.value) ? [...command.value] : command.value,
+  });
+  return replay;
+}
 
 // records touched by a command, storage writes exactly these
 export interface Changes {
@@ -320,9 +356,44 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!normalized) return fail('Invalid named control.');
       if (controls.some((item) => item.id !== normalized.id && item.name.toLocaleLowerCase() === normalized.name.toLocaleLowerCase()))
         return fail('A named control with that name already exists.');
-      const control = { ...normalized, value: current ? current.value : normalized.value };
+      const control = current && !command.includeValue
+        ? { ...normalized, value: current.value }
+        : normalized;
+      const currentValueChanged = Boolean(
+        current && command.includeValue && !namedControlValuesEqual(current.value, control.value),
+      );
       const valueError = namedControlValueError(control, control.value);
       if (valueError) return fail(`The current value is incompatible: ${valueError}`);
+      const defaultError = namedControlValueError(control, control.defaultValue);
+      if (defaultError) return fail(`The default value is incompatible: ${defaultError}`);
+      if (control.type === 'relation') {
+        const targetId = control.relation?.targetDatabaseId ?? null;
+        const currentTargetId = current?.type === 'relation' ? current.relation?.targetDatabaseId ?? null : null;
+        const targetChanged = current?.type !== 'relation' || currentTargetId !== targetId;
+        const target = targetId ? state.pages[targetId] : undefined;
+        const targetAvailable = Boolean(
+          target &&
+          target.kind === 'database' &&
+          target.database &&
+          !isEffectivelyTrashed(state.pages, target.id),
+        );
+        if ((targetChanged || !targetId) && !targetAvailable)
+          return fail('Choose an available database for this relation control.');
+        if (targetChanged || currentValueChanged) {
+          const currentRelationError = namedControlValueErrorInState(control, control.value, state);
+          if (currentRelationError)
+            return fail(`The current relation value is incompatible: ${currentRelationError}`);
+        }
+        if (
+          targetChanged ||
+          !current ||
+          !namedControlValuesEqual(current.defaultValue, control.defaultValue)
+        ) {
+          const defaultRelationError = namedControlValueErrorInState(control, control.defaultValue, state);
+          if (defaultRelationError)
+            return fail(`The default relation value is incompatible: ${defaultRelationError}`);
+        }
+      }
       const controlsNext = [...controls];
       if (currentIndex >= 0) controlsNext[currentIndex] = control;
       else {
@@ -340,11 +411,28 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       const index = controlsBefore.findIndex((item) => item.id === command.controlId);
       if (index < 0) return fail('That named control no longer exists.');
       const current = controlsBefore[index]!;
-      const error = namedControlValueError(current, command.value);
-      if (error) return fail(error);
-      if (current.value === command.value) return unchanged(state);
+      const historyReplay = namedControlHistoryReplayCommands.get(command);
+      const replayAllowed = Boolean(
+        historyReplay &&
+        historyReplay.pageId === command.id &&
+        historyReplay.controlId === command.controlId &&
+        namedControlValuesEqual(historyReplay.targetValue, command.value) &&
+        namedControlValuesEqual(current.value, historyReplay.expectedValue) &&
+        namedControlSchemaSignature(current) === historyReplay.schemaSignature,
+      );
+      if (historyReplay && !replayAllowed)
+        return fail('The named control changed before its history step could be replayed.');
+      const structuralError = namedControlValueError(current, command.value);
+      if (structuralError) return fail(structuralError);
+      const error = namedControlValueErrorInState(current, command.value, state);
+      if (error && (!replayAllowed || historicalRelationReplayError(current, command.value, state)))
+        return fail(error);
+      if (namedControlValuesEqual(current.value, command.value)) return unchanged(state);
       const controls = [...controlsBefore];
-      controls[index] = { ...current, value: command.value };
+      controls[index] = {
+        ...current,
+        value: Array.isArray(command.value) ? [...command.value] : command.value,
+      };
       return updatePage(state, { ...page.value, controls, updatedAt: command.now });
     }
     case 'page.control.reset': {
@@ -385,6 +473,38 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       return fail(`Unknown command: ${describe(unknown)}`);
     }
   }
+}
+
+function namedControlSchemaSignature(control: NamedControlDef): string {
+  const { value: _value, ...configuration } = control;
+  return JSON.stringify(configuration);
+}
+
+/** History may restore the same row ID after trashing; normal writes still use full state validation. */
+function historicalRelationReplayError(
+  control: NamedControlDef,
+  value: NamedControlValue,
+  state: WorkspaceState,
+): string | null {
+  if (
+    control.type !== 'relation' || value === null ||
+    (!Array.isArray(value) && typeof value !== 'string')
+  ) return 'Not a historical relation value.';
+  const tableId = control.relation?.targetDatabaseId;
+  const table = tableId ? state.pages[tableId] : undefined;
+  if (
+    !tableId || !table || table.kind !== 'database' || !table.database ||
+    isEffectivelyTrashed(state.pages, tableId)
+  ) return 'The relation table is unavailable.';
+  const ids = Array.isArray(value) ? value : [value];
+  const rowsMatchTable = ids.every((id) => {
+    const row = state.pages[id];
+    return Boolean(row && row.parentId === tableId);
+  });
+  const includesTrashedRow = ids.some((id) => isEffectivelyTrashed(state.pages, id));
+  return rowsMatchTable && includesTrashedRow
+    ? null
+    : 'The historical relation value no longer matches its table.';
 }
 
 function hasInvalidSequenceDefinition(database: unknown): boolean {

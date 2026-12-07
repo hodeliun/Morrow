@@ -4,6 +4,7 @@ import { Editor, Node } from '@tiptap/core';
 import { DOMParser as ProseMirrorDOMParser, DOMSerializer } from '@tiptap/pm/model';
 import StarterKit from '@tiptap/starter-kit';
 import type { DocNode, NamedControlDef } from '../../core/model';
+import { readPageText } from '../../core/vault/pageFile';
 import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
@@ -368,6 +369,59 @@ async function openReviewPage() {
   return { vault, active, pageId, baseline, coordinator, view, put, configured, cancelled };
 }
 
+const BODY_PRESERVATION_TEXT =
+  'Prefix  __Before unchanged.__\n\nChoice: <span data-morrow-control="choice">Choice</span>  Suffix\n\nTail\n';
+const BODY_PRESERVATION_FIXTURE = [
+  '---',
+  'morrowControls:',
+  '  - id: choice',
+  '    name: Choice',
+  '    type: select',
+  '    value: ready-id',
+  '    defaultValue: ready-id',
+  '    options:',
+  '      - id: ready-id',
+  '        name: Ready',
+  '        color: green',
+  '      - id: later-id',
+  '        name: Later',
+  '        color: blue',
+  '---',
+  '',
+  BODY_PRESERVATION_TEXT,
+].join('\n');
+
+async function openBodyReviewPage() {
+  const vault = new MemoryVault({ 'Body preservation.md': BODY_PRESERVATION_FIXTURE });
+  const active = await openVault(vault);
+  const page = Object.values(active.getState().pages).find((candidate) => candidate.title === 'Body preservation');
+  if (!page) throw new Error('The synthetic body-preservation note did not load.');
+  const baseline = active.getState().docs[page.id]!;
+  const coordinator = registerPageEditorCoordinator(active, page.id, baseline, true, () => {});
+  disposeCoordinator = () => coordinator.dispose();
+  const view = new Editor({
+    element: document.createElement('div'),
+    extensions: [StarterKit, TestControl, coordinator.extension],
+    content: baseline,
+    onUpdate: coordinator.handleUpdate,
+  });
+  editor = view;
+  coordinator.attach(view);
+  coordinator.ready();
+  const path = active.pathOf(page.id);
+  if (!path) throw new Error('The synthetic note has no file path.');
+  return { vault, active, pageId: page.id, baseline, coordinator, view, path };
+}
+
+function markerPosition(view: Editor, controlId: string): number {
+  let position: number | null = null;
+  view.state.doc.descendants((node, pos) => {
+    if (node.type.name === 'namedControl' && node.attrs.controlId === controlId) position = pos;
+  });
+  if (position === null) throw new Error(`Missing named-control marker ${controlId}`);
+  return position;
+}
+
 function openSecondReviewPeer(active: WorkspaceSession, pageId: string, baseline: DocNode): Editor {
   const coordinator = registerPageEditorCoordinator(active, pageId, baseline, true, () => {});
   peerCoordinator = coordinator;
@@ -710,5 +764,90 @@ describe('named control review post-acceptance regressions', () => {
     expect(result.ok).toBe(true);
     expect(view.getJSON()).toEqual(expectedEditorDoc);
     expect(active.getState().pages[pageId]!.controls).toEqual([control]);
+  });
+
+  it('preserves Markdown body bytes for control-only commits but writes a legitimate body edit', async () => {
+    const { vault, active, pageId, view, path } = await openBodyReviewPage();
+    const expectedBody = readPageText(BODY_PRESERVATION_FIXTURE).body;
+    expect(readPageText(vault.text(path)!).body).toBe(expectedBody);
+    const before = active.getState().pages[pageId]!.controls?.find((item) => item.id === 'choice');
+    if (!before) throw new Error('The synthetic control did not load.');
+    const revision = capturePageEditorRevision(view, pageId);
+    if (!revision) throw new Error('Could not capture the editor revision.');
+    const position = markerPosition(view, before.id);
+    const marker = view.state.doc.nodeAt(position)!;
+    const metadataOnly = view.state.tr.setNodeMarkup(position, undefined, {
+      ...marker.attrs,
+      pageId,
+      provisional: false,
+    });
+    const updatedDefault = { ...before, defaultValue: 'later-id' };
+    const unsubscribe = active.subscribe(() => {
+      throw new Error('injected listener failure after metadata-only commit acceptance');
+    });
+    let saved: ReturnType<typeof commitPageEditorRevision>;
+    try {
+      saved = commitPageEditorRevision(view, revision, metadataOnly, {
+        type: 'configure',
+        control: updatedDefault,
+        includeValue: true,
+      });
+    } finally {
+      unsubscribe();
+    }
+    expect(saved.ok).toBe(true);
+    expect(await active.flush()).toBe(true);
+    expect(readPageText(vault.text(path)!).body).toBe(expectedBody);
+    expect(vault.text(path)).toContain('defaultValue: later-id');
+
+    disposeCoordinator?.();
+    disposeCoordinator = null;
+    editor?.destroy();
+    editor = null;
+    await active.close();
+    session = null;
+    const reopened = await openVault(vault);
+    const reopenedPage = reopened.getState().pages[pageId]!;
+    expect(reopenedPage.controls?.find((item) => item.id === before.id)?.defaultValue).toBe('later-id');
+    expect(readPageText(vault.text(path)!).body).toBe(expectedBody);
+
+    const reopenedDoc = reopened.getState().docs[pageId]!;
+    const coordinator = registerPageEditorCoordinator(reopened, pageId, reopenedDoc, true, () => {});
+    disposeCoordinator = () => coordinator.dispose();
+    const reopenedEditor = new Editor({
+      element: document.createElement('div'),
+      extensions: [StarterKit, TestControl, coordinator.extension],
+      content: reopenedDoc,
+      onUpdate: coordinator.handleUpdate,
+    });
+    editor = reopenedEditor;
+    coordinator.attach(reopenedEditor);
+    coordinator.ready();
+    const contentRevision = capturePageEditorRevision(reopenedEditor, pageId);
+    if (!contentRevision) throw new Error('Could not capture the reopened editor revision.');
+    let changed = reopenedEditor.state.tr.insertText('Edited ', 1);
+    let changedPosition: number | null = null;
+    changed.doc.descendants((node, pos) => {
+      if (node.type.name === 'namedControl' && node.attrs.controlId === before.id) changedPosition = pos;
+    });
+    if (changedPosition === null) throw new Error('The control marker disappeared from the body draft.');
+    const changedMarker = changed.doc.nodeAt(changedPosition)!;
+    changed = changed.setNodeMarkup(changedPosition, undefined, {
+      ...changedMarker.attrs,
+      pageId,
+      label: 'Choice revised',
+      provisional: false,
+    });
+    const changedControl = { ...updatedDefault, name: 'Choice revised' };
+    const bodySave = commitPageEditorRevision(reopenedEditor, contentRevision, changed, {
+      type: 'configure',
+      control: changedControl,
+    });
+    expect(bodySave.ok).toBe(true);
+    expect(await reopened.flush()).toBe(true);
+    const changedBody = readPageText(vault.text(path)!).body;
+    expect(changedBody).not.toBe(expectedBody);
+    expect(changedBody).toContain('Edited Prefix');
+    expect(changedBody).toContain('Suffix');
   });
 });

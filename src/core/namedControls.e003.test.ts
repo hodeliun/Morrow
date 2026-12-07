@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { applyCommand } from './commands';
-import { namedControlValueError, normalizeNamedControls } from './controls';
+import { applyCommand, createNamedControlHistoryReplayCommand } from './commands';
+import { namedControlValueError, namedControlValueErrorInState, normalizeNamedControls } from './controls';
 import { emptyDoc, newPageMeta } from './model';
 import type { NamedControlDef, WorkspaceState } from './model';
 import { markdownToDoc } from './markdown/parse';
@@ -333,5 +333,212 @@ describe('named scalar controls (#453)', () => {
       attrs: { pageId: 'source', controlId: control.id },
     });
     expect(duplicated.docs.copy!.content?.[0]?.content?.[0]).toEqual({ type: 'text', text: control.name });
+  });
+});
+
+describe('named option and relation controls (#384)', () => {
+  it('keeps option IDs attached through rename, reorder, set, clear, and reset', () => {
+    const choice: NamedControlDef = {
+      id: 'priority',
+      name: 'Priority',
+      type: 'multiSelect',
+      options: [
+        { id: 'p1', name: 'High', color: 'red' },
+        { id: 'p2', name: 'Normal', color: 'blue' },
+      ],
+      value: ['p1', 'p2'],
+      defaultValue: ['p2'],
+    };
+    let state = stateWithPage();
+    state = apply(state, { type: 'page.control.configure', id: 'page-1', control: choice, now: 2 });
+    state = apply(state, {
+      type: 'page.control.configure',
+      id: 'page-1',
+      control: {
+        ...choice,
+        options: [
+          { id: 'p2', name: 'Standard', color: 'blue' },
+          { id: 'p1', name: 'Urgent', color: 'red' },
+        ],
+      },
+      now: 3,
+    });
+    expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)).toMatchObject({
+      value: ['p1', 'p2'],
+      defaultValue: ['p2'],
+      options: [
+        { id: 'p2', name: 'Standard' },
+        { id: 'p1', name: 'Urgent' },
+      ],
+    });
+
+    state = apply(state, {
+      type: 'page.control.setValue', id: 'page-1', controlId: choice.id, value: ['p1'], now: 4,
+    });
+    expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.value).toEqual(['p1']);
+    state = apply(state, {
+      type: 'page.control.setValue', id: 'page-1', controlId: choice.id, value: null, now: 5,
+    });
+    expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.value).toBeNull();
+    state = apply(state, { type: 'page.control.reset', id: 'page-1', controlId: choice.id, now: 6 });
+    expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)).toMatchObject({
+      value: ['p2'],
+      defaultValue: ['p2'],
+    });
+
+    const droppedInUseOption = applyCommand(state, {
+      type: 'page.control.configure',
+      id: 'page-1',
+      control: { ...choice, options: [{ id: 'p1', name: 'Urgent', color: 'red' }] },
+      now: 7,
+    });
+    expect(droppedInUseOption.ok).toBe(false);
+    expect(state.pages['page-1']!.controls?.find((item) => item.id === choice.id)?.options?.map((item) => item.id)).toEqual([
+      'p2', 'p1',
+    ]);
+  });
+
+  it('resolves relations by database and row identity, never by labels', () => {
+    const page = { ...newPageMeta({ id: 'note', parentId: null, title: 'Note', createdAt: 1 }), controls: [] };
+    const firstTable = {
+      ...newPageMeta({ id: 'table-a', parentId: null, title: 'Customers A', createdAt: 1 }),
+      kind: 'database' as const,
+      database: { properties: [], views: [] },
+    };
+    const secondTable = {
+      ...newPageMeta({ id: 'table-b', parentId: null, title: 'Customers B', createdAt: 1 }),
+      kind: 'database' as const,
+      database: { properties: [], views: [] },
+    };
+    const firstRow = newPageMeta({ id: 'row-a', parentId: firstTable.id, title: 'Same label', createdAt: 1 });
+    const secondRow = newPageMeta({ id: 'row-b', parentId: secondTable.id, title: 'Same label', createdAt: 1 });
+    const relation: NamedControlDef = {
+      id: 'customer',
+      name: 'Customer',
+      type: 'relation',
+      relation: { targetDatabaseId: firstTable.id, multiple: false },
+      value: firstRow.id,
+      defaultValue: firstRow.id,
+    };
+    const state: WorkspaceState = {
+      pages: {
+        [page.id]: page,
+        [firstTable.id]: firstTable,
+        [secondTable.id]: secondTable,
+        [firstRow.id]: firstRow,
+        [secondRow.id]: secondRow,
+      },
+      docs: {},
+    };
+    expect(namedControlValueErrorInState(relation, firstRow.id, state)).toBeNull();
+    expect(namedControlValueErrorInState(relation, secondRow.id, state)).toContain('selected database');
+    const mismatch = applyCommand(state, {
+      type: 'page.control.configure',
+      id: page.id,
+      control: { ...relation, relation: { targetDatabaseId: secondTable.id, multiple: false } },
+      now: 2,
+    });
+    expect(mismatch.ok).toBe(false);
+  });
+
+  it('rejects includeValue relation rewrites to rows that are wrong-table, missing, or trashed', () => {
+    const table = (id: string, title: string) => ({
+      ...newPageMeta({ id, parentId: null, title, createdAt: 1 }),
+      kind: 'database' as const,
+      database: { properties: [], views: [] },
+    });
+    const targetTable = table('target-table', 'Target');
+    const otherTable = table('other-table', 'Other');
+    const currentRow = newPageMeta({ id: 'current-row', parentId: targetTable.id, title: 'Current', createdAt: 1 });
+    const trashedRow = newPageMeta({ id: 'trashed-row', parentId: targetTable.id, title: 'Trashed', createdAt: 1 });
+    const otherRow = newPageMeta({ id: 'other-row', parentId: otherTable.id, title: 'Other', createdAt: 1 });
+    const relation: NamedControlDef = {
+      id: 'related',
+      name: 'Related record',
+      type: 'relation',
+      relation: { targetDatabaseId: targetTable.id, multiple: false },
+      value: currentRow.id,
+      defaultValue: currentRow.id,
+    };
+    const writer = {
+      ...newPageMeta({ id: 'writer', parentId: null, title: 'Writer', createdAt: 1 }),
+      controls: [relation],
+    };
+    const state: WorkspaceState = {
+      pages: {
+        [targetTable.id]: targetTable,
+        [otherTable.id]: otherTable,
+        [currentRow.id]: currentRow,
+        [trashedRow.id]: trashedRow,
+        [otherRow.id]: otherRow,
+        [writer.id]: writer,
+      },
+      docs: { [writer.id]: emptyDoc() },
+    };
+    const trashed = applyCommand(state, { type: 'page.trash', id: trashedRow.id, now: 2 });
+    expect(trashed.ok).toBe(true);
+    if (!trashed.ok) return;
+
+    for (const [value, source] of [
+      [otherRow.id, state],
+      ['missing-row', state],
+      [trashedRow.id, trashed.value.state],
+    ] as const) {
+      const result = applyCommand(source, {
+        type: 'page.control.configure',
+        id: writer.id,
+        includeValue: true,
+        control: { ...relation, value },
+        now: 3,
+      });
+      expect(result.ok).toBe(false);
+      expect(source.pages[writer.id]!.controls?.[0]?.value).toBe(currentRow.id);
+    }
+    expect(trashed.value.state.pages[trashedRow.id]!.trashedAt).not.toBeNull();
+  });
+
+  it('rejects duplicate relation row IDs at both decode and command boundaries', () => {
+    const multi: NamedControlDef = {
+      id: 'related',
+      name: 'Related rows',
+      type: 'relation',
+      relation: { targetDatabaseId: 'target-table', multiple: true },
+      value: ['target-row'],
+      defaultValue: [],
+    };
+    expect(namedControlValueError(multi, ['target-row', 'target-row'])).not.toBeNull();
+    expect(normalizeNamedControls([{ ...multi, value: ['target-row', 'target-row'] }])).toBeNull();
+    const table = {
+      ...newPageMeta({ id: 'target-table', parentId: null, title: 'Target', createdAt: 1 }),
+      kind: 'database' as const,
+      database: { properties: [], views: [] },
+    };
+    const row = newPageMeta({ id: 'target-row', parentId: table.id, title: 'Target row', createdAt: 1 });
+    const page = { ...newPageMeta({ id: 'writer', parentId: null, title: 'Writer', createdAt: 1 }), controls: [multi] };
+    const state: WorkspaceState = {
+      pages: { [page.id]: page, [table.id]: table, [row.id]: row },
+      docs: { [page.id]: emptyDoc() },
+    };
+    const result = applyCommand(state, {
+      type: 'page.control.setValue',
+      id: page.id,
+      controlId: multi.id,
+      value: ['target-row', 'target-row'],
+      now: 2,
+    });
+    expect(result.ok).toBe(false);
+    expect(state.pages[page.id]!.controls?.[0]?.value).toEqual(['target-row']);
+    const replay = createNamedControlHistoryReplayCommand(
+      {
+        type: 'page.control.setValue',
+        id: page.id,
+        controlId: multi.id,
+        value: ['target-row', 'target-row'],
+        now: 3,
+      },
+      multi,
+      ['target-row'],
+    );
+    expect(applyCommand(state, replay).ok).toBe(false);
   });
 });

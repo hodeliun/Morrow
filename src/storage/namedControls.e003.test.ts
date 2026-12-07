@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { MemoryVault } from './memoryVault';
 import { WorkspaceSession } from './session';
 import { VaultRepository } from './vaultRepository';
+import type { Command } from '../core/commands';
+import type { NamedControlDef } from '../core/model';
 
 let activeSession: WorkspaceSession | null = null;
 
@@ -202,6 +204,131 @@ describe('named text control vault roundtrip (#452)', () => {
     expect(vault.text('Legacy controls.md')).toBe(fixture);
   });
 
+  it('reopens choice and relation controls with their option, table, row, and value IDs intact', async () => {
+    const vault = new MemoryVault();
+    const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
+    if (!opened.ok) throw new Error(opened.error);
+    activeSession = opened.value;
+    const controls: NamedControlDef[] = [
+      {
+        id: 'status',
+        name: 'Status',
+        type: 'select',
+        options: [
+          { id: 'status-open-id', name: 'Ready', color: 'green' },
+          { id: 'status-later-id', name: 'Later', color: 'blue' },
+        ],
+        value: 'status-later-id',
+        defaultValue: 'status-open-id',
+      },
+      {
+        id: 'labels',
+        name: 'Labels',
+        type: 'multiSelect',
+        options: [
+          { id: 'label-a-id', name: 'Shared label', color: 'purple' },
+          { id: 'label-b-id', name: 'Other label', color: 'orange' },
+        ],
+        value: ['label-b-id', 'label-a-id'],
+        defaultValue: ['label-a-id'],
+      },
+      {
+        id: 'related',
+        name: 'Related records',
+        type: 'relation',
+        relation: { targetDatabaseId: 'target-table', multiple: true },
+        value: ['target-row-b'],
+        defaultValue: ['target-row-a'],
+      },
+    ];
+    const markers = controls.map((control) => ({
+      type: 'namedControl',
+      attrs: { controlId: control.id, pageId: 'control-page', label: control.name, provisional: false },
+    }));
+    const commands: Command[] = [
+      {
+        type: 'page.create',
+        id: 'target-table',
+        parentId: null,
+        title: 'Target table',
+        kind: 'database',
+        database: { properties: [], views: [] },
+        now: 1,
+      },
+      { type: 'page.create', id: 'target-row-a', parentId: 'target-table', title: 'Same title', now: 1 },
+      { type: 'page.create', id: 'target-row-b', parentId: 'target-table', title: 'Same title', now: 1 },
+      { type: 'page.create', id: 'control-page', parentId: null, title: 'Controls', now: 1 },
+      ...controls.map((control) => ({ type: 'page.control.configure' as const, id: 'control-page', control, now: 2 })),
+      {
+        type: 'page.setDoc',
+        id: 'control-page',
+        doc: { type: 'doc', content: [{ type: 'paragraph', content: markers }] },
+        now: 2,
+      },
+    ];
+    const saved = activeSession.executeAll(commands);
+    if (!saved.ok) throw new Error(saved.error);
+    expect(await activeSession.flush()).toBe(true);
+    const sourcePath = activeSession.pathOf('control-page');
+    if (!sourcePath) throw new Error('The source note has no vault path.');
+    expect(vault.text(sourcePath)).toContain('status-later-id');
+    expect(vault.text(sourcePath)).toContain('target-row-b');
+
+    await activeSession.close();
+    activeSession = null;
+    const reopened = await WorkspaceSession.open(new VaultRepository(vault, () => 'reopened'), { delayMs: 0 });
+    if (!reopened.ok) throw new Error(reopened.error);
+    activeSession = reopened.value;
+    expect(activeSession.protectedReasons.has('control-page')).toBe(false);
+    expect(activeSession.getState().pages['control-page']!.controls).toEqual(controls);
+    const originalLabels = activeSession.getState().pages['control-page']!.controls!.find(
+      (control) => control.id === 'labels',
+    )!;
+    const resolved = activeSession.execute({
+      type: 'page.control.configure',
+      id: 'control-page',
+      includeValue: true,
+      now: 4,
+      control: {
+        ...originalLabels,
+        options: [{ id: 'label-b-id', name: 'Other label', color: 'orange' }],
+        value: ['label-b-id'],
+        defaultValue: null,
+      },
+    });
+    expect(resolved.ok).toBe(true);
+    expect(await activeSession.flush()).toBe(true);
+    const resolvedBytes = vault.text(sourcePath);
+    expect(resolvedBytes).toContain('label-b-id');
+    expect(resolvedBytes).not.toContain('label-a-id');
+    await activeSession.close();
+    activeSession = null;
+    const reopenedAfterResolution = await WorkspaceSession.open(new VaultRepository(vault, () => 'resolved'), {
+      delayMs: 0,
+    });
+    if (!reopenedAfterResolution.ok) throw new Error(reopenedAfterResolution.error);
+    activeSession = reopenedAfterResolution.value;
+    expect(activeSession.getState().pages['control-page']!.controls!.find(
+      (control) => control.id === 'labels',
+    )).toMatchObject({
+      options: [{ id: 'label-b-id', name: 'Other label', color: 'orange' }],
+      value: ['label-b-id'],
+      defaultValue: null,
+    });
+    expect(vault.text(sourcePath)).toBe(resolvedBytes);
+    const sourceBeforeRejectedWrite = vault.text(sourcePath);
+    const duplicateWrite = activeSession.execute({
+      type: 'page.control.setValue',
+      id: 'control-page',
+      controlId: 'related',
+      value: ['target-row-b', 'target-row-b'],
+      now: 3,
+    });
+    expect(duplicateWrite.ok).toBe(false);
+    expect(await activeSession.flush()).toBe(true);
+    expect(vault.text(sourcePath)).toBe(sourceBeforeRejectedWrite);
+  });
+
   it('protects nonrepresentable control metadata without rewriting its bytes', async () => {
     const fixture = [
       '---',
@@ -209,6 +336,7 @@ describe('named text control vault roundtrip (#452)', () => {
       '  - id: choice',
       '    name: Choice',
       '    type: select',
+      '    futureMode: native',
       '    value: alpha',
       '    defaultValue: alpha',
       '    options:',

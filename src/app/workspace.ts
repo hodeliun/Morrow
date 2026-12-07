@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type { Command } from '../core/commands';
+import { createNamedControlHistoryReplayCommand, type Command } from '../core/commands';
 import { noteStyleValue } from '../core/noteStyle';
 import { automationValues } from '../core/automations';
 import { dateKey } from '../core/daily';
@@ -21,10 +21,11 @@ import {
   type LegacyTableProjectionScope,
 } from '../core/legacyTableProjection';
 import { isEffectivelyTrashed } from '../core/tree';
+import { namedControlValuesEqual } from '../core/controls';
 import { isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
 import type { RowPropertyMapping } from '../core/rowMovePreview';
 import { displayTitle, isCalculatedProperty } from '../core/model';
-import type { NamedControlValue, PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
+import type { NamedControlDef, NamedControlValue, PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
 import type { TemplateBatchInput, WorkspaceSession } from '../storage/session';
@@ -518,6 +519,7 @@ type Snapshot = Array<{
 interface ControlValueChange {
   id: PageId;
   controlId: string;
+  control: NamedControlDef;
   before: NamedControlValue;
   after: NamedControlValue;
 }
@@ -559,7 +561,8 @@ function controlValueSnapshots(commands: Command[]): Array<Omit<ControlValueChan
     const control = pages[command.id]?.controls?.find((item) => item.id === command.controlId);
     if (!control) continue;
     const key = `${command.id}\u0000${command.controlId}`;
-    if (!changes.has(key)) changes.set(key, { id: command.id, controlId: command.controlId, before: control.value });
+    if (!changes.has(key))
+      changes.set(key, { id: command.id, controlId: command.controlId, control, before: control.value });
   }
   return [...changes.values()];
 }
@@ -578,7 +581,7 @@ function recordHistory(
   }
   const controlValues = beforeControlValues.flatMap((change): ControlValueChange[] => {
     const control = afterState.pages[change.id]?.controls?.find((item) => item.id === change.controlId);
-    if (!control || control.value === change.before) return [];
+    if (!control || namedControlValuesEqual(control.value, change.before)) return [];
     return [{ ...change, after: control.value }];
   });
   if (!before && controlValues.length === 0) return;
@@ -627,9 +630,14 @@ export function stepProperties(direction: 'undo' | 'redo'): boolean {
   for (const change of step.controlValues) {
     const control = pages[change.id]?.controls?.find((item) => item.id === change.controlId);
     if (!control) continue;
+    const expectedValue = direction === 'undo' ? change.after : change.before;
     const value = direction === 'undo' ? change.before : change.after;
-    if (control.value === value) continue;
-    commands.push({ type: 'page.control.setValue', id: change.id, controlId: change.controlId, value, now: Date.now() });
+    if (namedControlValuesEqual(control.value, value)) continue;
+    commands.push(createNamedControlHistoryReplayCommand(
+      { type: 'page.control.setValue', id: change.id, controlId: change.controlId, value, now: Date.now() },
+      change.control,
+      expectedValue,
+    ));
   }
   if (commands.length === 0) return true;
   replaying = true;
@@ -672,7 +680,7 @@ function historyStepMatchesState(
   if (target && JSON.stringify(snapshot(target.map((page) => page.id), state)) !== JSON.stringify(target)) return false;
   return step.controlValues.every((change) => {
     const control = state.pages[change.id]?.controls?.find((item) => item.id === change.controlId);
-    return Boolean(control && control.value === (direction === 'undo' ? change.before : change.after));
+    return Boolean(control && namedControlValuesEqual(control.value, direction === 'undo' ? change.before : change.after));
   });
 }
 

@@ -226,9 +226,17 @@ export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'
     (property.fillMode === 'calculated' && (property.type === 'relation' || isCalculatedScalarType(property.type)));
 }
 
-export type NamedControlType = 'text' | 'number' | 'slider' | 'checkbox' | 'date';
+export type NamedControlType =
+  | 'text'
+  | 'number'
+  | 'slider'
+  | 'checkbox'
+  | 'date'
+  | 'select'
+  | 'multiSelect'
+  | 'relation';
 
-export type NamedControlValue = string | number | boolean | null;
+export type NamedControlValue = string | number | boolean | string[] | null;
 
 /** The scalar constraints supported by the original named-control format. */
 export interface NamedControlFormat {
@@ -237,15 +245,17 @@ export interface NamedControlFormat {
   step?: number;
 }
 
-/** A page-scoped scalar input referenced by an inline Markdown marker. */
+/** A page-scoped input referenced by an inline Markdown marker. */
 export interface NamedControlDef {
   id: string;
   name: string;
   type: NamedControlType;
-  /** Empty inert field emitted by the earlier scalar-control format. */
-  options?: [];
+  /** Choice identities for select controls; the empty T23 field stays valid for scalar controls. */
+  options?: SelectOption[];
   textFormat?: 'plain' | 'email';
   format?: NamedControlFormat;
+  /** Relation target and cardinality; values contain row page IDs, never display titles. */
+  relation?: { targetDatabaseId: PageId | null; multiple: boolean };
   value: NamedControlValue;
   defaultValue: NamedControlValue;
 }

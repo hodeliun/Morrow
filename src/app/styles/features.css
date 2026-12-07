@@ -5724,6 +5724,49 @@ button.calendar-chip {
 .named-control-popover .named-control-default-check input {
   width: auto;
 }
+.named-control-option-editor,
+.named-control-choice-list {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.named-control-option-editor > legend,
+.named-control-choice-list > legend {
+  padding-inline: 3px;
+  color: var(--text-faint);
+  font-size: 0.85em;
+}
+.named-control-option-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.7fr) auto;
+  align-items: end;
+  gap: 6px;
+}
+.named-control-option-row > button {
+  min-width: 28px;
+  padding: 3px 6px;
+}
+.named-control-choice-list label,
+.named-control-current-choices label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.named-control-choice-list input[type='checkbox'],
+.named-control-current-choices input[type='checkbox'] {
+  width: auto;
+  margin: 0;
+}
+.named-control-current-choices {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
 .named-control-number-format {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

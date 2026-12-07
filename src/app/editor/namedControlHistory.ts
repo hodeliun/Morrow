@@ -3,6 +3,7 @@ import { redo, redoDepth, undo, undoDepth } from '@tiptap/pm/history';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { Transaction } from '@tiptap/pm/state';
 import type { NamedControlDef, PageId } from '../../core/model';
+import { namedControlValuesEqual } from '../../core/controls';
 import type { WorkspaceSession } from '../../storage/session';
 import { getSession, getWorkspaceSessionGeneration } from '../workspace';
 import {
@@ -119,21 +120,35 @@ export function stepNamedControlHistory(editor: Editor, direction: 'undo' | 'red
 
   const currentPage = revision.session.getState().pages[step.pageId];
   if (!currentPage) return true;
+  let restoresControlValue = false;
   const targetControls = step.changes.map((change) => {
     const target = direction === 'undo' ? change.before : change.after;
     const current = (currentPage.controls ?? []).find((control) => control.id === change.controlId) ?? null;
-    return target ? { ...target, value: current ? current.value : target.value } : null;
+    const opposite = direction === 'undo' ? change.after : change.before;
+    const expectedCurrentValue = direction === 'undo' ? change.after?.value : change.before?.value;
+    const valueWasChanged = Boolean(
+      change.before && change.after &&
+      !namedControlValuesEqual(change.before.value, change.after.value),
+    );
+    const shouldRestoreValue = Boolean(
+      target && current && opposite && valueWasChanged &&
+      namedControlValuesEqual(current.value, expectedCurrentValue ?? null),
+    );
+    if (shouldRestoreValue) restoresControlValue = true;
+    return target
+      ? { ...target, value: shouldRestoreValue ? target.value : current ? current.value : target.value }
+      : null;
   });
   const configured = targetControls.filter((control): control is NamedControlDef => control !== null);
   const deletedControlIds = step.changes
     .filter((_, index) => targetControls[index] === null)
     .map((change) => change.controlId);
   const namedControlChange = configured.length > 0 && deletedControlIds.length > 0
-    ? { type: 'configureAndDeleteMany' as const, controls: configured, controlIds: deletedControlIds }
+    ? { type: 'configureAndDeleteMany' as const, controls: configured, controlIds: deletedControlIds, includeValue: restoresControlValue }
     : configured.length === 1
-      ? { type: 'configure' as const, control: configured[0]! }
+      ? { type: 'configure' as const, control: configured[0]!, includeValue: restoresControlValue }
       : configured.length > 1
-        ? { type: 'configureMany' as const, controls: configured }
+        ? { type: 'configureMany' as const, controls: configured, includeValue: restoresControlValue }
         : deletedControlIds.length === 1
           ? { type: 'delete' as const, controlId: deletedControlIds[0]! }
           : deletedControlIds.length > 1

@@ -102,6 +102,9 @@ const NAMED_CONTROL_ITEM_IDS = new Set([
   'namedControlSlider',
   'namedControlCheckbox',
   'namedControlDate',
+  'namedControlSelect',
+  'namedControlMultiSelect',
+  'namedControlRelation',
 ]);
 
 const namedControlNameKeys = {
@@ -110,6 +113,9 @@ const namedControlNameKeys = {
   slider: 'controls.sliderName',
   checkbox: 'controls.checkboxName',
   date: 'controls.dateName',
+  select: 'controls.selectName',
+  multiSelect: 'controls.multiSelectName',
+  relation: 'controls.relationName',
 } as const satisfies Record<NamedControlType, TranslationKey>;
 
 function isNamedControlItem(item: Pick<MenuItem, 'id'>): boolean {
@@ -592,6 +598,27 @@ export const BLOCK_ITEMS: BlockItem[] = [
     'Date control',
     'Insert a named date field',
     'control date calendar day default clear reset',
+  ),
+  namedControlItem(
+    'namedControlSelect',
+    'select',
+    'Select control',
+    'Insert a named choice field',
+    'control select choice option dropdown value default clear reset',
+  ),
+  namedControlItem(
+    'namedControlMultiSelect',
+    'multiSelect',
+    'Multi-select control',
+    'Insert a named multiple choice field',
+    'control multiselect multiple choice options values default clear reset',
+  ),
+  namedControlItem(
+    'namedControlRelation',
+    'relation',
+    'Relation control',
+    'Insert a named related record field',
+    'control relation database table record row reference link default clear reset',
   ),
 ];
 
