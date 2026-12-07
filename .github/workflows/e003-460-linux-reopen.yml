@@ -81,6 +81,16 @@ jobs:
             sha256sum "/proc/$pid_window/exe" > "$evidence/$step-bin.sha256"
             grep -F "/SyntheticVault/" "$scratch/$step-strace.log" > "$evidence/$step-vault-reads.log"
             sleep 5
+            if [[ "$step" == first-launch ]]; then
+              xwd -id "$wid" -silent -out "$evidence/first-launch-onboarding.xwd"
+              xwdtopnm "$evidence/first-launch-onboarding.xwd" | pnmtopng > "$evidence/first-launch-onboarding.png"
+              read -r left top width < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+              [[ "$left" =~ ^[0-9]+$ && "$top" =~ ^[0-9]+$ && "$width" == 1280 ]]
+              xdotool mousemove "$(( left + 879 ))" "$(( top + 114 ))" click 1
+              sleep 0.8
+              xdotool mousemove "$(( left + 90 ))" "$(( top + 473 ))" click 1
+              sleep 0.8
+            fi
             xwd -id "$wid" -silent -out "$evidence/$step-client.xwd"
             xwdtopnm "$evidence/$step-client.xwd" | pnmtopng > "$evidence/$step-client.png"
             read -r x y w < <(xdotool getwindowgeometry --shell "$wid" | awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
