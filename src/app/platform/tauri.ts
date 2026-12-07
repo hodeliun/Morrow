@@ -3,7 +3,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { BackgroundSettings, DesktopBridge } from './desktop';
+import type { BackgroundSettings, DesktopBridge, VaultFilePage } from './desktop';
+import { createVaultFilePageSession } from './vaultCatalogBridge';
 
 interface NativeInfo {
   version: string;
@@ -85,6 +86,14 @@ export function tauriBridge(): DesktopBridge | null {
   };
   const listeners = new Set<Listener>();
   const zoomListeners = new Set<(percent: number) => void>();
+  const vaultFilePages = createVaultFilePageSession((request) =>
+    invoke<VaultFilePage>('vault_files_page', {
+      directory: request.directory,
+      generation: request.generation,
+      cursor: request.cursor,
+      limit: request.limit,
+    }),
+  );
   const run = (id: string) =>
     Promise.all([...listeners].map((listener) => Promise.resolve(listener(id)).catch(() => undefined)));
 
@@ -275,8 +284,21 @@ export function tauriBridge(): DesktopBridge | null {
       select: (dir) => invoke('vault_select', { dir }),
       forget: (dir) => invoke('vault_forget', { dir }),
       reorder: (order) => invoke('vault_reorder', { order }),
-      open: () => invoke('vault_open'),
-      close: () => invoke('vault_close'),
+      open: async () => {
+        const epoch = vaultFilePages.beginTransition();
+        const result = await invoke<{
+          ok: boolean;
+          root: string | null;
+          generation: number;
+          sessionGeneration: number | null;
+        }>('vault_open');
+        vaultFilePages.acceptTransition(epoch, result);
+        return { ok: result.ok, root: result.root };
+      },
+      close: async () => {
+        vaultFilePages.beginTransition();
+        await invoke('vault_close');
+      },
       scan: () => invoke('vault_scan'),
       apply: (ops) => invoke('vault_apply', { ops }),
       readText: (path) => invoke('vault_read_text', { path }),
@@ -285,6 +307,8 @@ export function tauriBridge(): DesktopBridge | null {
       replaceFile: (path, data) => invoke('vault_replace_file', new Uint8Array(data), pathHeader(path)),
       exists: (path) => invoke('vault_exists', { path }),
       list: (path) => invoke('vault_list', { path }),
+      listFilesPage: (directory, cursor = null, limit = 100) =>
+        vaultFilePages.listFilesPage(directory, cursor, limit),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing
       reveal: (path) =>
         invoke<void>('vault_reveal', { path: path ?? null }).catch(async (error: unknown) => {

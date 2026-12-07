@@ -1,5 +1,6 @@
 // file system access for the vault, every path is checked to stay inside the chosen folder
 use crate::paths::{self, millis, normalize};
+use crate::vault_catalog::{self, CatalogSnapshot};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -7,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
@@ -21,13 +23,19 @@ const TEMP_MARK: &str = ".morrow-tmp-";
 struct Open {
     root: PathBuf,
     real_root: PathBuf,
+    generation: u64,
+    metadata_root: Option<cap_std::fs::Dir>,
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+static SESSION_TRANSITION: Mutex<()> = Mutex::new(());
+static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
 // size, modified time and hash of each file, so an unchanged file is not read again
 type HashCache = HashMap<PathBuf, (u64, f64, String)>;
 static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
+
+pub use crate::vault_catalog::{FilePageStatus, VaultFilePage};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -256,22 +264,82 @@ fn roots() -> Result<(PathBuf, PathBuf)> {
     Ok((open.root.clone(), open.real_root.clone()))
 }
 
-pub fn open(dir: &str, on_changes: impl Fn(Vec<Value>) + Send + 'static) -> Result<()> {
-    close();
+fn advance_session_generation() -> u64 {
+    SESSION_GENERATION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+pub fn session_generation() -> u64 {
+    SESSION_GENERATION.load(Ordering::SeqCst)
+}
+
+pub fn open(dir: &str, on_changes: impl Fn(Vec<Value>) + Send + 'static) -> Result<u64> {
+    let _transition = SESSION_TRANSITION.lock().map_err(err)?;
+    let generation = advance_session_generation();
+    *OPEN.lock().map_err(err)? = None;
     let root = normalize(Path::new(dir));
     let real_root = dunce::canonicalize(&root).map_err(err)?;
+    let metadata_root = vault_catalog::open_root(&real_root).ok();
     let watcher = start_watching(&root, on_changes);
     *OPEN.lock().map_err(err)? = Some(Open {
         root,
         real_root,
+        generation,
+        metadata_root,
         _watcher: watcher,
     });
-    Ok(())
+    Ok(generation)
 }
 
 pub fn close() {
+    let _transition = SESSION_TRANSITION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    advance_session_generation();
     if let Ok(mut open) = OPEN.lock() {
         *open = None;
+    }
+}
+
+fn metadata_snapshot(generation: u64) -> std::result::Result<CatalogSnapshot, FilePageStatus> {
+    let guard = OPEN.lock().map_err(|_| FilePageStatus::IoError)?;
+    let Some(open) = guard.as_ref() else {
+        return Err(FilePageStatus::Stale);
+    };
+    if session_generation() != generation || open.generation != generation {
+        return Err(FilePageStatus::Stale);
+    }
+    let metadata_root = match open.metadata_root.as_ref() {
+        Some(root) => Some(root.try_clone().map_err(|_| FilePageStatus::IoError)?),
+        None => None,
+    };
+    Ok(CatalogSnapshot {
+        real_root: open.real_root.clone(),
+        generation: open.generation,
+        metadata_root,
+    })
+}
+
+pub fn list_metadata_page(
+    generation: u64,
+    directory: &str,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> VaultFilePage {
+    let snapshot = match metadata_snapshot(generation) {
+        Ok(snapshot) => snapshot,
+        Err(status) => {
+            let actual_generation = session_generation();
+            return vault_catalog::file_page(actual_generation, status, None);
+        }
+    };
+    let page = vault_catalog::list_page(&snapshot, directory, cursor, limit);
+    let actual_generation = session_generation();
+    if actual_generation == generation {
+        page
+    } else {
+        vault_catalog::file_page(actual_generation, FilePageStatus::Stale, None)
     }
 }
 
@@ -559,8 +627,7 @@ fn apply_one(op: VaultOp) -> Result<Value> {
         } => {
             let from = resolve(&from_rel)?;
             let to = resolve(&to_rel)?;
-            if let Some(conflict) =
-                check_mutation_guards(guards.as_deref(), &[&from_rel, &to_rel])?
+            if let Some(conflict) = check_mutation_guards(guards.as_deref(), &[&from_rel, &to_rel])?
             {
                 return Ok(conflict);
             }
@@ -1217,6 +1284,14 @@ fn describe(root: &Path, absolute: &Path, relative: &str, changes: &mut Vec<Valu
 mod tests {
     use super::*;
 
+    static SESSION_TESTS: Mutex<()> = Mutex::new(());
+
+    fn session_guard() -> std::sync::MutexGuard<'static, ()> {
+        SESSION_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn paths_stay_inside_the_vault() {
         let root = Path::new("/notes");
@@ -1331,6 +1406,7 @@ mod tests {
 
     #[test]
     fn guarded_write_rechecks_database_at_the_mutation_boundary_and_stops_later_ops() {
+        let _session = session_guard();
         let root = std::env::temp_dir().join(format!("morrow-guard-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join(".morrow")).unwrap();
         fs::create_dir_all(root.join("Destination")).unwrap();
@@ -1342,10 +1418,14 @@ mod tests {
         fs::write(&registry, "registry-before").unwrap();
 
         let real_root = dunce::canonicalize(&root).unwrap();
+        let generation = session_generation();
+        let metadata_root = vault_catalog::open_root(&real_root).ok();
         let prior = OPEN.lock().unwrap().take();
         *OPEN.lock().unwrap() = Some(Open {
             root: root.clone(),
             real_root,
+            generation,
+            metadata_root,
             _watcher: None,
         });
         let results = apply(json!([
@@ -1381,13 +1461,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn guarded_paths_reject_windows_trailing_dot_aliases() {
+        let _session = session_guard();
         let root = std::env::temp_dir().join(format!("morrow-path-guard-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("Source")).unwrap();
         let real_root = dunce::canonicalize(&root).unwrap();
+        let generation = session_generation();
+        let metadata_root = vault_catalog::open_root(&real_root).ok();
         let prior = OPEN.lock().unwrap().take();
         *OPEN.lock().unwrap() = Some(Open {
             root: root.clone(),
             real_root,
+            generation,
+            metadata_root,
             _watcher: None,
         });
         let result = check_guarded_real_path("Source./Row.md");
@@ -1396,5 +1481,44 @@ mod tests {
 
         assert!(result.is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn catalog_generation_rejects_a_to_b_to_a_paths_and_cursors_from_the_first_session() {
+        let _session = session_guard();
+        let parent =
+            std::env::temp_dir().join(format!("morrow-catalog-session-{}", uuid::Uuid::new_v4()));
+        let first_root = parent.join("vault-a");
+        let second_root = parent.join("vault-b");
+        fs::create_dir_all(&first_root).unwrap();
+        fs::create_dir_all(&second_root).unwrap();
+        fs::write(first_root.join("a-1.bin"), b"first").unwrap();
+        fs::write(first_root.join("a-2.bin"), b"second").unwrap();
+        fs::write(second_root.join("b.bin"), b"other vault").unwrap();
+
+        let first_generation = open(&first_root.to_string_lossy(), |_| {}).unwrap();
+        let first_page = list_metadata_page(first_generation, "", None, Some(1));
+        assert_eq!(first_page.status, FilePageStatus::Ready);
+        let first_cursor = first_page.next_cursor.clone().unwrap();
+
+        let second_generation = open(&second_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(first_generation, second_generation);
+        assert_eq!(
+            list_metadata_page(first_generation, "", None, None).status,
+            FilePageStatus::Stale
+        );
+
+        let third_generation = open(&first_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(first_generation, third_generation);
+        assert_ne!(second_generation, third_generation);
+        assert_eq!(
+            list_metadata_page(third_generation, "", Some(&first_cursor), Some(1)).status,
+            FilePageStatus::Stale
+        );
+        let third_page = list_metadata_page(third_generation, "", None, None);
+        assert_eq!(third_page.entries[0].name, "a-1.bin");
+
+        close();
+        fs::remove_dir_all(parent).unwrap();
     }
 }

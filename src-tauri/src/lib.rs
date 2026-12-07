@@ -17,6 +17,7 @@ mod spell;
 mod sync;
 mod updates;
 mod vault;
+mod vault_catalog;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -930,13 +931,24 @@ async fn vault_open<R: Runtime>(app: AppHandle<R>) -> Res<Value> {
     blocking(move || {
         let state = vault::state();
         let Some(current) = state["current"].as_str().map(String::from) else {
-            return Ok(json!({ "ok": false, "root": null }));
+            vault::close();
+            return Ok(json!({
+                "ok": false,
+                "root": null,
+                "generation": vault::session_generation(),
+                "sessionGeneration": null
+            }));
         };
         let handle = app.clone();
-        vault::open(&current, move |changes| {
+        let generation = vault::open(&current, move |changes| {
             to_window(&handle, "vault:changes", changes)
         })?;
-        Ok(json!({ "ok": true, "root": current }))
+        Ok(json!({
+            "ok": true,
+            "root": current,
+            "generation": generation,
+            "sessionGeneration": generation
+        }))
     })
     .await?
 }
@@ -997,6 +1009,17 @@ async fn vault_exists(path: String) -> Res<bool> {
 #[tauri::command]
 async fn vault_list(path: String) -> Res<Vec<Value>> {
     blocking(move || vault::list(&path)).await?
+}
+
+#[tauri::command]
+async fn vault_files_page(
+    directory: String,
+    generation: u64,
+    cursor: Option<String>,
+    limit: Option<usize>,
+) -> Res<vault::VaultFilePage> {
+    blocking(move || vault::list_metadata_page(generation, &directory, cursor.as_deref(), limit))
+        .await
 }
 
 #[tauri::command]
@@ -1782,6 +1805,7 @@ pub fn run() {
             vault_replace_file,
             vault_exists,
             vault_list,
+            vault_files_page,
             vault_reveal,
             vault_open_file,
             vault_open_link,

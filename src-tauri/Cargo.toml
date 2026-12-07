@@ -34,6 +34,8 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
+cap-std = "=4.0.3"
+cap-fs-ext = "=4.0.3"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 url = "2"

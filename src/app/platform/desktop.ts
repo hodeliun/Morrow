@@ -5,6 +5,31 @@ export interface CloudFolder {
   path: string;
 }
 
+export interface VaultFileMetadata {
+  name: string;
+  path: string;
+  kind: 'file' | 'folder';
+  size: number | null;
+  modified: number | null;
+}
+
+export type VaultFilePageStatus =
+  | 'ready'
+  | 'empty'
+  | 'notFound'
+  | 'blocked'
+  | 'ioError'
+  | 'unavailable'
+  | 'stale';
+
+export interface VaultFilePage {
+  generation: number;
+  status: VaultFilePageStatus;
+  entries: VaultFileMetadata[];
+  nextCursor: string | null;
+  error: string | null;
+}
+
 export interface DesktopVaultApi {
   state(): Promise<{
     current: string | null;
@@ -30,6 +55,8 @@ export interface DesktopVaultApi {
   replaceFile?(path: string, data: ArrayBuffer): Promise<void>;
   exists(path: string): Promise<boolean>;
   list(path: string): Promise<Array<{ path: string; size: number; mtime: number }>>;
+  // One bounded page of immediate metadata entries in the active vault session.
+  listFilesPage(directory: string, cursor?: string | null, limit?: number): Promise<VaultFilePage>;
   reveal(path?: string): Promise<void>;
   openFile(path: string): Promise<boolean>;
   openLink?(href: string, pagePath: string | null): Promise<boolean>;
