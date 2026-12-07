@@ -112,7 +112,7 @@ jobs:
           rootshot import-dialog
           xdotool mousemove 340 37 click --repeat 2 --delay 120 1
           for _ in $(seq 1 35); do
-            imported=$(find "$vault" -type f -name '*.md' ! -path "$note" -exec grep -l -F 'NATIVE_EDIT_414_CURRENT' {} + | head -1)
+            imported=$(find "$vault" -type f -name '*.md' ! -path "$note" -exec grep -l -F 'NATIVE_EDIT_414_CURRENT' {} + | head -1 || true)
             if [[ -n "$imported" ]]; then break; fi
             sleep .25
           done
@@ -122,7 +122,7 @@ jobs:
             xdotool type --delay 25 "$exported"
             xdotool key Return
             for _ in $(seq 1 35); do
-              imported=$(find "$vault" -type f -name '*.md' ! -path "$note" -exec grep -l -F 'NATIVE_EDIT_414_CURRENT' {} + | head -1)
+              imported=$(find "$vault" -type f -name '*.md' ! -path "$note" -exec grep -l -F 'NATIVE_EDIT_414_CURRENT' {} + | head -1 || true)
               if [[ -n "$imported" ]]; then break; fi
               sleep .25
             done
@@ -156,3 +156,35 @@ jobs:
           path: ${{ runner.temp }}/morrow-414-roundtrip-evidence
           if-no-files-found: warn
           retention-days: 14
+  exact-rust:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7963b67e54c2eda4602e23fec99e9c6ee1b5aa21
+      - name: Verify exact product source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = '7963b67e54c2eda4602e23fec99e9c6ee1b5aa21'
+          test "$(git rev-parse 'HEAD^{tree}')" = '3e34209311aa042983b960dc2f56786825036f3a'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Linux build libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev libdbus-1-dev
+      - run: npm ci
+      - run: npm run build:web
+      - name: Rust suite at the packaged candidate pin
+        working-directory: src-tauri
+        run: |
+          cargo fmt -- --check
+          cargo test --features candidate
