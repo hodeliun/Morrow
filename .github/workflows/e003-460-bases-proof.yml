@@ -1,0 +1,195 @@
+name: E003 460 Bases after candidate reopen
+on:
+  push:
+    branches: [e003/validation-g90-460-bases]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reopen:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 11
+    steps:
+      - name: Download the exact locale-corrected package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/morrow-460-package"
+          mkdir -p "$pkg" "$RUNNER_TEMP/morrow-460-evidence"
+          gh run download 47789303381 --repo hodeliun/Morrow --name e003-461-linux-reopen-47789303381 --dir "$pkg"
+          printf '%s  %s\n' 'a242fa490bc64078fa3ae7f65e1e6e92267582656028c03f6f3c766c032e1138' "$pkg/Morrow Candidate_2.3.0_amd64.deb" | sha256sum -c -
+      - name: Install only runner display and fixture parsing libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libsecret-1-0 xvfb xauth x11-apps x11-utils xdotool netpbm dbus-x11 strace python3-yaml
+      - name: Exercise synthetic source and linked view before and after real reopen
+        shell: bash
+        run: |
+          set -euo pipefail
+          export FIXTURE_ROOT="$RUNNER_TEMP/morrow-460-fixture"
+          mkdir -p "$FIXTURE_ROOT/Calculations" "$FIXTURE_ROOT/.morrow"
+          cat > "$FIXTURE_ROOT/Calculations/Alpha.md" <<'FIXTURE0'
+          ---
+          Amount: 0
+          Checked: false
+          Text: ""
+          ---
+          Synthetic Alpha. Missing deliberately omitted.
+          FIXTURE0
+          cat > "$FIXTURE_ROOT/Report.md" <<'FIXTURE1'
+          # Report
+          
+          <!-- morrow:polaris-dados-view:v1:eyJ2ZXJzaW9uIjoxLCJ2aWV3SWQiOiJsaW5rZWQtc2NhbGFycyIsInNvdXJjZURhdGFiYXNlSWQiOiJkYi1zY2FsYXJzIiwidGl0bGUiOiJMaW5rZWQgZm9ybXVsYXMiLCJjb2x1bW5PcmRlciI6W10sImZpbHRlciI6bnVsbH0 -->
+          FIXTURE1
+          cat > "$FIXTURE_ROOT/Calculations.md" <<'FIXTURE2'
+          ---
+          kind: database
+          polarisDados: { version: 1, provider: polaris-dados }
+          database:
+            properties:
+              - id: amount
+                name: Amount
+                type: number
+              - id: checked
+                name: Checked
+                type: checkbox
+              - id: text
+                name: Text
+                type: text
+              - id: missing
+                name: Missing
+                type: text
+              - id: thirds
+                name: Thirds
+                type: formula
+                formula: 'prop("Amount") / 3'
+                formulaResultType: number
+                format: { precision: 2 }
+              - id: status
+                name: Projection
+                type: formula
+                formula: 'List(prop("Amount"), prop("Checked"), prop("Text"), prop("Missing"))'
+            views:
+              - id: table
+                name: Table
+                type: table
+                columns: [amount, checked, text, missing, thirds, status]
+          ---
+          # Calculations
+          FIXTURE2
+          cat > "$FIXTURE_ROOT/.morrow/workspace.json" <<'FIXTURE3'
+          {"version":1,"pages":{"Calculations.md":{"id":"db-scalars","created":1,"order":0},"Calculations/Alpha.md":{"id":"row-alpha","parent":"db-scalars","created":2,"order":0},"Report.md":{"id":"report","created":3,"order":1}}}
+          FIXTURE3
+          cat > "$RUNNER_TEMP/morrow-460-bases.sh" <<'MORROW460BASES'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pkg="$1"; e="$2"
+          export LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE= GDK_BACKEND=x11
+          unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS MORROW_USER_DATA
+          d=$(mktemp -d "$RUNNER_TEMP/morrow-460-bases.XXXXXX")
+          mkdir -p "$d"/{config,data,cache,state,runtime,package,Vault} "$e"
+          export XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data"
+          export XDG_CACHE_HOME="$d/cache" XDG_STATE_HOME="$d/state" XDG_RUNTIME_DIR="$d/runtime"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          deb="$pkg/Morrow Candidate_2.3.0_amd64.deb"
+          dpkg-deb -x "$deb" "$d/package"
+          app="$d/package/usr/bin/morrow"
+          sha256sum "$deb" "$app" > "$e/package.sha256"
+          printf '%s  %s\n' '041d8222807a72c18a996ae72b498febf5d6f4f06bae604c7482dc2f5828acbc' "$app" | sha256sum -c -
+          vault="$d/Vault"
+          cp -a "$FIXTURE_ROOT/." "$vault/"
+          registry="$XDG_CONFIG_HOME/app.morrow.desktop.candidate/Morrow Candidate"
+          mkdir -p "$registry"
+          printf '{"current":"%s","recent":[{"path":"%s","openedAt":0}]}\n' "$vault" "$vault" > "$registry/vaults.json"
+          row="$vault/Calculations/Alpha.md"
+          cp "$row" "$e/row-original.md"
+          sha256sum "$vault/Calculations.md" "$vault/Report.md" > "$e/definition-before.sha256"
+          pid=''; wid=''
+          trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
+          launch() {
+            local label="$1"
+            timeout --kill-after=2s 90s dbus-run-session -- strace -f -y -e trace=openat,openat2 \
+              -o "$d/$label-strace.log" "$app" > "$e/$label-app.log" 2>&1 &
+            pid=$!
+            for _ in $(seq 1 60); do
+              wid=$(xdotool search --onlyvisible --name '^Morrow Candidate$' | head -1 || true)
+              if [[ "$wid" =~ ^[0-9]+$ ]] && grep -F "$row" "$d/$label-strace.log" >/dev/null; then break; fi
+              kill -0 "$pid"; sleep 0.35
+            done
+            [[ "$wid" =~ ^[0-9]+$ ]]
+            grep -F "$row" "$d/$label-strace.log" > "$e/$label-row-read.txt"
+            local winpid
+            winpid=$(xdotool getwindowpid "$wid")
+            readlink "/proc/$winpid/exe" | grep -Fx "$app"
+            printf '%s\n' "$winpid" > "$e/$label.pid"
+            sleep 4
+          }
+          snap() { xwd -id "$wid" -silent -out "$d/$1.xwd"; xwdtopnm "$d/$1.xwd" | pnmtopng > "$e/$1.png"; }
+          click() { xdotool mousemove "$1" "$2" click 1; sleep 0.7; }
+          close_app() {
+            local x y w
+            read -r x y w < <(xdotool getwindowgeometry --shell "$wid" |
+              awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+            [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
+            xdotool mousemove "$(( x+w-23 ))" "$(( y+23 ))" click 1
+            for _ in $(seq 1 50); do if ! kill -0 "$pid" 2>/dev/null; then break; fi; sleep 0.2; done
+            if kill -0 "$pid" 2>/dev/null; then return 1; fi
+            wait "$pid"; pid=''
+          }
+          check_row() {
+            /usr/bin/python3 - "$1" "$2" <<'ROW'
+          import sys, yaml
+          from pathlib import Path
+          data = Path(sys.argv[1]).read_text()
+          assert data.startswith("---\n"), data
+          meta = yaml.safe_load(data.split("---\n", 2)[1])
+          assert meta["Amount"] == int(sys.argv[2]) and meta["Checked"] is False and meta["Text"] == "" and "Missing" not in meta, meta
+          assert "Synthetic Alpha." in data
+          print({k:meta[k] for k in ("Amount","Checked","Text")}|{"Missing":"absent"})
+          ROW
+          }
+          locale > "$e/locale.txt"
+          check_row "$row" 0 > "$e/row-before.txt"
+          launch first
+          snap first-before-onboarding
+          click 879 114
+          click 96 414
+          snap calculations-before
+          xdotool mousemove 463 795 click --repeat 2 --delay 100 1
+          sleep 0.5
+          snap amount-edit-active
+          xdotool key ctrl+a
+          xdotool type --delay 80 2
+          xdotool key Return
+          sleep 2
+          snap calculations-edited
+          cp "$row" "$e/row-after-edit.md"
+          check_row "$row" 2 > "$e/row-after-edit.txt"
+          click 90 444
+          snap report-before-relaunch
+          close_app
+          (cd "$vault" && find . -name '*.md' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$e/post-edit-markdown.sha256"
+          launch second
+          snap reopened-default
+          click 96 414
+          snap calculations-after-relaunch
+          click 90 444
+          snap report-after-relaunch
+          close_app
+          check_row "$row" 2 > "$e/row-after-relaunch.txt"
+          (cd "$vault" && sha256sum -c "$e/post-edit-markdown.sha256")
+          sha256sum -c "$e/definition-before.sha256"
+          (cd "$e" && sha256sum ./*.png > screenshots.sha256)
+          MORROW460BASES
+          xvfb-run --server-num=140 -s '-screen 0 1320x850x24 -nolisten tcp' bash "$RUNNER_TEMP/morrow-460-bases.sh" "$RUNNER_TEMP/morrow-460-package" "$RUNNER_TEMP/morrow-460-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e003-460-bases-${{ github.run_id }}
+          path: ${{ runner.temp }}/morrow-460-evidence
+          if-no-files-found: warn
+          retention-days: 14
