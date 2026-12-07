@@ -23,7 +23,14 @@ import {
 } from '../model';
 import type { DocNode, DurationUnit, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
-import { isUnambiguousFrontmatter, MANAGED_KEYS, normalizeExtra, readTags, splitFrontmatter } from './frontmatter';
+import { parseColumnLayoutTag, parseLegacyColumnWidths } from '../columnWidths';
+import {
+  isUnambiguousFrontmatter,
+  MANAGED_KEYS,
+  normalizeExtra,
+  readTags,
+  splitFrontmatter,
+} from './frontmatter';
 import { reservedPropertyName } from './pageFile';
 
 const markerMarkdown = new MarkdownIt('commonmark', { html: true }).enable(['table', 'strikethrough']);
@@ -120,7 +127,7 @@ const REGISTRY_KEYS = new Set(['version', 'pages']);
 const RECENT_KEYS = new Set(['version', 'opened', 'activity']);
 const MAX_RECENT = 300;
 const MAX_ACTIVITY_DAYS = 400;
-const MAX_COLUMNS_IN_GROUP = 5;
+const MAX_COLUMNS_IN_GROUP = 7;
 
 export interface PageContentSafetyOptions {
   /** Reserved hook for attachment-aware representability checks. */
@@ -198,7 +205,10 @@ export function findUnrepresentableVaultMetadata(raw: unknown, kind: 'workspace'
       ) {
         return 'The Morrow workspace registry contains a parent ID this version cannot preserve.';
       }
-      if (entry.icon !== undefined && (typeof entry.icon !== 'string' || [...entry.icon].length > MAX_ICON_LENGTH)) {
+      if (
+        entry.icon !== undefined &&
+        (typeof entry.icon !== 'string' || [...entry.icon].length > MAX_ICON_LENGTH)
+      ) {
         return 'The Morrow workspace registry contains an icon this version cannot preserve.';
       }
     }
@@ -355,9 +365,7 @@ function hasUnsafePolarisFormulaYaml(yaml: string): boolean {
     const relevant = document.contents.items
       .filter(isPair)
       .filter(
-        (pair) =>
-          isScalar(pair.key) &&
-          (pair.key.value === 'database' || pair.key.value === 'polarisDados'),
+        (pair) => isScalar(pair.key) && (pair.key.value === 'database' || pair.key.value === 'polarisDados'),
       )
       .map((pair) => pair.value);
     return relevant.some(containsYamlFeatureNotPreserved);
@@ -546,15 +554,23 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
     const spans = new Set<string>();
     for (const binding of raw.defaultFormulaBindings) {
-      if (!isRecord(binding)) return 'A database default formula binding uses a format this version cannot preserve.';
+      if (!isRecord(binding))
+        return 'A database default formula binding uses a format this version cannot preserve.';
       const { start, end, source, kind } = binding;
       if (
-        typeof start !== 'number' || !Number.isInteger(start) ||
-        typeof end !== 'number' || !Number.isInteger(end) ||
-        start < 0 || end <= start || end > raw.defaultFormula.length ||
-        typeof source !== 'string' || source.length === 0 || source.length > 256 ||
+        typeof start !== 'number' ||
+        !Number.isInteger(start) ||
+        typeof end !== 'number' ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end <= start ||
+        end > raw.defaultFormula.length ||
+        typeof source !== 'string' ||
+        source.length === 0 ||
+        source.length > 256 ||
         raw.defaultFormula.slice(start, end) !== source
-      ) return 'A database default formula binding span uses a format this version cannot preserve.';
+      )
+        return 'A database default formula binding span uses a format this version cannot preserve.';
       const span = `${start}:${end}`;
       if (spans.has(span)) return 'A database default formula binding list contains duplicate spans.';
       spans.add(span);
@@ -562,8 +578,11 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       if (kind === 'database' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId)) {
         bindingFields.add('databaseId');
       } else if (
-        kind === 'property' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId) &&
-        typeof binding.propertyId === 'string' && ID.test(binding.propertyId)
+        kind === 'property' &&
+        typeof binding.databaseId === 'string' &&
+        ID.test(binding.databaseId) &&
+        typeof binding.propertyId === 'string' &&
+        ID.test(binding.propertyId)
       ) {
         bindingFields.add('databaseId');
         bindingFields.add('propertyId');
@@ -619,7 +638,12 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   if (Object.hasOwn(raw, 'formulaBindings')) {
-    if (raw.type !== 'formula' || typeof raw.formula !== 'string' || !Array.isArray(raw.formulaBindings) || raw.formulaBindings.length > 500) {
+    if (
+      raw.type !== 'formula' ||
+      typeof raw.formula !== 'string' ||
+      !Array.isArray(raw.formulaBindings) ||
+      raw.formulaBindings.length > 500
+    ) {
       return 'A database formula binding list uses a format this version cannot preserve.';
     }
     const spans = new Set<string>();
@@ -627,12 +651,19 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       if (!isRecord(binding)) return 'A database formula binding uses a format this version cannot preserve.';
       const { start, end, source, kind } = binding;
       if (
-        typeof start !== 'number' || !Number.isInteger(start) ||
-        typeof end !== 'number' || !Number.isInteger(end) ||
-        start < 0 || end <= start || end > raw.formula.length ||
-        typeof source !== 'string' || source.length === 0 || source.length > 256 ||
+        typeof start !== 'number' ||
+        !Number.isInteger(start) ||
+        typeof end !== 'number' ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end <= start ||
+        end > raw.formula.length ||
+        typeof source !== 'string' ||
+        source.length === 0 ||
+        source.length > 256 ||
         raw.formula.slice(start, end) !== source
-      ) return 'A database formula binding span uses a format this version cannot preserve.';
+      )
+        return 'A database formula binding span uses a format this version cannot preserve.';
       const span = `${start}:${end}`;
       if (spans.has(span)) return 'A database formula binding list contains duplicate spans.';
       spans.add(span);
@@ -640,20 +671,29 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       if (kind === 'database' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId)) {
         bindingFields.add('databaseId');
       } else if (
-        kind === 'property' && typeof binding.databaseId === 'string' && ID.test(binding.databaseId) &&
-        typeof binding.propertyId === 'string' && ID.test(binding.propertyId)
+        kind === 'property' &&
+        typeof binding.databaseId === 'string' &&
+        ID.test(binding.databaseId) &&
+        typeof binding.propertyId === 'string' &&
+        ID.test(binding.propertyId)
       ) {
         bindingFields.add('databaseId');
         bindingFields.add('propertyId');
       } else if (
-        kind === 'control' && typeof binding.pageId === 'string' && ID.test(binding.pageId) &&
-        typeof binding.controlId === 'string' && ID.test(binding.controlId)
+        kind === 'control' &&
+        typeof binding.pageId === 'string' &&
+        ID.test(binding.pageId) &&
+        typeof binding.controlId === 'string' &&
+        ID.test(binding.controlId)
       ) {
         bindingFields.add('pageId');
         bindingFields.add('controlId');
       } else if (
-        kind === 'result' && typeof binding.pageId === 'string' && ID.test(binding.pageId) &&
-        typeof binding.resultId === 'string' && ID.test(binding.resultId)
+        kind === 'result' &&
+        typeof binding.pageId === 'string' &&
+        ID.test(binding.pageId) &&
+        typeof binding.resultId === 'string' &&
+        ID.test(binding.resultId)
       ) {
         bindingFields.add('pageId');
         bindingFields.add('resultId');
@@ -691,15 +731,17 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     if (!polarisDadosFormulaMetadata || raw.type !== 'formula' || !isRecord(raw.format)) {
       return 'A formula result format is not supported without a valid Polaris Dados version 1 declaration.';
     }
-    if (unknownKey(raw.format, new Set(['currency', 'locale', 'dateStyle', 'precision', 'negativeFormat', 'min', 'max', 'step']))) {
+    if (
+      unknownKey(
+        raw.format,
+        new Set(['currency', 'locale', 'dateStyle', 'precision', 'negativeFormat', 'min', 'max', 'step']),
+      )
+    ) {
       return 'A formula result format contains fields this version cannot preserve.';
     }
     const resultType = raw.formulaResultType;
     const format = raw.format;
-    if (
-      resultType === 'date' &&
-      Object.keys(format).some((key) => key !== 'locale' && key !== 'dateStyle')
-    ) {
+    if (resultType === 'date' && Object.keys(format).some((key) => key !== 'locale' && key !== 'dateStyle')) {
       return 'Date formula results support only locale and dateStyle formatting.';
     }
     if (
@@ -712,10 +754,7 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     ) {
       return 'A formula result date style uses a format this version cannot preserve.';
     }
-    if (
-      (resultType === 'text' || resultType === 'checkbox') &&
-      Object.keys(format).length > 0
-    ) {
+    if ((resultType === 'text' || resultType === 'checkbox') && Object.keys(format).length > 0) {
       return 'Text and checkbox formula results do not support a numeric format.';
     }
     if (Object.hasOwn(format, 'currency')) {
@@ -763,9 +802,7 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       (Object.hasOwn(format, 'max') && (typeof formatMax !== 'number' || !Number.isFinite(formatMax))) ||
       (Object.hasOwn(format, 'step') &&
         (typeof formatStep !== 'number' || !Number.isFinite(formatStep) || formatStep <= 0)) ||
-      (typeof formatMin === 'number' &&
-        typeof formatMax === 'number' &&
-        formatMin > formatMax)
+      (typeof formatMin === 'number' && typeof formatMax === 'number' && formatMin > formatMax)
     ) {
       return 'A formula result limit or step uses a format this version cannot preserve.';
     }
@@ -811,10 +848,7 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   if (Object.hasOwn(raw, 'negativeStyle')) {
-    if (
-      !numericEligible ||
-      (raw.negativeStyle !== 'minus' && raw.negativeStyle !== 'parentheses')
-    ) {
+    if (!numericEligible || (raw.negativeStyle !== 'minus' && raw.negativeStyle !== 'parentheses')) {
       return 'A database property negative style uses a format this version cannot preserve.';
     }
   }
@@ -898,10 +932,7 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   if (Object.hasOwn(raw, 'relationLimit')) {
-    if (
-      raw.type !== 'relation' ||
-      (raw.relationLimit !== 'single' && raw.relationLimit !== 'multiple')
-    ) {
+    if (raw.type !== 'relation' || (raw.relationLimit !== 'single' && raw.relationLimit !== 'multiple')) {
       return 'A database relation cardinality setting uses a format this version cannot preserve.';
     }
   }
@@ -1110,8 +1141,7 @@ function representableScalarValue(raw: unknown): boolean {
 
 function representablePropertyValue(raw: unknown): boolean {
   return (
-    representableScalarValue(raw) ||
-    (Array.isArray(raw) && raw.every((item) => typeof item === 'string'))
+    representableScalarValue(raw) || (Array.isArray(raw) && raw.every((item) => typeof item === 'string'))
   );
 }
 
@@ -1179,17 +1209,18 @@ function unsupportedMarkerIssue(body: string): string | null {
     }
   }
 
-  const columnIssue = columnLayoutIssue(body);
-  if (columnIssue) return columnIssue;
+  const columnLayout = columnLayoutIssue(body);
+  if (columnLayout.issue) return columnLayout.issue;
 
   const toggleIssue = toggleMarkupIssue(body);
   if (toggleIssue) return toggleIssue;
 
   const outsideCode = markdownOutsideFences(body);
+  const widthAttributeCount = [...outsideCode.matchAll(/\bdata-widths\b/gi)].length;
   if (
     /\bdata-morrow-[\w-]+\b/i.test(outsideCode) ||
     /\bdata-block-background\b/i.test(outsideCode) ||
-    /\bdata-widths\b/i.test(outsideCode) ||
+    widthAttributeCount !== columnLayout.widthsAttributeCount ||
     /\bdata-block-id\b/i.test(outsideCode)
   ) {
     return 'The page contains a layout, formula, or block attribute this version cannot safely edit.';
@@ -1299,14 +1330,22 @@ function isSelfContainedOrdinaryDivTree(fragment: string): boolean {
   );
 }
 
-function columnLayoutIssue(body: string): string | null {
-  if (!/<div\b[^>]*\bdata-columns?\b/i.test(body)) return null;
+interface ColumnLayoutValidation {
+  issue: string | null;
+  widthsAttributeCount: number;
+}
 
-  type ColumnFrame = { kind: 'columns'; count: number };
+function columnLayoutIssue(body: string): ColumnLayoutValidation {
+  const invalid = (issue: string): ColumnLayoutValidation => ({ issue, widthsAttributeCount: 0 });
+  if (!/<div\b[^>]*\bdata-columns?\b/i.test(body)) return { issue: null, widthsAttributeCount: 0 };
+
+  type ColumnFrame = { kind: 'columns'; count: number; widths: string | null };
   type Frame = ColumnFrame | { kind: 'column' | 'other' };
   const frames: Frame[] = [];
   let groupCount = 0;
   let columnCount = 0;
+  let widthsAttributeCount = 0;
+  const expectedWidths: string[] = [];
   const opaqueColumnFragments: string[] = [];
   const tokens = markerMarkdown.parse(body, {});
 
@@ -1314,7 +1353,7 @@ function columnLayoutIssue(body: string): string | null {
     if (token.type === 'inline') {
       const inlineTags = token.children?.filter((child) => child.type === 'html_inline') ?? [];
       if (inlineTags.some((child) => /<div\b[^>]*\bdata-columns?\b/i.test(child.content))) {
-        return 'A column layout is embedded in inline HTML this version cannot preserve.';
+        return invalid('A column layout is embedded in inline HTML this version cannot preserve.');
       }
       continue;
     }
@@ -1332,10 +1371,11 @@ function columnLayoutIssue(body: string): string | null {
     const html = fragment.replace(/<!--[\s\S]*?-->/g, '');
     const divTags = [...html.matchAll(/<\/?div\b[^>]*>/gi)];
     const consumedDivTags = [...fragment.matchAll(/<\/?div\b[^>]*>/gi)];
+    const parsedLayoutTags = consumedDivTags.map((match) => parseColumnLayoutTag(match[0]!.trim()));
     const codecConsumesLayoutTags =
       consumedDivTags.length > 0 &&
-      consumedDivTags.every((match) => /^<(?:div data-columns|div data-column|\/div)>$/i.test(match[0]!.trim())) &&
-      fragment.replace(/<div data-columns>|<div data-column>|<\/div>/gi, '').trim() === '';
+      parsedLayoutTags.every((tag) => tag !== null) &&
+      fragment.replace(/<\/?div\b[^>]*>/gi, '').trim() === '';
     let closedLayoutGroupInToken = false;
 
     for (const match of divTags) {
@@ -1344,34 +1384,40 @@ function columnLayoutIssue(body: string): string | null {
         const frame = frames.pop();
         if (frame?.kind === 'columns') closedLayoutGroupInToken = true;
         if (!frame && closedLayoutGroupInToken && codecConsumesLayoutTags) {
-          return 'A column group has an extra closing wrapper this version cannot preserve.';
+          return invalid('A column group has an extra closing wrapper this version cannot preserve.');
         }
-        if (frame?.kind === 'columns' && (frame.count < 2 || frame.count > MAX_COLUMNS_IN_GROUP)) {
-          return 'A column group must contain between two and five columns.';
+        if (frame?.kind === 'columns') {
+          if (frame.count < 2 || frame.count > MAX_COLUMNS_IN_GROUP) {
+            return invalid('A column group must contain between two and seven columns.');
+          }
+          if (frame.widths !== null && parseLegacyColumnWidths(frame.widths, frame.count) === null) {
+            return invalid('A column group has a number of widths that does not match its columns.');
+          }
         }
         continue;
       }
 
-      const isColumns = /\bdata-columns\b/i.test(tag);
-      const isColumn = /\bdata-column\b/i.test(tag);
-      if (isColumns || isColumn) {
-        if (isColumns && !/^<div data-columns>$/i.test(tag)) {
-          return 'A column layout uses wrapper attributes or markup this version cannot preserve.';
+      const hasLayoutAttribute = /\bdata-columns?\b/i.test(tag);
+      if (hasLayoutAttribute) {
+        const layoutTag = parseColumnLayoutTag(tag);
+        if (!layoutTag || layoutTag.kind === 'close') {
+          return invalid('A column layout uses wrapper attributes or markup this version cannot preserve.');
         }
-        if (isColumn && !/^<div data-column>$/i.test(tag)) {
-          return 'A column layout uses wrapper attributes or markup this version cannot preserve.';
-        }
-        if (isColumns) {
+        if (layoutTag.kind === 'columns') {
           const parent = frames.at(-1);
           if (parent && parent.kind !== 'column') {
-            return 'A column group is nested in an unsupported HTML wrapper.';
+            return invalid('A column group is nested in an unsupported HTML wrapper.');
           }
           groupCount++;
-          frames.push({ kind: 'columns', count: 0 });
+          if (layoutTag.widths !== null) {
+            expectedWidths.push(layoutTag.widths);
+            widthsAttributeCount++;
+          }
+          frames.push({ kind: 'columns', count: 0, widths: layoutTag.widths });
         } else {
           const parent = frames.at(-1);
           if (!parent || parent.kind !== 'columns') {
-            return 'A column wrapper is not a direct child of a column group.';
+            return invalid('A column wrapper is not a direct child of a column group.');
           }
           parent.count++;
           columnCount++;
@@ -1381,14 +1427,14 @@ function columnLayoutIssue(body: string): string | null {
       }
 
       if (frames.some((frame) => frame.kind === 'columns' || frame.kind === 'column')) {
-        return 'A column layout contains a nested div this version cannot preserve.';
+        return invalid('A column layout contains a nested div this version cannot preserve.');
       }
       frames.push({ kind: 'other' });
     }
   }
 
   if (frames.some((frame) => frame.kind === 'columns' || frame.kind === 'column')) {
-    return 'A column layout has unmatched wrappers this version cannot preserve.';
+    return invalid('A column layout has unmatched wrappers this version cannot preserve.');
   }
 
   if (groupCount > 0) {
@@ -1396,11 +1442,12 @@ function columnLayoutIssue(body: string): string | null {
     try {
       parsed = markdownToDoc(body);
     } catch {
-      return 'A column layout could not be represented by this version.';
+      return invalid('A column layout could not be represented by this version.');
     }
     let parsedGroups = 0;
     let parsedColumns = 0;
     let invalidParsedGroup = false;
+    const parsedWidths: string[] = [];
     const columnDescendants = new WeakSet<DocNode>();
     const rawBlockCountsInColumns = new Map<string, number>();
     walk(parsed, (node, parent) => {
@@ -1416,6 +1463,14 @@ function columnLayoutIssue(body: string): string | null {
           children.some((child) => child.type !== 'column')
         ) {
           invalidParsedGroup = true;
+        }
+        const widths = node.attrs?.widths;
+        if (widths !== undefined && widths !== null) {
+          if (typeof widths !== 'string' || parseLegacyColumnWidths(widths, children.length) === null) {
+            invalidParsedGroup = true;
+          } else {
+            parsedWidths.push(widths);
+          }
         }
       }
       if (node.type === 'column') parsedColumns++;
@@ -1438,14 +1493,15 @@ function columnLayoutIssue(body: string): string | null {
       invalidParsedGroup ||
       parsedGroups !== groupCount ||
       parsedColumns !== columnCount ||
+      JSON.stringify(parsedWidths) !== JSON.stringify(expectedWidths) ||
       !preservesOpaqueFragments ||
       !validateDoc(parsed).ok
     ) {
-      return 'A column layout could not be represented by this version.';
+      return invalid('A column layout could not be represented by this version.');
     }
   }
 
-  return null;
+  return { issue: null, widthsAttributeCount };
 }
 
 function rawMorrowComments(body: string): Array<{ name: string; comment: string; closed: boolean }> {

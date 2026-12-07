@@ -1291,6 +1291,16 @@ export const en = {
         description: 'Five blocks side by side',
         keywords: 'columns layout side by side split wide',
       },
+      columns6: {
+        title: '6 columns',
+        description: 'Six blocks side by side',
+        keywords: 'columns layout side by side split wide',
+      },
+      columns7: {
+        title: '7 columns',
+        description: 'Seven blocks side by side',
+        keywords: 'columns layout side by side split wide',
+      },
       toc: {
         title: 'Table of contents',
         description: 'Every heading on this page',

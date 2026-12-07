@@ -1,5 +1,6 @@
 import type { Editor } from '@tiptap/core';
 import { findParentNode, getMarkRange } from '@tiptap/core';
+import { Fragment } from '@tiptap/pm/model';
 import type { Node as PmNode } from '@tiptap/pm/model';
 import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import type { Transaction } from '@tiptap/pm/state';
@@ -1054,25 +1055,46 @@ function foldSectionInto(editor: Editor): void {
 
 // blocks laid out side by side. one block goes in the first column with the rest left empty to write in,
 // several are shared out in order, as evenly as they go
-function intoColumns(editor: Editor, from: number, to: number, count: number): void {
+function intoColumns(editor: Editor, from: number, to: number, count: number): boolean {
   const { schema, doc } = editor.state;
   const { columns, column, paragraph } = schema.nodes;
-  if (!columns || !column || !paragraph) return;
+  if (!columns || !column || !paragraph || !Number.isInteger(count) || count < 2 || count > 7) return false;
+
+  const $from = doc.resolve(from);
+  const parent = $from.parent;
+  const firstIndex = $from.index();
+  let precedingSize = 0;
+  for (let index = 0; index < firstIndex; index++) precedingSize += parent.child(index).nodeSize;
+  if (precedingSize !== $from.parentOffset) return false;
+
   const blocks: PmNode[] = [];
-  doc.nodesBetween(from, to, (node, pos) => {
-    if (pos >= from && pos + node.nodeSize <= to) blocks.push(node);
-    return false;
-  });
+  let cursor = from;
+  let endIndex = firstIndex;
+  while (cursor < to) {
+    const block = parent.maybeChild(endIndex);
+    if (!block || cursor + block.nodeSize > to) return false;
+    blocks.push(block);
+    cursor += block.nodeSize;
+    endIndex++;
+  }
+  if (cursor !== to || blocks.length === 0) return false;
+
   const each = Math.max(1, Math.ceil(blocks.length / count));
   const filled = Array.from({ length: count }, (_, index) => {
     const part = blocks.slice(index * each, (index + 1) * each);
     return column.create(null, part.length ? part : paragraph.create());
   });
-  const tr = editor.state.tr.replaceWith(from, to, columns.create(null, filled));
-  const selection = TextSelection.findFrom(tr.doc.resolve(from + 1), 1);
-  if (selection) tr.setSelection(selection);
+
+  const replacement = columns.create(null, filled);
+  if (!parent.canReplace(firstIndex, endIndex, Fragment.from(replacement))) return false;
+
+  const tr = editor.state.tr.replaceWith(from, to, replacement);
+  const selection = TextSelection.findFrom(tr.doc.resolve(from + 2), 1);
+  if (!selection) return false;
+  tr.setSelection(selection);
   editor.view.dispatch(tr.scrollIntoView());
   editor.view.focus();
+  return true;
 }
 
 // a background on the whole block, not only its words. an item of a list gets one of its own, the list
@@ -1368,7 +1390,7 @@ export function BlockMenu({
     {
       label: t('editor.columns'),
       icon: Columns3,
-      submenu: ([2, 3, 4, 5] as const).map((count) => ({
+      submenu: ([2, 3, 4, 5, 6, 7] as const).map((count) => ({
         label: t(`slash.items.columns${count}.title`),
         icon: Columns3,
         onSelect: turn({ kind: 'columns', count }),

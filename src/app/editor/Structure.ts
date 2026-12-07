@@ -8,6 +8,8 @@ import Suggestion from '@tiptap/suggestion';
 import { CalendarDays, FileText } from 'lucide-react';
 import { dateKey, parseDateKey } from '../../core/daily';
 import type { DocNode } from '../../core/model';
+import { markdownToDoc } from '../../core/markdown/parse';
+import { docToMarkdown } from '../../core/markdown/serialize';
 import { REPEAT_MARK } from '../../core/repeat';
 import { nextRepeat } from '../../core/tasks';
 import type { MenuItem } from './SuggestionMenu';
@@ -15,6 +17,7 @@ import { renderSuggestion } from './SuggestionMenu';
 import { dateLocale, t } from '../i18n';
 import { getPreferences } from '../platform/preferences';
 import type { DateFormat } from '../platform/preferences';
+import { legacyColumnGridTemplate, parseLegacyColumnWidths } from '../../core/columnWidths';
 
 declare module '@tiptap/core' {
   interface Commands<ReturnType> {
@@ -24,25 +27,94 @@ declare module '@tiptap/core' {
   }
 }
 
+export type ColumnAnchorPlacement = 'none' | 'prefix' | 'suffix' | 'reject';
+
+function roundTripsBlockAnchor(block: PMNode, id: string): boolean {
+  try {
+    const body = docToMarkdown({
+      type: 'doc',
+      content: [block.toJSON() as DocNode],
+    });
+    const reopened = markdownToDoc(body);
+    const matches: DocNode[] = [];
+    const visit = (node: DocNode) => {
+      if (node.attrs?.blockId === id) matches.push(node);
+      node.content?.forEach(visit);
+    };
+    reopened.content?.forEach(visit);
+    return matches.length === 1 && matches[0]!.type === block.type.name;
+  } catch {
+    return false;
+  }
+}
+
+export function columnAnchorPlacement(
+  block: PMNode,
+  fromOffset: number,
+  toOffset: number,
+): ColumnAnchorPlacement {
+  const id = block.attrs.blockId;
+  if (typeof id !== 'string' || !id) return 'none';
+  if (
+    !block.isTextblock ||
+    !Number.isInteger(fromOffset) ||
+    !Number.isInteger(toOffset) ||
+    fromOffset < 0 ||
+    toOffset < fromOffset ||
+    toOffset > block.content.size
+  ) {
+    return 'reject';
+  }
+
+  const prefix = block.copy(block.content.cut(0, fromOffset));
+  const suffix = block.copy(block.content.cut(toOffset));
+  if (roundTripsBlockAnchor(prefix, id)) return 'prefix';
+  if (roundTripsBlockAnchor(suffix, id)) return 'suffix';
+  return 'reject';
+}
+
 // side by side blocks, each column holds any blocks
 export const Columns = Node.create({
   name: 'columns',
   group: 'block',
-  content: 'column{2,5}',
+  content: 'column{2,7}',
   defining: true,
   isolating: true,
+
+  addAttributes() {
+    return {
+      widths: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const value = element.getAttribute('data-widths');
+          if (value === null) return null;
+          const count = Array.from(element.children).filter((child) =>
+            child.matches('div[data-column]'),
+          ).length;
+          return parseLegacyColumnWidths(value, count) ? value : null;
+        },
+        renderHTML: (attributes: { widths?: unknown }) => {
+          const value = attributes.widths;
+          return parseLegacyColumnWidths(value) ? { 'data-widths': value as string } : {};
+        },
+      },
+    };
+  },
 
   parseHTML() {
     return [{ tag: 'div[data-columns]' }];
   },
 
   renderHTML({ node, HTMLAttributes }) {
+    const gridTemplate =
+      legacyColumnGridTemplate(node.attrs.widths, node.childCount) ??
+      `repeat(${node.childCount}, minmax(0, 1fr))`;
     return [
       'div',
       mergeAttributes(HTMLAttributes, {
         'data-columns': '',
         class: 'columns',
-        style: `--columns: ${node.childCount}`,
+        style: `--columns: ${node.childCount}; --column-grid-template: ${gridTemplate}`,
       }),
       0,
     ];
@@ -52,29 +124,64 @@ export const Columns = Node.create({
     return {
       setColumns:
         (count) =>
-        ({ chain, state }) => {
-          const start = state.selection.from;
+        ({ chain, state, tr }) => {
+          const columnCount = Number.isFinite(count) ? Math.min(7, Math.max(2, Math.trunc(count))) : 2;
+          const { columns, column, paragraph } = state.schema.nodes;
+          if (!columns || !column || !paragraph) return false;
+          const sourceBlock = tr.selection.$from.parent;
+          const sourceBlockId = sourceBlock.attrs.blockId;
+          const splitOffset = tr.selection.$from.parentOffset;
+          const anchorPlacement = columnAnchorPlacement(sourceBlock, splitOffset, splitOffset);
+          if (anchorPlacement === 'reject') return false;
+          const prefixBlock = sourceBlock.copy(sourceBlock.content.cut(0, splitOffset));
+          const suffixBlock = sourceBlock.copy(sourceBlock.content.cut(splitOffset));
+          const insertedGroup = columns.create(
+            null,
+            Array.from({ length: columnCount }, () => column.create(null, paragraph.create())),
+          );
           return (
             chain()
-              .insertContent({
-                type: 'columns',
-                content: Array.from({ length: Math.min(5, Math.max(2, count)) }, () => ({
-                  type: 'column',
-                  content: [{ type: 'paragraph' }],
-                })),
-              })
+              .insertContent(insertedGroup)
               // typing carries on in the first column
               .command(({ tr }) => {
-                let target: number | null = null;
-                tr.doc.nodesBetween(Math.max(0, start - 2), tr.doc.content.size, (node, pos) => {
-                  if (target !== null) return false;
-                  if (node.type.name === 'column') {
-                    target = pos + 2;
+                let insertedAt: number | null = null;
+                tr.doc.descendants((node, pos) => {
+                  if (node === insertedGroup) {
+                    insertedAt = pos;
                     return false;
                   }
                   return true;
                 });
-                if (target !== null) tr.setSelection(TextSelection.near(tr.doc.resolve(target)));
+                if (insertedAt === null) return false;
+                if (typeof sourceBlockId === 'string' && anchorPlacement !== 'none') {
+                  const $inserted = tr.doc.resolve(insertedAt);
+                  const parent = $inserted.parent;
+                  const groupIndex = $inserted.index();
+                  if (anchorPlacement === 'suffix' && prefixBlock.content.size > 0 && groupIndex > 0) {
+                    const prefixPos = insertedAt - parent.child(groupIndex - 1).nodeSize;
+                    const prefix = parent.child(groupIndex - 1);
+                    if (
+                      prefix.attrs.blockId === sourceBlockId &&
+                      prefix.textContent === prefixBlock.textContent
+                    ) {
+                      tr.setNodeMarkup(prefixPos, undefined, { ...prefix.attrs, blockId: null });
+                    }
+                  } else if (anchorPlacement === 'prefix' && suffixBlock.content.size > 0) {
+                    const suffixPos = insertedAt + insertedGroup.nodeSize;
+                    const suffix = tr.doc.nodeAt(suffixPos);
+                    if (
+                      suffix &&
+                      suffix.attrs.blockId === sourceBlockId &&
+                      suffix.textContent === suffixBlock.textContent
+                    ) {
+                      tr.setNodeMarkup(suffixPos, undefined, { ...suffix.attrs, blockId: null });
+                    }
+                  }
+                }
+                const target = Math.min(insertedAt + 2, tr.doc.content.size);
+                const selection = TextSelection.findFrom(tr.doc.resolve(target), 1);
+                if (!selection) return false;
+                tr.setSelection(selection);
                 return true;
               })
               .run()

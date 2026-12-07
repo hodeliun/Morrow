@@ -51,8 +51,13 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         { id: 'project', name: 'Project', type: 'relation', relation: 'projects-db' },
         { id: 'progress', name: 'Progress', type: 'number', display: 'bar', max: 10 },
         {
-          id: 'serial', name: 'Serial', type: 'number', fillMode: 'default',
-          defaultSequence: { start: 1, increment: 2 }, sequenceNext: 5, step: 0.25,
+          id: 'serial',
+          name: 'Serial',
+          type: 'number',
+          fillMode: 'default',
+          defaultSequence: { start: 1, increment: 2 },
+          sequenceNext: 5,
+          step: 0.25,
         },
         {
           id: 'price',
@@ -138,7 +143,10 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         databaseNote({
           properties: [
             {
-              id: 'serial', name: 'Serial', type: 'number', fillMode: 'default',
+              id: 'serial',
+              name: 'Serial',
+              type: 'number',
+              fillMode: 'default',
               defaultSequence: { start: 2, increment: 0 },
             },
           ],
@@ -202,26 +210,52 @@ describe('vault representability guard for Morrow 2.3.0', () => {
 
   it('rejects unsupported column layouts outside 2.3.0 limits (1 or 6+ columns, data-widths, nested wrappers)', () => {
     expect(findUnrepresentablePageContent(columnLayout(1))).toMatch(/column/i);
-    expect(findUnrepresentablePageContent(columnLayout(6))).toMatch(/between two and five columns/i);
-    expect(findUnrepresentablePageContent(columnLayout(2, -1, '50,50'))).toMatch(/column layout/i);
+    expect(findUnrepresentablePageContent(columnLayout(8))).toMatch(/between two and seven columns/i);
+    expect(findUnrepresentablePageContent(columnLayout(2, -1, '50,0'))).toMatch(/column layout/i);
+    expect(findUnrepresentablePageContent(columnLayout(3, -1, '50,50'))).toMatch(/column/i);
     expect(
       findUnrepresentablePageContent('<div data-columns><div data-column>One</div>\n\nTwo</div>'),
     ).toMatch(/column/i);
   });
 
+  it('opens two-to-seven-column notes and preserves valid legacy proportions exactly', () => {
+    for (let count = 2; count <= 5; count++) {
+      const source = columnLayout(count);
+      expect(findUnrepresentablePageContent(source), `equal ${count}-column layout`).toBeNull();
+      expect(docToMarkdown(markdownToDoc(source))).not.toContain('data-widths');
+    }
+
+    const layouts = [
+      [7, '14.1,14.1,14.1,14.1,14.1,14.7,14.8'],
+      [2, '020.00, 080.00'],
+      [2, '50.05,49.95'],
+    ] as const;
+    for (const [count, widths] of layouts) {
+      const source = columnLayout(count, count - 1, widths);
+      expect(findUnrepresentablePageContent(source), widths).toBeNull();
+      const parsed = markdownToDoc(source);
+      const group = parsed.content?.find((node) => node.type === 'columns');
+      expect(group?.content).toHaveLength(count);
+      expect(group?.content?.[count - 1]?.content?.[0]?.type).toBe('paragraph');
+      expect(group?.attrs?.widths).toBe(widths);
+      const serialized = docToMarkdown(parsed);
+      expect(serialized).toContain(`data-widths="${widths}"`);
+      expect(markdownToDoc(serialized)).toEqual(parsed);
+      expect(findUnrepresentablePageContent(serialized), widths).toBeNull();
+    }
+  });
+
   it('rejects unsupported fork markers and future fields while accepting bounded scalar metadata', () => {
-    expect(
-      findUnrepresentablePageContent('<span data-morrow-control="year">Year</span>\n'),
-    ).toMatch(/attribute/i);
-    expect(
-      findUnrepresentablePageContent('<!-- morrow:polaris-dados-view:v1:abc -->\n'),
-    ).toMatch(/block marker/i);
-    expect(
-      findUnrepresentablePageContent('<p data-block-background="#112233">Block</p>\n'),
-    ).toMatch(/attribute/i);
-    expect(
-      findUnrepresentablePageContent('<p data-block-id="b1">Block</p>\n'),
-    ).toMatch(/attribute/i);
+    expect(findUnrepresentablePageContent('<span data-morrow-control="year">Year</span>\n')).toMatch(
+      /attribute/i,
+    );
+    expect(findUnrepresentablePageContent('<!-- morrow:polaris-dados-view:v1:abc -->\n')).toMatch(
+      /block marker/i,
+    );
+    expect(findUnrepresentablePageContent('<p data-block-background="#112233">Block</p>\n')).toMatch(
+      /attribute/i,
+    );
+    expect(findUnrepresentablePageContent('<p data-block-id="b1">Block</p>\n')).toMatch(/attribute/i);
     const scalarDatabase = {
       properties: [
         {
@@ -308,9 +342,7 @@ describe('vault representability guard for Morrow 2.3.0', () => {
             properties: [
               {
                 ...boundFormula,
-                formulaBindings: [
-                  { ...boundFormula.formulaBindings[0]!, futureTargetHint: 'keep me' },
-                ],
+                formulaBindings: [{ ...boundFormula.formulaBindings[0]!, futureTargetHint: 'keep me' }],
               },
             ],
             views: [],
@@ -342,7 +374,13 @@ describe('vault representability guard for Morrow 2.3.0', () => {
       const protectedSchema = databaseNote(
         {
           properties: [
-            { id: 'forecast-total', name: 'Forecast total', type: 'formula', formula: 'Forecast', formulaBindings: [binding] },
+            {
+              id: 'forecast-total',
+              name: 'Forecast total',
+              type: 'formula',
+              formula: 'Forecast',
+              formulaBindings: [binding],
+            },
           ],
           views: [],
         },
@@ -406,7 +444,10 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     expect(
       findUnrepresentablePageContent(
         databaseNote(
-          { properties: [duplicateProperty, { ...duplicateProperty, id: 'formula-2', name: 'formula' }], views: [] },
+          {
+            properties: [duplicateProperty, { ...duplicateProperty, id: 'formula-2', name: 'formula' }],
+            views: [],
+          },
           { polarisDados: { version: 1, provider: 'polaris-dados' } },
         ),
       ),
@@ -462,12 +503,12 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         }),
       ),
     ).toMatch(/row height/i);
-    expect(
-      findUnrepresentablePageContent('---\ntags: [a]\ntag: b\n---\nBody\n'),
-    ).toMatch(/two different tag fields/i);
-    expect(
-      findUnrepresentablePageContent('---\nTitle: Uppercase conflict\n---\nBody\n'),
-    ).toMatch(/conflict with Morrow-managed/i);
+    expect(findUnrepresentablePageContent('---\ntags: [a]\ntag: b\n---\nBody\n')).toMatch(
+      /two different tag fields/i,
+    );
+    expect(findUnrepresentablePageContent('---\nTitle: Uppercase conflict\n---\nBody\n')).toMatch(
+      /conflict with Morrow-managed/i,
+    );
   });
 
   it('rejects unsupported toggle markup attributes and malformed summaries while allowing h1-h6 toggle headings', () => {
@@ -517,8 +558,6 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         'workspace',
       ),
     ).toMatch(/registry/i);
-    expect(
-      findUnrepresentableVaultMetadata({ version: 2, opened: {} }, 'recent'),
-    ).toMatch(/recent-items/i);
+    expect(findUnrepresentableVaultMetadata({ version: 2, opened: {} }, 'recent')).toMatch(/recent-items/i);
   });
 });

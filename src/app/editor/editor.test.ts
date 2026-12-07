@@ -3,11 +3,14 @@ import { Editor } from '@tiptap/core';
 import { CellSelection } from '@tiptap/pm/tables';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DocNode } from '../../core/model';
+import { markdownToDoc } from '../../core/markdown/parse';
+import { docToMarkdown } from '../../core/markdown/serialize';
 import { selectBlockRange } from './BlockSelect';
-import { changeCase, setBlockBackground, setHeading, turnInto } from './EditorMenus';
+import { changeCase, setBlockBackground, setHeading, turnBlocks, turnInto } from './EditorMenus';
 import { createExtensions } from './extensions';
 import { tagDecorations } from './Extras';
 import type { DecorationSet } from '@tiptap/pm/view';
+import { BLOCK_ITEMS } from './SlashCommand';
 
 // code blocks watch the vault's pages for bases, there is no vault open here
 vi.mock('./bases', async (original) => ({
@@ -215,13 +218,75 @@ describe('the editor', () => {
 
 describe('turn into', () => {
   it('puts a line in the first of several columns', () => {
-    const target = make({ type: 'doc', content: [p('Left'), p('After')] });
-    turnInto(target, 0, { kind: 'columns', count: 4 });
-    const columns = json(target).content![0]!;
-    expect(columns.type).toBe('columns');
-    expect(columns.content).toHaveLength(4);
-    expect(columns.content![0]!.content![0]!.content![0]!.text).toBe('Left');
-    expect(json(target).content![1]!.content![0]!.text).toBe('After');
+    for (const count of [2, 3, 4, 5, 6, 7] as const) {
+      const target = make({ type: 'doc', content: [p('Left'), p('After')] });
+      turnInto(target, 0, { kind: 'columns', count });
+      const columns = json(target).content![0]!;
+      expect(columns.type).toBe('columns');
+      expect(columns.content).toHaveLength(count);
+      expect(columns.content![0]!.content![0]!.content![0]!.text).toBe('Left');
+      expect(json(target).content![1]!.content![0]!.text).toBe('After');
+      target.destroy();
+      if (editor === target) editor = null;
+    }
+  });
+
+  it('turns nested siblings into columns without losing their text or changing unrelated siblings', () => {
+    const column = (content: unknown[]) => ({ type: 'column', content });
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [column([p('Before'), p('Single'), p('Picked one'), p('Picked two'), p('After')]), column([p('Other')])],
+        },
+      ],
+    });
+
+    const positionOf = (text: string) => {
+      let found = -1;
+      target.state.doc.descendants((node, pos) => {
+        if (node.isText && node.text === text) found = pos;
+      });
+      return found - 1;
+    };
+    const singlePos = positionOf('Single');
+    turnInto(target, singlePos, { kind: 'columns', count: 6 });
+    let nested = target.state.doc.child(0).child(0).child(1);
+    expect(nested.type.name).toBe('columns');
+    expect(nested.childCount).toBe(6);
+    expect(nested.textContent).toBe('Single');
+
+    const pickedFrom = positionOf('Picked one');
+    const pickedTo = positionOf('Picked two') + target.state.doc.nodeAt(positionOf('Picked two'))!.nodeSize;
+    turnBlocks(target, { from: pickedFrom, to: pickedTo }, { kind: 'columns', count: 7 });
+    nested = target.state.doc.child(0).child(0).child(2);
+    expect(nested.type.name).toBe('columns');
+    expect(nested.childCount).toBe(7);
+    expect(nested.child(0).textContent).toBe('Picked one');
+    expect(nested.child(1).textContent).toBe('Picked two');
+    expect(target.state.doc.textContent).toContain('Before');
+    expect(target.state.doc.textContent).toContain('After');
+    expect(target.state.doc.textContent).toContain('Other');
+    target.state.doc.check();
+  });
+
+  it('leaves a block unchanged when its parent cannot contain a columns group', () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'details',
+          content: [
+            { type: 'detailsSummary', content: [{ type: 'text', text: 'Title' }] },
+            { type: 'detailsContent', content: [p('Body')] },
+          ],
+        },
+      ],
+    });
+    const before = target.getJSON();
+    turnInto(target, 1, { kind: 'columns', count: 6 });
+    expect(target.getJSON()).toEqual(before);
   });
 
   it('makes a lettered list and a callout', () => {
@@ -629,6 +694,347 @@ describe('picking words in several places', () => {
 });
 
 describe('columns', () => {
+  it('creates six and seven columns between existing groups with the cursor in the new first column', () => {
+    const column = (text: string) => ({ type: 'column', content: [p(text)] });
+    const group = (left: string, right: string) => ({
+      type: 'columns',
+      content: [column(left), column(right)],
+    });
+
+    for (const count of [6, 7] as const) {
+      const target = make({
+        type: 'doc',
+        content: [group('Before', 'Before right'), p(''), group('After left', 'After')],
+      });
+      const insertion = target.state.doc.child(0).nodeSize + 1;
+      target.commands.setTextSelection(insertion);
+      expect(target.commands.setColumns(count)).toBe(true);
+
+      const columns = json(target).content!.filter((node) => node.type === 'columns');
+      expect(columns).toHaveLength(3);
+      expect(columns[1]!.content).toHaveLength(count);
+      expect(target.state.doc.textContent).toContain('Before');
+      expect(target.state.doc.textContent).toContain('After');
+      expect(target.state.selection.$from.parent.type.name).toBe('paragraph');
+      const selectedGroup = Array.from({ length: target.state.selection.$from.depth }, (_, index) =>
+        target.state.selection.$from.node(index + 1),
+      ).find((node) => node.type.name === 'columns');
+      expect(selectedGroup?.childCount).toBe(count);
+      target.state.doc.check();
+
+      target.commands.insertContent('New first-column text');
+      expect(json(target).content![1]!.content![0]!.content![0]!.content![0]!.text).toBe(
+        'New first-column text',
+      );
+      target.destroy();
+      if (editor === target) editor = null;
+    }
+  });
+
+  it('inserts slash columns after anchored prefixes at the root and inside another layout', () => {
+    for (const count of [2, 3, 4, 5, 6, 7] as const) {
+      const command = BLOCK_ITEMS.find((item) => item.id === `columns${count}`)!;
+      for (const location of ['root', 'nested'] as const) {
+        const anchorId = `${location}-anchor-${count}`;
+        const prefix = {
+          type: 'paragraph',
+          attrs: { blockId: anchorId },
+          content: [{ type: 'text', text: 'Prefix /col suffix' }],
+        };
+        const content =
+          location === 'root'
+            ? [prefix]
+            : [
+                {
+                  type: 'columns',
+                  content: [
+                    { type: 'column', content: [p('Earlier paragraph'), prefix] },
+                    { type: 'column', content: [p('Other column')] },
+                  ],
+                },
+              ];
+        const target = make({ type: 'doc', content });
+        let slashFrom = -1;
+        target.state.doc.descendants((node, pos) => {
+          if (node.isText && node.text === 'Prefix /col suffix') slashFrom = pos + node.text.indexOf('/col');
+        });
+        target.commands.setTextSelection(slashFrom + 4);
+        command.run(target, { from: slashFrom, to: slashFrom + 4 }, { createChild: () => null });
+
+        const newGroups: Array<typeof target.state.doc> = [];
+        const anchorBlocks: Array<typeof target.state.doc> = [];
+        target.state.doc.descendants((node) => {
+          if (node.type.name === 'columns' && node.childCount === count && node.child(0).textContent === '')
+            newGroups.push(node);
+          if (node.attrs.blockId === anchorId) anchorBlocks.push(node);
+        });
+        expect(newGroups).toHaveLength(1);
+        expect(newGroups[0]!.childCount).toBe(count);
+        expect(newGroups[0]!.child(0).firstChild?.attrs.blockId).toBeNull();
+        expect(anchorBlocks).toHaveLength(1);
+        expect(anchorBlocks[0]!.textContent).toBe('Prefix ');
+        const suffixBlocks: Array<typeof target.state.doc> = [];
+        target.state.doc.descendants((node) => {
+          if (node.type.name === 'paragraph' && node.textContent === ' suffix') suffixBlocks.push(node);
+        });
+        expect(suffixBlocks).toHaveLength(1);
+        expect(suffixBlocks[0]!.attrs.blockId).toBeNull();
+        if (location === 'nested') {
+          expect(target.state.doc.textContent).toContain('Earlier paragraph');
+          expect(target.state.doc.textContent).toContain('Other column');
+        }
+        expect(target.state.doc.textContent).not.toContain('/col');
+
+        const serialized = docToMarkdown(json(target));
+        expect(serialized.match(new RegExp(`\\^${anchorId}`, 'g'))).toHaveLength(1);
+        const reopened = markdownToDoc(serialized);
+        const roundTripAnchors: string[] = [];
+        let roundTripGroupCount = 0;
+        const nodeText = (node: DocNode): string =>
+          typeof node.text === 'string' ? node.text : (node.content ?? []).map(nodeText).join('');
+        const visit = (node: DocNode) => {
+          if (node.attrs?.blockId === anchorId) {
+            roundTripAnchors.push(nodeText(node));
+          }
+          if (
+            node.type === 'columns' &&
+            node.content?.length === count &&
+            node.content[0] &&
+            nodeText(node.content[0]) === ''
+          ) {
+            roundTripGroupCount++;
+          }
+          node.content?.forEach(visit);
+        };
+        visit(reopened);
+        expect(roundTripAnchors).toEqual(['Prefix ']);
+        expect(roundTripGroupCount).toBe(1);
+        expect(JSON.stringify(reopened)).toContain('suffix');
+
+        const selectedGroup = Array.from(
+          { length: target.state.selection.$from.depth },
+          (_, index) => target.state.selection.$from.node(index + 1),
+        )
+          .filter((node) => node.type.name === 'columns')
+          .at(-1);
+        expect(selectedGroup?.childCount).toBe(count);
+        target.commands.insertContent('Typed into the first column');
+        const firstColumnText: string[] = [];
+        target.state.doc.descendants((node) => {
+          if (
+            node.type.name === 'columns' &&
+            node.childCount === count &&
+            node.child(0).textContent === 'Typed into the first column'
+          )
+            firstColumnText.push(node.child(0).textContent);
+        });
+        expect(firstColumnText).toEqual(['Typed into the first column']);
+        target.destroy();
+        if (editor === target) editor = null;
+      }
+    }
+  });
+
+  it('keeps a suffix block anchor when a slash command starts the anchored paragraph', () => {
+    for (const count of [6, 7] as const) {
+      const anchorId = `suffix-anchor-${count}`;
+      const target = make({
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            attrs: { blockId: anchorId },
+            content: [{ type: 'text', text: '/col suffix' }],
+          },
+        ],
+      });
+      const slashFrom = 1;
+      target.commands.setTextSelection(slashFrom + 4);
+      const command = BLOCK_ITEMS.find((item) => item.id === `columns${count}`)!;
+      command.run(target, { from: slashFrom, to: slashFrom + 4 }, { createChild: () => null });
+
+      const anchorBlocks: Array<typeof target.state.doc> = [];
+      const insertedGroups: Array<typeof target.state.doc> = [];
+      target.state.doc.descendants((node) => {
+        if (node.attrs.blockId === anchorId) anchorBlocks.push(node);
+        if (node.type.name === 'columns' && node.childCount === count) insertedGroups.push(node);
+      });
+      expect(anchorBlocks).toHaveLength(1);
+      expect(anchorBlocks[0]!.textContent).toBe(' suffix');
+      expect(insertedGroups).toHaveLength(1);
+      expect(insertedGroups[0]!.child(0).firstChild?.attrs.blockId).toBeNull();
+      const serialized = docToMarkdown(json(target));
+      expect(serialized.match(new RegExp(`\\^${anchorId}`, 'g'))).toHaveLength(1);
+      const reopened = markdownToDoc(serialized);
+      const roundTripAnchors: string[] = [];
+      const visit = (node: DocNode) => {
+        if (node.attrs?.blockId === anchorId)
+          roundTripAnchors.push(node.content?.map((child) => child.text ?? '').join('') ?? '');
+        node.content?.forEach(visit);
+      };
+      visit(reopened);
+      expect(roundTripAnchors.map((text) => text.trim())).toEqual(['suffix']);
+      target.destroy();
+      if (editor === target) editor = null;
+    }
+  });
+
+  it('chooses an anchor fragment that the Markdown codec can reopen around whitespace', () => {
+    const cases = [
+      { prefix: '  ', suffix: 'suffix', anchor: 'suffix' },
+      { prefix: 'prefix', suffix: '  ', anchor: 'prefix' },
+      { prefix: '  ', suffix: '  ', anchor: null },
+      { prefix: '', suffix: 'suffix', anchor: 'suffix' },
+      { prefix: 'prefix', suffix: '', anchor: 'prefix' },
+    ] as const;
+
+    for (const count of [6, 7] as const) {
+      const command = BLOCK_ITEMS.find((item) => item.id === `columns${count}`)!;
+      for (const location of ['root', 'nested'] as const) {
+        for (const [index, scenario] of cases.entries()) {
+          const anchorId = `${location}-${count}-whitespace-${index}`;
+          const anchoredLine = {
+            type: 'paragraph',
+            attrs: { blockId: anchorId },
+            content: [{ type: 'text', text: `${scenario.prefix}/col${scenario.suffix}` }],
+          };
+          const content =
+            location === 'root'
+              ? [anchoredLine]
+              : [
+                  {
+                    type: 'columns',
+                    content: [
+                      { type: 'column', content: [p('Earlier paragraph'), anchoredLine] },
+                      { type: 'column', content: [p('Other column')] },
+                    ],
+                  },
+                ];
+          const target = make({ type: 'doc', content });
+          let slashFrom = -1;
+          target.state.doc.descendants((node, pos) => {
+            if (node.isText && node.text === `${scenario.prefix}/col${scenario.suffix}`)
+              slashFrom = pos + scenario.prefix.length;
+          });
+          target.commands.setTextSelection(slashFrom + 4);
+          const before = target.getJSON();
+          command.run(target, { from: slashFrom, to: slashFrom + 4 }, { createChild: () => null });
+
+          if (scenario.anchor === null) {
+            expect(target.getJSON()).toEqual(before);
+            target.destroy();
+            if (editor === target) editor = null;
+            continue;
+          }
+
+          const anchorBlocks: Array<typeof target.state.doc> = [];
+          const newGroups: Array<typeof target.state.doc> = [];
+          target.state.doc.descendants((node) => {
+            if (node.attrs.blockId === anchorId) anchorBlocks.push(node);
+            if (node.type.name === 'columns' && node.childCount === count && node.child(0).textContent === '')
+              newGroups.push(node);
+          });
+          expect(anchorBlocks).toHaveLength(1);
+          expect(newGroups).toHaveLength(1);
+          if (scenario.anchor === 'prefix') expect(anchorBlocks[0]!.textContent).toBe(scenario.prefix);
+          else expect(anchorBlocks[0]!.textContent.trim()).toBe('suffix');
+
+          const serialized = docToMarkdown(json(target));
+          expect(serialized.match(new RegExp(`\\^${anchorId}`, 'g'))).toHaveLength(1);
+          const reopened = markdownToDoc(serialized);
+          const roundTripAnchors: string[] = [];
+          let roundTripGroups = 0;
+          const nodeText = (node: DocNode): string =>
+            typeof node.text === 'string' ? node.text : (node.content ?? []).map(nodeText).join('');
+          const visit = (node: DocNode) => {
+            if (node.attrs?.blockId === anchorId) roundTripAnchors.push(nodeText(node));
+            if (
+              node.type === 'columns' &&
+              node.content?.length === count &&
+              node.content[0] &&
+              nodeText(node.content[0]) === ''
+            ) {
+              roundTripGroups++;
+            }
+            node.content?.forEach(visit);
+          };
+          visit(reopened);
+          expect(roundTripAnchors).toHaveLength(1);
+          expect(roundTripGroups).toBe(1);
+          if (scenario.anchor === 'prefix') expect(roundTripAnchors[0]).toBe('prefix');
+          else expect(roundTripAnchors[0]?.trim()).toBe('suffix');
+          expect(target.state.doc.textContent).not.toContain('/col');
+          target.destroy();
+          if (editor === target) editor = null;
+        }
+      }
+    }
+  });
+
+  it('uses Markdown roundtrip support for anchored inline marks and escaped text', () => {
+    const anchorId = 'inline-codec-anchor';
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          attrs: { blockId: anchorId },
+          content: [
+            { type: 'text', text: 'Bold prefix ', marks: [{ type: 'bold' }] },
+            { type: 'text', text: '/col suffix_*' },
+          ],
+        },
+      ],
+    });
+    const slashFrom = 1 + 'Bold prefix '.length;
+    target.commands.setTextSelection(slashFrom + 4);
+    const command = BLOCK_ITEMS.find((item) => item.id === 'columns7')!;
+    command.run(target, { from: slashFrom, to: slashFrom + 4 }, { createChild: () => null });
+
+    const anchorBlocks: Array<typeof target.state.doc> = [];
+    target.state.doc.descendants((node) => {
+      if (node.attrs.blockId === anchorId) anchorBlocks.push(node);
+    });
+    expect(anchorBlocks).toHaveLength(1);
+    expect(anchorBlocks[0]!.textContent).toBe('Bold prefix ');
+    const serialized = docToMarkdown(json(target));
+    expect(serialized.match(new RegExp(`\\^${anchorId}`, 'g'))).toHaveLength(1);
+    const reopened = markdownToDoc(serialized);
+    const reopenedAnchor: DocNode[] = [];
+    const visit = (node: DocNode) => {
+      if (node.attrs?.blockId === anchorId) reopenedAnchor.push(node);
+      node.content?.forEach(visit);
+    };
+    visit(reopened);
+    expect(reopenedAnchor).toHaveLength(1);
+    expect(reopenedAnchor[0]!.content?.[0]!.marks).toEqual([{ type: 'bold' }]);
+    expect(JSON.stringify(reopened)).toContain('suffix_*');
+    target.destroy();
+    if (editor === target) editor = null;
+  });
+
+  it('refuses slash columns that would empty an anchored placeholder', () => {
+    for (const count of [6, 7] as const) {
+      const target = make({
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            attrs: { blockId: `empty-anchor-${count}` },
+            content: [{ type: 'text', text: '/col' }],
+          },
+        ],
+      });
+      const before = target.getJSON();
+      target.commands.setTextSelection(5);
+      const command = BLOCK_ITEMS.find((item) => item.id === `columns${count}`)!;
+      command.run(target, { from: 1, to: 5 }, { createChild: () => null });
+      expect(target.getJSON()).toEqual(before);
+      target.destroy();
+      if (editor === target) editor = null;
+    }
+  });
+
   it('move a column to another place among the others', async () => {
     const { moveColumn } = await import('./ColumnGrip');
     const column = (text: string) => ({ type: 'column', content: [p(text)] });

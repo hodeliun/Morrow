@@ -44,6 +44,7 @@ import type { MenuItem } from './SuggestionMenu';
 import { renderSuggestion } from './SuggestionMenu';
 import { listItemAtCursor, turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
+import { columnAnchorPlacement } from './Structure';
 
 interface BlockItem extends MenuItem {
   keywords: string;
@@ -83,6 +84,14 @@ const SAMPLE_DIAGRAM = `flowchart LR
   Review --> Done`;
 
 const chain = (editor: Editor, range: Range) => editor.chain().focus().deleteRange(range);
+
+const insertColumns = (editor: Editor, range: Range, count: number): void => {
+  const $from = editor.state.doc.resolve(range.from);
+  const $to = editor.state.doc.resolve(range.to);
+  if ($from.parent !== $to.parent || !$from.parent.isTextblock) return;
+  if (columnAnchorPlacement($from.parent, $from.parentOffset, $to.parentOffset) === 'reject') return;
+  chain(editor, range).setColumns(count).run();
+};
 
 // in the first line of a list item a block command changes only that item, the rest of the list stays.
 // asking a list item for the list it is already in is left to the usual toggle, which takes it out
@@ -399,6 +408,22 @@ export const BLOCK_ITEMS: BlockItem[] = [
     run: (e, r) => chain(e, r).setColumns(5).run(),
   },
   {
+    id: 'columns6',
+    title: '6 columns',
+    description: 'Six blocks side by side',
+    icon: Columns4,
+    keywords: 'columns layout side by side split wide',
+    run: (e, r) => insertColumns(e, r, 6),
+  },
+  {
+    id: 'columns7',
+    title: '7 columns',
+    description: 'Seven blocks side by side',
+    icon: Columns4,
+    keywords: 'columns layout side by side split wide',
+    run: (e, r) => insertColumns(e, r, 7),
+  },
+  {
     id: 'toc',
     title: 'Table of contents',
     description: 'Every heading on this page',
@@ -528,7 +553,11 @@ const SECTIONS: Array<[string, string[], TranslationKey]> = [
     'slash.sections.basic',
   ],
   ['media', ['image', 'file', 'embedMedia'], 'slash.sections.media'],
-  ['layout', ['columns2', 'columns3', 'columns4', 'columns5', 'table', 'toc'], 'slash.sections.layout'],
+  [
+    'layout',
+    ['columns2', 'columns3', 'columns4', 'columns5', 'columns6', 'columns7', 'table', 'toc'],
+    'slash.sections.layout',
+  ],
   [
     'pagesAndData',
     ['link', 'embed', 'date', 'database', 'inlineDatabase', 'linkedView', 'canvas', 'inlineCanvas'],

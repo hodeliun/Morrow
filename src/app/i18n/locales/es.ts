@@ -1301,6 +1301,16 @@ export const es: TranslationSchema = {
         description: 'Cinco bloques lado a lado',
         keywords: 'columnas 5 diseño lado a lado dividir split',
       },
+      columns6: {
+        title: '6 columnas',
+        description: 'Seis bloques lado a lado',
+        keywords: 'columnas 6 diseño lado a lado dividir split',
+      },
+      columns7: {
+        title: '7 columnas',
+        description: 'Siete bloques lado a lado',
+        keywords: 'columnas 7 diseño lado a lado dividir split',
+      },
       toc: {
         title: 'Tabla de contenidos',
         description: 'Todos los encabezados de esta página',

@@ -16,7 +16,7 @@ export type TurnTarget =
   | { kind: 'letteredList' }
   | { kind: 'callout' | 'equation' }
   // the block, or the blocks picked, laid out side by side
-  | { kind: 'columns'; count: 2 | 3 | 4 | 5 }
+  | { kind: 'columns'; count: 2 | 3 | 4 | 5 | 6 | 7 }
   // a toggle, with a heading for its title when it has a level
   | { kind: 'toggle'; level?: 1 | 2 | 3 | 4 | 5 | 6 };
 

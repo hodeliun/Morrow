@@ -902,6 +902,33 @@ describe('layout blocks', () => {
     expect(markdown).toContain('[[2026-10-20]]');
     expect(markdownToDoc(markdown)).toEqual(doc);
   });
+
+  it('opens seven-column groups with empty columns and preserves legacy proportions', () => {
+    const counts = [2, 3, 4, 5, 6, 7];
+    for (const count of counts) {
+      const columns = Array.from({ length: count }, (_, index) => {
+        const body = index === count - 1 ? '' : `Column ${index + 1} ^column-${index + 1}`;
+        return `<div data-column>\n\n${body}\n\n</div>`;
+      });
+      const source = `<div data-columns>\n${columns.join('\n')}\n</div>\n`;
+      const doc = markdownToDoc(source);
+      const group = doc.content?.[0];
+      expect(group?.type).toBe('columns');
+      expect(group?.content).toHaveLength(count);
+      expect(group?.content?.[count - 1]?.content?.[0]?.type).toBe('paragraph');
+      expect(docToMarkdown(doc)).toBe(source);
+    }
+
+    const widths = '14.1,14.1,14.1,14.1,14.1,14.7,14.8';
+    const sevenColumns = Array.from(
+      { length: 7 },
+      (_, index) => `<div data-column>\n\nColumn ${index + 1} ^column-${index + 1}\n\n</div>`,
+    );
+    const weighted = `<div data-columns data-widths="${widths}">\n${sevenColumns.join('\n')}\n</div>\n`;
+    const parsed = markdownToDoc(weighted);
+    expect(parsed.content?.[0]?.attrs?.widths).toBe(widths);
+    expect(docToMarkdown(parsed)).toBe(weighted);
+  });
 });
 
 describe('block ids and anchors', () => {
