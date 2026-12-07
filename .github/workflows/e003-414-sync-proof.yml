@@ -1,0 +1,162 @@
+name: E003 414 native synthetic sync
+on:
+  push:
+    branches: [e003/validation-g81-414-sync]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  local-sync:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify the exact packaged candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/morrow-414-package" "$RUNNER_TEMP/morrow-414-sync-evidence"
+          gh run download 47789303381 --repo hodeliun/Morrow --name e003-461-linux-reopen-47789303381 --dir "$RUNNER_TEMP/morrow-414-package"
+          printf '%s  %s\n' 'a242fa490bc64078fa3ae7f65e1e6e92267582656028c03f6f3c766c032e1138' "$RUNNER_TEMP/morrow-414-package/Morrow Candidate_2.3.0_amd64.deb" | sha256sum -c -
+      - name: Install the hosted display and private namespace libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libsecret-1-0 xvfb xauth x11-apps x11-utils xdotool netpbm dbus-x11 iproute2 util-linux
+      - name: Test two real candidate processes with no external network route
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/morrow-414-sync.sh" <<'SYNC'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          deb="$1"; e="$2"
+          export LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE= GDK_BACKEND=x11
+          unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS MORROW_USER_DATA HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+          d=$(mktemp -d "$RUNNER_TEMP/morrow-414-sync.XXXXXX")
+          mkdir -p "$d/package" "$e"
+          test "$(ip -o link show | wc -l)" -eq 1
+          test -z "$(ip route show default)"
+          ip -br address > "$e/network.txt"
+          dpkg-deb -x "$deb" "$d/package"
+          app="$d/package/usr/bin/morrow"
+          sha256sum "$deb" "$app" > "$e/package.sha256"
+          printf '%s  %s\n' '041d8222807a72c18a996ae72b498febf5d6f4f06bae604c7482dc2f5828acbc' "$app" | sha256sum -c -
+          /usr/bin/python3 - "$d" <<'FIXTURE'
+          import base64, json, secrets, sys
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          secret=base64.b64encode(secrets.token_bytes(32)).decode()
+          def dump(f,o): f.write_text(json.dumps(o), encoding="utf-8")
+          for n, other, other_port in (("A","B",47612),("B","A",47610)):
+              p=d/n
+              for leaf in ("config","data","cache","state","runtime","Vault/.morrow"): (p/leaf).mkdir(parents=True,exist_ok=True)
+              (p/"runtime").chmod(0o700)
+              vault=p/"Vault"
+              (vault/"Welcome.md").write_text("# Shared synthetic note\n\nBoth peers begin with this file.\n")
+              (vault/("Only"+n+".md")).write_text("# From synthetic peer "+n+"\n\nUnique bytes for the no-route sync fixture "+n+"\n")
+              dump(vault/".morrow/vault.json",{"version":1,"id":"synthetic-sync-vault-414","name":"Morrow 414 Synthetic Sync"})
+              c=p/"config/app.morrow.desktop.candidate/Morrow Candidate"
+              c.mkdir(parents=True)
+              dump(c/"vaults.json",{"current":str(vault),"recent":[{"path":str(vault),"openedAt":0}]})
+              dump(c/"sync.json",{"deviceId":"synthetic-peer-"+n,"name":"Synthetic peer "+n,"enabled":False,"peers":[{"id":"synthetic-peer-"+other,"name":"Synthetic peer "+other,"secret":secret,"address":"127.0.0.1","port":other_port}]})
+              (c/"sync.json").chmod(0o600)
+          FIXTURE
+          export XAUTHORITY="$d/xauth"
+          touch "$XAUTHORITY"; chmod 600 "$XAUTHORITY"
+          declare -A displays=( [A]=:140 [B]=:141 )
+          declare -A xvfb=() pid=() wid=()
+          cleanup() {
+            for n in A B; do
+              if [[ -n "${pid[$n]:-}" ]]; then kill "${pid[$n]}" 2>/dev/null || true; wait "${pid[$n]}" 2>/dev/null || true; fi
+              if [[ -n "${xvfb[$n]:-}" ]]; then kill "${xvfb[$n]}" 2>/dev/null || true; wait "${xvfb[$n]}" 2>/dev/null || true; fi
+            done
+          }
+          trap cleanup EXIT
+          for n in A B; do
+            display="${displays[$n]}"
+            xauth add "$display" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+            Xvfb "$display" -screen 0 1320x850x24 -nolisten tcp -auth "$XAUTHORITY" > "$e/$n-xvfb.log" 2>&1 &
+            xvfb[$n]=$!
+            for _ in $(seq 1 45); do if DISPLAY="$display" xwininfo -root >/dev/null 2>&1; then break; fi; kill -0 "${xvfb[$n]}"; sleep .2; done
+          done
+          launch() {
+            local n="$1" phase="$2" p="$d/$1"
+            DISPLAY="${displays[$n]}" XDG_CONFIG_HOME="$p/config" XDG_DATA_HOME="$p/data" XDG_CACHE_HOME="$p/cache" XDG_STATE_HOME="$p/state" XDG_RUNTIME_DIR="$p/runtime" \
+              timeout --kill-after=2s 120s dbus-run-session -- "$app" > "$e/$phase-$n-app.log" 2>&1 &
+            pid[$n]=$!
+            for _ in $(seq 1 45); do
+              wid[$n]=$(DISPLAY="${displays[$n]}" xdotool search --onlyvisible --name '^Morrow Candidate$' | head -1 || true)
+              if [[ "${wid[$n]}" =~ ^[0-9]+$ ]]; then break; fi
+              kill -0 "${pid[$n]}"; sleep .35
+            done
+            [[ "${wid[$n]}" =~ ^[0-9]+$ ]]
+            local winpid
+            winpid=$(DISPLAY="${displays[$n]}" xdotool getwindowpid "${wid[$n]}")
+            readlink "/proc/$winpid/exe" | grep -Fx "$app"
+            printf '%s\n' "$winpid" > "$e/$phase-$n.pid"
+          }
+          shot() {
+            local n="$1" name="$2"
+            DISPLAY="${displays[$n]}" xwd -id "${wid[$n]}" -silent -out "$d/$name.xwd"
+            xwdtopnm "$d/$name.xwd" | pnmtopng > "$e/$name.png"
+          }
+          close_app() {
+            local n="$1" x y w
+            read -r x y w < <(DISPLAY="${displays[$n]}" xdotool getwindowgeometry --shell "${wid[$n]}" |
+              awk -F= '/^X=/{x=$2}/^Y=/{y=$2}/^WIDTH=/{w=$2}END{print x,y,w}')
+            [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[0-9]+$ ]]
+            DISPLAY="${displays[$n]}" xdotool mousemove "$(( x+w-23 ))" "$(( y+23 ))" click 1
+            for _ in $(seq 1 50); do if ! kill -0 "${pid[$n]}" 2>/dev/null; then break; fi; sleep 0.20; done
+            if kill -0 "${pid[$n]}" 2>/dev/null; then return 1; fi
+            wait "${pid[$n]}"; pid[$n]=''
+          }
+          launch A disabled
+          launch B disabled
+          sleep 6
+          for n in A B; do DISPLAY="${displays[$n]}" xdotool mousemove 879 114 click 1; shot "$n" "disabled-$n"; done
+          test ! -e "$d/B/Vault/OnlyA.md"
+          test ! -e "$d/A/Vault/OnlyB.md"
+          if ss -ltn | grep -Eq ':4761[02][[:space:]]'; then exit 3; fi
+          printf 'Disabled: no peer listeners or transferred files.\n' > "$e/disabled.txt"
+          close_app A; close_app B
+          /usr/bin/python3 - "$d" <<'ENABLE'
+          from pathlib import Path
+          import json, sys
+          for n in ("A","B"):
+              f=Path(sys.argv[1])/n/"config/app.morrow.desktop.candidate/Morrow Candidate/sync.json"
+              c=json.loads(f.read_text())
+              c["enabled"]=True
+              f.write_text(json.dumps(c))
+              f.chmod(0o600)
+          ENABLE
+          launch A enabled
+          for _ in $(seq 1 30); do if ss -ltn | grep -Eq ':47610[[:space:]]'; then break; fi; sleep .2; done
+          launch B enabled
+          for _ in $(seq 1 60); do
+            if cmp -s "$d/A/Vault/OnlyA.md" "$d/B/Vault/OnlyA.md" && cmp -s "$d/A/Vault/OnlyB.md" "$d/B/Vault/OnlyB.md"; then break; fi
+            sleep .5
+          done
+          for n in A B; do shot "$n" "enabled-$n"; done
+          cmp "$d/A/Vault/OnlyA.md" "$d/B/Vault/OnlyA.md"
+          cmp "$d/A/Vault/OnlyB.md" "$d/B/Vault/OnlyB.md"
+          sha256sum "$d"/{A,B}/Vault/{OnlyA.md,OnlyB.md,Welcome.md} > "$e/synced-markdown.sha256"
+          ss -ltn | grep -E ':4761[02][[:space:]]' > "$e/loopback-namespace-listeners.txt"
+          close_app A; close_app B
+          (cd "$e" && sha256sum ./*.png > capture.sha256)
+          SYNC
+          sudo unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec runuser -u "$1" -- env RUNNER_TEMP="$2" bash "$2/morrow-414-sync.sh" "$2/morrow-414-package/Morrow Candidate_2.3.0_amd64.deb" "$2/morrow-414-sync-evidence"
+          ' bash "$USER" "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e003-414-native-sync-${{ github.run_id }}
+          path: ${{ runner.temp }}/morrow-414-sync-evidence
+          if-no-files-found: warn
+          retention-days: 14
