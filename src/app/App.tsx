@@ -1,6 +1,9 @@
+import { Columns2 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from './i18n';
-import { allActions, matchesShortcut, runAction } from './actions';
+import type { TranslationKey } from './i18n';
+import { runAction } from './actions';
+import { useGlobalShortcuts } from './globalShortcuts';
 import { CommandPalette } from './components/CommandPalette';
 import { Dialogs } from './components/Dialogs';
 import { ReviewView } from './components/ReviewView';
@@ -22,12 +25,14 @@ import { VaultCatalogView } from './components/VaultCatalogView';
 import { VaultImageView } from './components/VaultImageView';
 import { VaultMediaView } from './components/VaultMediaView';
 import { VaultPdfView } from './components/VaultPdfView';
-import { commitEditors, ownsUndo, undoRedo } from './editor/commits';
+import { commitEditors, undoRedo } from './editor/commits';
 import { captureFilesToToday, captureToToday, ensureToday, writeAutoBackup } from './operations';
 import { dateKey, findDailyNote } from '../core/daily';
+import { isEffectivelyTrashed } from '../core/tree';
+import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../core/vaultFiles';
 import { startAutoSync, syncWith } from './sync';
 import { startUpdateChecks } from './updates';
-import { desktop, isMac, watchTitleBar } from './platform/desktop';
+import { desktop, watchTitleBar } from './platform/desktop';
 import {
   applySpellcheck,
   getPreferences,
@@ -36,30 +41,56 @@ import {
   usePreferences,
 } from './platform/preferences';
 import type { Palette } from './platform/preferences';
-import { openPage, parseRoute, routeHash, useRoute } from './router';
+import { openPage, parseRoute, routeHash, routeIdentity, useRoute } from './router';
 import type { Route } from './router';
 import {
   beginPaneResize,
+  paneDropPositionFromPoint,
   paneSplitRatioAfterPointerDelta,
   paneSplitRatioForKey,
   previewPaneResize,
+  MAX_VISIBLE_PANES,
+  visiblePaneLeaves,
 } from './paneLayout';
-import type { PaneLayout, PaneNode, PaneResizeSession, PaneSplit, PaneTabInstance } from './paneLayout';
+import type {
+  PaneDropPosition,
+  PaneLayout,
+  PaneNode,
+  PaneResizeSession,
+  PaneSplit,
+  PaneTabInstance,
+} from './paneLayout';
 import { paneLayoutGeometry } from './paneGeometry';
+import { pageDropBelongsToEditor, paneDropEffect } from './paneDropPolicy';
+import type { PaneDropKind } from './paneDropPolicy';
+import { internalViewerForExtension } from './platform/fileOpening';
+import { PAGE_DRAG_TYPE } from './editor/PageLink';
+import {
+  CATALOG_FILE_DRAG_TYPE,
+  catalogFileForDragToken,
+  catalogFileGenerationIsCurrent,
+  catalogFileIsListedAtGeneration,
+} from './catalogFileDrag';
+import type { CatalogPaneFile } from './catalogFileDrag';
 import { getUi, openDialog, setUi, toast, useUi } from './ui';
 import { loadCustomCss } from './customCss';
 import { loadTagColors } from './tagColors';
 import {
-  activateTabAt,
   beginCurrentSplitResize,
   claimNavigation,
   commitPaneResize,
   getTabs,
+  moveTabToPane,
+  openImageResourceTab,
+  openPdfResourceTab,
+  openRouteInPane,
   PaneContext,
+  PANE_TAB_DRAG_TYPE,
   readingPlaceIdentityForPane,
   routeHashForPane,
   runStartupNavigation,
   setActivePane,
+  splitTabToPane,
   showInMain,
   startTabs,
   useTabs,
@@ -107,57 +138,6 @@ function useTheme(theme: 'system' | 'light' | 'dark', palette: Palette) {
     media.addEventListener('change', apply);
     return () => media.removeEventListener('change', apply);
   }, [theme, palette]);
-}
-
-function useGlobalShortcuts() {
-  useEffect(() => {
-    const onUndoKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (getUi().dialog) return;
-      const redo = matchesShortcut(event, 'Mod+Shift+Z') || matchesShortcut(event, 'Mod+Y');
-      const undo = matchesShortcut(event, 'Mod+Z');
-      if ((redo || undo) && !ownsUndo(event.target, redo ? 'redo' : 'undo')) {
-        event.preventDefault();
-        event.stopPropagation();
-        undoRedo(redo ? 'redo' : 'undo', event.target);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      const ui = getUi();
-      if (ui.dialog) return;
-      if (event.key === 'Escape' && ui.focusMode && !ui.palette) {
-        setUi({ focusMode: false });
-        return;
-      }
-      // ctrl or cmd and a number picks a tab, nine is always the last one
-      const digit = /^Digit([1-9])$/.exec(event.code);
-      if (digit && (isMac ? event.metaKey : event.ctrlKey) && !event.altKey && !event.shiftKey) {
-        event.preventDefault();
-        activateTabAt(Number(digit[1]));
-        return;
-      }
-      if (matchesShortcut(event, 'Mod+P')) {
-        event.preventDefault();
-        setUi({ palette: !ui.palette });
-        return;
-      }
-      for (const action of allActions()) {
-        if (action.shortcut && matchesShortcut(event, action.shortcut)) {
-          event.preventDefault();
-          if (ui.palette && action.id !== 'search') setUi({ palette: false });
-          runAction(action.id);
-          return;
-        }
-      }
-    };
-    window.addEventListener('keydown', onUndoKeyDown, true);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onUndoKeyDown, true);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, []);
 }
 
 // the mouse pointer hides while typing and comes back when the mouse moves, the way the electron app did
@@ -423,35 +403,359 @@ function usePaneSize(ref: React.RefObject<HTMLElement | null>): PaneSize {
   return size;
 }
 
+interface PaneDropFeedback {
+  position: PaneDropPosition;
+  kind: PaneDropKind;
+  rejected: boolean;
+  message: TranslationKey;
+}
+
+function paneDropKind(dataTransfer: DataTransfer): PaneDropKind | null {
+  if (dataTransfer.types.includes(PANE_TAB_DRAG_TYPE)) return 'tab';
+  if (dataTransfer.types.includes(PAGE_DRAG_TYPE)) return 'page';
+  if (dataTransfer.types.includes(CATALOG_FILE_DRAG_TYPE)) return 'file';
+  return null;
+}
+
+function isPageEditorDropTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('.ProseMirror'));
+}
+
+function currentPaneLayoutFor(pane: PaneId): RestoredLayout | null {
+  const tabs = getTabs();
+  if (!tabs.layoutMode || !tabs.layoutTemplate) return null;
+  return visiblePaneLeaves(tabs.layoutTemplate).some((leaf) => leaf.id === pane)
+    ? tabs.layoutTemplate
+    : null;
+}
+
+function existingRouteInstance(hash: string): string | null {
+  const tabs = getTabs();
+  const layout = tabs.layoutMode ? tabs.layoutTemplate : null;
+  if (!layout) return null;
+  const identity = routeIdentity(parseRoute(hash));
+  const matches = layout.tabs.filter(
+    (instance) =>
+      tabs.tabs.some((tab) => tab.id === instance.id) &&
+      routeIdentity(parseRoute(instance.target)) === identity,
+  );
+  return (
+    matches.find((instance) => instance.id === tabs.active)?.id ??
+    matches.find((instance) => visiblePaneLeaves(layout).some((leaf) => leaf.tabId === instance.id))?.id ??
+    matches[0]?.id ??
+    null
+  );
+}
+
+function validatedCatalogFileRoute(file: CatalogPaneFile): string | null {
+  if (file.viewer === 'image') {
+    const checked = validateVaultCatalogImagePath(file.path);
+    if (!checked.ok || internalViewerForExtension(checked.value) !== 'image') return null;
+    return routeHash({ name: 'image', path: checked.value, vaultId: file.vaultId });
+  }
+  const checked = validateVaultCatalogPdfPath(file.path);
+  if (!checked.ok || internalViewerForExtension(checked.value) !== 'pdf') return null;
+  return routeHash({ name: 'pdf', path: checked.value, vaultId: file.vaultId });
+}
+
 // one side of the window's content, a split tab shows two of these
 function Pane({
   pane,
   route,
   active,
   style,
+  empty = false,
+  paneIndex = 1,
+  acceptWorkspaceDrop = false,
 }: {
   pane: PaneId;
   route: Route;
   active: boolean;
   style?: React.CSSProperties;
+  empty?: boolean;
+  paneIndex?: number;
+  acceptWorkspaceDrop?: boolean;
 }) {
   const ref = useRef<HTMLElement>(null);
   const size = usePaneSize(ref);
+  const [dropFeedback, setDropFeedback] = useState<PaneDropFeedback | null>(null);
+  const lastDropAnnouncement = useRef<string | null>(null);
+  const paneLabel = acceptWorkspaceDrop
+    ? t('tabs.paneTarget', { index: paneIndex })
+    : pane === 'side'
+      ? t('tabs.secondPage')
+      : undefined;
+  const getDropPosition = (event: React.DragEvent<HTMLElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return 'center' as const;
+    return paneDropPositionFromPoint(
+      (event.clientX - rect.left) / rect.width,
+      (event.clientY - rect.top) / rect.height,
+    );
+  };
+  const setFeedback = (next: PaneDropFeedback | null) => {
+    setDropFeedback((current) =>
+      current?.position === next?.position &&
+      current?.kind === next?.kind &&
+      current?.rejected === next?.rejected &&
+      current?.message === next?.message
+        ? current
+        : next,
+    );
+    if (!next?.rejected) {
+      lastDropAnnouncement.current = null;
+      return;
+    }
+    const signature = `${next.position}:${next.message}`;
+    if (lastDropAnnouncement.current !== signature) toast(t(next.message), { tone: 'error' });
+    lastDropAnnouncement.current = signature;
+  };
+  const placeExistingTab = (id: string, position: PaneDropPosition): boolean => {
+    const layout = currentPaneLayoutFor(pane);
+    if (!layout || !layout.tabs.some((instance) => instance.id === id)) return false;
+    if (position === 'center') {
+      if (visiblePaneLeaves(layout).some((leaf) => leaf.id === pane && leaf.tabId === id)) {
+        setActivePane(pane);
+        return true;
+      }
+      return moveTabToPane(id, pane);
+    }
+    return splitTabToPane(id, pane, position);
+  };
+  const placePage = (id: string, position: PaneDropPosition): boolean => {
+    const workspace = getState();
+    const page = workspace.pages[id];
+    if (!page || isEffectivelyTrashed(workspace.pages, page.id)) return false;
+    const hash = routeHash({ name: 'page', id: page.id, find: null });
+    const existing = existingRouteInstance(hash);
+    if (existing) return placeExistingTab(existing, position);
+    return position === 'center'
+      ? openRouteInPane(hash, pane)
+      : openRouteInPane(hash, pane, position);
+  };
+  const placeCatalogFile = async (file: CatalogPaneFile, position: PaneDropPosition) => {
+    const bridge = desktop?.vault;
+    const expectedWorkspaceGeneration = getWorkspaceSessionGeneration();
+    const initialGeneration = bridge?.currentGeneration?.() ?? null;
+    const route = validatedCatalogFileRoute(file);
+    if (
+      !bridge?.currentGeneration ||
+      !route ||
+      !catalogFileGenerationIsCurrent(file, file.vaultId, initialGeneration)
+    ) {
+      toast(t('tabs.dropUnavailable'), { tone: 'error' });
+      return;
+    }
+    try {
+      const identity = await bridge.identity();
+      const currentGeneration = bridge.currentGeneration();
+      if (
+        getWorkspaceSessionGeneration() !== expectedWorkspaceGeneration ||
+        !catalogFileGenerationIsCurrent(file, identity.id, currentGeneration)
+      ) {
+        toast(t('vaultCatalog.actionStale'), { tone: 'error' });
+        return;
+      }
+      const stillListed = await catalogFileIsListedAtGeneration(
+        file,
+        (directory, cursor, limit) => bridge.listFilesPage(directory, cursor, limit),
+      );
+      const latestIdentity = await bridge.identity();
+      const latestGeneration = bridge.currentGeneration();
+      if (
+        getWorkspaceSessionGeneration() !== expectedWorkspaceGeneration ||
+        latestIdentity.id !== identity.id ||
+        !catalogFileGenerationIsCurrent(file, latestIdentity.id, latestGeneration)
+      ) {
+        toast(t('vaultCatalog.actionStale'), { tone: 'error' });
+        return;
+      }
+      if (!stillListed) {
+        toast(t('tabs.dropUnavailable'), { tone: 'error' });
+        return;
+      }
+    } catch {
+      toast(t('vaultCatalog.identityError'), { tone: 'error' });
+      return;
+    }
+
+    const latestLayout = currentPaneLayoutFor(pane);
+    if (
+      !latestLayout ||
+      (position !== 'center' && visiblePaneLeaves(latestLayout).length >= MAX_VISIBLE_PANES)
+    ) {
+      toast(
+        t(
+          position !== 'center' &&
+            latestLayout &&
+            visiblePaneLeaves(latestLayout).length >= MAX_VISIBLE_PANES
+            ? 'tabs.dropTabLimit'
+            : 'tabs.dropUnavailable',
+        ),
+        { tone: 'error' },
+      );
+      return;
+    }
+
+    const existing = existingRouteInstance(route);
+    const opened = existing
+      ? placeExistingTab(existing, position)
+      : file.viewer === 'image'
+        ? openImageResourceTab(route, pane, position === 'center' ? undefined : position) === 'opened'
+        : openPdfResourceTab(route, pane, position === 'center' ? undefined : position) === 'opened';
+    if (!opened) {
+      const layout = currentPaneLayoutFor(pane);
+      toast(
+        t(
+          position !== 'center' &&
+            layout &&
+            visiblePaneLeaves(layout).length >= MAX_VISIBLE_PANES
+            ? 'tabs.dropTabLimit'
+            : 'tabs.dropUnavailable',
+        ),
+        { tone: 'error' },
+      );
+    }
+  };
+  const handlePaneDragOver = (event: React.DragEvent<HTMLElement>) => {
+    if (!acceptWorkspaceDrop) return;
+    const kind = paneDropKind(event.dataTransfer);
+    if (!kind) return;
+    const position = getDropPosition(event);
+    if (kind === 'page' && pageDropBelongsToEditor(position, isPageEditorDropTarget(event.target))) {
+      setFeedback(null);
+      return;
+    }
+    const layout = currentPaneLayoutFor(pane);
+    const atLimit = Boolean(
+      position !== 'center' &&
+        layout &&
+        visiblePaneLeaves(layout).length >= MAX_VISIBLE_PANES,
+    );
+    let staleFile = false;
+    if (kind === 'file') {
+      const token = event.dataTransfer.getData(CATALOG_FILE_DRAG_TYPE);
+      const file = catalogFileForDragToken(token);
+      const generation = desktop?.vault?.currentGeneration?.() ?? null;
+      staleFile = Boolean(file && !catalogFileGenerationIsCurrent(file, file.vaultId, generation));
+    }
+    const rejected = !layout || atLimit || staleFile;
+    const message: TranslationKey = atLimit
+      ? 'tabs.dropTabLimit'
+      : rejected
+        ? 'tabs.dropUnavailable'
+        : kind === 'tab'
+          ? position === 'center' ? 'tabs.dropTabHere' : 'tabs.dropTabToSplit'
+          : kind === 'page'
+            ? position === 'center' ? 'tabs.dropPageHere' : 'tabs.dropPageToSplit'
+            : position === 'center' ? 'tabs.dropFileHere' : 'tabs.dropFileToSplit';
+    event.preventDefault();
+    event.dataTransfer.dropEffect = paneDropEffect(kind, rejected);
+    setFeedback({ position, kind, rejected, message });
+  };
+  const handlePaneDrop = (event: React.DragEvent<HTMLElement>) => {
+    if (!acceptWorkspaceDrop) return;
+    const kind = paneDropKind(event.dataTransfer);
+    if (!kind) return;
+    const position = getDropPosition(event);
+    if (kind === 'page' && pageDropBelongsToEditor(position, isPageEditorDropTarget(event.target))) {
+      setFeedback(null);
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    setFeedback(null);
+    const layout = currentPaneLayoutFor(pane);
+    if (!layout) {
+      toast(t('tabs.dropUnavailable'), { tone: 'error' });
+      return;
+    }
+    if (position !== 'center' && visiblePaneLeaves(layout).length >= MAX_VISIBLE_PANES) {
+      toast(t('tabs.dropTabLimit'), { tone: 'error' });
+      return;
+    }
+    if (kind === 'tab') {
+      const id = event.dataTransfer.getData(PANE_TAB_DRAG_TYPE);
+      if (!id || !placeExistingTab(id, position)) {
+        toast(t('tabs.dropUnavailable'), { tone: 'error' });
+      }
+      return;
+    }
+    if (kind === 'page') {
+      const id = event.dataTransfer.getData(PAGE_DRAG_TYPE);
+      if (!id || !placePage(id, position)) toast(t('tabs.dropUnavailable'), { tone: 'error' });
+      return;
+    }
+    const token = event.dataTransfer.getData(CATALOG_FILE_DRAG_TYPE);
+    const file = catalogFileForDragToken(token);
+    if (!file) {
+      toast(t('tabs.dropUnavailable'), { tone: 'error' });
+      return;
+    }
+    void placeCatalogFile(file, position);
+  };
   return (
     <PaneContext.Provider value={pane}>
       <section
         ref={ref}
-        className={`pane${active ? ' is-active' : ''}`}
+        className={[
+          'pane',
+          active && 'is-active',
+          empty && 'is-empty',
+          dropFeedback && 'is-drop-target',
+        ].filter(Boolean).join(' ')}
         data-pane={pane}
         data-size={size}
+        data-drop-position={dropFeedback?.position}
         style={style}
-        aria-label={pane === 'side' ? t('tabs.secondPage') : undefined}
+        aria-label={paneLabel}
         onPointerDownCapture={() => setActivePane(pane)}
         onFocusCapture={() => setActivePane(pane)}
+        onDragOver={handlePaneDragOver}
+        onDragLeave={(event) => {
+          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+          setFeedback(null);
+        }}
+        onDropCapture={handlePaneDrop}
       >
-        <ErrorBoundary resetKey={routeHash(route)}>
-          <Suspense fallback={<div className="view" aria-busy="true" />}>{viewFor(route, pane)}</Suspense>
-        </ErrorBoundary>
+        {empty ? (
+          <div className="pane-empty-state">
+            <div className="pane-empty-target">
+              <Columns2 size={15} strokeWidth={1.8} />
+              <span>{t('tabs.paneTarget', { index: paneIndex })}</span>
+            </div>
+            <h2>{t('tabs.emptyPaneTitle')}</h2>
+            <button
+              type="button"
+              className="button pane-empty-select"
+              aria-label={t('tabs.chooseTabForPane', { index: paneIndex })}
+              onClick={() => {
+                setActivePane(pane);
+                setUi({ palette: true, paletteForSide: false, paletteTargetPane: pane });
+              }}
+            >
+              <Columns2 size={15} strokeWidth={1.8} />
+              {t('tabs.selectOpenTab')}
+            </button>
+            <p>{t('tabs.emptyPaneHint')}</p>
+          </div>
+        ) : (
+          <ErrorBoundary resetKey={routeHash(route)}>
+            <Suspense fallback={<div className="view" aria-busy="true" />}>{viewFor(route, pane)}</Suspense>
+          </ErrorBoundary>
+        )}
+        {dropFeedback && (
+          <div
+            className={`pane-drop-indicator${dropFeedback.rejected ? ' is-rejected' : ''}${dropFeedback.message === 'tabs.dropTabLimit' ? ' is-limited' : ''}`}
+            role={dropFeedback.rejected ? 'status' : undefined}
+            aria-live={dropFeedback.rejected ? 'polite' : undefined}
+            aria-atomic={dropFeedback.rejected ? 'true' : undefined}
+            aria-hidden={dropFeedback.rejected ? undefined : 'true'}
+          >
+            <Columns2 size={16} strokeWidth={1.8} />
+            <span>{t(dropFeedback.message)}</span>
+          </div>
+        )}
       </section>
     </PaneContext.Provider>
   );
@@ -472,11 +776,15 @@ function RestoredPaneTree({
 }) {
   if (node.kind === 'leaf') {
     const hash = routeHashForPane(node.id);
+    const paneIndex = visiblePaneLeaves(layout).findIndex((leaf) => leaf.id === node.id) + 1;
     return (
       <Pane
         pane={node.id}
         route={parseRoute(hash)}
         active={node.id === focusedPaneId}
+        empty={node.tabId === null && hash === '#/'}
+        paneIndex={paneIndex}
+        acceptWorkspaceDrop
       />
     );
   }
@@ -1106,7 +1414,9 @@ export function App() {
           <FloatingAgentChat />
         </Suspense>
       )}
-      {ui.palette && <CommandPalette key={ui.paletteForSide ? 'side' : 'main'} />}
+      {ui.palette && (
+        <CommandPalette key={ui.paletteTargetPane ?? (ui.paletteForSide ? 'side' : 'main')} />
+      )}
       <Dialogs />
       <Toasts />
       <ZoomLevel />

@@ -73,6 +73,8 @@ export interface UiState {
   palette: boolean;
   // the palette was opened to choose the page for the new side of a split
   paletteForSide: boolean;
+  // the palette was opened to move an existing tab into this empty pane
+  paletteTargetPane: string | null;
   dialog: Dialog | null;
   confirm: Confirm | null;
   toasts: Toast[];
@@ -91,6 +93,7 @@ export interface UiState {
 let state: UiState = {
   palette: false,
   paletteForSide: false,
+  paletteTargetPane: null,
   dialog: null,
   confirm: null,
   toasts: [],
@@ -123,7 +126,7 @@ export function useUi(): UiState {
 }
 
 export function openDialog(dialog: Dialog): void {
-  setUi({ dialog, palette: false });
+  setUi({ dialog, palette: false, paletteForSide: false, paletteTargetPane: null });
 }
 
 export function closeDialog(): void {
@@ -131,7 +134,7 @@ export function closeDialog(): void {
 }
 
 export function confirmAction(options: Confirm): void {
-  setUi({ confirm: options, palette: false });
+  setUi({ confirm: options, palette: false, paletteForSide: false, paletteTargetPane: null });
 }
 
 export function closeConfirm(): void {

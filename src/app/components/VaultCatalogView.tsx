@@ -1,3 +1,4 @@
+import { GripVertical } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   validateVaultCatalogImagePath,
@@ -17,6 +18,7 @@ import { internalViewerForExtension, resolveFileOpenRoute } from '../platform/fi
 import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
 import { routeHash } from '../router';
 import { openImageResourceTab, openMediaResourceTab, openPdfResourceTab, usePane } from '../tabs';
+import { beginCatalogFileDrag, CATALOG_FILE_DRAG_TYPE, endCatalogFileDrag } from '../catalogFileDrag';
 import { TopBar } from './TopBar';
 
 // The catalog acts on listed files only through the generation-bound host capability.
@@ -71,6 +73,12 @@ function supportsOpenAction(entry: VaultFileMetadata): boolean {
     supportsFileActions(entry) ||
     (entry.kind === 'file' && ['image', 'pdf', 'audio', 'video'].includes(internalViewerForExtension(entry.path) ?? ''))
   );
+}
+
+function paneViewerForEntry(entry: VaultFileMetadata): 'image' | 'pdf' | null {
+  if (entry.kind !== 'file') return null;
+  const viewer = internalViewerForExtension(entry.path);
+  return viewer === 'image' || viewer === 'pdf' ? viewer : null;
 }
 
 function actionStatusText(
@@ -573,47 +581,89 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                   aria-busy={visibleCatalog.status === 'loading'}
                   data-testid="vault-catalog-entries"
                 >
-                  {visibleCatalog.entries.map((entry: VaultFileMetadata) => (
-                    <li
-                      key={entry.path}
-                      className="vault-catalog-entry"
-                      data-testid="vault-catalog-entry"
-                      data-file-path={entry.path}
-                      data-kind={entry.kind}
-                    >
-                      <span className="vault-catalog-entry-name">{entry.name}</span>
-                      <span className="muted small vault-catalog-entry-path">{entry.path}</span>
-                      {entry.kind === 'folder' && (
-                        <span className="vault-catalog-entry-kind">{t('vaultCatalog.folder')}</span>
-                      )}
-                      {supportsOpenAction(entry) && (
-                        <span className="vault-catalog-entry-actions">
+                  {visibleCatalog.entries.map((entry: VaultFileMetadata) => {
+                    const viewer = paneViewerForEntry(entry);
+                    const generation = visibleCatalog.generation;
+                    const canDragToPane = Boolean(viewer && activeIdentity?.id && generation !== null);
+                    return (
+                      <li
+                        key={entry.path}
+                        className={`vault-catalog-entry${canDragToPane ? ' has-pane-drag-handle' : ''}`}
+                        data-testid="vault-catalog-entry"
+                        data-file-path={entry.path}
+                        data-kind={entry.kind}
+                      >
+                        {canDragToPane && (
                           <button
                             type="button"
-                            className="button small"
-                            data-testid="vault-catalog-open-file"
-                            aria-label={`${t('vaultCatalog.openFile')}: ${entry.name}`}
-                            disabled={currentFileAction?.status === 'running'}
-                            onClick={() => void runFileAction(entry.path, 'open')}
+                            className="vault-catalog-drag-handle"
+                            data-testid="vault-catalog-drag-handle"
+                            aria-label={`${t('vaultCatalog.dragFileToPane')}: ${entry.name}`}
+                            title={t('vaultCatalog.dragFileToPane')}
+                            draggable
+                            onDragStart={(event) => {
+                              if (!viewer || !activeIdentity?.id || generation === null) {
+                                event.preventDefault();
+                                return;
+                              }
+                              const token = beginCatalogFileDrag({
+                                vaultId: activeIdentity.id,
+                                generation,
+                                path: entry.path,
+                                viewer,
+                                size: entry.size,
+                                modified: entry.modified,
+                              });
+                              event.currentTarget.dataset.catalogDragToken = token;
+                              // GTK/WebKit may negotiate a move-style native gesture even when the
+                              // pane consumes it as a copy. Keep the target's dropEffect as `copy`.
+                              event.dataTransfer.effectAllowed = 'copyMove';
+                              event.dataTransfer.setData(CATALOG_FILE_DRAG_TYPE, token);
+                              event.dataTransfer.setData('text/plain', entry.name);
+                            }}
+                            onDragEnd={(event) => {
+                              const token = event.currentTarget.dataset.catalogDragToken;
+                              if (token) endCatalogFileDrag(token);
+                              delete event.currentTarget.dataset.catalogDragToken;
+                            }}
                           >
-                            {t('vaultCatalog.openFile')}
+                            <GripVertical size={16} aria-hidden="true" />
                           </button>
-                          {supportsFileActions(entry) && (
+                        )}
+                        <span className="vault-catalog-entry-name">{entry.name}</span>
+                        <span className="muted small vault-catalog-entry-path">{entry.path}</span>
+                        {entry.kind === 'folder' && (
+                          <span className="vault-catalog-entry-kind">{t('vaultCatalog.folder')}</span>
+                        )}
+                        {supportsOpenAction(entry) && (
+                          <span className="vault-catalog-entry-actions">
                             <button
                               type="button"
                               className="button small"
-                              data-testid="vault-catalog-reveal-file"
-                              aria-label={`${t('vaultCatalog.revealFile')}: ${entry.name}`}
+                              data-testid="vault-catalog-open-file"
+                              aria-label={`${t('vaultCatalog.openFile')}: ${entry.name}`}
                               disabled={currentFileAction?.status === 'running'}
-                              onClick={() => void runFileAction(entry.path, 'reveal')}
+                              onClick={() => void runFileAction(entry.path, 'open')}
                             >
-                              {t('vaultCatalog.revealFile')}
+                              {t('vaultCatalog.openFile')}
                             </button>
-                          )}
-                        </span>
-                      )}
-                    </li>
-                  ))}
+                            {supportsFileActions(entry) && (
+                              <button
+                                type="button"
+                                className="button small"
+                                data-testid="vault-catalog-reveal-file"
+                                aria-label={`${t('vaultCatalog.revealFile')}: ${entry.name}`}
+                                disabled={currentFileAction?.status === 'running'}
+                                onClick={() => void runFileAction(entry.path, 'reveal')}
+                              >
+                                {t('vaultCatalog.revealFile')}
+                              </button>
+                            )}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
 

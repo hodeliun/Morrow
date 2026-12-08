@@ -5,7 +5,7 @@ import {
   validateVaultCatalogImagePath,
   validateVaultCatalogPdfPath,
 } from '../core/vaultFiles';
-import { parseRoute, routeHash } from './router';
+import { parseRoute, routeHash, routeIdentity } from './router';
 
 describe('catalog route', () => {
   it('round-trips the integrated catalog without changing the official Files route', () => {
@@ -61,6 +61,17 @@ describe('catalog route', () => {
     expect(validateVaultCatalogImagePath('%2e%2e/outside.png')).toMatchObject({ ok: false, reason: 'unsafe' });
     expect(parseRoute(routeHash({ name: 'image', path: '../outside.png', vaultId: 'vault-test-1' })))
       .toEqual({ name: 'home' });
+  });
+
+  it('matches route identity independently from query/hash formatting and resource origin', () => {
+    expect(routeIdentity(parseRoute('#/page/note%201?find=needle&anchor=heading'))).toBe('page:note 1');
+    expect(routeIdentity(parseRoute('#/page/note%201'))).toBe('page:note 1');
+    expect(
+      routeIdentity({ name: 'pdf', path: 'Manual/Guide.pdf', vaultId: 'vault-a', originTabId: 'tab-a' }),
+    ).toBe(routeIdentity({ name: 'pdf', path: 'Manual/Guide.pdf', vaultId: 'vault-a' }));
+    expect(routeIdentity({ name: 'pdf', path: 'Manual/Guide.pdf', vaultId: 'vault-a' })).not.toBe(
+      routeIdentity({ name: 'pdf', path: 'Manual/Guide.pdf', vaultId: 'vault-b' }),
+    );
   });
 
   it('preserves exact PDF names and enforces the native UTF-8 path byte limit', () => {

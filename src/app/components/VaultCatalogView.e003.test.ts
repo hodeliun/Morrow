@@ -17,6 +17,7 @@ import type {
 import { getPreferences, setPreferences } from '../platform/preferences';
 import { parseRoute } from '../router';
 import { getTabs } from '../tabs';
+import { catalogFileForDragToken, CATALOG_FILE_DRAG_TYPE } from '../catalogFileDrag';
 import { VaultCatalogView } from './VaultCatalogView';
 import type { VaultCatalogBridge } from './VaultCatalogView';
 
@@ -472,6 +473,60 @@ describe('integrated vault catalog view', () => {
     });
     expect(actOnFile).not.toHaveBeenCalled();
     expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('drags only safe internal catalog resources with a vault and generation token', async () => {
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-drag-vault', name: 'Drag vault' }),
+      listFilesPage: async () =>
+        page(90, [
+          entry('Media/Photo.png'),
+          entry('Manuals/Guide.pdf'),
+          entry('Docs/Report.docx'),
+          entry('Folders/Archive', 'folder'),
+        ]),
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    const rows = [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')];
+    expect(rows.map((row) => row.hasAttribute('draggable'))).toEqual([false, false, false, false]);
+    const handles = rows.map((row) => row.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-drag-handle"]'));
+    expect(handles.map((handle) => handle?.getAttribute('draggable') === 'true')).toEqual([true, true, false, false]);
+    expect(rows[0]!.querySelector('.vault-catalog-entry-name')?.textContent).toBe('Photo.png');
+    const transferData = new Map<string, string>();
+    const transfer = {
+      effectAllowed: 'none',
+      dropEffect: 'none',
+      get types() {
+        return [...transferData.keys()];
+      },
+      getData: (type: string) => transferData.get(type) ?? '',
+      setData: (type: string, value: string) => transferData.set(type, value),
+    } as unknown as DataTransfer;
+    const dragStart = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragStart, 'dataTransfer', { value: transfer });
+    await act(async () => {
+      handles[0]!.dispatchEvent(dragStart);
+    });
+
+    const token = transfer.getData(CATALOG_FILE_DRAG_TYPE);
+    expect(transfer.effectAllowed).toBe('copyMove');
+    expect(catalogFileForDragToken(token)).toEqual({
+      vaultId: 'catalog-drag-vault',
+      generation: 90,
+      path: 'Media/Photo.png',
+      viewer: 'image',
+      size: 1,
+      modified: null,
+    });
+    const dragEnd = new Event('dragend', { bubbles: true });
+    Object.defineProperty(dragEnd, 'dataTransfer', { value: transfer });
+    await act(async () => {
+      handles[0]!.dispatchEvent(dragEnd);
+    });
+    expect(catalogFileForDragToken(token)).toBeNull();
   });
 
   it('opens an internal PDF as its own tab without changing the saved extension preference or note storage', async () => {

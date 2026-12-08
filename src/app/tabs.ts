@@ -2,15 +2,19 @@
 // a tab can be split in two, each side with its own back and forward history
 import { createContext, useContext, useSyncExternalStore } from 'react';
 import {
+  assignPaneTab,
   applyPanePresetPreservingAssignments,
   allocateSideInstanceId,
   beginPaneResize,
   isSideInstanceIdFor,
+  MAX_VISIBLE_PANES,
   migrateLegacySplit,
+  splitPaneWithTab,
   updatePaneSplitRatio,
   visiblePaneLeaves,
 } from './paneLayout';
 import type {
+  PaneDropEdge,
   PaneLayout,
   PaneLeaf,
   PaneNode,
@@ -79,6 +83,7 @@ interface TabState {
 }
 
 const KEY = 'morrow.tabs';
+export const PANE_TAB_DRAG_TYPE = 'text/x-morrow-tab';
 const MAX_TABS = 20;
 const MAX_HISTORY = 50;
 const MAX_CLOSED = 10;
@@ -1078,6 +1083,148 @@ export function setPanePreset(preset: PanePreset): void {
   if (primary) go(routeHashForPane(primary));
 }
 
+/** Places a saved tab instance in a visible pane, swapping its former occupant when needed. */
+export function moveTabToPane(id: string, pane: PaneId): boolean {
+  const now = current();
+  if (!now.layoutMode || !now.layoutTemplate) return false;
+  const layout = currentSnapshot(now);
+  if (!layout.tabs.some((tab) => tab.id === id)) return false;
+  const paneId = paneIdInLayout(pane, layout);
+  if (!paneId) return false;
+  const moved = assignPaneTab(layout, paneId, id);
+  if (!moved || moved === layout) return false;
+
+  startupWorkCancelled = true;
+  startupPositionOverlay = null;
+  set({
+    ...now,
+    active: id,
+    pane: paneId,
+    layoutTemplate: moved,
+  });
+  const primary = layoutPrimaryPane();
+  if (primary) go(routeHashForPane(primary));
+  return true;
+}
+
+/** Places a registered tab in the exact pane only while that pane is still empty. */
+export function moveTabToEmptyPane(id: string, pane: PaneId): boolean {
+  const now = current();
+  if (!now.layoutMode || !now.layoutTemplate) return false;
+  const paneId = paneIdInLayout(pane, now.layoutTemplate);
+  const leaf = paneId
+    ? visiblePaneLeaves(now.layoutTemplate).find((item) => item.id === paneId)
+    : undefined;
+  if (!paneId || !leaf || leaf.tabId !== null || now.runtimePaneTargets[paneId]) return false;
+  return moveTabToPane(id, paneId);
+}
+
+/** Splits a visible pane at one edge and places the dragged saved tab in the new leaf. */
+export function splitTabToPane(id: string, pane: PaneId, edge: PaneDropEdge): boolean {
+  const now = current();
+  if (!now.layoutMode || !now.layoutTemplate) return false;
+  const layout = currentSnapshot(now);
+  if (!layout.tabs.some((tab) => tab.id === id)) return false;
+  const paneId = paneIdInLayout(pane, layout);
+  if (!paneId) return false;
+  const split = splitPaneWithTab(layout, paneId, id, edge);
+  if (!split) return false;
+  const newPaneId = visiblePaneLeaves(split).find((leaf) => leaf.tabId === id)?.id;
+  if (!newPaneId) return false;
+
+  startupWorkCancelled = true;
+  startupPositionOverlay = null;
+  set({
+    ...now,
+    active: id,
+    pane: newPaneId,
+    layoutTemplate: split,
+  });
+  const primary = layoutPrimaryPane();
+  if (primary) go(routeHashForPane(primary));
+  return true;
+}
+
+/** Opens a local route as a new instance in the pane or at one edge of it. */
+export function openRouteInPane(hash: string, pane: PaneId, edge?: PaneDropEdge): boolean {
+  const now = current();
+  if (!isLocalRouteHash(hash) || !now.layoutMode || !now.layoutTemplate) return false;
+  const layout = currentSnapshot(now);
+  const paneId = paneIdInLayout(pane, layout);
+  if (!paneId) return false;
+  if (edge && visiblePaneLeaves(layout).length >= MAX_VISIBLE_PANES) return false;
+
+  const source = layoutTabForPane(paneId, now);
+  const promoteSource = !edge && source && !layout.tabs.some((instance) => instance.id === source.id);
+  const requiredInstances = 1 + (promoteSource ? 1 : 0);
+  const groupIds = new Set(layout.tabs.map((tab) => tab.groupId));
+  let sourceGroupId = source?.id ?? '';
+  if (promoteSource) {
+    let suffix = 2;
+    while (groupIds.has(sourceGroupId)) sourceGroupId = `${source!.id}:route-origin:${suffix++}`;
+    groupIds.add(sourceGroupId);
+  }
+  if (
+    layout.tabs.length + requiredInstances > MAX_PANE_TAB_INSTANCES ||
+    groupIds.size + 1 > MAX_LEGACY_GROUPS
+  ) return false;
+
+  const usedIds = new Set(layout.tabs.flatMap((tab) => [tab.id, tab.groupId]));
+  for (const tab of now.tabs) usedIds.add(tab.id);
+  let id = newTabId();
+  while (usedIds.has(id)) id = newTabId();
+  const promoted = promoteSource
+    ? [{
+        id: source!.id,
+        groupId: sourceGroupId,
+        target: source!.hash,
+        back: [...source!.back],
+        forward: [...source!.forward],
+        ...(source!.pinned ? { pinned: true } : {}),
+      }]
+    : [];
+  const routeInstance: PaneTabInstance<string> = {
+    id,
+    groupId: id,
+    target: hash,
+    back: [],
+    forward: [],
+  };
+  const layoutWithRoute: PaneLayout<PaneTabInstance<string>> = {
+    ...layout,
+    tabs: [...layout.tabs, ...promoted, routeInstance],
+  };
+  const nextLayout = edge
+    ? splitPaneWithTab(layoutWithRoute, paneId, id, edge)
+    : {
+        ...layoutWithRoute,
+        root: replaceLeafAssignments(layout.root, new Map([[paneId, id]])),
+        focusedPaneId: paneId,
+      };
+  if (!nextLayout) return false;
+
+  const routePaneId = edge ? nextLayout.focusedPaneId : paneId;
+  const runtimePaneTargets = { ...now.runtimePaneTargets };
+  if (!edge) delete runtimePaneTargets[paneId];
+  const tabs = runtimeTabsForLayout(nextLayout);
+  for (const [, runtimeTab] of Object.entries(runtimePaneTargets)) {
+    if (!tabs.some((tab) => tab.id === runtimeTab.id)) tabs.push(runtimeTab);
+  }
+  startupWorkCancelled = true;
+  startupPositionOverlay = null;
+  set({
+    ...now,
+    tabs,
+    active: id,
+    pane: routePaneId,
+    layoutTemplate: nextLayout,
+    runtimePaneTargets,
+  });
+  const primary = layoutPrimaryPane();
+  if (primary) go(routeHashForPane(primary));
+  return true;
+}
+
 const activeTab = (now = current()): Tab => now.tabs.find((tab) => tab.id === now.active) ?? now.tabs[0]!;
 
 function paneIdInLayout(pane: PaneId, layout: PaneLayout<PaneTabInstance<string>>): string | null {
@@ -1854,6 +2001,7 @@ function openResourceTab(
   hash: string,
   resource: 'image' | 'pdf' | 'media',
   pane: PaneId = targetPane(),
+  edge?: PaneDropEdge,
 ): OpenResourceTabResult {
   if (!hash.startsWith('#/' + resource + '?') || !isLocalRouteHash(hash)) return 'invalid';
   const now = current();
@@ -1880,7 +2028,7 @@ function openResourceTab(
   if (!isLocalRouteHash(paneTarget)) return 'invalid';
 
   const layout = currentSnapshot(now);
-  const promoteSource = source && !layout.tabs.some((instance) => instance.id === source.id);
+  const promoteSource = !edge && source && !layout.tabs.some((instance) => instance.id === source.id);
   const requiredInstances = 1 + (promoteSource ? 1 : 0);
   const groupIds = new Set(layout.tabs.map((instance) => instance.groupId));
   let sourceGroupId = source?.id ?? '';
@@ -1916,14 +2064,21 @@ function openResourceTab(
     back: [],
     forward: [],
   };
-  const nextLayout: PaneLayout<PaneTabInstance<string>> = {
+  const layoutWithResource: PaneLayout<PaneTabInstance<string>> = {
     ...layout,
-    root: replaceLeafAssignments(layout.root, new Map([[paneId, id]])),
-    focusedPaneId: paneId,
     tabs: [...layout.tabs, ...promoted, resourceInstance],
   };
+  const nextLayout = edge
+    ? splitPaneWithTab(layoutWithResource, paneId, id, edge)
+    : {
+        ...layoutWithResource,
+        root: replaceLeafAssignments(layout.root, new Map([[paneId, id]])),
+        focusedPaneId: paneId,
+      };
+  if (!nextLayout) return 'unavailable';
+  const resourcePaneId = edge ? nextLayout.focusedPaneId : paneId;
   const runtimePaneTargets = { ...now.runtimePaneTargets };
-  delete runtimePaneTargets[paneId];
+  if (!edge) delete runtimePaneTargets[paneId];
   const tabs = runtimeTabsForLayout(nextLayout);
   for (const [, runtimeTab] of Object.entries(runtimePaneTargets)) {
     if (!tabs.some((tab) => tab.id === runtimeTab.id)) tabs.push(runtimeTab);
@@ -1934,22 +2089,30 @@ function openResourceTab(
     ...now,
     tabs,
     active: id,
-    pane: paneId,
+    pane: resourcePaneId,
     layoutTemplate: nextLayout,
     runtimePaneTargets,
   });
-  if (paneId === layoutPrimaryPane()) go(paneTarget);
+  if (resourcePaneId === layoutPrimaryPane()) go(routeHashForPane(resourcePaneId));
   return 'opened';
 }
 
-/** Opens an image as a resource instance without changing the pane tree or replacing another tab. */
-export function openImageResourceTab(hash: string, pane: PaneId = targetPane()): OpenImageResourceTabResult {
-  return openResourceTab(hash, 'image', pane);
+/** Opens an image resource in a pane or at one edge of that pane. */
+export function openImageResourceTab(
+  hash: string,
+  pane: PaneId = targetPane(),
+  edge?: PaneDropEdge,
+): OpenImageResourceTabResult {
+  return openResourceTab(hash, 'image', pane, edge);
 }
 
-/** Opens a PDF as a resource instance without changing the pane tree or replacing another tab. */
-export function openPdfResourceTab(hash: string, pane: PaneId = targetPane()): OpenResourceTabResult {
-  return openResourceTab(hash, 'pdf', pane);
+/** Opens a PDF resource in a pane or at one edge of that pane. */
+export function openPdfResourceTab(
+  hash: string,
+  pane: PaneId = targetPane(),
+  edge?: PaneDropEdge,
+): OpenResourceTabResult {
+  return openResourceTab(hash, 'pdf', pane, edge);
 }
 
 /** Opens audio or video as a generation-bound resource instance in the selected pane. */

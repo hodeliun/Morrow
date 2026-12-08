@@ -1,11 +1,13 @@
-// Read-only pane-tree model adapted from hodeliun/Morrow v1.3.0-fork.1.2.0
-// (778c6b6ef7d30aad8678dbbbcb50fdcab6bc1106). Tree editing stays in later workspace work.
+// Pane-tree model adapted from hodeliun/Morrow v1.3.0-fork.1.2.0
+// (778c6b6ef7d30aad8678dbbb50fdcab6bc1106).
 export const DEFAULT_SPLIT_RATIO = 0.5;
 export const MIN_SPLIT_RATIO = 0.2;
 export const MAX_SPLIT_RATIO = 0.8;
 export const MAX_VISIBLE_PANES = 4;
 
 export type PanePreset = 'single' | 'two-columns' | 'one-left-two-right' | 'two-by-two';
+export type PaneDropPosition = 'center' | 'left' | 'right' | 'top' | 'bottom';
+export type PaneDropEdge = Exclude<PaneDropPosition, 'center'>;
 
 export interface PaneTabInstance<TTarget = unknown> {
   readonly id: string;
@@ -256,6 +258,132 @@ function walkLeaves(node: PaneNode): PaneLeaf[] {
 
 export function visiblePaneLeaves(layout: PaneLayout): readonly PaneLeaf[] {
   return walkLeaves(layout.root);
+}
+
+function replaceLeafAssignments(
+  node: PaneNode,
+  assignments: ReadonlyMap<string, string | null>,
+): PaneNode {
+  if (node.kind === 'leaf') {
+    const tabId = assignments.get(node.id);
+    return tabId === undefined ? node : { ...node, tabId };
+  }
+  const first = replaceLeafAssignments(node.first, assignments);
+  const second = replaceLeafAssignments(node.second, assignments);
+  return first === node.first && second === node.second ? node : { ...node, first, second };
+}
+
+/** Moves one registered tab instance into a visible pane, swapping with its current occupant. */
+export function assignPaneTab<TTab extends PaneTabInstance>(
+  layout: PaneLayout<TTab>,
+  paneId: string,
+  tabId: string,
+): PaneLayout<TTab> | null {
+  if (!layout.tabs.some((tab) => tab.id === tabId)) return null;
+  const leaves = visiblePaneLeaves(layout);
+  const target = leaves.find((leaf) => leaf.id === paneId);
+  if (!target) return null;
+  const source = leaves.find((leaf) => leaf.tabId === tabId);
+  if (source?.id === target.id) {
+    return layout.focusedPaneId === paneId ? layout : { ...layout, focusedPaneId: paneId };
+  }
+
+  const assignments = new Map<string, string | null>([[paneId, tabId]]);
+  if (source) assignments.set(source.id, target.tabId);
+  const root = replaceLeafAssignments(layout.root, assignments);
+  return {
+    ...layout,
+    root,
+    focusedPaneId: paneId,
+  };
+}
+
+/** Splits a pane at the requested edge and places the dragged tab in the new leaf. */
+export function splitPaneWithTab<TTab extends PaneTabInstance>(
+  layout: PaneLayout<TTab>,
+  paneId: string,
+  tabId: string,
+  edge: PaneDropEdge,
+): PaneLayout<TTab> | null {
+  if (
+    visiblePaneLeaves(layout).length >= MAX_VISIBLE_PANES ||
+    !layout.tabs.some((tab) => tab.id === tabId)
+  )
+    return null;
+  const target = visiblePaneLeaves(layout).find((leaf) => leaf.id === paneId);
+  if (!target) return null;
+  const source = visiblePaneLeaves(layout).find((leaf) => leaf.tabId === tabId);
+
+  const nodeIds = new Set<string>();
+  const collectNodeIds = (node: PaneNode) => {
+    nodeIds.add(node.id);
+    if (node.kind === 'split') {
+      collectNodeIds(node.first);
+      collectNodeIds(node.second);
+    }
+  };
+  collectNodeIds(layout.root);
+  const allocateNodeId = (kind: 'pane' | 'split') => {
+    const base = `drop:${layout.topologyRevision + 1}:${kind}`;
+    let candidate = base;
+    let suffix = 2;
+    while (nodeIds.has(candidate)) candidate = `${base}:${suffix++}`;
+    nodeIds.add(candidate);
+    return candidate;
+  };
+  const newPaneId = allocateNodeId('pane');
+  const newSplitId = allocateNodeId('split');
+  const newLeaf: PaneLeaf = { kind: 'leaf', id: newPaneId, tabId };
+
+  let root = source ? replaceLeafAssignments(layout.root, new Map([[source.id, null]])) : layout.root;
+  const replaceTarget = (node: PaneNode): PaneNode => {
+    if (node.kind === 'leaf') {
+      if (node.id !== paneId) return node;
+      const existing: PaneLeaf = { ...node };
+      const first = edge === 'left' || edge === 'top' ? newLeaf : existing;
+      const second = edge === 'left' || edge === 'top' ? existing : newLeaf;
+      return {
+        kind: 'split',
+        id: newSplitId,
+        axis: edge === 'left' || edge === 'right' ? 'columns' : 'rows',
+        ratio: DEFAULT_SPLIT_RATIO,
+        first,
+        second,
+      };
+    }
+    const first = replaceTarget(node.first);
+    const second = replaceTarget(node.second);
+    return first === node.first && second === node.second ? node : { ...node, first, second };
+  };
+  root = replaceTarget(root);
+  const next: PaneLayout<TTab> = {
+    ...layout,
+    root,
+    focusedPaneId: newPaneId,
+    topologyRevision: layout.topologyRevision + 1,
+  };
+  return validatePaneLayout(next).length === 0 ? next : null;
+}
+
+/** Converts normalized pointer coordinates into a center or edge drop target. */
+export function paneDropPositionFromPoint(
+  xRatio: number,
+  yRatio: number,
+  edgeThreshold = 0.22,
+): PaneDropPosition {
+  if (!Number.isFinite(xRatio) || !Number.isFinite(yRatio)) return 'center';
+  const x = Math.max(0, Math.min(1, xRatio));
+  const y = Math.max(0, Math.min(1, yRatio));
+  const edges: Array<{ position: PaneDropEdge; distance: number }> = [
+    { position: 'left', distance: x },
+    { position: 'right', distance: 1 - x },
+    { position: 'top', distance: y },
+    { position: 'bottom', distance: 1 - y },
+  ];
+  const nearest = edges.reduce((current, candidate) =>
+    candidate.distance < current.distance ? candidate : current,
+  );
+  return nearest.distance <= edgeThreshold ? nearest.position : 'center';
 }
 
 export function panePresetOf(layout: PaneLayout): PanePreset | null {

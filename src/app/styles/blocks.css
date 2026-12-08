@@ -626,6 +626,15 @@
   color: var(--text);
   border-color: var(--border);
 }
+
+.tab-bar.is-layout-mode .tab[draggable='true'] {
+  cursor: grab;
+}
+
+.tab-bar.is-layout-mode .tab[draggable='true']:active {
+  cursor: grabbing;
+}
+
 .tab-icon {
   display: grid;
   place-items: center;

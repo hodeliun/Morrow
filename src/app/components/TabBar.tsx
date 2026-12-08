@@ -21,7 +21,9 @@ import {
   BookOpen,
   FolderOpen,
   Image as ImageIcon,
+  Music2,
   FileText,
+  Video,
   Globe,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -31,6 +33,7 @@ import type { WorkspaceState } from '../../core/model';
 import { formatShortcut } from '../actions';
 import { t } from '../i18n';
 import { parseRoute, routeHash } from '../router';
+import { internalViewerForExtension } from '../platform/fileOpening';
 import { desktop } from '../platform/desktop';
 import {
   activateTab,
@@ -40,6 +43,7 @@ import {
   moveTab,
   openSide,
   openTab,
+  PANE_TAB_DRAG_TYPE,
   reopenClosedTab,
   setPanePreset,
   setTabPinned,
@@ -108,7 +112,7 @@ function getViewTitle(name: string): string {
   }
 }
 
-function describe(hash: string, state: WorkspaceState): { title: string; icon: React.ReactNode } {
+export function describeTab(hash: string, state: WorkspaceState): { title: string; icon: React.ReactElement } {
   const route = parseRoute(hash);
   const page = route.name === 'page' ? state.pages[route.id] : undefined;
   if (page) return { title: displayTitle(page), icon: <PageIcon page={page} /> };
@@ -117,6 +121,11 @@ function describe(hash: string, state: WorkspaceState): { title: string; icon: R
     return { title: route.path.split('/').at(-1) || t('vaultImage.invalid'), icon: <ImageIcon size={14} /> };
   if (route.name === 'pdf')
     return { title: t('editor.pdfReader.title'), icon: <FileText size={14} /> };
+  if (route.name === 'media') {
+    const title = route.path.split('/').at(-1) || route.path;
+    const Icon = internalViewerForExtension(route.path) === 'audio' ? Music2 : Video;
+    return { title, icon: <Icon size={14} /> };
+  }
   if (route.name === 'tag') return { title: `#${route.tag}`, icon: <Hash size={14} /> };
   if (route.name === 'search' && route.query)
     return { title: `“${route.query}”`, icon: <Search size={14} /> };
@@ -196,13 +205,15 @@ export function TabBar() {
 
   return (
     // the bar keeps clear of the window's own buttons, the strip inside it scrolls when tabs run out of room
-    <div className={`tab-bar${tabs.length < 2 && !layoutMode ? ' is-single' : ''}`}>
+    <div
+      className={`tab-bar${tabs.length < 2 && !layoutMode ? ' is-single' : ''}${layoutMode ? ' is-layout-mode' : ''}`}
+    >
       <div ref={strip} className="tab-strip" role="tablist" aria-label={t('tabs.openTabsAria')}>
         {tabs.map((tab, index) => {
-          const main = describe(tab.hash, state);
+          const main = describeTab(tab.hash, state);
           const route = parseRoute(tab.hash);
           const resourceTab = route.name === 'image' || route.name === 'pdf';
-          const side = tab.side ? describe(tab.side.hash, state) : null;
+          const side = tab.side ? describeTab(tab.side.hash, state) : null;
           const title = side ? `${main.title} | ${side.title}` : main.title;
           return (
             <div
@@ -213,14 +224,27 @@ export function TabBar() {
               aria-label={title}
               className={`tab${tab.id === active ? ' is-active' : ''}${tab.pinned ? ' is-pinned' : ''}`}
               title={title}
-              draggable={!layoutMode}
-              onDragStart={(event) => event.dataTransfer.setData('text/x-morrow-tab', tab.id)}
+              draggable={
+                !layoutMode ||
+                Boolean(tabState.layoutTemplate?.tabs.some((instance) => instance.id === tab.id))
+              }
+              onDragStart={(event) => {
+                if (
+                  layoutMode &&
+                  !tabState.layoutTemplate?.tabs.some((instance) => instance.id === tab.id)
+                ) {
+                  event.preventDefault();
+                  return;
+                }
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData(PANE_TAB_DRAG_TYPE, tab.id);
+              }}
               onDragOver={(event) =>
                 !layoutMode && event.dataTransfer.types.includes('text/x-morrow-tab') && event.preventDefault()
               }
               onDrop={(event) => {
                 if (layoutMode) return;
-                const id = event.dataTransfer.getData('text/x-morrow-tab');
+                const id = event.dataTransfer.getData(PANE_TAB_DRAG_TYPE);
                 if (id) moveTab(id, index);
               }}
               onClick={() => activateTab(tab.id)}
@@ -286,7 +310,7 @@ export function TabBar() {
         onClick={() => {
           // a new tab starts at search, to find a page or make one straight away
           openTab();
-          setUi({ palette: true });
+          setUi({ palette: true, paletteForSide: false, paletteTargetPane: null });
         }}
       >
         <Plus size={14} />

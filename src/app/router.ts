@@ -213,6 +213,21 @@ export function routeHash(route: Route): string {
   }
 }
 
+/** Stable content identity used when an open route is matched across pane instances. */
+export function routeIdentity(route: Route): string {
+  switch (route.name) {
+    case 'page':
+      return `page:${route.id}`;
+    case 'image':
+    case 'pdf':
+      return `${route.name}:${JSON.stringify([route.vaultId, route.path])}`;
+    case 'web':
+      return `web:${route.id}`;
+    default:
+      return `${route.name}:${routeHash(route)}`;
+  }
+}
+
 // goes to the side of a split tab that was used last, or the one named
 export function navigate(route: Route, options: { replace?: boolean; pane?: PaneId } = {}): void {
   const hash = routeHash(route);

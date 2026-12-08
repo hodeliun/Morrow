@@ -201,7 +201,7 @@ export const ACTIONS: Action[] = [
         return;
       }
       openSide();
-      setUi({ palette: true, paletteForSide: true });
+      setUi({ palette: true, paletteForSide: true, paletteTargetPane: null });
     },
   },
   {
@@ -352,7 +352,7 @@ export const ACTIONS: Action[] = [
     icon: Search,
     shortcut: 'Mod+K',
     keywords: 'find palette',
-    run: () => setUi({ palette: !getUi().palette }),
+    run: () => setUi({ palette: !getUi().palette, paletteForSide: false, paletteTargetPane: null }),
   },
   {
     id: 'search.all',
