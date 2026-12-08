@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PageId } from '../core/model';
+import type { DesktopBrowserTabsApi } from './platform/desktop';
 import { webTabIdFromHash } from './routeIds';
 
 const KEY = 'morrow.tabs';
@@ -424,6 +425,232 @@ describe('saved two-pane session restore', () => {
     expect(reopened.routeHashForPane('three')).toBe('#/page/third-next');
     expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
   });
+
+  it.each(['site', 'pdf'] as const)(
+    'restores a mixed four-pane session and keeps the fifth %s instance suspended',
+    async (suspendedInstance) => {
+      const siteId = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+      const loopbackAddress = 'http://127.0.0.1:48123/first';
+      const noteHash = '#/page/welcome';
+      const databaseHash = '#/page/mixed-records';
+      const siteHash = `#/web/${siteId}`;
+      const { routeHash } = await import('./router');
+      const pdfHash = routeHash({
+        name: 'pdf',
+        path: 'Mixed Records/Research Source.pdf',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      const mediaHash = routeHash({
+        name: 'media',
+        path: 'Mixed Records/Clip.webm',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      const raw = JSON.stringify({
+        schemaVersion: 2,
+        paneLayout: {
+          version: 1,
+          id: 'mixed-session',
+          root: {
+            kind: 'split',
+            id: 'mixed-root',
+            axis: 'columns',
+            ratio: 0.5,
+            first: {
+              kind: 'split',
+              id: 'mixed-left',
+              axis: 'rows',
+              ratio: 0.5,
+              first: { kind: 'leaf', id: 'pane-note', tabId: 'note-instance' },
+              second: { kind: 'leaf', id: 'pane-database', tabId: 'database-instance' },
+            },
+            second: {
+              kind: 'split',
+              id: 'mixed-right',
+              axis: 'rows',
+              ratio: 0.5,
+              first: {
+                kind: 'leaf',
+                id: suspendedInstance === 'pdf' ? 'pane-site' : 'pane-pdf',
+                tabId: suspendedInstance === 'pdf' ? 'site-instance' : 'pdf-instance',
+              },
+              second: { kind: 'leaf', id: 'pane-media', tabId: 'media-instance' },
+            },
+          },
+          focusedPaneId: 'pane-media',
+        },
+        tabs: [
+          {
+            id: 'note-instance',
+            groupId: 'note-instance',
+            target: noteHash,
+            back: ['#/page/older-note'],
+            forward: ['#/page/newer-note'],
+          },
+          {
+            id: 'database-instance',
+            groupId: 'database-instance',
+            target: databaseHash,
+            back: ['#/files'],
+            forward: ['#/files'],
+          },
+          {
+            id: 'pdf-instance',
+            groupId: 'pdf-instance',
+            target: pdfHash,
+            back: ['#/page/mixed-records'],
+            forward: ['#/files'],
+          },
+          {
+            id: 'media-instance',
+            groupId: 'media-instance',
+            target: mediaHash,
+            back: ['#/page/mixed-records'],
+            forward: ['#/files'],
+          },
+          {
+            id: 'site-instance',
+            groupId: 'site-instance',
+            target: siteHash,
+            back: [noteHash],
+            forward: [],
+          },
+        ],
+        closed: [],
+      });
+      storage.values.set(KEY, raw);
+      storage.values.set(
+        'morrow.browser-tabs.v1',
+        JSON.stringify({ version: 1, tabs: { [siteId]: loopbackAddress } }),
+      );
+      setHash(noteHash);
+
+      let tabs = await loadTabs();
+      const { visiblePaneLeaves } = await import('./paneLayout');
+      const { parseRoute } = await import('./router');
+      const initial = tabs.getTabs();
+      expect(initial).toMatchObject({ layoutMode: true, active: 'media-instance', pane: 'pane-media' });
+      expect(visiblePaneLeaves(initial.layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }))).toEqual([
+        { id: 'pane-note', tabId: 'note-instance' },
+        { id: 'pane-database', tabId: 'database-instance' },
+        {
+          id: suspendedInstance === 'pdf' ? 'pane-site' : 'pane-pdf',
+          tabId: suspendedInstance === 'pdf' ? 'site-instance' : 'pdf-instance',
+        },
+        { id: 'pane-media', tabId: 'media-instance' },
+      ]);
+      expect(initial.layoutTemplate!.tabs).toEqual([
+        {
+          id: 'note-instance',
+          groupId: 'note-instance',
+          target: noteHash,
+          back: ['#/page/older-note'],
+          forward: ['#/page/newer-note'],
+        },
+        {
+          id: 'database-instance',
+          groupId: 'database-instance',
+          target: databaseHash,
+          back: ['#/files'],
+          forward: ['#/files'],
+        },
+        {
+          id: 'pdf-instance',
+          groupId: 'pdf-instance',
+          target: pdfHash,
+          back: ['#/page/mixed-records'],
+          forward: ['#/files'],
+        },
+        {
+          id: 'media-instance',
+          groupId: 'media-instance',
+          target: mediaHash,
+          back: ['#/page/mixed-records'],
+          forward: ['#/files'],
+        },
+        {
+          id: 'site-instance',
+          groupId: 'site-instance',
+          target: siteHash,
+          back: [noteHash],
+          forward: [],
+        },
+      ]);
+      expect(parseRoute(pdfHash)).toMatchObject({
+        name: 'pdf',
+        path: 'Mixed Records/Research Source.pdf',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      expect(parseRoute(mediaHash)).toMatchObject({
+        name: 'media',
+        path: 'Mixed Records/Clip.webm',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      expect(parseRoute(noteHash)).toMatchObject({ name: 'page', id: 'welcome' });
+      expect(parseRoute(databaseHash)).toMatchObject({ name: 'page', id: 'mixed-records' });
+      expect(storage.setItem).not.toHaveBeenCalled();
+
+      let browserState = await import('./browserTabState');
+      expect(browserState.getBrowserTabState(siteId)).toMatchObject({
+        address: loopbackAddress,
+        suspended: true,
+      });
+
+      const focusedPane = suspendedInstance === 'pdf' ? 'pane-site' : 'pane-pdf';
+      const focusedInstance = suspendedInstance === 'pdf' ? 'site-instance' : 'pdf-instance';
+      tabs.setActivePane(focusedPane);
+      const persistedFocus = JSON.parse(storage.values.get(KEY)!) as {
+        paneLayout: { focusedPaneId: string };
+      };
+      expect(persistedFocus.paneLayout.focusedPaneId).toBe(focusedPane);
+      vi.resetModules();
+      tabs = await import('./tabs');
+      browserState = await import('./browserTabState');
+      expect(tabs.getTabs()).toMatchObject({ layoutMode: true, active: focusedInstance, pane: focusedPane });
+      expect(tabs.getTabs().layoutTemplate!.tabs).toEqual(initial.layoutTemplate!.tabs);
+      expect(tabs.routeHashForPane('pane-note')).toBe(noteHash);
+      expect(tabs.routeHashForPane('pane-database')).toBe(databaseHash);
+      expect(tabs.routeHashForPane('pane-pdf')).toBe(suspendedInstance === 'pdf' ? '#/' : pdfHash);
+      expect(tabs.routeHashForPane('pane-media')).toBe(mediaHash);
+      expect(tabs.routeHashForPane('pane-site')).toBe(suspendedInstance === 'pdf' ? siteHash : '#/');
+      expect(window.location.hash).toBe(noteHash);
+
+      const { BrowserTabLifecycle } = await import('./browserTabLifecycle');
+      const browserApi = {
+        open: vi.fn(async (_id: string, address: string) => ({ url: address })),
+        navigate: vi.fn(async (_id: string, address: string) => ({ url: address })),
+        show: vi.fn(async (_id: string, _bounds: unknown) => undefined),
+        hide: vi.fn(async (_id: string) => undefined),
+        back: vi.fn(async (_id: string) => undefined),
+        forward: vi.fn(async (_id: string) => undefined),
+        reload: vi.fn(async (_id: string) => undefined),
+        close: vi.fn(async (_id: string) => undefined),
+        onEvent: vi.fn((_listener: unknown) => () => undefined),
+    } as unknown as DesktopBrowserTabsApi;
+      const lifecycle = new BrowserTabLifecycle();
+      const owner = {};
+      const initialBounds = { x: 10, y: 20, width: 480, height: 320 };
+      await lifecycle.show(browserApi, siteId, owner, loopbackAddress, initialBounds, {
+        suspended: browserState.getBrowserTabState(siteId).suspended,
+      });
+      expect(browserApi.open).not.toHaveBeenCalled();
+      expect(browserApi.show).not.toHaveBeenCalled();
+
+      browserState.updateBrowserTabState(siteId, { suspended: false });
+      await lifecycle.navigate(browserApi, siteId, owner, loopbackAddress, initialBounds);
+      expect(browserApi.open).toHaveBeenCalledWith(siteId, loopbackAddress, initialBounds);
+      expect(browserApi.show).toHaveBeenCalledWith(siteId, initialBounds);
+      await lifecycle.show(browserApi, siteId, owner, loopbackAddress, initialBounds, { blocked: true });
+      expect(browserApi.hide).toHaveBeenCalledWith(siteId);
+      const scaledBounds = { x: 20, y: 40, width: 960, height: 640 };
+      await lifecycle.show(browserApi, siteId, owner, loopbackAddress, scaledBounds);
+      expect(browserApi.show).toHaveBeenLastCalledWith(siteId, scaledBounds);
+      await lifecycle.closeAll(browserApi);
+    },
+  );
 
   it('uses live pane routes and history when presets suspend and restore instances', async () => {
     storage.values.set(KEY, fourPaneFixture());
