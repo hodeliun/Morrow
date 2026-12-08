@@ -38,8 +38,158 @@ import {
   splitFrontmatter,
 } from './frontmatter';
 import { reservedPropertyName } from './pageFile';
+import {
+  decodeInlineFormulaAttrs,
+  inlineFormulaMarkerFromHtml,
+  preserveInlineFormulaSourceFromTokens,
+} from '../inlineFormula';
+import type { ActiveInlineFormulaMarker } from '../inlineFormula';
 
 const markerMarkdown = new MarkdownIt('commonmark', { html: true }).enable(['table', 'strikethrough']);
+
+interface FormulaMarkerEvent {
+  kind: 'active' | 'literal' | 'textCandidate';
+  tag: string;
+  marker?: { attrs: ActiveInlineFormulaMarker['attrs']; closeTag?: string };
+}
+
+/** Scans only active Markdown HTML tokens, retaining source ranges for accepted scalar spans. */
+export function scanInlineFormulaMarkers(source: string): {
+  spans: ActiveInlineFormulaMarker[];
+  count: number;
+} {
+  const lines = source.split('\n');
+  const lineOffsets: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineOffsets.push(offset);
+    offset += line.length + 1;
+  }
+
+  const spans: ActiveInlineFormulaMarker[] = [];
+  let count = 0;
+  for (const block of markerMarkdown.parse(source, {})) {
+    if (block.type !== 'inline' || !block.map) continue;
+    const segmentStart = lineOffsets[block.map[0]];
+    const segmentEnd = lineOffsets[block.map[1]] ?? source.length;
+    if (segmentStart === undefined) continue;
+    const segment = source.slice(segmentStart, segmentEnd);
+    const events: FormulaMarkerEvent[] = [];
+    let pending: FormulaMarkerEvent['marker'] | null = null;
+
+    for (const child of block.children ?? []) {
+      if (child.type === 'html_inline') {
+        const isComment = child.content.trimStart().startsWith('<!--');
+        if (isComment) {
+          for (const tag of formulaMarkerTagsInComments(child.content)) events.push({ kind: 'literal', tag });
+          continue;
+        }
+
+        const attrs = inlineFormulaMarkerFromHtml(child.content);
+        if (attrs) {
+          count++;
+          pending = { attrs };
+          events.push({ kind: 'active', tag: child.content, marker: pending });
+        } else if (pending && /^<\s*\/span\s*>$/i.test(child.content.trim())) {
+          pending.closeTag = child.content;
+          pending = null;
+        } else {
+          for (const tag of formulaMarkerTags(child.content)) events.push({ kind: 'literal', tag });
+        }
+      } else if (child.type === 'text' && child.content) {
+        for (const tag of formulaMarkerTags(child.content)) events.push({ kind: 'textCandidate', tag });
+      } else if (child.type === 'code_inline' && child.content) {
+        for (const tag of formulaMarkerTags(child.content)) events.push({ kind: 'literal', tag });
+      }
+    }
+
+    const literalBudget = new Map<string, number>();
+    for (const tag of formulaMarkerTags(segment)) literalBudget.set(tag, (literalBudget.get(tag) ?? 0) + 1);
+    for (const event of events) {
+      if (event.kind === 'textCandidate') continue;
+      literalBudget.set(event.tag, (literalBudget.get(event.tag) ?? 0) - 1);
+    }
+    const mappedEvents = events.filter((event) => {
+      if (event.kind !== 'textCandidate') return true;
+      const remaining = literalBudget.get(event.tag) ?? 0;
+      if (remaining <= 0) return false;
+      literalBudget.set(event.tag, remaining - 1);
+      return true;
+    });
+
+    let cursor = 0;
+    for (const event of mappedEvents) {
+      const start = findNextUnescapedTag(segment, event.tag, cursor);
+      if (start === -1) continue;
+      cursor = start + event.tag.length;
+      if (event.kind !== 'active' || !event.marker?.closeTag) continue;
+      const closeStart = segment.indexOf(event.marker.closeTag, cursor);
+      if (closeStart === -1) continue;
+      const end = closeStart + event.marker.closeTag.length;
+      const openTag = segment.slice(start, cursor);
+      const closeTag = segment.slice(closeStart, end);
+      const raw = segment.slice(start, end);
+      spans.push({
+        start: segmentStart + start,
+        end: segmentStart + end,
+        raw,
+        openTag,
+        fallback: segment.slice(cursor, closeStart),
+        closeTag,
+        attrs: event.marker.attrs,
+      });
+      cursor = end;
+    }
+  }
+  return { spans, count };
+}
+
+function findNextUnescapedTag(source: string, tag: string, from: number): number {
+  let cursor = from;
+  while (cursor < source.length) {
+    const start = source.indexOf(tag, cursor);
+    if (start === -1) return -1;
+    let backslashes = 0;
+    for (let index = start - 1; index >= 0 && source[index] === '\\'; index--) backslashes++;
+    if (backslashes % 2 === 0) return start;
+    cursor = start + tag.length;
+  }
+  return -1;
+}
+
+function formulaMarkerTags(markup: string): string[] {
+  const tags: string[] = [];
+  let cursor = 0;
+  while (cursor < markup.length) {
+    const start = markup.indexOf('<', cursor);
+    if (start === -1) break;
+    const end = markup.indexOf('>', start + 1);
+    if (end === -1) break;
+    const tag = markup.slice(start, end + 1);
+    if (inlineFormulaMarkerFromHtml(tag)) tags.push(tag);
+    cursor = end + 1;
+  }
+  return tags;
+}
+
+function formulaMarkerTagsInComments(markup: string): string[] {
+  const tags: string[] = [];
+  let cursor = 0;
+  while (cursor < markup.length) {
+    const start = markup.indexOf('<!--', cursor);
+    if (start === -1) break;
+    const end = markup.indexOf('-->', start + 4);
+    if (end === -1) break;
+    tags.push(...formulaMarkerTags(markup.slice(start + 4, end)));
+    cursor = end + 3;
+  }
+  return tags;
+}
+
+/** Keeps raw spelling/fallback for scalar markers while the editor updates representable attrs. */
+export function preserveInlineFormulaSource(sourceBody: string, serializedBody: string): string {
+  return preserveInlineFormulaSourceFromTokens(sourceBody, serializedBody, scanInlineFormulaMarkers);
+}
 
 const PAGE_KINDS = new Set(['page', 'journal', 'templates', 'database']);
 const FILTER_OPS = new Set([
@@ -181,6 +331,88 @@ export function findUnrepresentablePageContent(
   return unsupportedMarkerIssue(split.body, options, new Set((controls ?? []).map((control) => control.id)));
 }
 
+/** Protects active markers that the parsed page model could not keep as inline result nodes. */
+export function findUnrepresentableInlineFormulaContext(body: string, doc: DocNode): string | null {
+  const inlineMarkers = scanInlineFormulaMarkers(body);
+  const activeMarkers = inlineMarkers.count + activeHtmlBlockFormulaMarkerCount(body);
+  const identities = new Set<string>();
+  let duplicateIdentity = false;
+  for (const marker of inlineMarkers.spans) {
+    const identity = JSON.stringify([marker.attrs.pageId, marker.attrs.resultId]);
+    if (identities.has(identity)) duplicateIdentity = true;
+    identities.add(identity);
+  }
+  let parsedMarkers = 0;
+  walk(doc, (node) => {
+    if (node.type === 'calculatedResult') parsedMarkers++;
+  });
+  return !duplicateIdentity &&
+    !activeFormulaInsideMarkdownTableCell(body) &&
+    activeMarkers === parsedMarkers &&
+    inlineMarkers.spans.length === inlineMarkers.count
+    ? null
+    : 'A calculated result appears in a Markdown context this version cannot safely preserve.';
+}
+
+function activeFormulaInsideMarkdownTableCell(body: string): boolean {
+  let cellDepth = 0;
+  for (const token of markerMarkdown.parse(body, {})) {
+    if (token.type === 'th_open' || token.type === 'td_open') cellDepth++;
+    if (
+      cellDepth > 0 &&
+      token.type === 'inline' &&
+      (token.children ?? []).some(
+        (child) => child.type === 'html_inline' && inlineFormulaMarkerFromHtml(child.content),
+      )
+    )
+      return true;
+    if (token.type === 'th_close' || token.type === 'td_close') cellDepth--;
+  }
+  return false;
+}
+
+function activeHtmlBlockFormulaMarkerCount(body: string): number {
+  let count = 0;
+  for (const token of markerMarkdown.parse(body, {})) {
+    if (token.type !== 'html_block') continue;
+    count += formulaMarkerOpenTagsOutsideComments(token.content);
+  }
+  return count;
+}
+
+function formulaMarkerOpenTagsOutsideComments(markup: string): number {
+  let cursor = 0;
+  let count = 0;
+  let rawTextTag: string | null = null;
+  while (cursor < markup.length) {
+    if (rawTextTag) {
+      const closing = markup.toLowerCase().indexOf(`</${rawTextTag}`, cursor);
+      if (closing === -1) break;
+      const closeEnd = markup.indexOf('>', closing + rawTextTag.length + 2);
+      if (closeEnd === -1) break;
+      cursor = closeEnd + 1;
+      rawTextTag = null;
+      continue;
+    }
+    const start = markup.indexOf('<', cursor);
+    if (start === -1) break;
+    if (markup.startsWith('<!--', start)) {
+      const commentEnd = markup.indexOf('-->', start + 4);
+      if (commentEnd === -1) break;
+      cursor = commentEnd + 3;
+      continue;
+    }
+    const end = markup.indexOf('>', start + 1);
+    if (end === -1) break;
+    const tag = markup.slice(start, end + 1).trim();
+    if (inlineFormulaMarkerFromHtml(tag)) count++;
+    const rawText = /^<\s*(script|style|textarea|title)\b/i.exec(tag);
+    if (rawText && !/^<\s*\//.test(tag)) rawTextTag = rawText[1]!.toLowerCase();
+    cursor = end + 1;
+  }
+  return count;
+}
+
 export function hasUnrepresentableDatabaseSchema(text: string): boolean {
   const split = splitFrontmatter(text);
   const data = split.data;
@@ -272,6 +504,15 @@ export function findUnrepresentableVaultMetadata(raw: unknown, kind: 'workspace'
 }
 
 function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string | null {
+  if (Object.hasOwn(data, 'morrowCalculatedResultBackground')) {
+    if (typeof data.morrowCalculatedResultBackground !== 'boolean') {
+      return 'Calculated result background metadata is not supported by this version.';
+    }
+    if (!isUnambiguousFrontmatter(yaml, data)) {
+      return 'Calculated result background metadata has ambiguous YAML frontmatter.';
+    }
+  }
+
   if (Object.hasOwn(data, 'title')) {
     const title = data.title;
     if (
@@ -1317,16 +1558,19 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
   if (toggleIssue) return toggleIssue;
 
   const activeMarkup = htmlMarkupFromMarkdown(body);
-  const withoutNamedControls = activeMarkup.replace(
+  const withoutKnownInlineMarkers = activeMarkup.replace(
     /<span\s+data-morrow-control=["']([A-Za-z0-9_-]{1,64})["']\s*>[^<>]*<\/span\s*>/gi,
     (markup, id: string) => (controlIds.has(id) ? ' '.repeat(markup.length) : markup),
+  ).replace(
+    /<span\s+data-morrow-result=["']([^"']*)["']\s*>[^<>]*<\/span\s*>/gi,
+    (markup, encoded: string) => (decodeInlineFormulaAttrs(encoded) ? ' '.repeat(markup.length) : markup),
   );
-  const widthAttributeCount = countHtmlAttributes(withoutNamedControls, /\sdata-widths\b/i);
+  const widthAttributeCount = countHtmlAttributes(withoutKnownInlineMarkers, /\sdata-widths\b/i);
   if (
-    hasHtmlAttribute(withoutNamedControls, /\sdata-morrow-[\w-]+\b/i) ||
-    hasHtmlAttribute(withoutNamedControls, /\sdata-block-background\b/i) ||
+    hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-morrow-[\w-]+\b/i) ||
+    hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-block-background\b/i) ||
     widthAttributeCount !== columnLayout.widthsAttributeCount ||
-    hasHtmlAttribute(withoutNamedControls, /\sdata-block-id\b/i)
+    hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-block-id\b/i)
   ) {
     return 'The page contains a layout, formula, or block attribute this version cannot safely edit.';
   }
@@ -1656,14 +1900,29 @@ function markdownOutsideFences(markdown: string): string {
 function htmlMarkupFromMarkdown(source: string): string {
   const markup: string[] = [];
   for (const token of markerMarkdown.parse(source, {})) {
-    if (token.type === 'html_block') markup.push(token.content);
+    if (token.type === 'html_block') markup.push(withoutHtmlComments(token.content));
     if (token.type === 'inline') {
       for (const child of token.children ?? []) {
-        if (child.type === 'html_inline') markup.push(child.content);
+        if (child.type === 'html_inline' && !child.content.trimStart().startsWith('<!--'))
+          markup.push(child.content);
       }
     }
   }
   return markup.join('\n');
+}
+
+function withoutHtmlComments(markup: string): string {
+  let output = '';
+  let cursor = 0;
+  while (cursor < markup.length) {
+    const start = markup.indexOf('<!--', cursor);
+    if (start === -1) return output + markup.slice(cursor);
+    output += markup.slice(cursor, start);
+    const end = markup.indexOf('-->', start + 4);
+    if (end === -1) return output;
+    cursor = end + 3;
+  }
+  return output;
 }
 
 function hasHtmlAttribute(markup: string, attribute: RegExp): boolean {

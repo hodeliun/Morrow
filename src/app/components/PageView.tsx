@@ -27,6 +27,7 @@ import {
 import { docToPlainText, findUnknownTypes, isDocEmpty } from '../../core/doc';
 import { backlinksTo, unlinkedMentions } from '../../core/links';
 import { displayTitle, emptyDoc } from '../../core/model';
+import { resolveFormulaResultBackground } from '../../core/noteStyle';
 import type { DocNode, PageId, PageMeta } from '../../core/model';
 import { childrenOf, isEffectivelyTrashed } from '../../core/tree';
 import { findTemplatesPage, listTemplates } from '../../core/templates';
@@ -702,6 +703,10 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const isTemplate = page.parentId !== null && page.parentId === findTemplatesPage(state)?.id;
   const doc = state.docs[id] ?? EMPTY_DOC;
   const savedNoteStyle = page.kind === 'page' ? readSavedNoteStyle(page.extra) : null;
+  const formulaResultBackground = resolveFormulaResultBackground(
+    savedNoteStyle?.formulaResultBackground,
+    page.calculatedResultBackground,
+  );
 
   const menu = (): MenuEntry[] => {
     const words = docToPlainText(doc).split(/\s+/).filter(Boolean).length;
@@ -873,6 +878,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
         <article
           className={`page font-${savedNoteStyle?.font ?? prefs.font} width-${savedNoteStyle?.width ?? prefs.pageWidths[page.id] ?? prefs.width}${page.cover ? ' has-cover' : ''}`}
           data-note-style={savedNoteStyle ? 'saved' : undefined}
+          data-formula-result-background={formulaResultBackground ? undefined : 'false'}
           style={
             savedNoteStyle
               ? ({

@@ -127,6 +127,8 @@ export interface Preferences {
   pageWidths: Record<string, PageWidth>;
   // a profile style copied onto ordinary pages when they are created
   defaultNoteStyle?: NoteStyle;
+  // captured by new notes; existing pages keep their saved or legacy background choice
+  defaultCalculatedResultBackground: boolean;
   // pages that leave out the On this page list of headings
   hiddenOutlines: string[];
   // whether long pages show their outline beside them unless turned off for one, off shows it only on the
@@ -234,6 +236,7 @@ const defaults: Preferences = {
   palette: 'default',
   font: 'sans',
   width: 'comfortable',
+  defaultCalculatedResultBackground: true,
   sidebarOpen: true,
   sidebarPeek: false,
   readingMode: false,
@@ -376,6 +379,7 @@ function read(): Preferences {
       palette: PALETTES.find((palette) => palette === parsed.palette) ?? 'default',
       font: ['serif', 'sans', 'mono'].includes(parsed.font as string) ? parsed.font! : defaults.font,
       width: PAGE_WIDTHS.find((width) => width === parsed.width) ?? 'comfortable',
+      defaultCalculatedResultBackground: parsed.defaultCalculatedResultBackground !== false,
       sidebarOpen: parsed.sidebarOpen !== false,
       sidebarPeek: parsed.sidebarPeek === true,
       readingMode: parsed.readingMode === true,
@@ -565,6 +569,8 @@ export function setPreferences(patch: Partial<Preferences>): void {
       ? projectNoteStyle(patch.defaultNoteStyle) ?? undefined
       : undefined;
   }
+  if ('defaultCalculatedResultBackground' in patch)
+    normalized.defaultCalculatedResultBackground = patch.defaultCalculatedResultBackground !== false;
   current = { ...current, ...normalized };
   if ('mcpEnabled' in patch && desktop?.mcp?.setEnabled) {
     void desktop.mcp.setEnabled(Boolean(patch.mcpEnabled));

@@ -5892,6 +5892,50 @@ button.calendar-chip {
   margin: 0 2px;
   background: var(--surface);
 }
+.calculated-result-wrapper {
+  position: relative;
+  display: inline-flex;
+  vertical-align: baseline;
+}
+.calculated-result {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 2px 6px;
+  margin: 0 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+.calculated-result-name {
+  color: var(--text-faint);
+  font-size: 0.85em;
+}
+.calculated-result-value {
+  font-variant-numeric: tabular-nums;
+}
+.calculated-result.has-error .calculated-result-value {
+  color: var(--danger);
+}
+.calculated-result-popover {
+  inset-block-start: calc(100% + 6px);
+  inset-inline-start: 0;
+}
+.calculated-result-popover textarea {
+  min-width: 0;
+  width: 100%;
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+.calculated-result-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
 .named-control-line,
 .named-control-actions {
   display: inline-flex;

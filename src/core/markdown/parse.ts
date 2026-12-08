@@ -24,6 +24,7 @@ import {
 } from './serialize';
 import { COLUMN_WIDTHS_PATTERN } from './serialize';
 import { parseColumnLayoutTag } from '../columnWidths';
+import { inlineFormulaMarkerFromHtml } from '../inlineFormula';
 
 export interface ParseOptions {
   // resolves a [[wiki link]] target, a title or a path inside the vault, to a page id
@@ -1248,7 +1249,35 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
 
   for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
     const token = tokens[tokenIndex]!;
+    if (pageTarget && token.type !== 'link_close') {
+      pageTarget.label += token.content;
+      continue;
+    }
+    if (mention && token.type !== 'link_close') {
+      mention.title += token.content;
+      continue;
+    }
     if (token.type === 'html_inline') {
+      const result = inlineFormulaMarkerFromHtml(token.content.trim());
+      if (result) {
+        let closing = tokenIndex + 1;
+        while (
+          closing < tokens.length &&
+          !(tokens[closing]!.type === 'html_inline' && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim()))
+        ) {
+          if (tokens[closing]!.type === 'html_inline' && /^<[^>]+>$/.test(tokens[closing]!.content.trim())) break;
+          closing++;
+        }
+        if (closing < tokens.length && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim())) {
+          out.push({
+            type: 'calculatedResult',
+            attrs: { ...result },
+            ...(marks.length ? { marks: [...marks] } : {}),
+          });
+          tokenIndex = closing;
+          continue;
+        }
+      }
       const marker = /^<span\s+data-morrow-control=["']([A-Za-z0-9_-]{1,64})["']\s*>$/i.exec(token.content.trim());
       if (marker) {
         let closing = tokenIndex + 1;
@@ -1266,14 +1295,6 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
           continue;
         }
       }
-    }
-    if (pageTarget && token.type !== 'link_close') {
-      pageTarget.label += token.content;
-      continue;
-    }
-    if (mention && token.type !== 'link_close') {
-      mention.title += token.content;
-      continue;
     }
     switch (token.type) {
       case 'text':

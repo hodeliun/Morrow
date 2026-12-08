@@ -71,6 +71,7 @@ export function inlineText(node: DocNode): string {
     return `${readableDate(String(node.attrs?.date ?? ''))}${node.attrs?.time ? ` ${String(node.attrs.time)}` : ''}`;
   if (node.type === 'inlineMath') return String(node.attrs?.latex ?? '');
   if (node.type === 'namedControl') return String(node.attrs?.label ?? 'Control');
+  if (node.type === 'calculatedResult') return String(node.attrs?.name ?? 'Formula result');
   if (node.type === 'linkMention') return String(node.attrs?.title || node.attrs?.href || '');
   return (node.content ?? []).map(inlineText).join('');
 }

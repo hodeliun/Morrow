@@ -39,6 +39,11 @@
   letter-spacing: -0.02em;
 }
 
+.page:not([data-formula-result-background='false']) .calculated-result,
+.note-style-preview[data-formula-result-background='true'] .calculated-result {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
 .page[data-note-style='saved'] .page-title {
   font-size: calc(40px * var(--text-scale, 1));
 }
@@ -105,6 +110,14 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.note-style-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text);
 }
 
 .note-style-select,

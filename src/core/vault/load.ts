@@ -9,6 +9,7 @@ import type { DocNode, PageId, PageMeta, WorkspaceState } from '../model';
 import { foldText } from '../search';
 import { compareSiblings } from '../tree';
 import {
+  findUnrepresentableInlineFormulaContext,
   findUnrepresentablePageContent,
   hasUnrepresentableDatabaseSchema,
   localImageAttachmentResolver,
@@ -287,6 +288,8 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     if (read.title) page.title = read.title;
     if (read.icon) page.icon = read.icon;
     page.cover = read.cover;
+    if (typeof read.calculatedResultBackground === 'boolean')
+      page.calculatedResultBackground = read.calculatedResultBackground;
     if (read.kind) page.kind = read.kind;
     page.tags = read.tags;
     page.controls = read.controls;
@@ -367,6 +370,21 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
       body,
       parseOptions(dir, resolver, (href) => resolveFile(dir, href, otherIndex, otherNames)),
     );
+    const formulaContextIssue = findUnrepresentableInlineFormulaContext(body, doc);
+    if (formulaContextIssue) {
+      protectedPages.set(id, formulaContextIssue);
+      unreadable.push(id);
+      problems.push(
+        `“${file}” contains data this version cannot safely represent: ${formulaContextIssue} The original file is shown read only and left untouched.`,
+      );
+      if (pages.get(id)?.kind === 'database' && hasUnrepresentableDatabaseSchema(texts.get(id) ?? body))
+        protectedDatabases.add(id);
+      docs[id] = {
+        type: 'doc',
+        content: [{ type: 'rawBlock', attrs: { text: texts.get(id) ?? body } }],
+      };
+      continue;
+    }
     const valid = validateDoc(doc);
     if (valid.ok) docs[id] = valid.value;
     else {

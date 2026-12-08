@@ -331,6 +331,9 @@ export function planDuplicateRows(
     tags: structuredClone(source.tags),
     hideTasks: source.hideTasks,
     cover: source.cover,
+    ...(typeof source.calculatedResultBackground === 'boolean'
+      ? { calculatedResultBackground: source.calculatedResultBackground }
+      : {}),
     extra: structuredClone(source.extra),
     properties,
     doc: structuredClone(doc),

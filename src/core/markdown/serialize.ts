@@ -6,6 +6,7 @@ import { scanMarkdownDestination } from './markdownLinkDestination';
 import { parseLegacyColumnWidths } from '../columnWidths';
 import { imageWidthPercent } from '../imageSizing';
 import { imageMarkerComment, imageMarkerFromMetadata, legacyImageMarkerHasWidth } from './imageMarker';
+import { encodeInlineFormulaAttrs } from '../inlineFormula';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
@@ -499,6 +500,36 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
         out += `${pendingSpace}<span data-morrow-control="${id}">${escapeHtmlText(label)}</span>`;
       else out += `${pendingSpace}${escapeText(label)}`;
       pendingSpace = '';
+      continue;
+    }
+    if (node.type === 'calculatedResult') {
+      const marks = sortMarks(node.marks ?? []);
+      if (marks.some((mark) => mark.type === 'code'))
+        throw new TypeError('An inline formula cannot be serialized inside a code mark.');
+      const wrapping = marks.filter((mark) => mark.type !== 'code');
+      let keep = 0;
+      while (keep < open.length && keep < wrapping.length && sameMark(open[keep]!, wrapping[keep]!)) keep++;
+      closeTo(keep);
+      out += pendingSpace;
+      pendingSpace = '';
+      for (const mark of wrapping.slice(keep)) {
+        out += MARK_OPEN[mark.type]!(mark);
+        open.push(mark);
+      }
+      const attrs = {
+        resultId: node.attrs?.resultId,
+        pageId: node.attrs?.pageId,
+        name: node.attrs?.name,
+        formula: node.attrs?.formula,
+        bindings: node.attrs?.bindings,
+        outputType: node.attrs?.outputType,
+        format: node.attrs?.format,
+      };
+      const encoded = node.attrs?.provisional === true ? null : encodeInlineFormulaAttrs(attrs);
+      const label = String(node.attrs?.name ?? '');
+      out += encoded
+        ? `<span data-morrow-result="${encoded}">${escapeHtmlText(label)}</span>`
+        : escapeText(label);
       continue;
     }
     if (node.type !== 'text' || !node.text) continue;

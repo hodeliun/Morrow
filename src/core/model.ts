@@ -442,6 +442,8 @@ export interface PageMeta {
   cover: string | null;
   // the page file is encrypted with a password, its content is only in memory while it is unlocked
   encrypted: boolean;
+  /** Legacy T29 per-page choice. Missing/null means the published default: background on. */
+  calculatedResultBackground?: boolean;
 }
 
 export const COVER_GRADIENTS = 12;
@@ -508,6 +510,7 @@ export const KNOWN_NODE_TYPES = new Set([
   'tableOfContents',
   'dateMention',
   'namedControl',
+  'calculatedResult',
   'webEmbed',
   'bookmark',
   'linkMention',

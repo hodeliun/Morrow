@@ -10,7 +10,7 @@ import { WorkspaceSession } from '../storage/session';
 import { VaultRepository } from '../storage/vaultRepository';
 import { applyTemplateTo, createFromTemplate, createPage, ensureToday, saveAsTemplate } from './operations';
 import { getPreferences, setPreferences } from './platform/preferences';
-import { setSession } from './workspace';
+import { runRowCommands, setSession } from './workspace';
 
 vi.mock('./router', () => ({ navigate: vi.fn(), openPage: vi.fn(), parseRoute: vi.fn() }));
 
@@ -135,6 +135,7 @@ describe('template note styles with profile defaults', () => {
       font: preferencesBeforeTest.font,
       width: preferencesBeforeTest.width,
       defaultNoteStyle: preferencesBeforeTest.defaultNoteStyle,
+      defaultCalculatedResultBackground: preferencesBeforeTest.defaultCalculatedResultBackground,
     });
   });
 
@@ -186,16 +187,23 @@ describe('template note styles with profile defaults', () => {
     session = opened.value;
     setSession(session);
 
+    setPreferences({ defaultCalculatedResultBackground: true });
     const existingId = createPage({ title: 'Already here', open: false });
     if (!existingId) throw new Error('Expected the existing note to be created.');
+    await session.flush();
+    const existingPath = session.pathOf(existingId);
+    if (!existingPath) throw new Error('Missing the existing note path.');
+    const existingSource = vault.text(existingPath);
+
     const style: NoteStyle = {
       font: 'serif',
       fontSize: 20,
       lineHeight: 1.8,
       blockSpacing: 14,
       width: 'wide',
+      formulaResultBackground: true,
     };
-    setPreferences({ defaultNoteStyle: style });
+    setPreferences({ defaultNoteStyle: style, defaultCalculatedResultBackground: false });
 
     const noteId = createPage({ title: 'New note', open: false });
     const databaseId = createPage({ title: 'Database', kind: 'database', open: false });
@@ -203,17 +211,46 @@ describe('template note styles with profile defaults', () => {
     if (!noteId || !databaseId || !canvasId) throw new Error('Expected the pages to be created.');
     const rowId = createPage({ title: 'Database row', parentId: databaseId, open: false });
     if (!rowId) throw new Error('Expected the database row to be created.');
+    expect(runRowCommands([
+      { type: 'page.create', id: 'batch-row', parentId: databaseId, title: 'Batch row', now: Date.now() },
+    ]).ok).toBe(true);
 
     expect(session.getState().pages[existingId]?.extra.morrowNoteStyle).toBeUndefined();
-    expect(session.getState().pages[noteId]?.extra.morrowNoteStyle).toEqual(style);
+    expect(session.getState().pages[existingId]?.calculatedResultBackground).toBeUndefined();
+    expect(session.getState().pages[noteId]?.extra.morrowNoteStyle).toEqual({
+      font: 'serif',
+      fontSize: 20,
+      lineHeight: 1.8,
+      blockSpacing: 14,
+      width: 'wide',
+    });
+    expect(session.getState().pages[noteId]?.calculatedResultBackground).toBe(false);
     expect(session.getState().pages[databaseId]?.extra.morrowNoteStyle).toBeUndefined();
+    expect(session.getState().pages[databaseId]?.calculatedResultBackground).toBeUndefined();
     expect(session.getState().pages[canvasId]?.extra.morrowNoteStyle).toBeUndefined();
+    expect(session.getState().pages[canvasId]?.calculatedResultBackground).toBeUndefined();
     expect(session.getState().pages[rowId]?.extra.morrowNoteStyle).toBeUndefined();
+    expect(session.getState().pages[rowId]?.calculatedResultBackground).toBe(false);
+    expect(session.getState().pages['batch-row']?.calculatedResultBackground).toBe(false);
 
     await session.flush();
     const notePath = session.pathOf(noteId);
     if (!notePath) throw new Error('Missing the new note path.');
-    expect(readPageText(vault.text(notePath)!).extra.morrowNoteStyle).toEqual(style);
+    expect(readPageText(vault.text(notePath)!).extra.morrowNoteStyle).toEqual({
+      font: 'serif',
+      fontSize: 20,
+      lineHeight: 1.8,
+      blockSpacing: 14,
+      width: 'wide',
+    });
+    expect(readPageText(vault.text(notePath)!).calculatedResultBackground).toBe(false);
+    const rowPath = session.pathOf(rowId);
+    if (!rowPath) throw new Error('Missing the new row path.');
+    expect(readPageText(vault.text(rowPath)!).calculatedResultBackground).toBe(false);
+    const batchRowPath = session.pathOf('batch-row');
+    if (!batchRowPath) throw new Error('Missing the batch-created row path.');
+    expect(readPageText(vault.text(batchRowPath)!).calculatedResultBackground).toBe(false);
+    expect(vault.text(existingPath)).toBe(existingSource);
   });
 
   it('keeps a new template page style over the profile default through save and reload', async () => {

@@ -58,6 +58,7 @@ export type Command =
       properties?: Record<string, PropValue>;
       database?: DatabaseDef | null;
       noteStyle?: NoteStyle;
+      calculatedResultBackground?: boolean;
     }
   | { type: 'page.rename'; id: PageId; title: string; now: number }
   | { type: 'page.setIcon'; id: PageId; icon: string | null; now: number }
@@ -816,8 +817,18 @@ function createPage(
   const icon = normalizeIcon(command.icon ?? null);
   if (!icon.ok) return icon;
   if (command.dailyDate != null && !DATE_PATTERN.test(command.dailyDate)) return fail('Invalid daily date.');
+  if (
+    command.calculatedResultBackground !== undefined &&
+    typeof command.calculatedResultBackground !== 'boolean'
+  )
+    return fail('Invalid calculated result background setting.');
   const cover = command.cover == null ? null : validCover(command.cover);
   if (command.cover != null && cover === null) return fail('Invalid cover.');
+  const extraResultBackground = Object.entries(command.extra ?? {}).find(
+    ([key]) => key.toLowerCase() === 'morrowcalculatedresultbackground',
+  )?.[1];
+  if (extraResultBackground !== undefined && typeof extraResultBackground !== 'boolean')
+    return fail('Invalid calculated result background setting.');
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
@@ -856,6 +867,11 @@ function createPage(
     hideTasks: command.hideTasks === true,
     extra,
     cover,
+    ...(typeof command.calculatedResultBackground === 'boolean'
+      ? { calculatedResultBackground: command.calculatedResultBackground }
+      : typeof extraResultBackground === 'boolean'
+        ? { calculatedResultBackground: extraResultBackground }
+        : {}),
     properties,
     database:
       kind === 'database' ? (normalizeDatabase(command.database) ?? { properties: [], views: [] }) : null,

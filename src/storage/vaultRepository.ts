@@ -28,10 +28,12 @@ import type { Result } from '../core/result';
 import { childrenOf } from '../core/tree';
 import { validateVaultFilePath } from '../core/vaultFiles';
 import {
+  findUnrepresentableInlineFormulaContext,
   findUnrepresentablePageContent,
   findUnrepresentableVaultMetadata,
   hasUnrepresentableDatabaseSchema,
   localImageAttachmentResolver,
+  preserveInlineFormulaSource,
 } from '../core/vault/compatibility';
 import { linkTargets, placePages } from '../core/vault/layout';
 import type { Placement } from '../core/vault/layout';
@@ -1599,6 +1601,7 @@ export class VaultRepository implements WorkspaceRepository {
       return targetName;
     };
     let source = this.sources.get(id) ?? null;
+    const sourceBody = source?.body ?? null;
     // the note's own words are kept as they are unless a link to a picture or file in them would now lead
     // somewhere else, because the note moved away from it or it moved away from the note. a note moved
     // along with the folder of pictures beside it keeps every link as it was
@@ -1635,6 +1638,7 @@ export class VaultRepository implements WorkspaceRepository {
           fileId.includes('/') || fileId.includes('.') ? relativePath(dir, fileAt(fileId)) : null,
       });
     }
+    if (sourceBody !== null) body = preserveInlineFormulaSource(sourceBody, body);
     const parent = page.parentId ? state.pages[page.parentId] : undefined;
     const cover = page.cover && !page.cover.startsWith('gradient-') ? fileAt(page.cover) : page.cover;
     const managed = managedFrontmatter(
@@ -1657,6 +1661,7 @@ export class VaultRepository implements WorkspaceRepository {
       const written = splitFrontmatter(text);
       writtenSource = {
         ...source,
+        body,
         keyOrder: Object.keys(written.data ?? {}),
         rawData: written.data,
         rawHead: text.startsWith('\uFEFF') ? `\uFEFF${written.head}` : written.head,
@@ -2771,11 +2776,16 @@ export class VaultRepository implements WorkspaceRepository {
     if (protectionReason) return { ok: false, reason: protectionReason };
     const read = readPageText(text);
     if (read.error) return { ok: false };
+    const pageBase = { ...base };
+    delete pageBase.calculatedResultBackground;
     const page: PageMeta = {
-      ...base,
+      ...pageBase,
       title: read.title ?? impliedTitle(name, dailyDate),
       icon: read.icon,
       cover: read.cover,
+      ...(typeof read.calculatedResultBackground === 'boolean'
+        ? { calculatedResultBackground: read.calculatedResultBackground }
+        : {}),
       kind: read.kind ?? 'page',
       tags: read.tags,
       controls: read.controls,
@@ -2803,6 +2813,8 @@ export class VaultRepository implements WorkspaceRepository {
       read.body,
       parseOptions(dir, resolver, (href) => resolveFile(dir, href, index, names)),
     );
+    const formulaContextIssue = findUnrepresentableInlineFormulaContext(read.body, doc);
+    if (formulaContextIssue) return { ok: false, reason: formulaContextIssue };
     const valid = validateDoc(doc);
     if (!valid.ok) return { ok: false };
     return { ok: true, page, doc: valid.value, source: read.source, ...(database ? { database } : {}) };

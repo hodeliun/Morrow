@@ -28,6 +28,7 @@ import { PolarisDadosView } from './PolarisDadosView';
 import type { PolarisDadosViewMountContext } from './PolarisDadosView';
 import type { WorkspaceSession } from '../../storage/session';
 import { NamedControl } from './NamedControl';
+import { CalculatedResult } from './CalculatedResult';
 import { SlashCommand } from './SlashCommand';
 import { Spelling } from './Spelling';
 import { TextDirection } from './TextDirection';
@@ -339,6 +340,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
       hostSession: options.hostSession,
       hostSessionGeneration: options.hostSessionGeneration,
     }),
+    CalculatedResult.configure({ hostPageId: options.hostPageId ?? '' }),
     ...mathExtensions(),
     MathViewTracker,
     Tags(options.openTag),

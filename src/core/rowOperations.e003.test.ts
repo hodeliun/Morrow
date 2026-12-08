@@ -32,7 +32,14 @@ function applyAll(state: WorkspaceState, commands: readonly Command[]): Workspac
 
 function makeTableState(input: {
   properties?: PropDef[];
-  rows?: Array<{ id: PageId; title: string; properties?: Record<string, unknown>; extra?: Record<string, unknown>; doc?: DocNode }>;
+  rows?: Array<{
+    id: PageId;
+    title: string;
+    properties?: Record<string, unknown>;
+    extra?: Record<string, unknown>;
+    doc?: DocNode;
+    calculatedResultBackground?: boolean;
+  }>;
 } = {}): { state: WorkspaceState; view: ViewDef } {
   const properties = input.properties ?? [textProperty];
   const database: DatabaseDef = { properties, views: [] };
@@ -55,6 +62,7 @@ function makeTableState(input: {
         properties: (row.properties ?? {}) as Record<string, PropValue>,
         extra: row.extra,
         doc: row.doc,
+        calculatedResultBackground: row.calculatedResultBackground,
       },
     ]),
   ];
@@ -340,6 +348,7 @@ describe('row operation planners', () => {
           id: 'row-a',
           title: 'Alpha',
           properties: { label: 'a' },
+          calculatedResultBackground: false,
           extra: { source: 'synthetic' },
           doc: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'kept' }] }] },
         },
@@ -356,6 +365,7 @@ describe('row operation planners', () => {
     expect(copies.map((page) => page.id)).toEqual(['copy-1', 'copy-2']);
     expect(copies[0]?.properties.label).toBe('a');
     expect(copies[0]?.extra).toEqual({ source: 'synthetic' });
+    expect(copies[0]?.calculatedResultBackground).toBe(false);
     expect(after.docs['copy-1']?.content?.[0]?.content?.[0]).toMatchObject({ text: 'kept' });
 
     const observed = observeRowOperation(planned.value, after);

@@ -7,6 +7,7 @@ import {
   mergeNoteStyleExtra,
   projectNoteStyle,
   resolveDefaultNoteStyle,
+  resolveFormulaResultBackground,
 } from './noteStyle';
 
 describe('note style values', () => {
@@ -36,8 +37,11 @@ describe('note style values', () => {
     };
     const before = structuredClone(extra);
     expect(projectNoteStyle(extra.morrowNoteStyle)).toEqual({
-      ...DEFAULT_NOTE_STYLE,
       font: 'serif',
+      fontSize: 16,
+      lineHeight: 1.68,
+      blockSpacing: 9,
+      width: 'comfortable',
     });
     expect(extra).toEqual(before);
 
@@ -62,6 +66,24 @@ describe('note style values', () => {
     });
     expect(mergeNoteStyleExtra({ morrowNoteStyle: 'future-format' }, DEFAULT_NOTE_STYLE)).toBeNull();
     expect(mergeNoteStyleExtra({ morrowNoteStyle: null }, DEFAULT_NOTE_STYLE)).toBeNull();
+  });
+
+  it('defaults legacy formula backgrounds to enabled and preserves an explicit per-note override', () => {
+    const legacy = { font: 'sans', fontSize: 16, lineHeight: 1.68, blockSpacing: 9, width: 'comfortable' };
+    expect(projectNoteStyle(legacy)?.formulaResultBackground).toBeUndefined();
+    expect(DEFAULT_NOTE_STYLE.formulaResultBackground).toBe(true);
+
+    const extra = { morrowNoteStyle: { ...legacy, futureSetting: 'keep' }, unrelated: { key: 1 } };
+    const saved = mergeNoteStyleExtra(extra, {
+      ...projectNoteStyle(extra.morrowNoteStyle)!,
+      formulaResultBackground: false,
+    });
+    expect(saved?.morrowNoteStyle).toEqual({ ...legacy, futureSetting: 'keep', formulaResultBackground: false });
+    expect(saved?.unrelated).toEqual({ key: 1 });
+    expect(resolveFormulaResultBackground(undefined, false)).toBe(false);
+    expect(resolveFormulaResultBackground(undefined, null)).toBe(true);
+    expect(resolveFormulaResultBackground(true, false)).toBe(true);
+    expect(resolveFormulaResultBackground(false, true)).toBe(false);
   });
 
   it('restores a valid profile default or derives the legacy fields from current 2.2 preferences', () => {

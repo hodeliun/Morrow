@@ -4,7 +4,17 @@ import { isValidNoteStyle } from '../noteStyle';
 import type { NoteStyle } from '../noteStyle';
 
 // frontmatter keys morrow reads and writes, every other key is kept exactly as it was
-export const MANAGED_KEYS = new Set(['title', 'icon', 'kind', 'tags', 'tag', 'database', 'cover', 'morrowControls']);
+export const MANAGED_KEYS = new Set([
+  'title',
+  'icon',
+  'kind',
+  'tags',
+  'tag',
+  'database',
+  'cover',
+  'morrowControls',
+  'morrowCalculatedResultBackground',
+]);
 const MAX_KEY_LENGTH = 200;
 const MAX_EXTRA_KEYS = 200;
 
@@ -232,7 +242,7 @@ export function updateFrontmatter(
 }
 
 /**
- * Changes only the five fields owned by Morrow inside the legacy style mapping. Other YAML nodes,
+ * Changes only the fields owned by Morrow inside the legacy style mapping. Other YAML nodes,
  * comments, key order, and the Markdown body remain byte-for-byte intact. Ambiguous YAML is refused.
  */
 export function updateMorrowNoteStyleFile(text: string, style: NoteStyle): string | null {
@@ -263,7 +273,14 @@ export function updateMorrowNoteStyleFile(text: string, style: NoteStyle): strin
     : undefined;
   const lineBreak = (split.head || source).includes('\r\n') ? '\r\n' : '\n';
   let yaml = split.yaml;
-  const styleFields = ['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width'] as const;
+  const styleFields = [
+    'font',
+    'fontSize',
+    'lineHeight',
+    'blockSpacing',
+    'width',
+    ...(typeof style.formulaResultBackground === 'boolean' ? ['formulaResultBackground' as const] : []),
+  ] as const;
   if (!stylePair) {
     const block = [
       `${styleKey}:`,

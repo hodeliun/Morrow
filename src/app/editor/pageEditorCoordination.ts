@@ -208,7 +208,7 @@ export function canInsertPageEditorTarget(editor: Editor, expected: PageEditorIn
   const entry = peer.entry;
   if (
     entry.conflict || entry.error || entry.commitInProgress || !entry.projected || !entry.draftPMDoc ||
-    hasProvisionalNamedControl(entry.draftPMDoc)
+    hasProvisionalEditorNode(entry.draftPMDoc)
   )
     return false;
   const state = entry.session.getState();
@@ -302,7 +302,7 @@ export function commitPageEditorRevision(
   } finally {
     peer.hostSyncDepth--;
   }
-  const persistedDoc = withoutProvisionalNamedControls(targetDoc);
+  const persistedDoc = withoutProvisionalEditorNodes(targetDoc);
   const currentSessionDoc = revision.session.getState().docs[revision.pageId];
   if (!currentSessionDoc) return fail('The page is no longer available. Review it again before saving this control.');
   const writeDocument = !samePersistedPageBody(editor, currentSessionDoc, persistedDoc);
@@ -465,11 +465,11 @@ export function commitPageEditorRevision(
   entry.projected = true;
   entry.conflict = null;
   entry.error = null;
-  entry.dirty = hasProvisionalNamedControl(targetDoc) || !samePageContent(entry.baselinePMDoc, targetDoc);
+  entry.dirty = hasProvisionalEditorNode(targetDoc) || !samePageContent(entry.baselinePMDoc, targetDoc);
   entry.owner = entry.dirty ? peer : null;
   entry.commitAuthorized = entry.dirty && peer.editable && !entry.session.isClosed;
   entry.preservedPeerDrafts = [];
-  if (entry.dirty && !hasProvisionalNamedControl(targetDoc)) scheduleCommit(entry, peer);
+  if (entry.dirty && !hasProvisionalEditorNode(targetDoc)) scheduleCommit(entry, peer);
   else clearTimer(entry);
   for (const item of prepared) {
     if (item.peer === peer) {
@@ -560,7 +560,7 @@ function samePersistedPageBody(editor: Editor, first: DocNode, second: DocNode):
         ...(node.content ? { content: node.content.map(normalize) } : {}),
       };
     };
-    return normalize(projectDoc(editor, withoutProvisionalNamedControls(doc)));
+    return normalize(projectDoc(editor, withoutProvisionalEditorNodes(doc)));
   };
   try {
     return samePageContent(markdownShape(first), markdownShape(second));
@@ -1165,7 +1165,7 @@ function finishCommit(entry: Entry, doc: DocNode, committedDraft: DocNode): bool
   entry.conflict = null;
   entry.error = null;
   entry.acceptedProjection = { editorDoc: sourceDraft, sessionDoc: structuredClone(doc) };
-  if (hasProvisionalNamedControl(entry.draftPMDoc)) {
+  if (hasProvisionalEditorNode(entry.draftPMDoc)) {
     entry.dirty = true;
     entry.commitAuthorized = entry.commitAuthorized || [...entry.peers].some((peer) => peer.ready && peer.editable);
     clearTimer(entry);
@@ -1215,8 +1215,8 @@ function commitEntry(entry: Entry): boolean {
 
   if (!cleanUnlinkedBlockIds(entry)) return false;
 
-  const hasProvisional = hasProvisionalNamedControl(entry.draftPMDoc);
-  const doc = withoutProvisionalNamedControls(entry.draftPMDoc);
+  const hasProvisional = hasProvisionalEditorNode(entry.draftPMDoc);
+  const doc = withoutProvisionalEditorNodes(entry.draftPMDoc);
   if (!entry.baselinePMDoc || samePageContent(entry.baselinePMDoc, doc)) {
     if (hasProvisional) {
       entry.dirty = true;
@@ -1597,17 +1597,25 @@ function canonicalControlFormat(
   return Object.keys(canonical).length > 0 ? canonical : null;
 }
 
-function hasProvisionalNamedControl(doc: DocNode): boolean {
+function hasProvisionalEditorNode(doc: DocNode): boolean {
   let provisional = false;
   walk(doc, (node) => {
-    if (node.type === 'namedControl' && node.attrs?.provisional === true) provisional = true;
+    if (
+      (node.type === 'namedControl' || node.type === 'calculatedResult') &&
+      node.attrs?.provisional === true
+    )
+      provisional = true;
   });
   return provisional;
 }
 
-function withoutProvisionalNamedControls(doc: DocNode): DocNode {
+function withoutProvisionalEditorNodes(doc: DocNode): DocNode {
   const visit = (node: DocNode): DocNode | null => {
-    if (node.type === 'namedControl' && node.attrs?.provisional === true) return null;
+    if (
+      (node.type === 'namedControl' || node.type === 'calculatedResult') &&
+      node.attrs?.provisional === true
+    )
+      return null;
     if (!node.content) return node;
     let changed = false;
     const content: DocNode[] = [];

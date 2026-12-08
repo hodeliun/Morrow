@@ -71,6 +71,7 @@ export interface ReadPage {
   title: string | null;
   icon: string | null;
   cover: string | null;
+  calculatedResultBackground: boolean | null;
   kind: PageKind | null;
   tags: string[];
   controls: NamedControlDef[];
@@ -94,6 +95,12 @@ export function readPageText(text: string): ReadPage {
   const icon =
     typeof data.icon === 'string' && data.icon && [...data.icon].length <= MAX_ICON_LENGTH ? data.icon : null;
   const kind = FILE_KINDS.has(data.kind as PageKind) ? (data.kind as PageKind) : null;
+  const hasCalculatedResultBackground = Object.hasOwn(data, 'morrowCalculatedResultBackground');
+  const rawCalculatedResultBackground = data.morrowCalculatedResultBackground;
+  const calculatedResultBackgroundProblem =
+    hasCalculatedResultBackground && typeof rawCalculatedResultBackground !== 'boolean'
+      ? 'Calculated result background metadata is invalid. The file was left read only.'
+      : null;
   const extra: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) if (!MANAGED_KEYS.has(key)) extra[key] = value;
   const database = kind === 'database' ? normalizeDatabase(data.database) : null;
@@ -116,6 +123,8 @@ export function readPageText(text: string): ReadPage {
     title,
     icon,
     cover: validCover(data.cover),
+    calculatedResultBackground:
+      typeof rawCalculatedResultBackground === 'boolean' ? rawCalculatedResultBackground : null,
     kind,
     tags: readTags(data.tags ?? data.tag),
     controls: controls ?? [],
@@ -131,7 +140,11 @@ export function readPageText(text: string): ReadPage {
       aliases,
     },
     body: split.body,
-    error: split.error ?? (controls === null ? 'Named control metadata is invalid.' : null),
+    error:
+      split.error ??
+      (controls === null
+        ? 'Named control metadata is invalid.'
+        : calculatedResultBackgroundProblem),
   };
 }
 
@@ -151,6 +164,8 @@ export function managedFrontmatter(
   if (title !== impliedTitle(fileBase, page.dailyDate)) out.set('title', title);
   if (page.icon && page.kind !== 'canvas') out.set('icon', page.icon);
   if (page.cover && page.kind !== 'canvas') out.set('cover', page.cover);
+  if (typeof page.calculatedResultBackground === 'boolean' && page.kind !== 'canvas')
+    out.set('morrowCalculatedResultBackground', page.calculatedResultBackground);
   const controls = page.controls ?? [];
   if (controls.length > 0 && page.kind !== 'canvas') out.set('morrowControls', controls);
   if (FILE_KINDS.has(page.kind)) out.set('kind', page.kind);

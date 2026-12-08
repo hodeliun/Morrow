@@ -1,5 +1,6 @@
 import { Extension } from '@tiptap/core';
 import type { Editor, Range } from '@tiptap/core';
+import type { ResolvedPos } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import Suggestion, { exitSuggestion } from '@tiptap/suggestion';
 import {
@@ -128,6 +129,10 @@ function isNamedControlItem(item: Pick<MenuItem, 'id'>): boolean {
   return NAMED_CONTROL_ITEM_IDS.has(item.id);
 }
 
+function isCalculatedResultItem(item: Pick<MenuItem, 'id'>): boolean {
+  return item.id === 'calculatedResult';
+}
+
 function namedControlItem(
   id: string,
   type: NamedControlType,
@@ -150,6 +155,40 @@ function namedControlItem(
         .insertContent({
           type: 'namedControl',
           attrs: { controlId, pageId, label: t(namedControlNameKeys[type]), provisional: true },
+        })
+        .run();
+    },
+  };
+}
+
+function calculatedResultItem(): BlockItem {
+  return {
+    id: 'calculatedResult',
+    title: 'Formula result',
+    description: 'Insert an inline formula and show its calculated value.',
+    icon: Sigma,
+    keywords: 'formula result calculation inline value expression',
+    run: (editor, range, options) => {
+      const pageId = options.hostPageId;
+      if (
+        !pageId ||
+        !options.canCreateNamedControl?.(editor, pageId) ||
+        !calculatedResultRangeEligible(editor, range)
+      )
+        return;
+      chain(editor, range)
+        .insertContent({
+          type: 'calculatedResult',
+          attrs: {
+            resultId: newId(),
+            pageId,
+            name: '',
+            formula: '',
+            bindings: [],
+            outputType: 'auto',
+            format: {},
+            provisional: true,
+          },
         })
         .run();
     },
@@ -647,6 +686,7 @@ export const BLOCK_ITEMS: BlockItem[] = [
     'Insert a named related record field',
     'control relation database table record row reference link default clear reset',
   ),
+  calculatedResultItem(),
 ];
 
 export function getLocalizedBlocks(): BlockItem[] {
@@ -718,6 +758,7 @@ const SECTIONS: Array<[string, string[], TranslationKey]> = [
       'canvas',
       'inlineCanvas',
       'namedControl',
+      'calculatedResult',
     ],
     'slash.sections.pagesAndData',
   ],
@@ -768,9 +809,17 @@ export function filterBlocks(query: string): BlockItem[] {
     .map((entry) => entry.item);
 }
 
-export const slashItems = (query: string, canCreateNamedControl = true): MenuItem[] => {
+export const slashItems = (
+  query: string,
+  canCreateNamedControl = true,
+  canCreateCalculatedResult = canCreateNamedControl,
+): MenuItem[] => {
   if (query.length > 40 || /^\s|\s{2}/.test(query)) return [];
-  const matches = filterBlocks(query).filter((item) => canCreateNamedControl || !isNamedControlItem(item));
+  const matches = filterBlocks(query).filter(
+    (item) =>
+      (isNamedControlItem(item) ? canCreateNamedControl : true) &&
+      (isCalculatedResultItem(item) ? canCreateCalculatedResult : true),
+  );
   const visible = matches.slice(0, 40);
   const namedControl = canCreateNamedControl ? matches.find(isNamedControlItem) : undefined;
   return namedControl && !visible.some(isNamedControlItem) ? [...visible, namedControl] : visible;
@@ -784,6 +833,26 @@ export function namedControlEligible(editor: Editor, pageId: PageId | undefined)
   if (!canInsertPageEditorTarget(editor, peer)) return false;
   const page = peer.session.getState().pages[pageId];
   return Boolean(page && page.kind !== 'database' && page.kind !== 'canvas');
+}
+
+export function calculatedResultRangeEligible(editor: Editor, range: Range): boolean {
+  if (editor.isDestroyed) return false;
+  const $from = editor.state.doc.resolve(range.from);
+  const $to = editor.state.doc.resolve(range.to);
+  return (
+    $from.parent === $to.parent &&
+    $from.parent.isTextblock &&
+    !hasTableCellAncestor($from) &&
+    !hasTableCellAncestor($to)
+  );
+}
+
+function hasTableCellAncestor($pos: ResolvedPos): boolean {
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const name = $pos.node(depth).type.name;
+    if (name === 'tableCell' || name === 'tableHeader') return true;
+  }
+  return false;
 }
 
 function namedControlHostContextEligible(editor: Editor, pageId: PageId | undefined): boolean {
@@ -811,6 +880,10 @@ export const SlashCommand = Extension.create<SlashOptions>({
     const options = this.options;
     const canCreateControl = () => namedControlEligible(this.editor, options.hostPageId);
     const canOfferControl = () => namedControlContextEligible(this.editor, options.hostPageId);
+    const canCreateCalculatedResult = () =>
+      canCreateControl() && calculatedResultRangeEligible(this.editor, this.editor.state.selection);
+    const canOfferCalculatedResult = () =>
+      canOfferControl() && calculatedResultRangeEligible(this.editor, this.editor.state.selection);
     const subscribeToContextChanges = (listener: () => void) => {
       const peer = pageEditorInsertionPeerFor(this.editor);
       const unsubscribeWorkspace = subscribeWorkspaceSession(listener);
@@ -835,7 +908,7 @@ export const SlashCommand = Extension.create<SlashOptions>({
           if (!state?.active || !state.range || canCreateControl()) return false;
           const query = view.state.doc.textBetween(state.range.from + 1, state.range.to, ' ');
           const includesNamedControl = slashItems(query, true).some(isNamedControlItem);
-          const hasOtherActions = slashItems(query, false).length > 0;
+          const hasOtherActions = slashItems(query, false, false).length > 0;
           if (!includesNamedControl || hasOtherActions) return false;
           exitSuggestion(view, pluginKey);
           return false;
@@ -859,7 +932,11 @@ export const SlashCommand = Extension.create<SlashOptions>({
           // Keep a matching query active while the page draft catches up, but
           // only expose page-only actions from the active editable page peer.
           return (
-            slashItems(state.doc.textBetween(range.from + 1, range.to, ' '), canOfferControl()).length > 0
+            slashItems(
+              state.doc.textBetween(range.from + 1, range.to, ' '),
+              canOfferControl(),
+              canOfferCalculatedResult(),
+            ).length > 0
           );
         },
         items: async ({ query, signal }) => {
@@ -867,10 +944,11 @@ export const SlashCommand = Extension.create<SlashOptions>({
           // the page coordinator's draft. Yield one microtask, then evaluate the live peer/context.
           await Promise.resolve();
           if (signal.aborted) return [];
-          return slashItems(query, canCreateControl());
+          return slashItems(query, canCreateControl(), canCreateCalculatedResult());
         },
         command: ({ editor, range, props }) => {
           if (isNamedControlItem(props) && !canCreateControl()) return;
+          if (isCalculatedResultItem(props) && !canCreateCalculatedResult()) return;
           const item = BLOCK_ITEMS.find((candidate) => candidate.id === props.id);
           item?.run(editor, range, {
             ...options,
@@ -882,17 +960,20 @@ export const SlashCommand = Extension.create<SlashOptions>({
           () => t('slash.menu.noMatchingBlocks'),
           'insert',
           {
-            isItemCurrent: (item) => !isNamedControlItem(item) || canCreateControl(),
+            isItemCurrent: (item) =>
+              (isNamedControlItem(item) ? canCreateControl() : true) &&
+              (isCalculatedResultItem(item) ? canCreateCalculatedResult() : true),
             subscribeToContextChanges,
             dismissSuggestion: (editor) => exitSuggestion(editor.view, pluginKey),
             shouldDismiss: (suggestion) =>
               slashItems(suggestion.query, true).some(isNamedControlItem) &&
               slashItems(suggestion.query, false).length === 0 &&
               !namedControlHostContextEligible(this.editor, options.hostPageId),
-            refreshItemsForContext: (suggestion) => slashItems(suggestion.query, canCreateControl()),
+            refreshItemsForContext: (suggestion) =>
+              slashItems(suggestion.query, canCreateControl(), canCreateCalculatedResult()),
             hideEmpty: (suggestion) =>
               slashItems(suggestion.query, true).some(isNamedControlItem) &&
-              slashItems(suggestion.query, false).length === 0 &&
+              slashItems(suggestion.query, false, false).length === 0 &&
               !canCreateControl(),
           },
         ),

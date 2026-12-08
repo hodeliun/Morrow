@@ -349,7 +349,8 @@ export async function runTemplateBatch(input: TemplateBatchInput): Promise<Resul
   const capturedSession = getSession();
   const generation = sessionGeneration;
   const prior = capturedSession.getState();
-  const before = propertySnapshots(input.commands);
+  const commands = input.commands.map(withNoteDefaults);
+  const before = propertySnapshots(commands);
   let flushed = await capturedSession.flush();
   while (!flushed && capturedSession.queue.status.state !== 'error' && capturedSession.queue.hasPending())
     flushed = await capturedSession.flush();
@@ -361,40 +362,49 @@ export async function runTemplateBatch(input: TemplateBatchInput): Promise<Resul
     return { ok: false, error };
   }
 
-  const result = capturedSession.applyTemplateBatch(input);
+  const result = capturedSession.applyTemplateBatch({ ...input, commands });
   if (!result.ok) {
     toast(result.error, { tone: 'error' });
     return result;
   }
   recordHistory(capturedSession, generation, before, [], result.value);
-  runAutomations(prior, result.value, input.commands);
+  runAutomations(prior, result.value, commands);
   return result;
 }
 
 function withNoteDefaults(command: Command): Command {
-  if (
-    command.type !== 'page.create' ||
-    (command.kind !== undefined && command.kind !== 'page') ||
-    command.noteStyle !== undefined ||
-    noteStyleValue(command.extra ?? {}) !== undefined
-  )
-    return command;
+  if (command.type !== 'page.create' || (command.kind !== undefined && command.kind !== 'page')) return command;
   const preferences = getPreferences();
-  if (!preferences.defaultNoteStyle) return command;
+  let next = command;
+  const hasResultBackgroundInExtra = Object.keys(command.extra ?? {}).some(
+    (key) => key.toLowerCase() === 'morrowcalculatedresultbackground',
+  );
+  if (
+    command.calculatedResultBackground === undefined &&
+    !hasResultBackgroundInExtra &&
+    !preferences.defaultCalculatedResultBackground
+  ) {
+    next = { ...next, calculatedResultBackground: preferences.defaultCalculatedResultBackground };
+  }
+  if (command.noteStyle !== undefined || noteStyleValue(command.extra ?? {}) !== undefined) return next;
+  if (!preferences.defaultNoteStyle) return next;
   const parent = command.parentId ? getState().pages[command.parentId] : undefined;
-  if (parent?.kind === 'database') return command;
-  return { ...command, noteStyle: preferences.defaultNoteStyle };
+  if (parent?.kind === 'database') return next;
+  const defaultStyle = { ...preferences.defaultNoteStyle };
+  delete defaultStyle.formulaResultBackground;
+  return { ...next, noteStyle: defaultStyle };
 }
 
 /** Runs one structural row batch without adding a partial property-only Ctrl+Z entry. */
 export function runRowCommands(commands: Command[]): Result<WorkspaceState> {
+  const prepared = commands.map(withNoteDefaults);
   const prior = getState();
-  const result = getSession().executeAll(commands);
+  const result = getSession().executeAll(prepared);
   if (!result.ok) {
     toast(result.error, { tone: 'error' });
     return result;
   }
-  runAutomations(prior, result.value, commands);
+  runAutomations(prior, result.value, prepared);
   return { ok: true, value: getState() };
 }
 
@@ -470,6 +480,7 @@ export async function createSequencedDatabaseRow(
   const capturedSession = getSession();
   const generation = sessionGeneration;
   const isCurrent = () => isCurrentWorkspaceSession(capturedSession, generation);
+  const preparedCommand = withNoteDefaults(command) as Extract<Command, { type: 'page.create' }>;
   const guardedResolveIndex = resolveIndex
     ? (state: WorkspaceState) => (isCurrent() ? resolveIndex(state) : null)
     : undefined;
@@ -485,9 +496,9 @@ export async function createSequencedDatabaseRow(
       }
     : undefined;
   const result = await capturedSession.createSequencedDatabaseRow(
-    command,
+    preparedCommand,
     (before, after) => {
-      if (isCurrent()) runAutomations(before, after, [command]);
+      if (isCurrent()) runAutomations(before, after, [preparedCommand]);
     },
     guardedResolveIndex,
     guardedOnStaged,

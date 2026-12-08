@@ -327,6 +327,9 @@ export class WorkspaceSession {
       lineHeight: input.style.lineHeight,
       blockSpacing: input.style.blockSpacing,
       width: input.style.width,
+      ...(input.style.formulaResultBackground !== undefined
+        ? { formulaResultBackground: input.style.formulaResultBackground }
+        : {}),
     };
     if (expectedRevision !== this.noteStyleRevision(pageId))
       return noteStyleFailure('stale-revision', 'This note changed while its style editor was open. Reopen it to review the latest version.');

@@ -92,6 +92,12 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 // fills safe defaults for missing optional fields, rejects records without a usable id
 export function normalizePage(raw: unknown): PageMeta | null {
   if (!isRecord(raw) || typeof raw.id !== 'string' || !ID_PATTERN.test(raw.id)) return null;
+  if (
+    raw.calculatedResultBackground !== undefined &&
+    raw.calculatedResultBackground !== null &&
+    typeof raw.calculatedResultBackground !== 'boolean'
+  )
+    return null;
   const controls = normalizeNamedControls(raw.controls);
   if (!controls) return null;
   const num = (value: unknown, fallback: number) =>
@@ -129,6 +135,9 @@ export function normalizePage(raw: unknown): PageMeta | null {
     database: normalizeDatabase(raw.database),
     cover: validCover(raw.cover),
     encrypted: raw.encrypted === true,
+    ...(typeof raw.calculatedResultBackground === 'boolean'
+      ? { calculatedResultBackground: raw.calculatedResultBackground }
+      : {}),
   };
 }
 

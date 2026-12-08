@@ -10,6 +10,8 @@ export interface NoteStyle {
   lineHeight: number;
   blockSpacing: number;
   width: NoteStyleWidth;
+  /** Whether inline formula results use the note's background accent; missing legacy values mean enabled. */
+  formulaResultBackground?: boolean;
 }
 
 export const DEFAULT_NOTE_STYLE: NoteStyle = {
@@ -18,7 +20,16 @@ export const DEFAULT_NOTE_STYLE: NoteStyle = {
   lineHeight: 1.68,
   blockSpacing: 9,
   width: 'comfortable',
+  formulaResultBackground: true,
 };
+
+/** T29 legacy pages default to a visible background; a newer per-note override wins. */
+export function resolveFormulaResultBackground(
+  noteOverride: boolean | undefined,
+  legacyPageChoice: boolean | null | undefined,
+): boolean {
+  return noteOverride ?? legacyPageChoice ?? true;
+}
 
 const NOTE_STYLE_FIELDS = ['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width'] as const;
 
@@ -38,14 +49,20 @@ export function isValidNoteStyle(value: unknown): value is NoteStyle {
     Number.isFinite(value.blockSpacing) &&
     value.blockSpacing >= 0 &&
     value.blockSpacing <= 40 &&
-    ['comfortable', 'wide', 'full'].includes(value.width as string)
+    ['comfortable', 'wide', 'full'].includes(value.width as string) &&
+    (value.formulaResultBackground === undefined || typeof value.formulaResultBackground === 'boolean')
   );
 }
 
-/** Validates an API input with exactly the five fields this version owns. */
+/** Validates an API input with exactly the style fields this version owns. */
 export function isValidNoteStyleInput(value: unknown): value is NoteStyle {
-  if (!isRecord(value) || Reflect.ownKeys(value).length !== NOTE_STYLE_FIELDS.length) return false;
-  for (const field of NOTE_STYLE_FIELDS) {
+  if (!isRecord(value)) return false;
+  const allowedFields = new Set<string>([...NOTE_STYLE_FIELDS, 'formulaResultBackground']);
+  const keys = Reflect.ownKeys(value);
+  if (keys.some((key) => typeof key !== 'string' || !allowedFields.has(key))) return false;
+  if (NOTE_STYLE_FIELDS.some((field) => !keys.includes(field))) return false;
+  for (const field of [...NOTE_STYLE_FIELDS, 'formulaResultBackground'] as const) {
+    if (field === 'formulaResultBackground' && !Object.hasOwn(value, field)) continue;
     const descriptor = Object.getOwnPropertyDescriptor(value, field);
     if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) return false;
   }
@@ -65,6 +82,9 @@ export function projectNoteStyle(value: unknown): NoteStyle | null {
     width: ['comfortable', 'wide', 'full'].includes(value.width as string)
       ? (value.width as NoteStyleWidth)
       : DEFAULT_NOTE_STYLE.width,
+    ...(typeof value.formulaResultBackground === 'boolean'
+      ? { formulaResultBackground: value.formulaResultBackground }
+      : {}),
   };
 }
 
@@ -73,7 +93,7 @@ export function noteStyleValue(extra: Readonly<Record<string, unknown>>): unknow
   return key === undefined ? undefined : extra[key];
 }
 
-/** Merges the five owned fields and refuses an unknown non-object representation. */
+/** Merges owned style fields and refuses an unknown non-object representation. */
 export function mergeNoteStyleExtra(
   extra: Readonly<Record<string, unknown>>,
   style: NoteStyle,
@@ -87,7 +107,7 @@ export function mergeNoteStyleExtra(
   return { ...extra, [key]: nextStyle };
 }
 
-/** Defaults used by the earlier per-note editor, before all five fields were configurable. */
+/** Defaults used by the earlier per-note editor. Legacy formula-background values remain enabled. */
 export function legacyNoteStyle(font: NoteStyleFont, width: BasePageWidth): NoteStyle {
   if (font === 'serif') return { font, fontSize: 18, lineHeight: 1.7, blockSpacing: 10, width };
   if (font === 'mono') return { font, fontSize: 14.5, lineHeight: 1.75, blockSpacing: 8, width };
