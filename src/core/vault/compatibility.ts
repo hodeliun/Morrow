@@ -4,9 +4,22 @@ import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
 import { validPageIcon } from '../icons';
-import { markdownHrefPath, markdownToDoc } from '../markdown/parse';
+import { markdownHrefPath, markdownToDoc, parseToggleSummaryInline } from '../markdown/parse';
 import { imageMarkerFromMetadata, isRepresentableLegacyImageMarker } from '../markdown/imageMarker';
-import { toggleLevel } from '../markdown/serialize';
+import { parseHexHeadingBackgroundMarker } from '../markdown/blockBackground';
+import {
+  formatToggleBoundaryMarker,
+  parseToggleBoundaryMarker,
+} from '../markdown/toggleBoundary';
+import {
+  classifyDetailsHtmlBlock,
+  inspectToggleMarkup,
+  isSupportedDetailsTag,
+  isSupportedSummaryTag,
+  readToggleSummaryHeader,
+  toggleExtensionAttributeNames,
+} from '../markdown/toggleSummary';
+import type { ToggleHtmlTag } from '../markdown/toggleSummary';
 import {
   COLORS,
   DURATION_UNITS,
@@ -1539,7 +1552,12 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
   const viewIds = new Set<string>();
   const allowedViewMarkers = new Map<string, number>();
   const allowedImageMarkers = new Map<string, number>();
+  const allowedHeadingBackgroundMarkers = new Map<string, number>();
+  const expectedHeadingBackgrounds = new Map<string, number>();
+  const allowedToggleBoundaryMarkers = new Map<string, number>();
+  const expectedToggleBoundaries = new Map<string, number>();
   for (const token of markerTokens(body)) {
+    const standaloneComments = token.type === 'html_block' ? standaloneHtmlComments(token.content) : null;
     const markers = /<!--[ \t\r\n]*morrow:([a-z][\w-]*)/gi;
     let match: RegExpExecArray | null;
     while ((match = markers.exec(token.content))) {
@@ -1550,7 +1568,13 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       const comment = token.content.slice(commentStart, commentEnd + 3).trim();
-      if (token.type !== 'html_block' || token.content.trim() !== comment || token.invalidListPosition) {
+      if (
+        token.type !== 'html_block' ||
+        !standaloneComments ||
+        standaloneComments.some((candidate) => !/<!--[ \t\r\n]*morrow:/i.test(candidate)) ||
+        !standaloneComments.includes(comment) ||
+        token.invalidListPosition
+      ) {
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       if (markerName === 'image') {
@@ -1558,6 +1582,32 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
           return 'The page contains a Morrow block marker this version cannot safely edit.';
         }
         allowedImageMarkers.set(comment, (allowedImageMarkers.get(comment) ?? 0) + 1);
+        continue;
+      }
+      if (markerName === 'block-background') {
+        const color = parseHexHeadingBackgroundMarker(comment);
+        if (
+          !color ||
+          token.type !== 'html_block' ||
+          token.invalidListPosition ||
+          !token.followingHeading
+        ) {
+          return 'The page contains a Morrow block marker this version cannot safely edit.';
+        }
+        allowedHeadingBackgroundMarkers.set(
+          comment,
+          (allowedHeadingBackgroundMarkers.get(comment) ?? 0) + 1,
+        );
+        expectedHeadingBackgrounds.set(color, (expectedHeadingBackgrounds.get(color) ?? 0) + 1);
+        continue;
+      }
+      if (markerName === 'toggle-boundary') {
+        const boundary = parseToggleBoundaryMarker(comment);
+        if (!boundary || token.invalidListPosition || !token.followingHeading) {
+          return 'The page contains a Morrow block marker this version cannot safely edit.';
+        }
+        allowedToggleBoundaryMarkers.set(comment, (allowedToggleBoundaryMarkers.get(comment) ?? 0) + 1);
+        expectedToggleBoundaries.set(comment, (expectedToggleBoundaries.get(comment) ?? 0) + 1);
         continue;
       }
       if (markerName !== 'polaris-dados-view') {
@@ -1576,15 +1626,32 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
     if (!marker.closed) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
-    const allowedMarkers = marker.name === 'image' ? allowedImageMarkers : allowedViewMarkers;
-    if (marker.name !== 'image' && marker.name !== 'polaris-dados-view') {
+    const allowedMarkers =
+      marker.name === 'image'
+        ? allowedImageMarkers
+        : marker.name === 'block-background'
+          ? allowedHeadingBackgroundMarkers
+          : marker.name === 'toggle-boundary'
+            ? allowedToggleBoundaryMarkers
+          : allowedViewMarkers;
+    if (
+      marker.name !== 'image' &&
+      marker.name !== 'polaris-dados-view' &&
+      marker.name !== 'block-background' &&
+      marker.name !== 'toggle-boundary'
+    ) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
     const remaining = allowedMarkers.get(marker.comment) ?? 0;
     if (remaining === 0) return 'The page contains a Morrow block marker this version cannot safely edit.';
     allowedMarkers.set(marker.comment, remaining - 1);
   }
-  if (viewIds.size > 0 || allowedImageMarkers.size > 0) {
+  if (
+    viewIds.size > 0 ||
+    allowedImageMarkers.size > 0 ||
+    allowedHeadingBackgroundMarkers.size > 0 ||
+    allowedToggleBoundaryMarkers.size > 0
+  ) {
     let parsed: DocNode;
     try {
       parsed = markdownToDoc(body);
@@ -1596,10 +1663,28 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
     }
     const parsedViewIds: string[] = [];
     const remainingImageMarkers = new Map(expectedImageMarkers);
+    const parsedHeadingBackgrounds = new Map<string, number>();
+    const parsedToggleBoundaries = new Map<string, number>();
     let invalidImageMarker = false;
     walk(parsed, (node) => {
       if (node.type === 'polarisDadosView' && typeof node.attrs?.viewId === 'string') {
         parsedViewIds.push(node.attrs.viewId);
+      }
+      if (
+        node.type === 'heading' &&
+        typeof node.attrs?.backgroundColor === 'string' &&
+        /^#[\da-f]{6}$/i.test(node.attrs.backgroundColor)
+      ) {
+        const color = node.attrs.backgroundColor.toLowerCase();
+        parsedHeadingBackgrounds.set(color, (parsedHeadingBackgrounds.get(color) ?? 0) + 1);
+      }
+      if (node.type === 'heading' && node.attrs?.toggleBoundary !== undefined && node.attrs.toggleBoundary !== null) {
+        const marker = formatToggleBoundaryMarker(node.attrs.toggleBoundary);
+        if (!marker) {
+          invalidImageMarker = true;
+          return;
+        }
+        parsedToggleBoundaries.set(marker, (parsedToggleBoundaries.get(marker) ?? 0) + 1);
       }
       if (node.type !== 'image' || !isRecord(node.attrs?.markerMetadata)) return;
       const metadata = node.attrs.markerMetadata;
@@ -1629,7 +1714,15 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
       parsedViewIds.length !== viewIds.size ||
       parsedViewIds.some((viewId) => !viewIds.has(viewId)) ||
       invalidImageMarker ||
-      [...remainingImageMarkers.values()].some((count) => count !== 0)
+      [...remainingImageMarkers.values()].some((count) => count !== 0) ||
+      [...expectedHeadingBackgrounds].some(
+        ([color, count]) => parsedHeadingBackgrounds.get(color) !== count,
+      ) ||
+      [...parsedHeadingBackgrounds].some(
+        ([color, count]) => expectedHeadingBackgrounds.get(color) !== count,
+      ) ||
+      [...expectedToggleBoundaries].some(([marker, count]) => parsedToggleBoundaries.get(marker) !== count) ||
+      [...parsedToggleBoundaries].some(([marker, count]) => expectedToggleBoundaries.get(marker) !== count)
     ) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
@@ -1638,7 +1731,12 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
   const columnLayout = columnLayoutIssue(body);
   if (columnLayout.issue) return columnLayout.issue;
 
-  const toggleIssue = toggleMarkupIssue(body);
+  let supportedToggleSummaryBackgrounds = 0;
+  let supportedToggleSummaryFormats = 0;
+  const toggleIssue = toggleMarkupIssue(body, (name) => {
+    if (name === 'data-block-background') supportedToggleSummaryBackgrounds++;
+    if (name === 'data-morrow-summary-format') supportedToggleSummaryFormats++;
+  });
   if (toggleIssue) return toggleIssue;
 
   const activeMarkup = htmlMarkupFromMarkdown(body);
@@ -1650,9 +1748,22 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
     (markup, encoded: string) => (decodeInlineFormulaAttrs(encoded) ? ' '.repeat(markup.length) : markup),
   );
   const widthAttributeCount = countHtmlAttributes(withoutKnownInlineMarkers, /\sdata-widths\b/i);
+  const blockBackgroundAttributeCount = countHtmlAttributes(
+    withoutKnownInlineMarkers,
+    /\sdata-block-background\b/i,
+  );
+  const summaryFormatAttributeCount = countHtmlAttributes(
+    withoutKnownInlineMarkers,
+    /\sdata-morrow-summary-format\b/i,
+  );
+  const withoutSupportedSummaryFormats = withoutKnownInlineMarkers.replace(
+    /\sdata-morrow-summary-format\s*=\s*(?:(["'])markdown\1|markdown(?=[\s/>]))/gi,
+    (markup) => ' '.repeat(markup.length),
+  );
   if (
-    hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-morrow-[\w-]+\b/i) ||
-    hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-block-background\b/i) ||
+    hasHtmlAttribute(withoutSupportedSummaryFormats, /\sdata-morrow-[\w-]+\b/i) ||
+    blockBackgroundAttributeCount !== supportedToggleSummaryBackgrounds ||
+    summaryFormatAttributeCount !== supportedToggleSummaryFormats ||
     widthAttributeCount !== columnLayout.widthsAttributeCount ||
     hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-block-id\b/i)
   ) {
@@ -1662,7 +1773,14 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
   return null;
 }
 
-function toggleMarkupIssue(body: string): string | null {
+function standaloneHtmlComments(source: string): string[] | null {
+  const comments = [...source.matchAll(/<!--[\s\S]*?-->/g)].map((match) => match[0]);
+  if (comments.length === 0) return null;
+  const remainder = source.replace(/<!--[\s\S]*?-->/g, '').trim();
+  return remainder ? null : comments;
+}
+
+function toggleMarkupIssue(body: string, onSupportedSummaryAttribute?: (name: string) => void): string | null {
   const tokens = markerMarkdown.parse(body, {});
   let openToggles = 0;
 
@@ -1679,43 +1797,124 @@ function toggleMarkupIssue(body: string): string | null {
     if (token.type !== 'html_block') continue;
 
     const html = token.content.trim();
-    if (openToggles === 0 && isSelfContainedOrdinaryDivTree(html)) continue;
-
-    const detailsOpen = /^<details\b([^>]*)>/i.exec(html);
-    if (detailsOpen) {
-      const attrs = detailsOpen[1]!.trim();
-      if (attrs !== '' && !/^open$/i.test(attrs)) {
-        return 'A details block uses attributes this version cannot safely preserve.';
-      }
-      const summary = /<summary\b([^>]*)>([\s\S]*?)<\/summary>/i.exec(html);
-      if (summary) {
-        if (summary[1]!.trim() !== '') {
-          return 'A toggle summary uses attributes this version cannot safely preserve.';
-        }
-        const inner = summary[2]!;
-        const heading = /^\s*<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>\s*$/i.exec(inner);
-        if (heading) {
-          if (heading[2]!.trim() !== '' || !toggleLevel(Number(heading[1]))) {
-            return 'A toggle heading uses attributes this version cannot safely preserve.';
-          }
-          if (/<[^>]+>/.test(heading[3]!)) {
-            return 'A toggle summary uses inline HTML this version cannot safely preserve.';
-          }
-        } else if (/<[^>]+>/.test(inner)) {
-          return 'A toggle summary uses inline HTML this version cannot safely preserve.';
-        }
-      }
-      const after = html.slice(summary ? summary.index + summary[0].length : detailsOpen[0].length);
-      const closed = /<\/details>\s*$/i.test(after);
-      if (!closed) openToggles++;
+    const inspected = inspectToggleMarkup(html);
+    if (
+      openToggles === 0 &&
+      inspected.detailsTags.length === 0 &&
+      inspected.summaryTags.length === 0 &&
+      isSelfContainedOrdinaryDivTree(html)
+    ) {
       continue;
     }
 
-    if (/^<\/details>/i.test(html)) {
-      if (openToggles > 0) openToggles--;
-      if (html.replace(/^<\/details\s*>/i, '').trim() !== '') {
+    const directStructure = classifyDetailsHtmlBlock(html, false);
+    const structure =
+      directStructure.kind !== 'raw'
+        ? directStructure
+        : openToggles > 0 && inspected.detailsTags.length === 0
+          ? classifyDetailsHtmlBlock(html, true)
+          : directStructure;
+
+    if (structure.kind === 'raw') {
+      if (inspected.detailsTags.length > 0 || inspected.summaryTags.length > 0) {
+        return 'Toggle HTML must be a direct details block this version can safely preserve.';
+      }
+      continue;
+    }
+
+    if (structure.kind === 'close') {
+      if (openToggles === 0) continue;
+      if (html.slice(structure.close.end).trim()) {
         return 'A toggle close tag has trailing HTML this version cannot safely preserve.';
       }
+      openToggles--;
+      continue;
+    }
+
+    const header = readToggleSummaryHeader(html);
+    if (inspected.summaryTags.length > 0 && !header) {
+      return 'A toggle summary is not in a structure this version can safely preserve.';
+    }
+    if (structure.close && html.slice(structure.close.end).trim()) {
+      return 'A toggle close tag has trailing HTML this version cannot safely preserve.';
+    }
+    for (const details of inspected.detailsTags) {
+      if (!isSupportedDetailsTag(details)) {
+        return 'A details block uses attributes this version cannot safely preserve.';
+      }
+    }
+    const representedSummaries = new Set<number>();
+    for (const candidate of inspected.headers) {
+      representedSummaries.add(candidate.summary.start);
+      if (!candidate.supported || !isSupportedSummaryTag(candidate.summary)) {
+        return 'A toggle summary uses attributes this version cannot safely preserve.';
+      }
+      for (const name of toggleExtensionAttributeNames(candidate.summary)) {
+        onSupportedSummaryAttribute?.(name);
+      }
+      const title = html.slice(candidate.titleStart, candidate.titleEnd);
+      if (!parseToggleSummaryInline(title)) {
+        return 'A toggle summary uses inline HTML or content this version cannot safely preserve.';
+      }
+    }
+    for (const summary of inspected.summaryTags) {
+      if (!representedSummaries.has(summary.start)) {
+        return 'A toggle summary is not in a structure this version can safely preserve.';
+      }
+    }
+    if (!structure.close) openToggles++;
+  }
+
+  if (openToggles !== 0) {
+    return 'A details block is incomplete and cannot be safely preserved.';
+  }
+
+  const sourceMarkup = htmlMarkupFromMarkdown(body);
+  const inspection = inspectToggleMarkup(sourceMarkup);
+  const structureTags = [...inspection.detailsTags, ...inspection.detailsCloseTags].sort(
+    (left, right) => left.start - right.start,
+  );
+  const detailsStack: ToggleHtmlTag[] = [];
+  for (const tag of structureTags) {
+    if (tag.selfClosing || tag.malformed) {
+      return 'A details block uses markup this version cannot safely preserve.';
+    }
+    if (tag.closing) {
+      if (detailsStack.length === 0) return 'A details close tag has no matching opening tag.';
+      detailsStack.pop();
+    } else {
+      detailsStack.push(tag);
+    }
+  }
+  if (detailsStack.length > 0) return 'A details block is incomplete and cannot be safely preserved.';
+
+  if (inspection.detailsTags.length > 0 || inspection.summaryTags.length > 0) {
+    let parsed: DocNode;
+    try {
+      parsed = markdownToDoc(body);
+    } catch {
+      return 'Toggle HTML could not be represented by this version.';
+    }
+    let parsedDetails = 0;
+    let parsedSummaries = 0;
+    let invalidParsedDetails = false;
+    walk(parsed, (node) => {
+      if (node.type !== 'details') return;
+      parsedDetails++;
+      const summary = node.content?.[0];
+      const content = node.content?.[1];
+      if (summary?.type !== 'detailsSummary' || content?.type !== 'detailsContent' || node.content?.length !== 2) {
+        invalidParsedDetails = true;
+        return;
+      }
+      parsedSummaries++;
+    });
+    if (
+      invalidParsedDetails ||
+      parsedDetails !== inspection.detailsTags.length ||
+      parsedSummaries !== inspection.summaryTags.length
+    ) {
+      return 'Toggle HTML is not fully consumed by a representable details structure.';
     }
   }
   return null;
@@ -2119,6 +2318,7 @@ interface MarkerToken {
   content: string;
   invalidListPosition: boolean;
   standaloneImage: boolean;
+  followingHeading: boolean;
 }
 
 function markerTokens(body: string, depth = 0, invalidListAncestor = false): MarkerToken[] {
@@ -2168,12 +2368,24 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
         following[2]!.type === 'paragraph_close';
       if (nested) {
         if (/<!--[ \t\r\n]*morrow:/i.test(nested.outside)) {
-          found.push({ type: token.type, content: token.content, invalidListPosition, standaloneImage: false });
+          found.push({
+            type: token.type,
+            content: token.content,
+            invalidListPosition,
+            standaloneImage: false,
+            followingHeading: false,
+          });
         } else {
           found.push(...markerTokens(nested.body, depth + 1, invalidListPosition));
         }
       } else {
-        found.push({ type: token.type, content: token.content, invalidListPosition, standaloneImage });
+        found.push({
+          type: token.type,
+          content: token.content,
+          invalidListPosition,
+          standaloneImage,
+          followingHeading: followingTokenIsHeading(tokens, index + 1),
+        });
       }
     }
     if (
@@ -2192,12 +2404,28 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
             content: child.content,
             invalidListPosition: invalidListAncestor || listItems.some((item) => !item.leadingParagraph),
             standaloneImage: false,
+            followingHeading: false,
           });
         }
       }
     }
   }
   return found;
+}
+
+function followingTokenIsHeading(tokens: Array<{ type: string; content: string }>, start: number): boolean {
+  for (let index = start; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.type === 'heading_open') return true;
+    if (
+      token.type === 'html_block' &&
+      standaloneHtmlComments(token.content)?.every((comment) => /<!--[ \t\r\n]*morrow:/i.test(comment))
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 function nestedHtmlMarkdown(source: string): { body: string; outside: string } | null {

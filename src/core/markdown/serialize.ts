@@ -8,6 +8,8 @@ import { imageWidthPercent } from '../imageSizing';
 import { imageMarkerComment, imageMarkerFromMetadata, legacyImageMarkerHasWidth } from './imageMarker';
 import { encodeInlineFormulaAttrs } from '../inlineFormula';
 import { validPageIcon } from '../icons';
+import { formatHexHeadingBackgroundMarker } from './blockBackground';
+import { formatToggleBoundaryMarker } from './toggleBoundary';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
@@ -78,6 +80,16 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
     const text = isEmptyParagraph(node) ? '<br>' : block(node, options);
     if (text === null) continue;
     const background = blockBackground(node);
+    const headingBackgroundMarker =
+      node.type === 'heading' ? formatHexHeadingBackgroundMarker(node.attrs?.backgroundColor) : null;
+    const toggleBoundaryMarker =
+      node.type === 'heading' ? formatToggleBoundaryMarker(node.attrs?.toggleBoundary) : null;
+    if (node.type === 'heading' && node.attrs?.backgroundColor != null && !background && !headingBackgroundMarker) {
+      throw new TypeError('Heading backgrounds require a palette color or six-digit HEX value.');
+    }
+    if (node.type === 'heading' && node.attrs?.toggleBoundary != null && !toggleBoundaryMarker) {
+      throw new TypeError('Toggle restoration boundaries require valid state, block count, and fingerprint data.');
+    }
     const imageMarker =
       node.type === 'image'
         ? imageMarkerFromMetadata(node.attrs?.markerMetadata, node.attrs ?? {})
@@ -85,6 +97,8 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
     const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption.trim() : '';
     const notes = [
       ...(background ? [BACKGROUND_COMMENT(background)] : []),
+      ...(headingBackgroundMarker ? [headingBackgroundMarker] : []),
+      ...(toggleBoundaryMarker ? [toggleBoundaryMarker] : []),
       ...(node.type === 'orderedList' && node.attrs?.type === 'a' ? [LETTERS_COMMENT] : []),
       ...(node.type === 'paragraph' && node.attrs?.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
       ...(node.type === 'codeBlock' && node.attrs?.preview === true ? [PREVIEW_COMMENT] : []),
@@ -225,14 +239,34 @@ function block(node: DocNode, options: SerializeOptions): string | null {
     }
     case 'details': {
       const [summary, content] = node.content ?? [];
-      const text = summary ? escapeHtml(inline(summary.content ?? [], options)) : '';
+      const text = summary ? inline(summary.content ?? [], options) : '';
       // a toggle heading wraps its title in a heading tag, which browsers and other apps show as one
       const level = toggleLevel(summary?.attrs?.level);
       const title = level ? `<h${level}>${text}</h${level}>` : text;
+      if (
+        summary?.content?.some(
+          (child) =>
+            (child.type !== 'text' && child.type !== 'pageLink') ||
+            (child.type === 'pageLink' && child.attrs?.embed === true),
+        )
+      ) {
+        throw new TypeError('Toggle summaries can contain only text and non-embedded page links.');
+      }
+      const summaryBackground = toggleSummaryHexBackground(summary?.attrs?.backgroundColor);
+      if (summary?.attrs?.backgroundColor != null && !summaryBackground) {
+        throw new TypeError('Toggle summary backgrounds require a six-digit HEX color.');
+      }
+      const summaryBackgroundAttribute = summaryBackground
+        ? ` data-block-background="${summaryBackground}"`
+        : '';
+      const summaryFormatAttribute =
+        summary && (!level || summary.content?.some((child) => child.type !== 'text'))
+          ? ' data-morrow-summary-format="markdown"'
+          : '';
       const body = content ? blocks(content.content ?? [], options) : '';
       // an open toggle is written open, so it is still open when the page comes back
       return `<details${node.attrs?.open === true ? ' open' : ''}>
-<summary>${title}</summary>
+<summary${summaryBackgroundAttribute}${summaryFormatAttribute}>${title}</summary>
 
 ${body}
 
@@ -350,6 +384,10 @@ export function toggleLevel(value: unknown): 1 | 2 | 3 | 4 | 5 | 6 | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6
     ? (value as 1 | 2 | 3 | 4 | 5 | 6)
     : null;
+}
+
+function toggleSummaryHexBackground(value: unknown): string | null {
+  return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
 }
 
 export const HEADER_COLUMN = '<!-- header-column -->';
@@ -612,10 +650,6 @@ function codeSpan(text: string): string {
   const fence = '`'.repeat(longestRun(text, '`') + 1);
   const padded = text.startsWith('`') || text.endsWith('`') ? ` ${text} ` : text;
   return `${fence}${padded}${fence}`;
-}
-
-function escapeHtml(text: string): string {
-  return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function escapeHtmlText(text: string): string {

@@ -414,6 +414,245 @@ describe('E003 legacy YAML, Pilot 2.2, native 2.3.0 codecs, and safe refusal', (
     }
   });
 
+  it('opens a colored legacy toggle with a nested Markdown table without writing, then saves and reopens it with IDs', async () => {
+    const path = 'Colored Toggle.md';
+    const source = `<details open>
+<summary data-block-background="#1A2B3C"><h3>Plan **bold**</h3></summary>
+
+| Step | Status |
+| --- | --- |
+| Draft | Ready |
+| Ship | Done |
+
+Keep this anchor ^nested-table-anchor
+
+</details>
+
+Outside neighbor before edit.
+`;
+    const { vault, session, pageIds } = await openObservedVault({ [path]: source });
+    const originalId = pageIds[path]!;
+    const initialSnapshot = snapshotAllFiles(vault);
+    try {
+      expect(await session.flush()).toBe(true);
+      const id = pageIdAt(session, path);
+      expect(id).toBe(originalId);
+      expect(session.unreadable.has(id)).toBe(false);
+      expect(session.protectedReasons.has(id)).toBe(false);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(initialSnapshot);
+
+      const loaded = session.getState().docs[id]!;
+      const toggle = loaded.content?.[0];
+      expect(toggle).toMatchObject({ type: 'details', attrs: { open: true } });
+      expect(toggle?.content?.[0]).toMatchObject({
+        type: 'detailsSummary',
+        attrs: { level: 3, backgroundColor: '#1a2b3c' },
+      });
+      expect(toggle?.content?.[1]?.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+      expect(toggle?.content?.[1]?.content?.[1]?.attrs?.blockId).toBe('nested-table-anchor');
+
+      const updated = {
+        ...loaded,
+        content: (loaded.content ?? []).map((node) =>
+          node.type === 'paragraph' && node.content?.[0]?.text === 'Outside neighbor before edit.'
+            ? { ...node, content: [{ type: 'text' as const, text: 'Outside neighbor after edit.' }] }
+            : node,
+        ),
+      };
+      expect(session.execute({ type: 'page.setDoc', id, doc: updated, now: 80 }).ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      const saved = vault.text(path)!;
+      expect(saved).toContain('<summary data-block-background="#1a2b3c"><h3>Plan **bold**</h3></summary>');
+      expect(saved).toContain('| Draft | Ready |');
+      expect(saved).toContain('Keep this anchor ^nested-table-anchor');
+      expect(saved).toContain('Outside neighbor after edit.');
+      expect(findUnrepresentablePageContent(saved)).toBeNull();
+
+      await session.close();
+      const reopenedResult = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+      if (!reopenedResult.ok) throw new Error(reopenedResult.error);
+      const reopened = reopenedResult.value;
+      try {
+        const reopenedId = pageIdAt(reopened, path);
+        expect(reopenedId).toBe(originalId);
+        expect(reopened.unreadable.has(reopenedId)).toBe(false);
+        expect(reopened.getState().docs[reopenedId]?.content?.[0]).toMatchObject({
+          type: 'details',
+          attrs: { open: true },
+          content: [
+            { type: 'detailsSummary', attrs: { level: 3, backgroundColor: '#1a2b3c' } },
+            { type: 'detailsContent' },
+          ],
+        });
+        const reopenedBody = reopened.getState().docs[reopenedId]?.content?.[0]?.content?.[1];
+        expect(reopenedBody?.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+        expect(reopenedBody?.content?.[1]?.attrs?.blockId).toBe('nested-table-anchor');
+        expect(reopened.getState().docs[reopenedId]?.content?.[1]?.content?.[0]?.text).toBe(
+          'Outside neighbor after edit.',
+        );
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('opens the published Legacy Nested Table wire with its HEX and wiki link without writing, then saves and reopens it', async () => {
+    const path = 'Legacy Nested Table.md';
+    const source = `---
+futureYaml: retained
+---
+
+<details open>
+<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>
+
+| Item | Quantity |
+| :--- | ---: |
+| Alpha | 3 |
+| Beta | 7 |
+
+Within the original details.
+
+</details>
+
+Outside the section.
+`;
+    const { vault, session, pageIds } = await openObservedVault({
+      [path]: source,
+      'Other.md': 'The linked page.\n',
+    });
+    const originalId = pageIds[path]!;
+    const initialSnapshot = snapshotAllFiles(vault);
+    try {
+      expect(await session.flush()).toBe(true);
+      const id = pageIdAt(session, path);
+      const otherId = pageIdAt(session, 'Other.md');
+      expect(id).toBe(originalId);
+      expect(session.unreadable.has(id)).toBe(false);
+      expect(session.protectedReasons.has(id)).toBe(false);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(initialSnapshot);
+
+      const originalDoc = session.getState().docs[id]!;
+      const toggle = originalDoc.content?.[0];
+      const summary = toggle?.content?.[0];
+      const body = toggle?.content?.[1];
+      expect(toggle).toMatchObject({ type: 'details', attrs: { open: true } });
+      expect(summary).toMatchObject({
+        type: 'detailsSummary',
+        attrs: { level: 2, backgroundColor: '#c8eaf4' },
+        content: [
+          { type: 'text', text: 'Legacy ' },
+          { type: 'text', text: 'Folded', marks: [{ type: 'bold' }] },
+          { type: 'text', text: ' ' },
+          { type: 'pageLink', attrs: { id: otherId, alias: 'source note', label: 'source note' } },
+        ],
+      });
+      expect(body?.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+      expect(body?.content?.[0]?.content).toHaveLength(3);
+      expect(originalDoc.content?.[1]?.content?.[0]?.text).toBe('Outside the section.');
+
+      const edited = {
+        ...originalDoc,
+        content: (originalDoc.content ?? []).map((node) =>
+          node.type === 'paragraph' && node.content?.[0]?.text === 'Outside the section.'
+            ? { ...node, content: [{ type: 'text' as const, text: 'Outside the edited section.' }] }
+            : node,
+        ),
+      };
+      expect(session.execute({ type: 'page.setDoc', id, doc: edited, now: 90 }).ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+      const saved = vault.text(path)!;
+      expect(saved).toContain(
+        '<summary data-block-background="#c8eaf4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>',
+      );
+      expect(saved).toContain('| Beta | 7 |');
+      expect(saved).toContain('Outside the edited section.');
+      expect(findUnrepresentablePageContent(saved)).toBeNull();
+
+      await session.close();
+      const reopenedResult = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+      if (!reopenedResult.ok) throw new Error(reopenedResult.error);
+      const reopened = reopenedResult.value;
+      try {
+        const reopenedId = pageIdAt(reopened, path);
+        expect(reopenedId).toBe(originalId);
+        expect(reopened.unreadable.has(reopenedId)).toBe(false);
+        const reopenedToggle = reopened.getState().docs[reopenedId]?.content?.[0];
+        expect(reopenedToggle?.content?.[0]?.attrs).toMatchObject({
+          level: 2,
+          backgroundColor: '#c8eaf4',
+        });
+        expect(reopenedToggle?.content?.[0]?.content?.[3]?.attrs?.id).toBe(otherId);
+        expect(reopenedToggle?.content?.[1]?.content?.map((node) => node.type)).toEqual([
+          'table',
+          'paragraph',
+        ]);
+        expect(reopened.getState().docs[reopenedId]?.content?.[1]?.content?.[0]?.text).toBe(
+          'Outside the edited section.',
+        );
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      if (!session.isClosed) await session.close();
+    }
+  });
+
+  it('protects indirect and unknown toggle markup without changing its source bytes', async () => {
+    const wrapped = `<div>\n<details open>\n<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h2>Wrapped</h2></summary>\n\nBody\n\n</details>\n</div>\n`;
+    const prefixed = `<details open>\nText before summary\n<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h2>Prefixed</h2></summary>\n\nBody\n\n</details>\n`;
+    const unknown = `<details open>\n<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown" data-custom="opaque"><h2>Unknown</h2></summary>\n\nBody\n\n</details>\n`;
+    const nestedOpaque = `<details open>\n<summary><h2>Outer</h2></summary>\n\n<div>\n<details open>\n<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h3>Inner</h3></summary>\n\nNested body.\n\n</details>\n</div>\n\n</details>\n`;
+    const incomplete = `<details open>\n<summary><h2>Incomplete</h2></summary>\n\nBody\n`;
+    for (const [path, source, reason] of [
+      ['Wrapped.md', wrapped, /direct details|toggle html|structure/i],
+      ['Prefixed.md', prefixed, /summary|structure/i],
+      ['Unknown.md', unknown, /summary uses attributes/i],
+      ['Nested opaque.md', nestedOpaque, /toggle html|fully consumed|structure/i],
+      ['Incomplete.md', incomplete, /incomplete|toggle html/i],
+    ] as const) {
+      await expectProtectedSample({
+        files: { [path]: source },
+        protectedPath: path,
+        reason,
+      });
+    }
+  });
+
+  it('keeps an opaque nested toggle protected while a neighboring page still saves', async () => {
+    const path = 'Opaque nested toggle.md';
+    const source = `<details open>\r\n<summary><h2>Outer</h2></summary>\r\n\r\n<div>\r\n<details open>\r\n<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h3>Inner</h3></summary>\r\n\r\nNested body.\r\n\r\n</details>\r\n</div>\r\n\r\n</details>\r\n`;
+    const { vault, session } = await openObservedVault({ [path]: source, 'Neighbor.md': 'Before.\n' });
+    const originalSnapshot = snapshotAllFiles(vault);
+    try {
+      const protectedId = pageIdAt(session, path);
+      const neighborId = pageIdAt(session, 'Neighbor.md');
+      expect(session.unreadable.has(protectedId)).toBe(true);
+      expect(session.protectedReasons.get(protectedId)).toMatch(/toggle html|fully consumed|structure/i);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(originalSnapshot);
+
+      expect(
+        session.execute({
+          type: 'page.setDoc',
+          id: neighborId,
+          doc: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'After.' }] }] },
+          now: 91,
+        }).ok,
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect(vault.text(path)).toBe(source);
+      expect(vault.text('Neighbor.md')).toContain('After.');
+      expect(snapshotAllFiles(vault)[path]?.text).toBe(source);
+    } finally {
+      await session.close();
+    }
+  });
+
   it('opens a schema-12 database carrying displayPropertyId as editable and preserves it across reopen (#369)', async () => {
     const { vault, session } = await openObservedVault({
       [E003_FORMAT12_DATABASE_PATH]: E003_FORMAT12_DATABASE,

@@ -79,7 +79,10 @@ import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { pageIdFromHref } from '../../core/links';
 import { COLORS } from '../../core/model';
-import type { ColorName } from '../../core/model';
+import type { ColorName, DocNode } from '../../core/model';
+import { isToggleBoundary } from '../../core/markdown/toggleBoundary';
+import type { ToggleBoundary } from '../../core/markdown/toggleBoundary';
+import { createToggleBoundary, matchesToggleBoundaryBlocks } from './toggleBoundary';
 import { isImagePath } from '../../core/vault/paths';
 import { validateVaultFilePath } from '../../core/vaultFiles';
 import { formatShortcut } from '../actions';
@@ -955,6 +958,65 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
     intoColumns(editor, pos, pos + node.nodeSize, target.count);
     return;
   }
+  const summary = node.type.name === 'details' && node.firstChild?.type.name === 'detailsSummary' ? node.firstChild : null;
+  const detailsContent =
+    node.type.name === 'details' && node.lastChild?.type.name === 'detailsContent' ? node.lastChild : null;
+  let restorationBoundary: ToggleBoundary | null = null;
+  if (node.type.name === 'details' && target.kind === 'heading') {
+    const bodyBlocks = detailsContent?.content.content.map((block) => block.toJSON() as DocNode) ?? [];
+    restorationBoundary = createToggleBoundary(node.attrs.open === true, bodyBlocks);
+    if (!restorationBoundary) {
+      editor.commands.focus();
+      return;
+    }
+  }
+  if (node.type.name === 'heading' && target.kind === 'toggle' && node.attrs.toggleBoundary != null) {
+    if (!isToggleBoundary(node.attrs.toggleBoundary)) {
+      editor.commands.focus();
+      return;
+    }
+    const $position = editor.state.doc.resolve(pos);
+    const following = Array.from({ length: node.attrs.toggleBoundary.blockCount }, (_, offset) => {
+      const index = $position.index() + offset + 1;
+      return index < $position.parent.childCount ? ($position.parent.child(index).toJSON() as DocNode) : null;
+    });
+    if (
+      following.some((block) => block === null) ||
+      !matchesToggleBoundaryBlocks(node.attrs.toggleBoundary, following as DocNode[])
+    ) {
+      editor.commands.focus();
+      return;
+    }
+    restorationBoundary = node.attrs.toggleBoundary;
+  }
+  const summaryBackground = summary?.attrs.backgroundColor;
+  const summaryHex =
+    typeof summaryBackground === 'string' && /^#[\da-f]{6}$/i.test(summaryBackground)
+      ? summaryBackground.toLowerCase()
+      : null;
+  const headingBackground = node.type.name === 'heading' ? node.attrs.backgroundColor : null;
+  const headingHex =
+    typeof headingBackground === 'string' && /^#[\da-f]{6}$/i.test(headingBackground)
+      ? headingBackground.toLowerCase()
+      : null;
+  if (
+    summaryBackground != null &&
+    (target.kind !== 'toggle' && !(target.kind === 'heading' && summaryHex))
+  ) {
+    // keep the legacy HEX title background unless the target heading can store it reversibly
+    editor.commands.focus();
+    return;
+  }
+  if (headingBackground != null && target.kind === 'toggle' && !headingHex) {
+    // the toggle summary only has a reversible representation for a six-digit HEX color
+    editor.commands.focus();
+    return;
+  }
+  if (headingHex && target.kind !== 'toggle' && target.kind !== 'heading') {
+    // this heading's HEX background has no representation on the requested block
+    editor.commands.focus();
+    return;
+  }
   if (turnListItem(editor, pos, target)) return;
   if (node.type.name === 'details' && target.kind === 'toggle') {
     // a toggle stays a toggle with what it folds inside it, only its title's level changes
@@ -968,12 +1030,15 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
   }
   if (node.type.name === 'details') {
     // a toggle opens up into its title as a line followed by what was folded inside it
-    const summary = firstTextPosition(editor, pos);
-    if (summary === null) return;
+    const summaryPosition = firstTextPosition(editor, pos);
+    if (summaryPosition === null) return;
     const folded = node.lastChild;
     const empty =
       folded?.childCount === 1 && folded.firstChild!.isTextblock && !folded.firstChild!.content.size;
-    editor.chain().setTextSelection(summary).unsetDetails().run();
+    if (!editor.chain().setTextSelection(summaryPosition).unsetDetails().run()) {
+      editor.commands.focus();
+      return;
+    }
     // nothing was folded inside, so its empty line goes with it
     const title = editor.state.doc.nodeAt(pos);
     if (empty && title) {
@@ -990,7 +1055,12 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
       chain.run();
       return;
     case 'heading':
-      chain.setHeading({ level: target.level }).run();
+      if (summaryHex || restorationBoundary) {
+        chain.setHeading({ level: target.level }).updateAttributes('heading', {
+          ...(summaryHex ? { backgroundColor: summaryHex } : {}),
+          ...(restorationBoundary ? { toggleBoundary: restorationBoundary } : {}),
+        }).run();
+      } else chain.setHeading({ level: target.level }).run();
       return;
     case 'bulletList':
       chain.toggleBulletList().run();
@@ -1038,16 +1108,45 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
           const { details, detailsSummary, detailsContent, paragraph } = state.schema.nodes;
           if (!details || !detailsSummary || !detailsContent || !paragraph) return false;
           const start = $from.before();
-          const toggle = details.create({ open: true }, [
-            detailsSummary.create(target.level ? { level: target.level } : null, line.content),
-            detailsContent.create(null, paragraph.create()),
+          const parent = $from.node($from.depth - 1);
+          const index = $from.index($from.depth - 1);
+          const bodyBlocks: PmNode[] = [];
+          let replaceEnd = start + line.nodeSize;
+          if (restorationBoundary) {
+            for (let offset = 0; offset < restorationBoundary.blockCount; offset++) {
+              const childIndex = index + offset + 1;
+              if (childIndex >= parent.childCount) return false;
+              bodyBlocks.push(parent.child(childIndex));
+            }
+            if (
+              !matchesToggleBoundaryBlocks(
+                restorationBoundary,
+                bodyBlocks.map((block) => block.toJSON() as DocNode),
+              )
+            ) {
+              return false;
+            }
+            replaceEnd += bodyBlocks.reduce((sum, block) => sum + block.nodeSize, 0);
+          }
+          const backgroundColor = headingHex;
+          const toggle = details.create({ open: restorationBoundary?.open ?? true }, [
+            detailsSummary.create(
+              target.level || backgroundColor ? { ...(target.level ? { level: target.level } : {}), ...(backgroundColor ? { backgroundColor } : {}) } : null,
+              line.content,
+            ),
+            detailsContent.create(
+              null,
+              restorationBoundary && restorationBoundary.blockCount > 0
+                ? Fragment.fromArray(bodyBlocks)
+                : paragraph.create(),
+            ),
           ]);
-          tr.replaceWith(start, start + line.nodeSize, toggle);
+          tr.replaceWith(start, replaceEnd, toggle);
           tr.setSelection(TextSelection.create(tr.doc, start + 2 + line.content.size));
           return true;
         })
         .run();
-      foldSectionInto(editor);
+      if (!restorationBoundary) foldSectionInto(editor);
       return;
   }
 }
@@ -1198,7 +1297,8 @@ export function setBlockBackground(editor: Editor, positions: number[], color: C
   const done = new Set<number>();
   for (const pos of positions) {
     const node = doc.nodeAt(pos);
-    if (!node || done.has(pos) || !('backgroundColor' in node.attrs)) continue;
+    if (!node || node.type.name === 'detailsSummary' || done.has(pos) || !('backgroundColor' in node.attrs))
+      continue;
     done.add(pos);
     tr.setNodeMarkup(pos, undefined, { ...node.attrs, backgroundColor: color });
     if (['bulletList', 'orderedList', 'taskList'].includes(node.type.name))

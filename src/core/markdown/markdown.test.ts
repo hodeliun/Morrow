@@ -8,6 +8,7 @@ import { scanMarkdownDestination } from './markdownLinkDestination';
 import { markdownHrefPath, markdownToDoc, markdownToPage } from './parse';
 import { docToMarkdown } from './serialize';
 import { encodeLucideIcon } from '../icons';
+import { toggleBoundaryContentHash } from './toggleBoundary';
 
 const text = (value: string, marks?: string[]): DocNode =>
   marks
@@ -121,6 +122,223 @@ describe('markdown import', () => {
     expect(markdown).toContain('<summary><h2>Section</h2></summary>');
     const summary = markdownToDoc(markdown).content![0]!.content![0]!;
     expect(summary).toEqual({ type: 'detailsSummary', attrs: { level: 2 }, content: [text('Section')] });
+  });
+
+  it('keeps a colored toggle heading and nested Markdown table through save and reopen', () => {
+    const source = `<details open>
+<summary data-block-background="#1A2B3C"><h3>Plan **bold**</h3></summary>
+
+| Step | Status |
+| --- | --- |
+| Draft | Ready |
+| Ship | Done |
+
+Keep this anchor ^nested-table-anchor
+
+</details>
+`;
+    const parsed = markdownToDoc(source);
+    const toggle = parsed.content![0]!;
+    const summary = toggle.content![0]!;
+    const body = toggle.content![1]!;
+    expect(toggle).toMatchObject({ type: 'details', attrs: { open: true } });
+    expect(summary).toMatchObject({
+      type: 'detailsSummary',
+      attrs: { level: 3, backgroundColor: '#1a2b3c' },
+      content: [text('Plan '), text('bold', ['bold'])],
+    });
+    expect(body.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+    expect(body.content?.[0]?.content).toHaveLength(3);
+    expect(body.content?.[1]?.attrs?.blockId).toBe('nested-table-anchor');
+
+    const saved = docToMarkdown(parsed);
+    expect(saved).toContain('<summary data-block-background="#1a2b3c"><h3>Plan **bold**</h3></summary>');
+    expect(saved).toContain('| Draft | Ready |');
+    expect(saved).toContain('Keep this anchor ^nested-table-anchor');
+    expect(markdownToDoc(saved)).toEqual(parsed);
+  });
+
+  it('round-trips toggle restoration boundaries together with a heading HEX marker', () => {
+    const body: DocNode = {
+      type: 'doc',
+      content: [
+        p(text('Body')),
+        { type: 'heading', attrs: { level: 3 }, content: [text('Child')] },
+      ],
+    };
+    const boundary = {
+      open: false,
+      blockCount: 2,
+      contentHash: toggleBoundaryContentHash(docToMarkdown(body)),
+    };
+    const markdown = docToMarkdown({
+      type: 'doc',
+      content: [
+        {
+          type: 'heading',
+          attrs: { level: 2, backgroundColor: '#c8eaf4', toggleBoundary: boundary },
+          content: [text('Folded')],
+        },
+        ...(body.content ?? []),
+        p(text('Outside')),
+      ],
+    });
+
+    expect(markdown).toContain(
+      `<!-- morrow:block-background:#c8eaf4 -->\n<!-- morrow:toggle-boundary:v1:closed:2:${boundary.contentHash} -->\n## Folded`,
+    );
+    const reopened = markdownToDoc(markdown);
+    expect(reopened.content?.[0]).toMatchObject({
+      type: 'heading',
+      attrs: { level: 2, backgroundColor: '#c8eaf4', toggleBoundary: boundary },
+    });
+    expect(docToMarkdown(reopened)).toBe(markdown);
+  });
+
+  it('refuses to serialize invalid toggle restoration metadata', () => {
+    expect(() =>
+      docToMarkdown({
+        type: 'doc',
+        content: [
+          {
+            type: 'heading',
+            attrs: { level: 2, toggleBoundary: { open: true, blockCount: -1, contentHash: 'invalid' } },
+            content: [text('Folded')],
+          },
+        ],
+      }),
+    ).toThrow(/toggle restoration boundaries/i);
+  });
+
+  it('round-trips the published styled Markdown summary wire with a resolved wiki link', () => {
+    const source = `<details open>
+<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>
+
+| Item | Quantity |
+| :--- | ---: |
+| Alpha | 3 |
+| Beta | 7 |
+
+Within the original details ^nested-table-anchor
+
+</details>
+
+Outside the section.
+`;
+    const options = { resolvePage: (target: string) => (target === 'Other' ? 'other-page' : null) };
+    const parsed = markdownToDoc(source, options);
+    const toggle = parsed.content![0]!;
+    const summary = toggle.content![0]!;
+    const body = toggle.content![1]!;
+
+    expect(toggle.attrs?.open).toBe(true);
+    expect(summary).toMatchObject({
+      type: 'detailsSummary',
+      attrs: { level: 2, backgroundColor: '#c8eaf4' },
+      content: [
+        text('Legacy '),
+        text('Folded', ['bold']),
+        text(' '),
+        { type: 'pageLink', attrs: { id: 'other-page', label: 'source note', alias: 'source note' } },
+      ],
+    });
+    expect(body.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+    expect(body.content?.[1]?.attrs?.blockId).toBe('nested-table-anchor');
+    expect(parsed.content?.[1]?.content?.[0]?.text).toBe('Outside the section.');
+
+    const saved = docToMarkdown(parsed, { linkTarget: (id) => (id === 'other-page' ? 'Other' : null) });
+    expect(saved).toContain(
+      '<summary data-block-background="#c8eaf4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>',
+    );
+    expect(markdownToDoc(saved, options)).toEqual(parsed);
+
+    const singleAttribute = markdownToDoc(
+      source.replace(' data-morrow-summary-format="markdown"', ''),
+      options,
+    );
+    expect(singleAttribute.content?.[0]?.content?.[0]?.content?.[3]?.type).toBe('pageLink');
+    const savedSingleAttribute = docToMarkdown(singleAttribute, {
+      linkTarget: (id) => (id === 'other-page' ? 'Other' : null),
+    });
+    expect(savedSingleAttribute).toContain(
+      '<summary data-block-background="#c8eaf4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>',
+    );
+    expect(markdownToDoc(savedSingleAttribute, options)).toEqual(singleAttribute);
+  });
+
+  it('keeps toggle delimiters inside inline code and escaped Markdown title text literal', () => {
+    const source = `<details open>
+<summary data-morrow-summary-format="markdown"><h2>Code \`</summary>\` \`</details>\` and escaped \\</summary> tail</h2></summary>
+
+Inside.
+
+</details>
+
+Outside.
+`;
+    const parsed = markdownToDoc(source);
+    const toggle = parsed.content?.[0];
+    const summary = toggle?.content?.[0];
+
+    expect(toggle?.attrs?.open).toBe(true);
+    expect(summary?.content).toEqual([
+      text('Code '),
+      text('</summary>', ['code']),
+      text(' '),
+      text('</details>', ['code']),
+      text(' and escaped </summary> tail'),
+    ]);
+    expect(toggle?.content?.[1]?.content?.[0]?.content?.[0]?.text).toBe('Inside.');
+    expect(parsed.content?.[1]?.content?.[0]?.text).toBe('Outside.');
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
+  });
+
+  it('round-trips a colored nested toggle without mistaking its close for the parent close', () => {
+    const source = `<details open>
+<summary><h2>Outer</h2></summary>
+
+Before nested section.
+
+<details open>
+<summary data-block-background="#112233" data-morrow-summary-format="markdown"><h3>Inner **fold**</h3></summary>
+
+| Key | Value |
+| --- | ---: |
+| A | 1 |
+
+</details>
+
+After nested section.
+
+</details>
+`;
+    const parsed = markdownToDoc(source);
+    const outer = parsed.content?.[0];
+    const inner = outer?.content?.[1]?.content?.[1];
+
+    expect(outer?.type).toBe('details');
+    expect(outer?.attrs?.open).toBe(true);
+    expect(outer?.content?.[1]?.content?.map((node) => node.type)).toEqual([
+      'paragraph',
+      'details',
+      'paragraph',
+    ]);
+    expect(inner).toMatchObject({ type: 'details', attrs: { open: true } });
+    expect(inner?.content?.[0]?.attrs).toMatchObject({ level: 3, backgroundColor: '#112233' });
+    expect(inner?.content?.[1]?.content?.map((node) => node.type)).toEqual(['table']);
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
+  });
+
+  it('round-trips a legacy HEX heading background through its owned block marker', () => {
+    const source = '<!-- morrow:block-background:#1A2B3C -->\n\n### Colored title\n';
+    const parsed = markdownToDoc(source);
+
+    expect(parsed.content?.[0]).toMatchObject({
+      type: 'heading',
+      attrs: { level: 3, backgroundColor: '#1a2b3c' },
+    });
+    expect(docToMarkdown(parsed)).toBe('<!-- morrow:block-background:#1a2b3c -->\n### Colored title\n');
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
   });
 
   it('keeps the width of a resized picture the way obsidian writes it', () => {

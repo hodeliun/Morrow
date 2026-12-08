@@ -20,11 +20,18 @@ import {
   LETTERS_COMMENT,
   HEADER_COLUMN,
   imageWidth,
-  toggleLevel,
 } from './serialize';
 import { COLUMN_WIDTHS_PATTERN } from './serialize';
 import { parseColumnLayoutTag } from '../columnWidths';
 import { inlineFormulaMarkerFromHtml } from '../inlineFormula';
+import { parseHexHeadingBackgroundMarker } from './blockBackground';
+import {
+  classifyDetailsHtmlBlock,
+  inspectToggleMarkup,
+  isSupportedDetailsTag,
+  readToggleSummaryHeader,
+} from './toggleSummary';
+import { parseToggleBoundaryMarker } from './toggleBoundary';
 
 export interface ParseOptions {
   // resolves a [[wiki link]] target, a title or a path inside the vault, to a page id
@@ -531,6 +538,13 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         push({ type: 'horizontalRule' });
         break;
       case 'html_block':
+        {
+          const toggleHeadingNote = parseToggleHeadingNotes(token.content);
+          if (toggleHeadingNote) {
+            note(toggleHeadingNote);
+            break;
+          }
+        }
         if (token.content.trim() === HEADER_COLUMN) {
           headerColumn = true;
           break;
@@ -547,6 +561,13 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
           if (color && (COLORS as readonly string[]).includes(color)) {
             note({ backgroundColor: color });
             break;
+          }
+          {
+            const color = parseHexHeadingBackgroundMarker(token.content.trim());
+            if (color) {
+              note({ backgroundColor: color });
+              break;
+            }
           }
           const side = ALIGN_PATTERN.exec(token.content.trim())?.[1];
           if (side) {
@@ -606,6 +627,31 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
 
   const doc = normalize(bookmarks(root));
   return (doc.content ?? []).length > 0 ? doc : emptyDoc();
+}
+
+function parseToggleHeadingNotes(source: string): Record<string, unknown> | null {
+  const lines = source.trim().split(/\r?\n/).map((line) => line.trim());
+  if (lines.length === 0 || !lines.some((line) => parseToggleBoundaryMarker(line))) return null;
+
+  const attrs: Record<string, unknown> = {};
+  let sawBoundary = false;
+  for (const line of lines) {
+    const color = parseHexHeadingBackgroundMarker(line);
+    if (color) {
+      if (typeof attrs.backgroundColor === 'string') return null;
+      attrs.backgroundColor = color;
+      continue;
+    }
+    const boundary = parseToggleBoundaryMarker(line);
+    if (boundary) {
+      if (sawBoundary) return null;
+      attrs.toggleBoundary = boundary;
+      sawBoundary = true;
+      continue;
+    }
+    return null;
+  }
+  return sawBoundary ? attrs : null;
 }
 
 function hasInvalidViewListStart(stack: DocNode[]): boolean {
@@ -718,6 +764,13 @@ function bookmarks(node: DocNode): DocNode {
 
 function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
   const html = source.trim();
+  const directDetails = classifyDetailsHtmlBlock(html, false);
+  const insideDetailsContent = b.top().type === 'detailsContent';
+  const containsDetailsOpen = inspectToggleMarkup(html).detailsTags.some((tag) => !tag.selfClosing);
+  const detailsStructure =
+    directDetails.kind === 'open' || !insideDetailsContent || containsDetailsOpen
+      ? directDetails
+      : classifyDetailsHtmlBlock(html, true);
   // a website shown in the page, the way obsidian writes one
   const frame = /^<iframe\b([^>]*)>\s*<\/iframe>$/i.exec(html);
   const frameSrc = frame ? /\ssrc\s*=\s*["']([^"']+)["']/i.exec(frame[1]!)?.[1] : null;
@@ -771,37 +824,71 @@ function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
       return;
     }
   }
-  const details = /^<details[^>]*>/i.exec(html);
+  if (detailsStructure.kind === 'close') {
+    const prefix = html.slice(0, detailsStructure.close.start).trim();
+    if (prefix) b.push({ type: 'rawBlock', attrs: { text: prefix } });
+    if (b.top().type === 'detailsContent') {
+      b.close();
+      b.close();
+    } else {
+      b.push({ type: 'rawBlock', attrs: { text: html.slice(detailsStructure.close.start, detailsStructure.close.end) } });
+    }
+    const suffix = html.slice(detailsStructure.close.end).trim();
+    if (suffix) b.push({ type: 'rawBlock', attrs: { text: suffix } });
+    return;
+  }
+  const details = detailsStructure.kind === 'open' ? detailsStructure.tag : null;
   const aside = /^<aside[^>]*>/i.exec(html);
   if (details) {
-    const summary = /<summary[^>]*>([\s\S]*?)<\/summary>/i.exec(html);
-    const title = decodeEntities((summary?.[1] ?? '').replace(/<[^>]+>/g, '')).trim();
+    const inspection = inspectToggleMarkup(html);
+    const header = readToggleSummaryHeader(html);
+    if (
+      !isSupportedDetailsTag(details) ||
+      (inspection.summaryTags.length > 0 && !header) ||
+      (header && !header.supported)
+    ) {
+      b.push({ type: 'rawBlock', attrs: { text: source.replace(/\n+$/, '') } });
+      return;
+    }
+    const titleMarkup = header ? html.slice(header.titleStart, header.titleEnd) : '';
+    const richTitle = header ? parseToggleSummaryInline(titleMarkup, options) : null;
+    if (header && !richTitle) {
+      b.push({ type: 'rawBlock', attrs: { text: source.replace(/\n+$/, '') } });
+      return;
+    }
+    const title = decodeEntities(titleMarkup.replace(/<[^>]+>/g, '')).trim();
     // <summary><h2>…</h2></summary> is a toggle heading
-    const level = toggleLevel(Number(/^\s*<h([1-6])\b/i.exec(summary?.[1] ?? '')?.[1]));
+    const level = header?.level ?? null;
+    const backgroundColor = header?.backgroundColor ?? null;
     const body: DocNode = { type: 'detailsContent', content: [] };
     const node: DocNode = {
       type: 'details',
-      attrs: { open: /^<details\b[^>]*\sopen\b/i.test(details[0]) },
+      attrs: { open: details.attributes.some((attribute) => attribute.name === 'open') },
       content: [
         {
           type: 'detailsSummary',
-          ...(level ? { attrs: { level } } : {}),
-          content: summaryContent(title, options),
+          ...(level || backgroundColor
+            ? { attrs: { ...(level ? { level } : {}), ...(backgroundColor ? { backgroundColor } : {}) } }
+            : {}),
+          content: richTitle ?? summaryContent(title, options),
         },
         body,
       ],
     };
     b.push(node);
-    const after = html.slice(summary ? summary.index + summary[0].length : details[0].length);
-    const closed = /<\/details>\s*$/i.test(after);
-    const inner = after.replace(/<\/details>\s*$/i, '').trim();
+    const contentStart = header?.summaryClose.end ?? details.end;
+    const after = html.slice(contentStart);
+    const close = detailsStructure.kind === 'open' ? detailsStructure.close : null;
+    const relativeClose = close ? { start: close.start - contentStart, end: close.end - contentStart } : null;
+    const inner = (relativeClose ? after.slice(0, relativeClose.start) : after).trim();
     if (inner) body.content!.push(...(markdownToDoc(inner, options).content ?? []));
-    if (!closed) b.stack.push(node, body);
-  } else if (/^<\/details>/i.test(html)) {
-    if (b.top().type === 'detailsContent') {
-      b.close();
-      b.close();
+    if (!relativeClose) b.stack.push(node, body);
+    else {
+      const suffix = after.slice(relativeClose.end).trim();
+      if (suffix) b.push({ type: 'rawBlock', attrs: { text: suffix } });
     }
+  } else if (/^<\/details\b/i.test(html)) {
+    b.push({ type: 'rawBlock', attrs: { text: source.replace(/\n+$/, '') } });
   } else if (aside) {
     const closed = /<\/aside>\s*$/i.test(html);
     let inner = html
@@ -830,6 +917,48 @@ function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
 
 // a toggle's title is written as markdown, so links and bold in it come back as they were. it only holds
 // text, anything else in it, like a [[link]], is kept as its words
+/** Parses the Markdown inline forms that a detailsSummary can retain without flattening. */
+export function parseToggleSummaryInline(source: string, options: ParseOptions = {}): DocNode[] | null {
+  if (/[\r\n]/.test(source)) return null;
+  const token = md.parseInline(source, {})[0];
+  const children = token?.children ?? [];
+  if (
+    children.some(
+      (child) => child.type === 'hardbreak' || (child.type === 'html_inline' && !isSupportedSummaryHtml(child.content)),
+    )
+  ) {
+    return null;
+  }
+  const nodes = inlineNodes(children, options);
+  if (
+    nodes.some(
+      (node) =>
+        (node.type !== 'text' && node.type !== 'pageLink') ||
+        (node.type === 'pageLink' && node.attrs?.embed === true),
+    )
+  ) {
+    return null;
+  }
+  return nodes;
+}
+
+function isSupportedSummaryHtml(source: string): boolean {
+  const tag = source.trim().toLowerCase();
+  return (
+    tag === '<u>' ||
+    tag === '</u>' ||
+    tag === '<mark>' ||
+    tag === '</mark>' ||
+    /^<mark\s+style\s*=\s*(["'])\s*background(?:-color)?\s*:\s*#[\da-f]{3}(?:[\da-f]{3})?\s*;?\s*\1\s*>$/i.test(
+      tag,
+    ) ||
+    /^<span\s+style\s*=\s*(["'])\s*color\s*:\s*#[\da-f]{3}(?:[\da-f]{3})?\s*;?\s*\1\s*>$/i.test(
+      tag,
+    ) ||
+    tag === '</span>'
+  );
+}
+
 function summaryContent(title: string, options: ParseOptions): DocNode[] {
   if (!title) return [];
   const tokens = md.parseInline(title, {})[0]?.children ?? [];

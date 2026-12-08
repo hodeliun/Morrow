@@ -194,13 +194,40 @@ const BlockBackground = Extension.create({
             default: null,
             keepOnSplit: true,
             parseHTML: (element) => element.getAttribute('data-background'),
-            renderHTML: (attrs) =>
-              attrs.backgroundColor
-                ? {
-                    'data-background': attrs.backgroundColor,
-                    class: `block-bg block-bg-${attrs.backgroundColor}`,
-                  }
-                : {},
+            renderHTML: (attrs) => {
+              if (!attrs.backgroundColor) return {};
+              if (typeof attrs.backgroundColor === 'string' && /^#[\da-f]{6}$/i.test(attrs.backgroundColor)) {
+                const color = attrs.backgroundColor.toLowerCase();
+                return {
+                  'data-background': color,
+                  class: 'block-bg block-bg-custom',
+                  style: `--block-bg: ${color}`,
+                };
+              }
+              return {
+                'data-background': attrs.backgroundColor,
+                class: `block-bg block-bg-${attrs.backgroundColor}`,
+              };
+            },
+          },
+        },
+      },
+    ];
+  },
+});
+
+// Metadata written beside a heading that was unfolded from a toggle lets Turn into put
+// the original body and open state back without guessing where its section ends.
+const ToggleBoundaryHeading = Extension.create({
+  name: 'toggleBoundaryHeading',
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['heading'],
+        attributes: {
+          toggleBoundary: {
+            default: null,
+            renderHTML: () => ({}),
           },
         },
       },
@@ -211,6 +238,7 @@ const BlockBackground = Extension.create({
 // a toggle's title can be a heading, the way notion's toggle headings fold a whole section away. the level
 // lives on the title, so opening and closing the toggle never touches it
 const ToggleSummary = DetailsSummary.extend({
+  content: '(text | pageLink)*',
   addAttributes() {
     return {
       level: {
@@ -221,6 +249,75 @@ const ToggleSummary = DetailsSummary.extend({
         },
         renderHTML: (attributes) => (attributes.level ? { 'data-level': String(attributes.level) } : {}),
       },
+      backgroundColor: {
+        default: null,
+        parseHTML: (element) => {
+          const color = element.getAttribute('data-block-background');
+          return typeof color === 'string' && /^#[\da-f]{6}$/i.test(color) ? color.toLowerCase() : null;
+        },
+        renderHTML: (attributes) => {
+          const color = toggleSummaryHexBackground(attributes.backgroundColor);
+          return color
+            ? {
+                'data-block-background': color,
+                class: 'block-bg block-bg-custom',
+                style: `--block-bg: ${color}`,
+              }
+            : {};
+        },
+      },
+    };
+  },
+});
+
+function toggleSummaryHexBackground(value: unknown): string | null {
+  return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+const ToggleDetails = Details.extend({
+  addCommands() {
+    return {
+      ...this.parent?.(),
+      unsetDetails:
+        () =>
+        ({ state, dispatch }) => {
+          const { $from } = state.selection;
+          let depth = $from.depth;
+          while (depth > 0 && $from.node(depth).type !== this.type) depth--;
+          if (depth === 0) return false;
+
+          const details = $from.node(depth);
+          const summary = details.firstChild;
+          const content = details.lastChild;
+          if (summary?.type.name !== 'detailsSummary' || content?.type.name !== 'detailsContent') return false;
+          const backgroundColor = toggleSummaryHexBackground(summary.attrs.backgroundColor);
+          if (summary.attrs.backgroundColor != null && !backgroundColor) return false;
+
+          const parent = $from.node(depth - 1);
+          const index = $from.index(depth - 1);
+          const position = $from.before(depth);
+          const rawLevel = summary.attrs.level;
+          const level = rawLevel == null ? null : Number(rawLevel);
+          if (level !== null && (!Number.isInteger(level) || level < 1 || level > 6)) return false;
+          const heading = level === null ? null : state.schema.nodes.heading;
+          if (level !== null && !heading) return false;
+          const titleType = heading ?? parent.contentMatchAt(index).defaultType;
+          if (!titleType?.isTextblock) return false;
+
+          const title = titleType.create(
+            heading || backgroundColor ? { ...(heading ? { level } : {}), ...(backgroundColor ? { backgroundColor } : {}) } : null,
+            summary.content,
+            summary.marks,
+          );
+          const replacement = Fragment.fromArray([title, ...content.content.content]);
+          if (!parent.canReplace(index, index + 1, replacement)) return false;
+          if (!dispatch) return true;
+
+          const tr = state.tr.replaceWith(position, position + details.nodeSize, replacement);
+          tr.setSelection(TextSelection.near(tr.doc.resolve(position + 1), 1));
+          dispatch(tr.scrollIntoView());
+          return true;
+        },
     };
   },
 });
@@ -303,6 +400,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
   return [
     BlockIds,
     BlockBackground,
+    ToggleBoundaryHeading,
     TextAlignment,
     TextDirection,
     Spelling,
@@ -399,7 +497,7 @@ export function createExtensions(options: ExtensionOptions): AnyExtension[] {
       findPages: options.findPages,
       ...(options.dateMenu ? { dateMenu: options.dateMenu } : {}),
     }),
-    Details.configure({ persist: true, HTMLAttributes: { class: 'toggle' } }),
+    ToggleDetails.configure({ persist: true, HTMLAttributes: { class: 'toggle' } }),
     ToggleSummary,
     DetailsContent,
     FindReplace,

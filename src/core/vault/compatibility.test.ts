@@ -807,6 +807,16 @@ describe('vault representability guard for Morrow 2.3.0', () => {
       findUnrepresentablePageContent(
         '<details open>\n<summary data-block-background="#112233">Title</summary>\n\nBody\n\n</details>\n',
       ),
+    ).toBeNull();
+    expect(
+      findUnrepresentablePageContent(
+        '<details open>\n<summary data-block-background="#12GG33">Title</summary>\n\nBody\n\n</details>\n',
+      ),
+    ).toMatch(/summary uses attributes/i);
+    expect(
+      findUnrepresentablePageContent(
+        '<details open>\n<summary data-block-background="#112233" data-extra="1">Title</summary>\n\nBody\n\n</details>\n',
+      ),
     ).toMatch(/summary uses attributes/i);
     expect(
       findUnrepresentablePageContent(
@@ -817,12 +827,84 @@ describe('vault representability guard for Morrow 2.3.0', () => {
       findUnrepresentablePageContent(
         '<details open>\n<summary><h2 class="custom">Heading</h2></summary>\n\nBody\n\n</details>\n',
       ),
-    ).toMatch(/toggle heading/i);
+    ).toMatch(/toggle heading|toggle summary uses inline (?:HTML|content)/i);
     expect(
       findUnrepresentablePageContent(
         '<details open>\n<summary><h2><span>Inline</span></h2></summary>\n\nBody\n\n</details>\n',
       ),
     ).toMatch(/inline HTML/i);
+  });
+
+  it('allows only reversible HEX heading markers owned by a heading', () => {
+    expect(findUnrepresentablePageContent('<!-- morrow:block-background:#112233 -->\n\n## Colored heading\n')).toBeNull();
+    expect(
+      findUnrepresentablePageContent('<!-- morrow:block-background:#112233 -->\n\nColored paragraph\n'),
+    ).toMatch(/block marker/i);
+  });
+
+  it('accepts the published styled Markdown toggle wire and rejects indirect or unknown markup', () => {
+    const published = `<details open>
+<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>
+
+| Item | Quantity |
+| :--- | ---: |
+| Alpha | 3 |
+
+</details>
+`;
+    expect(findUnrepresentablePageContent(published)).toBeNull();
+
+    const singleAttribute = published.replace(' data-morrow-summary-format="markdown"', '');
+    expect(findUnrepresentablePageContent(singleAttribute)).toBeNull();
+
+    const prefixedSummary = published.replace(
+      '<summary data-block-background=',
+      'Text before summary\n<summary data-block-background=',
+    );
+    expect(findUnrepresentablePageContent(prefixedSummary)).toMatch(/summary|structure/i);
+
+    const wrappedToggle = `<div>\n${published.trim()}\n</div>\n`;
+    expect(findUnrepresentablePageContent(wrappedToggle)).toMatch(/details block|toggle html|structure/i);
+
+    const unknownSummaryAttribute = published.replace(
+      ' data-morrow-summary-format="markdown"',
+      ' data-morrow-summary-format="markdown" data-custom="opaque"',
+    );
+    expect(findUnrepresentablePageContent(unknownSummaryAttribute)).toMatch(/summary uses attributes/i);
+
+    const nested = `<details open>\n<summary><h2>Outer</h2></summary>\n\n<details open>\n<summary data-block-background="#112233" data-morrow-summary-format="markdown"><h3>Inner **fold**</h3></summary>\n\nInside.\n\n</details>\n\n</details>\n`;
+    expect(findUnrepresentablePageContent(nested)).toBeNull();
+
+    const nestedInOpaqueWrapper = `<details open>\n<summary><h2>Outer</h2></summary>\n\n<div>\n<details open>\n<summary data-block-background="#112233" data-morrow-summary-format="markdown"><h3>Inner</h3></summary>\n\nInside.\n\n</details>\n</div>\n\n</details>\n`;
+    expect(findUnrepresentablePageContent(nestedInOpaqueWrapper)).toMatch(/toggle html|fully consumed|structure/i);
+
+    const incomplete = `<details open>\n<summary><h2>Incomplete</h2></summary>\n\nBody\n`;
+    expect(findUnrepresentablePageContent(incomplete)).toMatch(/incomplete|toggle html/i);
+
+    const literalDelimiters = [
+      '<details open>',
+      '<summary data-morrow-summary-format="markdown"><h2>Code `</summary>` `</details>` and escaped \\</summary> tail</h2></summary>',
+      '',
+      'Inside.',
+      '',
+      '</details>',
+      '',
+    ].join('\n');
+    expect(findUnrepresentablePageContent(literalDelimiters)).toBeNull();
+  });
+
+  it('accepts toggle-boundary markers only as standalone notes attached to headings', () => {
+    const marker = '<!-- morrow:toggle-boundary:v1:open:1:0123456789abcdef -->';
+    const valid = `<!-- morrow:block-background:#c8eaf4 -->\n${marker}\n## Folded\n\nBody\n`;
+    expect(findUnrepresentablePageContent(valid)).toBeNull();
+
+    expect(findUnrepresentablePageContent(`${marker}\nBody\n`)).toMatch(/block marker/i);
+    expect(findUnrepresentablePageContent(`${marker}\n<!-- ordinary comment -->\n## Folded\n`)).toMatch(
+      /block marker/i,
+    );
+    expect(findUnrepresentablePageContent('<!-- morrow:toggle-boundary:v1:open:1:bad -->\n## Folded\n')).toMatch(
+      /block marker/i,
+    );
   });
 
   it('validates workspace and recent registry metadata', () => {
