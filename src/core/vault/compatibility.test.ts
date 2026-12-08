@@ -118,6 +118,39 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     expect(hasUnrepresentableDatabaseSchema(note)).toBe(false);
   });
 
+  it('accepts conditional formats while protecting YAML structures they cannot safely round-trip', () => {
+    const note = databaseNote({
+      properties: [{ id: 'score', name: 'Score', type: 'number' }],
+      views: [{
+        id: 'tbl',
+        name: 'Table',
+        type: 'table',
+        conditionalFormats: [
+          {
+            id: 'high-score',
+            prop: 'score',
+            op: 'gt',
+            value: 800,
+            scope: 'row',
+            mode: 'simple',
+            color: '#d1fae5',
+            bold: true,
+          },
+          {
+            id: 'future-rule',
+            mode: 'future-expression',
+            expression: 'defer to a newer Morrow version',
+          },
+        ],
+      }],
+    });
+    expect(findUnrepresentablePageContent(note)).toBeNull();
+    expect(hasUnrepresentableDatabaseSchema(note)).toBe(false);
+
+    const anchored = `---\nkind: database\ndatabase:\n  properties: []\n  views:\n    - id: tbl\n      name: Table\n      type: table\n      conditionalFormats: &rules\n        - mode: future-expression\n          expression: keep-opaque\n---\nBody\n`;
+    expect(findUnrepresentablePageContent(anchored)).toMatch(/aliases, anchors, or merges/i);
+  });
+
   it('preserves bounded named row actions and rejects action shapes this version cannot round-trip', () => {
     const supported = {
       properties: [

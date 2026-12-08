@@ -35,6 +35,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
+import { conditionalFormatCssStyle, resolveConditionalFormatForCell, resolveConditionalFormatForRow } from '../../../core/conditionalFormatEvaluation';
 import { dateTimeCalendarDay, isValidCivilDate, parseDateTimeInput } from '../../../core/dateTimeDuration';
 import {
   formatCivilDate,
@@ -166,6 +167,7 @@ import { BulkEditBar, toggleRowSelection } from './BulkEdit';
 import { RowMovePreviewDialog } from './RowMovePreviewDialog';
 import { Grouped, Limited } from './Grouped';
 import { AutomationsPanel } from './AutomationsPanel';
+import { ConditionalFormatsPanel } from './ConditionalFormatsPanel';
 import { DashboardView } from './DashboardView';
 import { FormView } from './FormView';
 import { TimelineView } from './TimelineView';
@@ -386,6 +388,7 @@ export function DatabaseView({
   const [viewId, setViewId] = useState<string | null>(() => readViewChoice(page.id));
   const view =
     database.views.find((candidate) => candidate.id === (onlyView ?? viewId)) ?? database.views[0] ?? null;
+  const formatRequestHandlerRef = useRef<((propId: string) => void) | null>(null);
   const [searchDraftByView, setSearchDraftByView] = useState<
     Record<string, { baseSearch: string; draft: string }>
   >({});
@@ -974,6 +977,7 @@ export function DatabaseView({
           onSearchCommit={commitSearchDraft}
           onSearchCancel={cancelSearchDraft}
           onClearFilters={clearViewFilters}
+          formatRequestHandlerRef={formatRequestHandlerRef}
         />
       </div>
       {editable && <ColumnSuggestion dbId={page.id} database={database} rows={allRows} />}
@@ -1018,6 +1022,7 @@ export function DatabaseView({
                   )
                 }
                 onToggleAll={toggleAllRows}
+                onRequestFormat={(propId) => formatRequestHandlerRef.current?.(propId)}
               />
             ) : view.type === 'list' ? (
               <ListView rows={shown} props={visible} database={database} />
@@ -1321,7 +1326,7 @@ function ViewSettings({
   );
 }
 
-type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations' | 'actions' | 'dependencies';
+type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'format' | 'automations' | 'actions' | 'dependencies';
 
 function TableActionsPanel({
   dbId,
@@ -1619,6 +1624,7 @@ function Toolbar({
   onSearchCommit,
   onSearchCancel,
   onClearFilters,
+  formatRequestHandlerRef,
 }: {
   dbId: PageId;
   database: DatabaseDef;
@@ -1631,12 +1637,25 @@ function Toolbar({
   onSearchCommit: (value?: string) => void;
   onSearchCancel: () => void;
   onClearFilters: () => void;
+  formatRequestHandlerRef: React.MutableRefObject<((propId: string) => void) | null>;
 }) {
   const state = useWorkspace();
   const unclaimed = useMemo(() => unclaimedKeys(database, rows), [database, rows]);
   const dependencyMap = useMemo(() => inspectDatabaseDependencies(state, dbId), [state, dbId]);
   const [panel, setPanel] = useState<{ kind: ToolPanel; anchor: HTMLElement } | null>(null);
   const optionsAnchorRef = useRef<HTMLButtonElement>(null);
+  const [formatDefaultProp, setFormatDefaultProp] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    formatRequestHandlerRef.current = (propId) => {
+      if (!editable || !database.properties.some((property) => property.id === propId)) return;
+      setFormatDefaultProp(propId);
+      const anchor = optionsAnchorRef.current;
+      if (anchor) setPanel({ kind: 'format', anchor });
+    };
+    return () => {
+      formatRequestHandlerRef.current = null;
+    };
+  }, [formatRequestHandlerRef, editable, database.properties]);
   const open = (kind: ToolPanel) => (event: React.MouseEvent<HTMLElement>) =>
     setPanel({ kind, anchor: event.currentTarget });
   const names = [
@@ -1796,6 +1815,21 @@ function Toolbar({
               <Eye size={14} />
               <span>{t('database.properties')}</span>
             </button>
+            {view.type === 'table' && editable && (
+              <button
+                type="button"
+                className="db-options-item"
+                onClick={() => {
+                  setFormatDefaultProp(null);
+                  setPanel({ kind: 'format', anchor: optionsAnchorRef.current ?? panel.anchor });
+                }}
+              >
+                <span>{t('database.conditionalFormatting')}</span>
+                {!!view.conditionalFormats?.length && (
+                  <span className="db-options-item-badge">{view.conditionalFormats.length}</span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               className="db-options-item"
@@ -1867,6 +1901,22 @@ function Toolbar({
           className="db-panel is-wide"
         >
           <AutomationsPanel dbId={dbId} database={database} />
+        </Popover>
+      )}
+      {panel?.kind === 'format' && (
+        <Popover
+          anchor={panel.anchor}
+          onClose={() => setPanel(null)}
+          label={t('database.conditionalFormatting')}
+          className="db-panel is-wide"
+        >
+          <ConditionalFormatsPanel
+            dbId={dbId}
+            database={database}
+            view={view}
+            editable={editable}
+            defaultPropId={formatDefaultProp}
+          />
         </Popover>
       )}
       {panel?.kind === 'actions' && (
@@ -2729,11 +2779,13 @@ function TableView({
   focusRequest,
   onToggleRow,
   onToggleAll,
+  onRequestFormat,
 }: ViewProps & {
   selectedIds: Set<PageId>;
   focusRequest: { rowId: PageId; token: number } | null;
   onToggleRow: (id: PageId, shiftKey: boolean) => void;
   onToggleAll: (ids: PageId[], checked: boolean) => void;
+  onRequestFormat: (propId: string) => void;
 }) {
   const state = useWorkspace();
   const tableRef = useRef<HTMLTableElement>(null);
@@ -4378,12 +4430,14 @@ function TableView({
             const isSelected = editable && selectedIds.has(row.id);
             const isExpanded = Boolean(expandedByView[`${view.id}:${row.id}`]);
             const rowClass = `${isSelected ? 'is-selected' : ''}${isExpanded ? ' is-row-expanded' : ''}`.trim();
+            const rowStyle = conditionalFormatCssStyle(resolveConditionalFormatForRow(row, view, database, state));
             return (
               <tr
                 key={row.id}
                 className={rowClass || undefined}
                 data-row-id={row.id}
                 data-expanded={isExpanded ? 'true' : undefined}
+                style={rowStyle}
                 onKeyDown={(event) => {
                   const target = event.target;
                   const inPlainTextInput =
@@ -4405,7 +4459,7 @@ function TableView({
                 }}
               >
                 {editable && (
-                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)}>
+                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={{ ...rowStyle, ...(selectStuck(false) ?? {}) }}>
                     <input
                       type="checkbox"
                       className="prop-checkbox db-row-checkbox"
@@ -4459,7 +4513,7 @@ function TableView({
                       key={TITLE_PROP}
                       {...rangeAttrs}
                       className={`db-col-title${stuckClass(index)}${rangeClasses}`}
-                      style={stuck(index, false)}
+                      style={{ ...conditionalFormatCssStyle(resolveConditionalFormatForCell(row, TITLE_PROP, view, database, state)), ...(stuck(index, false) ?? {}) }}
                     >
                       <RowTitle
                         row={row}
@@ -4488,7 +4542,7 @@ function TableView({
                         `${column.type === 'checkbox' ? 'db-col-checkbox' : ''}${stuckClass(index)}${rangeClasses}`.trim() ||
                         undefined
                       }
-                      style={stuck(index, false)}
+                      style={{ ...conditionalFormatCssStyle(resolveConditionalFormatForCell(row, column.id, view, database, state)), ...(stuck(index, false) ?? {}) }}
                     >
                       <PropertyInput
                         dbId={dbId}
@@ -4513,7 +4567,7 @@ function TableView({
                     </td>
                   );
                 })}
-                {editable && <td />}
+                {editable && <td style={rowStyle} />}
               </tr>
             );
           })}
@@ -4637,6 +4691,10 @@ function TableView({
             const anchorKey = header.prop.id;
             setHeader(null);
             setInserting({ anchorKey, position, anchor });
+          }}
+          onRequestFormat={(propId) => {
+            onRequestFormat(propId);
+            setHeader(null);
           }}
           onClose={() => setHeader(null)}
         />

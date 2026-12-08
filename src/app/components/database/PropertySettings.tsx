@@ -341,6 +341,7 @@ export function PropertySettings({
   view,
   anchor,
   onInsertColumn,
+  onRequestFormat,
   onClose,
 }: {
   dbId: PageId;
@@ -349,6 +350,7 @@ export function PropertySettings({
   view?: ViewDef;
   anchor: HTMLElement;
   onInsertColumn?: (position: 'before' | 'after') => void;
+  onRequestFormat?: (propId: string) => void;
   onClose: () => void;
 }) {
   const state = useWorkspace();
@@ -1064,6 +1066,16 @@ export function PropertySettings({
         )}
         {view && (
           <>
+            {view.type === 'table' && onRequestFormat && (
+              <button
+                type="button"
+                className="button small"
+                data-action="col-conditional-format"
+                onClick={() => onRequestFormat(prop.id)}
+              >
+                {t('database.conditionalFormatting')}
+              </button>
+            )}
             <button
               type="button"
               className="button small"

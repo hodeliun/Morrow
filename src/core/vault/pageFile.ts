@@ -12,6 +12,7 @@ import { MAX_RICH_CELL_LENGTH } from '../richCell';
 import { isRecord } from '../doc';
 import { validPageIcon } from '../icons';
 import { normalizeDatabase } from '../migrations';
+import { serializeConditionalFormats } from '../conditionalFormats';
 import { normalizeNamedControls } from '../controls';
 import {
   COLORS,
@@ -684,6 +685,14 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
       ...(view.rowHeight === 'compact' || view.rowHeight === 'tall' ? { rowHeight: view.rowHeight } : {}),
       ...(view.search?.trim() ? { search: view.search } : {}),
       ...(view.widgets ? { widgets: view.widgets.map((widget) => ({ ...widget })) } : {}),
+      ...(view.conditionalFormats?.length || view.unsupportedConditionalFormats?.length
+        ? {
+            conditionalFormats: serializeConditionalFormats(
+              view.conditionalFormats,
+              view.unsupportedConditionalFormats,
+            ),
+          }
+        : {}),
     })),
     ...(database.actions?.length
       ? {

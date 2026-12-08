@@ -264,6 +264,7 @@ const VIEW_KEYS = new Set([
   'rowHeight',
   'search',
   'widgets',
+  'conditionalFormats',
 ]);
 const WIDGET_KEYS = new Set(['id', 'kind', 'prop', 'title', 'wide']);
 const FILTER_KEYS = new Set(['id', 'prop', 'op', 'value']);
@@ -576,6 +577,7 @@ function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): str
   const kind = data.kind;
   const formulaMetadata = hasPolarisFormulaMetadata(data.database);
   const hasFormulaProperty = hasFormulaPropertySchema(data.database);
+  const conditionalFormatMetadata = hasConditionalFormatMetadata(data.database);
   const markerValid =
     isRecord(data.polarisDados) &&
     !unknownKey(data.polarisDados, new Set(['version', 'provider'])) &&
@@ -595,8 +597,8 @@ function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): str
     if (!isUnambiguousFrontmatter(yaml, data)) {
       return 'The database schema has ambiguous YAML frontmatter.';
     }
-    if ((formulaMetadata || hasMarker) && hasUnsafePolarisFormulaYaml(yaml)) {
-      return 'Typed formula metadata uses aliases, anchors, or merges, or YAML tags this version cannot safely preserve.';
+    if ((formulaMetadata || hasMarker || conditionalFormatMetadata) && hasUnsafePolarisFormulaYaml(yaml)) {
+      return 'Database metadata uses aliases, anchors, or merges, or YAML tags this version cannot safely preserve.';
     }
     if (hasMarker && markerValid && !hasFormulaProperty) {
       return 'The Polaris Dados database metadata is not supported by this version.';
@@ -627,6 +629,14 @@ function hasFormulaPropertySchema(raw: unknown): boolean {
           (canStoreFormulaForProperty({ type: property.type as PropType }) &&
             typeof property.formula === 'string')),
     )
+  );
+}
+
+function hasConditionalFormatMetadata(raw: unknown): boolean {
+  return (
+    isRecord(raw) &&
+    Array.isArray(raw.views) &&
+    raw.views.some((view) => isRecord(view) && Object.hasOwn(view, 'conditionalFormats'))
   );
 }
 

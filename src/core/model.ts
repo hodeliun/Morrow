@@ -111,6 +111,9 @@ export const COLORS = [
 ] as const;
 export type ColorName = (typeof COLORS)[number];
 
+/** A palette colour or an opaque six-digit colour used by conditional formatting. */
+export type ColorValue = ColorName | string;
+
 export interface SelectOption {
   id: string;
   name: string;
@@ -295,6 +298,31 @@ export interface FilterRule {
   value: PropValue;
 }
 
+/** A view-local style applied when a simple filter or row formula matches. */
+export interface ConditionalFormatRule extends FilterRule {
+  scope: 'row' | 'cell';
+  /** A named control can supply the comparison value for a simple rule. */
+  controlRef?: { pageId: PageId; controlId: string };
+  /** Legacy `color` is the background field. */
+  color?: ColorValue;
+  textColor?: ColorValue;
+  bold?: boolean;
+  italic?: boolean;
+  mode?: 'simple' | 'formula';
+  formula?: string;
+  formulaBindings?: FormulaReferenceBinding[];
+}
+
+/** A future or malformed stored rule that must survive unrelated view edits. */
+export interface UnsupportedConditionalFormat {
+  index: number;
+  raw: unknown;
+  reason: string;
+  wholeList?: boolean;
+  beforeRuleId?: string;
+  afterRuleId?: string;
+}
+
 /** Shared fields for a named, guarded table action. */
 interface DatabaseActionBase {
   id: string;
@@ -393,6 +421,8 @@ export interface ViewDef {
   search?: string;
   // the tiles of a dashboard view, in order
   widgets?: Widget[];
+  conditionalFormats?: ConditionalFormatRule[];
+  unsupportedConditionalFormats?: UnsupportedConditionalFormat[];
 }
 
 export interface DatabaseDef {

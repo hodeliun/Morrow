@@ -1,6 +1,7 @@
 import { normalizeAutomations } from './automations';
 import { normalizeNamedControls } from './controls';
 import { normalizeDatabaseAction } from './tableActionSchema';
+import { parseFormula } from './legacyFormula';
 import { isTimeZoneEligiblePropType } from './dateTimeDuration';
 import { isRecord, validateDoc } from './doc';
 import { normalizeExtra } from './vault/frontmatter';
@@ -27,6 +28,8 @@ import {
 } from './model';
 import type {
   ColorName,
+  ColorValue,
+  ConditionalFormatRule,
   DatabaseDef,
   DocNode,
   DurationUnit,
@@ -44,6 +47,7 @@ import type {
   ViewType,
   Widget,
   WidgetKind,
+  UnsupportedConditionalFormat,
 } from './model';
 import { fail, ok } from './result';
 import type { Result } from './result';
@@ -457,6 +461,228 @@ function normalizeDefaultSequence(raw: unknown): PropDef['defaultSequence'] | nu
   return { start, increment };
 }
 
+const MAX_CONDITIONAL_FORMATS = 100;
+const CONDITIONAL_FORMAT_FIELDS = new Set([
+  'id', 'prop', 'op', 'value', 'controlRef', 'formula', 'formulaBindings', 'scope', 'color', 'mode', 'textColor', 'bold', 'italic',
+]);
+
+function conditionalColor(value: unknown): ColorValue | null {
+  if (typeof value !== 'string') return null;
+  if ((COLORS as readonly string[]).includes(value) || /^#[0-9a-f]{6}$/i.test(value)) return value;
+  return null;
+}
+
+function parseConditionalFormatRule(
+  raw: unknown,
+): { rule: ConditionalFormatRule | null; reason: string | null } {
+  if (!isRecord(raw)) return { rule: null, reason: 'Rule must be an object.' };
+  if (Object.keys(raw).some((key) => !CONDITIONAL_FORMAT_FIELDS.has(key)))
+    return { rule: null, reason: 'Rule contains fields this version does not understand.' };
+  if (!validId(raw.id)) return { rule: null, reason: 'Rule has an invalid ID.' };
+  if (typeof raw.prop !== 'string' || !raw.prop || raw.prop.length > 64)
+    return { rule: null, reason: 'Rule has an invalid property reference.' };
+  if (raw.scope !== 'row' && raw.scope !== 'cell')
+    return { rule: null, reason: 'Rule scope must be row or cell.' };
+  if (!FILTER_OPS.has(raw.op as FilterOp)) return { rule: null, reason: 'Rule has an invalid condition operator.' };
+  const value = normalizeValue(raw.value);
+  if (value === undefined) return { rule: null, reason: 'Rule has an invalid condition value.' };
+  if (raw.mode !== undefined && raw.mode !== 'simple' && raw.mode !== 'formula')
+    return { rule: null, reason: 'Rule mode must be simple or formula.' };
+  if (raw.formula !== undefined && (typeof raw.formula !== 'string' || raw.formula.length > 2000))
+    return { rule: null, reason: 'Rule formula must be text up to 2000 characters.' };
+
+  const mode = raw.mode === 'formula'
+    ? 'formula'
+    : raw.mode === 'simple'
+      ? 'simple'
+      : typeof raw.formula === 'string' && raw.formula.trim()
+        ? 'formula'
+        : 'simple';
+  const formula = typeof raw.formula === 'string' ? raw.formula : '';
+  if (mode === 'formula' && !formula.trim())
+    return { rule: null, reason: 'Formula mode requires a non-empty formula.' };
+  if (mode === 'formula') {
+    try {
+      parseFormula(formula);
+    } catch (error) {
+      return {
+        rule: null,
+        reason: `Formula is invalid: ${error instanceof Error ? error.message : 'syntax error.'}`,
+      };
+    }
+  }
+
+  let controlRef: ConditionalFormatRule['controlRef'];
+  if (raw.controlRef !== undefined) {
+    if (
+      !isRecord(raw.controlRef) ||
+      Object.keys(raw.controlRef).some((key) => key !== 'pageId' && key !== 'controlId') ||
+      !validId(raw.controlRef.pageId) ||
+      !validId(raw.controlRef.controlId)
+    ) {
+      return { rule: null, reason: 'Rule has an invalid control reference.' };
+    }
+    controlRef = { pageId: raw.controlRef.pageId, controlId: raw.controlRef.controlId };
+  }
+
+  let formulaBindings: FormulaReferenceBinding[] | undefined;
+  if (raw.formulaBindings !== undefined) {
+    if (!Array.isArray(raw.formulaBindings) || raw.formulaBindings.length > 500)
+      return { rule: null, reason: 'Rule has invalid formula bindings.' };
+    const allowedBindingFields = new Set([
+      'start', 'end', 'source', 'kind', 'databaseId', 'propertyId', 'pageId', 'controlId', 'resultId',
+    ]);
+    if (
+      raw.formulaBindings.some(
+        (binding) => !isRecord(binding) || Object.keys(binding).some((key) => !allowedBindingFields.has(key)),
+      )
+    ) {
+      return { rule: null, reason: 'Rule has formula bindings with fields this version does not understand.' };
+    }
+    formulaBindings = normalizeFormulaBindings(formula, raw.formulaBindings);
+    if (formulaBindings.length !== raw.formulaBindings.length)
+      return { rule: null, reason: 'Rule has invalid formula bindings.' };
+  }
+
+  const color = raw.color === undefined ? null : conditionalColor(raw.color);
+  if (raw.color !== undefined && !color)
+    return { rule: null, reason: 'Rule has an invalid background color.' };
+  const textColor = raw.textColor === undefined ? null : conditionalColor(raw.textColor);
+  if (raw.textColor !== undefined && !textColor)
+    return { rule: null, reason: 'Rule has an invalid text color.' };
+  if (raw.bold !== undefined && typeof raw.bold !== 'boolean')
+    return { rule: null, reason: 'Rule bold style must be true or false.' };
+  if (raw.italic !== undefined && typeof raw.italic !== 'boolean')
+    return { rule: null, reason: 'Rule italic style must be true or false.' };
+  if (color === null && textColor === null && raw.bold === undefined && raw.italic === undefined)
+    return { rule: null, reason: 'Rule does not specify a style.' };
+
+  return {
+    rule: {
+      id: raw.id,
+      prop: raw.prop,
+      op: raw.op as FilterOp,
+      value,
+      scope: raw.scope,
+      ...(controlRef ? { controlRef } : {}),
+      mode,
+      ...(formula ? { formula } : {}),
+      ...(formulaBindings ? { formulaBindings } : {}),
+      ...(color ? { color } : {}),
+      ...(textColor ? { textColor } : {}),
+      ...(raw.bold !== undefined ? { bold: raw.bold } : {}),
+      ...(raw.italic !== undefined ? { italic: raw.italic } : {}),
+    },
+    reason: null,
+  };
+}
+
+/** Reject invalid rules from new commands while letting reads preserve them opaquely. */
+export function conditionalFormatRulesProblem(raw: unknown): string | null {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw)) return 'Conditional formatting rules must be a list.';
+  if (raw.length > MAX_CONDITIONAL_FORMATS)
+    return `A view can contain at most ${MAX_CONDITIONAL_FORMATS} conditional formatting rules.`;
+  const ids = new Set<string>();
+  for (const entry of raw) {
+    const parsed = parseConditionalFormatRule(entry);
+    if (!parsed.rule) return parsed.reason ?? 'Conditional formatting rule is invalid.';
+    if (ids.has(parsed.rule.id)) return `Conditional formatting rule ID “${parsed.rule.id}” is duplicated.`;
+    ids.add(parsed.rule.id);
+  }
+  return null;
+}
+
+function copyUnsupportedConditionalFormats(raw: unknown): UnsupportedConditionalFormat[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!isRecord(entry) || !Number.isInteger(entry.index) || (entry.index as number) < 0 ||
+      !Object.prototype.hasOwnProperty.call(entry, 'raw') || typeof entry.reason !== 'string') return [];
+    return [{
+      index: entry.index as number,
+      raw: entry.raw,
+      reason: entry.reason,
+      ...(entry.wholeList === true ? { wholeList: true } : {}),
+      ...(validId(entry.beforeRuleId) ? { beforeRuleId: entry.beforeRuleId } : {}),
+      ...(validId(entry.afterRuleId) ? { afterRuleId: entry.afterRuleId } : {}),
+    }];
+  });
+}
+
+function normalizeConditionalFormats(raw: Record<string, unknown>): Pick<ViewDef, 'conditionalFormats' | 'unsupportedConditionalFormats'> {
+  const conditionalFormats: ConditionalFormatRule[] = [];
+  const unsupportedConditionalFormats = copyUnsupportedConditionalFormats(raw.unsupportedConditionalFormats);
+  if (raw.conditionalFormats !== undefined && !Array.isArray(raw.conditionalFormats)) {
+    unsupportedConditionalFormats.push({
+      index: 0,
+      raw: raw.conditionalFormats,
+      reason: 'Conditional formatting rules must be a list.',
+      wholeList: true,
+    });
+  }
+  const entries = Array.isArray(raw.conditionalFormats) ? raw.conditionalFormats : [];
+  const parsedEntries: Array<{
+    entry: unknown;
+    index: number;
+    ruleId?: string;
+    unsupportedReason?: string;
+    opaque?: UnsupportedConditionalFormat;
+  }> = [];
+  const ids = new Set<string>();
+  for (let index = 0; index < Math.min(entries.length, MAX_CONDITIONAL_FORMATS); index++) {
+    const entry = entries[index];
+    const parsed = parseConditionalFormatRule(entry);
+    if (!parsed.rule) {
+      parsedEntries.push({ entry, index, unsupportedReason: parsed.reason ?? 'Rule is invalid.' });
+      continue;
+    }
+    if (ids.has(parsed.rule.id)) {
+      parsedEntries.push({ entry, index, unsupportedReason: 'Rule ID is duplicated.' });
+      continue;
+    }
+    ids.add(parsed.rule.id);
+    parsedEntries.push({ entry, index, ruleId: parsed.rule.id });
+    conditionalFormats.push(parsed.rule);
+  }
+  let previousRuleId: string | undefined;
+  for (const entry of parsedEntries) {
+    if (entry.ruleId) {
+      previousRuleId = entry.ruleId;
+      continue;
+    }
+    const opaque: UnsupportedConditionalFormat = {
+      index: entry.index,
+      raw: entry.entry,
+      reason: entry.unsupportedReason!,
+      ...(previousRuleId ? { beforeRuleId: previousRuleId } : {}),
+    };
+    entry.opaque = opaque;
+    unsupportedConditionalFormats.push(opaque);
+  }
+  const lastRuleId = previousRuleId;
+  let nextRuleId: string | undefined;
+  for (let index = parsedEntries.length - 1; index >= 0; index--) {
+    const entry = parsedEntries[index]!;
+    if (entry.ruleId) {
+      nextRuleId = entry.ruleId;
+      continue;
+    }
+    if (entry.opaque && nextRuleId) entry.opaque.afterRuleId = nextRuleId;
+  }
+  for (let index = MAX_CONDITIONAL_FORMATS; index < entries.length; index++) {
+    unsupportedConditionalFormats.push({
+      index,
+      raw: entries[index],
+      reason: `Rule is beyond this version's ${MAX_CONDITIONAL_FORMATS}-rule limit.`,
+      ...(lastRuleId ? { beforeRuleId: lastRuleId } : {}),
+    });
+  }
+  return {
+    ...(conditionalFormats.length ? { conditionalFormats } : {}),
+    ...(unsupportedConditionalFormats.length ? { unsupportedConditionalFormats } : {}),
+  };
+}
+
 function normalizeView(raw: Record<string, unknown>): ViewDef | null {
   if (!validId(raw.id) || !VIEW_TYPES.includes(raw.type as ViewType)) return null;
   const propRef = (value: unknown) => (typeof value === 'string' && value.length <= 64 ? value : null);
@@ -482,6 +708,7 @@ function normalizeView(raw: Record<string, unknown>): ViewDef | null {
     ...(isRecord(raw.widths) ? { widths: normalizeWidths(raw.widths) } : {}),
     ...groupSettings(raw),
     ...(Array.isArray(raw.widgets) ? { widgets: normalizeWidgets(raw.widgets) } : {}),
+    ...normalizeConditionalFormats(raw),
     ...(typeof raw.limit === 'number' && Number.isInteger(raw.limit) && raw.limit >= 0 && raw.limit <= 10_000
       ? { limit: raw.limit }
       : {}),

@@ -70,6 +70,42 @@ describe('page creation and hierarchy', () => {
   });
 });
 
+describe('conditional formatting command validation', () => {
+  it('rejects numeric negative-match junk and syntactically incomplete formulas before writing', () => {
+    const view = {
+      id: 'view', name: 'Main', type: 'table' as const, filters: [], sorts: [],
+      groupBy: null, dateProp: null, hidden: [],
+    };
+    const database: DatabaseDef = {
+      properties: [{ id: 'score', name: 'Score', type: 'number', options: [] }],
+      views: [view],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database } as Partial<Command>),
+    );
+    const invalidSimple: DatabaseDef = {
+      ...database,
+      views: [{ ...view, conditionalFormats: [{
+        id: 'bad-number', prop: 'score', op: 'isNot', value: 'oops', scope: 'row', color: '#000000',
+      }] }],
+    };
+    const invalidFormula: DatabaseDef = {
+      ...database,
+      views: [{ ...view, conditionalFormats: [{
+        id: 'bad-formula', prop: 'score', op: 'is', value: null, scope: 'row',
+        mode: 'formula', formula: 'thisRow.Score >', color: '#000000',
+      }] }],
+    };
+
+    const simpleResult = applyCommand(state, { type: 'database.set', id: 'db', database: invalidSimple, now: 2 });
+    const formulaResult = applyCommand(state, { type: 'database.set', id: 'db', database: invalidFormula, now: 3 });
+    expect(simpleResult.ok).toBe(false);
+    expect(formulaResult.ok).toBe(false);
+    expect(state.pages.db?.database?.views[0]?.conditionalFormats).toBeUndefined();
+  });
+});
+
 describe('page cover focal points', () => {
   it('keeps an image position, resets changed or removed covers, and rejects invalid values', () => {
     const state = run(

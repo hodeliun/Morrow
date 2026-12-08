@@ -23,6 +23,7 @@ import {
 import { COLORS, displayTitle, isCalculatedProperty, isCalculatedScalarType } from './model';
 import type {
   ColorName,
+  ConditionalFormatRule,
   DatabaseDef,
   FilterOp,
   FilterRule,
@@ -881,6 +882,110 @@ export function propType(database: DatabaseDef, propId: string): PropType | 'tit
   if (propId === TITLE_PROP) return 'title';
   if (propId === CREATED_PROP || propId === UPDATED_PROP) return 'number';
   return database.properties.find((prop) => prop.id === propId)?.type ?? null;
+}
+
+const NUMERIC_FILTER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function finiteNumericFilterValue(value: PropValue): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed !== '' && NUMERIC_FILTER_PATTERN.test(trimmed) && Number.isFinite(Number(trimmed));
+}
+
+function emptyFilterValue(value: PropValue): boolean {
+  return value === null || value === '';
+}
+
+/** Validates declarative conditions before writes and before evaluating negative matches. */
+export function conditionalFormatRuleConfigurationProblem(
+  rule: ConditionalFormatRule,
+  database: DatabaseDef,
+  state?: WorkspaceState,
+): string | null {
+  const mode = rule.mode ?? (rule.formula?.trim() ? 'formula' : 'simple');
+  if (mode === 'formula') return null;
+
+  const rawType = propType(database, rule.prop);
+  if (!rawType) return `Property “${rule.prop}” is unavailable for this rule.`;
+  const property = database.properties.find((candidate) => candidate.id === rule.prop);
+  const formulaResultType = property?.formulaResultType;
+  const effectiveType: PropType | 'title' = rawType === 'formula'
+    ? formulaResultType === 'date'
+      ? 'date'
+      : formulaResultType === 'checkbox'
+        ? 'checkbox'
+        : formulaResultType === 'number' || formulaResultType === 'percent' || formulaResultType === 'currency'
+          ? 'number'
+          : 'text'
+    : rawType;
+  const label = property?.name ?? (rule.prop === TITLE_PROP ? 'Title' : rule.prop);
+  if (!filterOpsFor(effectiveType).includes(rule.op))
+    return `Operator “${rule.op}” is not supported for property “${label}”.`;
+
+  let target = rule.value;
+  if (rule.controlRef) {
+    if (!state) return 'The referenced control cannot be resolved without workspace state.';
+    const control = state.pages[rule.controlRef.pageId]?.controls?.find(
+      (candidate) => candidate.id === rule.controlRef!.controlId,
+    );
+    if (!control) return 'The referenced control is unavailable.';
+    target = control.value;
+  }
+
+  if (rule.op === 'empty' || rule.op === 'notEmpty' || rule.op === 'checked' || rule.op === 'unchecked')
+    return null;
+  if (rule.op === 'gt' || rule.op === 'lt') {
+    if (effectiveType === 'number' || effectiveType === 'duration' ||
+      effectiveType === 'createdTime' || effectiveType === 'updatedTime')
+      return finiteNumericFilterValue(target)
+        ? null
+        : `Comparison value for “${label}” must be a finite number.`;
+    if (effectiveType === 'date')
+      return typeof target === 'string' && isValidCivilDate(target)
+        ? null
+        : `Comparison value for “${label}” must be a valid date.`;
+    if (effectiveType === 'datetime')
+      return typeof target === 'string' && isValidIsoDateTime(target)
+        ? null
+        : `Comparison value for “${label}” must be a valid date and time.`;
+  }
+  if (effectiveType === 'number' || effectiveType === 'duration' ||
+    effectiveType === 'createdTime' || effectiveType === 'updatedTime')
+    return emptyFilterValue(target) || finiteNumericFilterValue(target)
+      ? null
+      : `Comparison value for “${label}” must be a finite number or empty.`;
+  if (effectiveType === 'date' || effectiveType === 'datetime') {
+    if (emptyFilterValue(target)) return null;
+    return (effectiveType === 'date'
+      ? typeof target === 'string' && isValidCivilDate(target)
+      : typeof target === 'string' && isValidIsoDateTime(target))
+      ? null
+      : `Comparison value for “${label}” is invalid for its property type.`;
+  }
+  if (rule.op === 'contains' || rule.op === 'notContains')
+    return typeof target === 'string' ? null : `Comparison value for “${label}” must be text.`;
+  if (effectiveType === 'select')
+    return emptyFilterValue(target) ||
+      (typeof target === 'string' && property?.options.some((option) => option.id === target))
+      ? null
+      : `Comparison value for “${label}” must be a configured option.`;
+  if (effectiveType === 'multiSelect') {
+    const validOption = (id: string) => property?.options.some((option) => option.id === id) === true;
+    return emptyFilterValue(target) ||
+      (typeof target === 'string' && validOption(target)) ||
+      (Array.isArray(target) && target.every((id) => typeof id === 'string' && validOption(id)))
+      ? null
+      : `Comparison value for “${label}” must be a configured option or option list.`;
+  }
+  if (effectiveType === 'relation')
+    return emptyFilterValue(target) || typeof target === 'string' ||
+      (Array.isArray(target) && target.every((id) => typeof id === 'string'))
+      ? null
+      : `Comparison value for “${label}” must be a relation ID or ID list.`;
+  return emptyFilterValue(target) || typeof target === 'string'
+    ? null
+    : `Comparison value for “${label}” must be text or empty.`;
 }
 
 // plain text for searching, sorting and exporting

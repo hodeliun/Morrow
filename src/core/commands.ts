@@ -7,15 +7,16 @@ import {
 } from './dateTimeDuration';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
+import { sameValue } from './vault/pageFile';
 import { isRecord, literalizeNamedControls, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
-import { normalizeDatabase } from './migrations';
+import { conditionalFormatRulesProblem, normalizeDatabase } from './migrations';
 import { tableActionsIssue } from './tableActionSchema';
 import { bindFormulaReferences } from './formulaBindings';
 import type { FormulaBindingDatabase } from './formulaBindings';
 import { isValidNoteStyleInput, mergeNoteStyleExtra } from './noteStyle';
 import type { NoteStyle } from './noteStyle';
-import { formulaResult } from './database';
+import { conditionalFormatRuleConfigurationProblem, formulaResult } from './database';
 import type { LegacyFormulaContextFactory } from './database';
 import {
   inspectInverseRelation,
@@ -490,12 +491,42 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       const page = requirePage(state, command.id);
       if (!page.ok) return page;
       if (page.value.kind !== 'database') return fail('That page is not a database.');
+      const previousViews = new Map((page.value.database?.views ?? []).map((view) => [view.id, view] as const));
+      for (const view of command.database.views) {
+        const conditionalFormatProblem = conditionalFormatRulesProblem(view.conditionalFormats);
+        if (conditionalFormatProblem) return fail(conditionalFormatProblem);
+        const previous = previousViews.get(view.id);
+        const previousRules = previous?.conditionalFormats ?? [];
+        const nextRules = view.conditionalFormats ?? [];
+        if (previous?.unsupportedConditionalFormats?.some((entry) => entry.wholeList) &&
+          !sameValue(previousRules, nextRules)) {
+          return fail('This view has an unsupported conditional formatting list and cannot accept rule edits.');
+        }
+        if (view.unsupportedConditionalFormats !== undefined &&
+          !sameValue(previous?.unsupportedConditionalFormats ?? [], view.unsupportedConditionalFormats)) {
+          return fail('Opaque conditional formatting entries cannot be added or changed by this version.');
+        }
+        const previousById = new Map(previousRules.map((rule) => [rule.id, rule] as const));
+        for (const rule of nextRules) {
+          if (sameValue(previousById.get(rule.id), rule)) continue;
+          const problem = conditionalFormatRuleConfigurationProblem(rule, command.database, state);
+          if (problem) return fail(problem);
+        }
+      }
       if (hasInvalidSequenceDefinition(command.database)) return fail('Invalid numeric sequence configuration.');
       if (hasInvalidRelationDefaultDefinition(command.database)) return fail('Invalid relation row default configuration.');
       if (hasInvalidTableActions(command.database)) {
         return fail('Remove or reconfigure unsupported table actions before changing the table columns.');
       }
-      const database = normalizeDatabase(command.database);
+      const databaseInput = {
+        ...command.database,
+        views: command.database.views.map((view) => {
+          const previous = previousViews.get(view.id);
+          if (!previous?.unsupportedConditionalFormats?.length) return view;
+          return { ...view, unsupportedConditionalFormats: previous.unsupportedConditionalFormats };
+        }),
+      };
+      const database = normalizeDatabase(databaseInput);
       if (!database) return fail('Invalid database.');
       return updatePage(state, {
         ...page.value,
