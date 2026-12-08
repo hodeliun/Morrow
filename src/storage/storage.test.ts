@@ -145,6 +145,45 @@ describe('save queue', () => {
     await Promise.all([first, second]);
     expect(order).toEqual(['start a', 'end a', 'start b', 'end b']);
   });
+
+  it('does not commit a later enqueue with an earlier write that waited for the serialized slot', async () => {
+    let releaseFirstSlot!: () => void;
+    const firstSlot = new Promise<void>((resolve) => (releaseFirstSlot = resolve));
+    let releaseSecondWrite!: () => void;
+    const secondWrite = new Promise<void>((resolve) => (releaseSecondWrite = resolve));
+    let signalSecondStarted!: () => void;
+    const secondStarted = new Promise<void>((resolve) => (signalSecondStarted = resolve));
+    let serializeCalls = 0;
+    const writer = {
+      async write(batch: WriteBatch) {
+        if (batch.docs[0]?.id === 'b') {
+          signalSecondStarted();
+          await secondWrite;
+        }
+      },
+    };
+    const state = { pages: {}, docs: { a: doc('a'), b: doc('b') } };
+    const queue = new SaveQueue(writer, () => state, {
+      delayMs: 60_000,
+      serialize: async (write) => {
+        serializeCalls += 1;
+        if (serializeCalls === 1) await firstSlot;
+        await write();
+      },
+    });
+
+    queue.enqueue({ pages: new Set(), docs: new Set(['a']), removed: new Set() });
+    const first = queue.flush();
+    queue.enqueue({ pages: new Set(), docs: new Set(['b']), removed: new Set() });
+    const second = queue.flush();
+    releaseFirstSlot();
+    await secondStarted;
+
+    expect(queue.committedRevision).toBe(1);
+    releaseSecondWrite();
+    await Promise.all([first, second]);
+    expect(queue.committedRevision).toBe(2);
+  });
 });
 
 describe('session', () => {

@@ -1594,6 +1594,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
       <NodeViewWrapper
         as="span"
         className="named-control-wrapper"
+        data-page-id={pageId}
         contentEditable={false}
         onMouseDown={stopMouseDown}
       >
@@ -1605,6 +1606,7 @@ export function NamedControlNode({ node, editor, getPos }: NodeViewProps) {
     <NodeViewWrapper
       as="span"
       className="named-control-wrapper"
+      data-page-id={pageId}
       contentEditable={false}
       onMouseDown={stopMouseDown}
     >

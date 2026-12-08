@@ -116,7 +116,9 @@ import {
   getWorkspaceSessionGeneration,
   isCurrentWorkspaceSession,
   confirmSimpleRowMove,
+  contextualHistoryOwner,
   run,
+  stepDatabaseViewHistory,
   runRowCommands,
   stepProperties,
   useWorkspace,
@@ -153,7 +155,7 @@ import {
   isImeComposingEvent,
   numberEditStartKey,
 } from '../../dados/cellEditing';
-import { ownsUndo } from '../../editor/commits';
+import { ownsUndo, registerUndoHistoryContext } from '../../editor/commits';
 import { usePreferences } from '../../platform/preferences';
 import { Menu } from '../Menu';
 import { Popover } from '../Popover';
@@ -270,6 +272,36 @@ const pendingCurrencyDistributionAttempts = new WeakMap<
   Map<string, PendingCurrencyDistributionAttempt>
 >();
 const activeTableActionRuns = new WeakMap<ReturnType<typeof getSession>, Set<string>>();
+
+function dispatchDatabaseHistory(databaseId: PageId, viewId: string, direction: 'undo' | 'redo'): void {
+  const owner = contextualHistoryOwner({ databaseId, databaseViewId: viewId }, direction);
+  if (owner === 'view') {
+    stepDatabaseViewHistory(direction, { databaseId, viewId });
+    return;
+  }
+  if (owner === 'page') {
+    stepProperties(direction, { kind: 'database', databaseId });
+    return;
+  }
+  if (owner !== 'data') return;
+
+  const session = getSession();
+  const generation = getWorkspaceSessionGeneration();
+  const result = session.pilotDataHistoryChange({
+    databaseId,
+    direction,
+    expectedRevision: session.pilotDataRevision(databaseId),
+  });
+  if (!result.ok) {
+    toast(result.message, { tone: 'error' });
+    return;
+  }
+  if (result.status === 'no-op') return;
+  void session.flush().then((saved) => {
+    if (saved || !isCurrentWorkspaceSession(session, generation)) return;
+    toast(session.saveStatus.error ?? t('database.rowSaveConflict'), { tone: 'error' });
+  });
+}
 
 function tableActionAttemptKey(databaseId: PageId, actionId: string, sourceRowId: PageId): string {
   return `${databaseId}\0${actionId}\0${sourceRowId}`;
@@ -461,7 +493,23 @@ export function DatabaseView({
   const [movingView, setMovingView] = useState<string | null>(null);
   const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
   const selectionScope = `${page.id}:${view?.id ?? ''}`;
+  const historyViewId = view?.id;
   const tableRootRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!historyViewId) return;
+    const root = tableRootRef.current;
+    if (!root) return;
+    return registerUndoHistoryContext(root, (direction, target) => {
+      if (
+        target instanceof HTMLElement &&
+        target.closest('.named-control-value, .named-control-history')
+      ) {
+        stepProperties(direction, { kind: 'database', databaseId: page.id });
+        return;
+      }
+      dispatchDatabaseHistory(page.id, historyViewId, direction);
+    });
+  }, [page.id, historyViewId]);
   const [reportedRows, setReportedRows] = useState<{ scope: string; ids: PageId[] }>({ scope: '', ids: [] });
   const reportRenderedRows = useCallback((items: PageMeta[]) => {
     const ids = items.map((row) => row.id);
@@ -1280,6 +1328,7 @@ function ViewSettings({
           className="text-input small"
           value={view.name}
           editable
+          historyContext={{ kind: 'database-view', databaseId: dbId, viewId: view.id }}
           onCommit={(name) =>
             updateView(dbId, view.id, (current) => ({
               ...current,
@@ -4406,7 +4455,7 @@ function TableView({
             pendingCellFocusRef.current = coord;
             event.preventDefault();
             event.stopPropagation();
-            stepProperties(redo ? 'redo' : 'undo');
+            dispatchDatabaseHistory(dbId, view.id, redo ? 'redo' : 'undo');
           }
         }}
       >

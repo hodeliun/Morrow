@@ -55,6 +55,8 @@ export class SaveQueue {
   private disposed = false;
   private rowMoveRecovery: WriteBatch['rowMoveRecovery'] | null = null;
   private lastFailureBeforeMutation = false;
+  private revisionClock = 0;
+  private committedRevisionClock = 0;
 
   constructor(
     private readonly writer: { write(batch: WriteBatch): Promise<void> },
@@ -71,6 +73,16 @@ export class SaveQueue {
 
   get status(): SaveStatus {
     return this.current;
+  }
+
+  /** Monotonic candidate for each non-quiet queued mutation. */
+  get revision(): number {
+    return this.revisionClock;
+  }
+
+  /** Highest queued-mutation candidate included in a successful write. */
+  get committedRevision(): number {
+    return this.committedRevisionClock;
   }
 
   subscribe(listener: () => void): () => void {
@@ -157,6 +169,7 @@ export class SaveQueue {
         this.schedule(this.current.state === 'error' ? this.retryDelay() : this.quietDelayMs);
       return;
     }
+    this.revisionClock += 1;
     this.retryBlocked = false;
     this.lastFailureBeforeMutation = false;
     if (rowMoveRecovery) this.rowMoveRecovery = rowMoveRecovery;
@@ -207,9 +220,13 @@ export class SaveQueue {
       pages.length > 0 && docs.length === 0 && removed.length === 0 && quietPages.size === pages.length;
     this.quiet.clear();
     this.writing = new Set([...pages, ...docs, ...removed]);
+    const writtenBatch: { value: WriteBatch | null; revision: number } = {
+      value: null,
+      // Capture before notifying subscribers; a saving listener can synchronously enqueue a later batch.
+      revision: this.revisionClock,
+    };
     if (!quietOnly) this.setStatus({ ...this.current, state: 'saving' });
 
-    const writtenBatch: { value: WriteBatch | null } = { value: null };
     try {
       const write = async () => {
         // The session may serialize with another direct write. Capture the latest state only after
@@ -244,6 +261,7 @@ export class SaveQueue {
       else await write();
       const snapshots = writtenBatch.value?.snapshots;
       if (snapshots?.length) this.options.onSnapshotsWritten?.(snapshots);
+      this.committedRevisionClock = Math.max(this.committedRevisionClock, writtenBatch.revision);
       this.writing.clear();
       this.inFlight = null;
       const more = this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0;

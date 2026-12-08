@@ -46,6 +46,7 @@ import {
   stepProperties,
   useWorkspace,
 } from '../../workspace';
+import type { WorkspaceHistoryContext } from '../../workspace';
 import { PageIcon } from '../Sidebar';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
@@ -385,6 +386,7 @@ export function PropertyInput({
     case 'number':
       return (
         <NumberCell
+          dbId={dbId}
           rowId={row.id}
           prop={prop}
           value={typeof value === 'number' ? value : null}
@@ -438,6 +440,7 @@ export function PropertyInput({
     case 'phone':
       return (
         <ContactCell
+          dbId={dbId}
           row={row}
           prop={prop as PropDef & { type: ContactPropType }}
           value={typeof value === 'string' ? value : ''}
@@ -514,6 +517,7 @@ export function PropertyInput({
           label={label}
           value={text}
           editable={editable}
+          historyContext={{ kind: 'database', databaseId: dbId }}
           onCommit={(next) => setValue(row.id, prop.id, next || null)}
         />
       );
@@ -559,12 +563,14 @@ function useImeComposition(onSync?: (value: string) => void) {
 }
 
 function NumberCell({
+  dbId,
   rowId,
   prop,
   value,
   label,
   editable,
 }: {
+  dbId: PageId;
   rowId: PageId;
   prop: PropDef;
   value: number | null;
@@ -739,7 +745,7 @@ function NumberCell({
           if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === 'z' || key === 'y')) {
             if (draft === initialRaw) {
               event.preventDefault();
-              stepProperties(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+              stepProperties(key === 'y' || event.shiftKey ? 'redo' : 'undo', { kind: 'database', databaseId: dbId });
               requestFocusReturn();
               settled.current = true;
               setEditing(false);
@@ -1126,12 +1132,14 @@ function CheckboxCell({
 }
 
 function ContactCell({
+  dbId,
   row,
   prop,
   value,
   label,
   editable,
 }: {
+  dbId: PageId;
   row: PageMeta;
   prop: PropDef & { type: ContactPropType };
   value: string;
@@ -1195,6 +1203,7 @@ function ContactCell({
             label={label}
             value={value}
             editable={editable}
+            historyContext={{ kind: 'database', databaseId: dbId }}
             onCommit={(text) =>
               setValue(row.id, prop.id, text.trim() ? (prop.type === 'phone' ? text : text.trim()) : null)
             }
@@ -1900,6 +1909,7 @@ export function DraftInput({
   value,
   editable,
   onCommit,
+  historyContext,
   rejectableCommit,
   recordLocalHistory = true,
   placeholder,
@@ -1913,6 +1923,7 @@ export function DraftInput({
   value: string;
   editable: boolean;
   onCommit: (text: string) => unknown;
+  historyContext?: WorkspaceHistoryContext;
   // When enabled, a false onCommit result rejects the draft instead of adding it to local undo history.
   rejectableCommit?: boolean;
   recordLocalHistory?: boolean;
@@ -1974,7 +1985,7 @@ export function DraftInput({
     const change = from.current.pop();
     if (!change) {
       updateDraft(null);
-      stepProperties(direction);
+      if (historyContext) stepProperties(direction, historyContext);
       return;
     }
     to.current.push(change);

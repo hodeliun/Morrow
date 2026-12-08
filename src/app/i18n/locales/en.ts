@@ -2393,6 +2393,7 @@ export const en = {
     codeAria: 'Code shown on the other computer',
   },
   database: {
+    propertyHistoryConflict: 'This change no longer matches the current page, so it was not undone.',
     fillMode: 'Fill mode',
     manual: 'Manual',
     defaultMode: 'Default',

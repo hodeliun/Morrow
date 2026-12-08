@@ -95,6 +95,7 @@ export function updateDatabase(
   id: PageId,
   change: (database: DatabaseDef) => DatabaseDef,
   addKeys: string[] = [],
+  historyViewId?: string,
 ): boolean {
   const session = getSession();
   const state = session.getState();
@@ -116,7 +117,7 @@ export function updateDatabase(
       extra: row.extra,
       now,
     })),
-  ]).ok;
+  ], historyViewId !== undefined ? { databaseId: id, viewId: historyViewId } : undefined).ok;
 }
 
 // turns frontmatter keys the rows already have into columns, with a type that fits their values
@@ -135,7 +136,7 @@ export function updateView(dbId: PageId, viewId: string, change: (view: ViewDef)
   updateDatabase(dbId, (database) => ({
     ...database,
     views: database.views.map((view) => (view.id === viewId ? change(view) : view)),
-  }));
+  }), [], viewId);
 }
 
 export function protectedIdsFromSession(): Set<PageId> {

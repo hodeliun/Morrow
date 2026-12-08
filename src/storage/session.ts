@@ -33,6 +33,7 @@ import type {
   PilotDataHistoryCellChange,
   PilotDataHistoryCellValue,
   PilotDataHistoryDirection,
+  PilotDataHistoryEntry,
   PilotDataHistorySnapshot,
 } from './pilotDataHistory';
 import { openRepository, WorkspaceWriteError } from './repository';
@@ -48,6 +49,7 @@ import type {
 } from './repository';
 import { SaveQueue } from './saveQueue';
 import type { SaveQueueOptions, SaveStatus } from './saveQueue';
+import { SessionHistoryBudget } from './historyBudget';
 
 const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
@@ -156,6 +158,10 @@ export class WorkspaceSession {
   private mutationFenced = false;
   private scopedMutationFences = 0;
   private readonly listeners = new Set<() => void>();
+  private readonly pilotDataEditListeners = new Set<(
+    databaseId: PageId,
+    changes: readonly Pick<PilotDataHistoryCellChange, 'rowId' | 'propertyId'>[],
+  ) => void>();
   private readonly closeListeners = new Set<() => void>();
   private readonly mutationFenceListeners = new Set<() => void>();
   private readonly pendingDefaultRowCreations = new Set<PageId>();
@@ -166,7 +172,9 @@ export class WorkspaceSession {
   private readonly noteStyleRevisions = new Map<PageId, number>();
   private pilotDataRevisionClock = 0;
   private readonly pilotDataRevisions = new Map<PageId, { fingerprint: string; revision: number }>();
-  private readonly pilotDataHistory = new PilotDataHistory();
+  readonly historyBudget = new SessionHistoryBudget();
+  private readonly pilotDataHistory = new PilotDataHistory(this.historyBudget);
+  private historyQueueUnsubscribe: () => void = () => {};
   private readonly sequenceHighWater = new Map<string, number>();
   private readonly activeSequenceReservations = new Set<PageId>();
   private sequenceCreationTail: Promise<void> = Promise.resolve();
@@ -220,6 +228,9 @@ export class WorkspaceSession {
         },
       },
     );
+    this.historyQueueUnsubscribe = this.queue.subscribe(() => {
+      this.pilotDataHistory.setCommittedRevision(this.queue.committedRevision);
+    });
     repository.onExternalChange?.((patch) => this.applyExternal(patch));
     this.refreshPilotDataRevisions(initial);
   }
@@ -1152,6 +1163,17 @@ export class WorkspaceSession {
     return () => this.closeListeners.delete(listener);
   }
 
+  /** Reports new data edits so app-level redo can discard only overlapping cell changes. */
+  subscribePilotDataEdits(
+    listener: (
+      databaseId: PageId,
+      changes: readonly Pick<PilotDataHistoryCellChange, 'rowId' | 'propertyId'>[],
+    ) => void,
+  ): () => void {
+    this.pilotDataEditListeners.add(listener);
+    return () => this.pilotDataEditListeners.delete(listener);
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -1176,6 +1198,31 @@ export class WorkspaceSession {
 
   pilotDataHistorySnapshot(databaseId: PageId): PilotDataHistorySnapshot {
     return this.pilotDataHistory.snapshot(databaseId);
+  }
+
+  pilotDataHistorySequence(databaseId: PageId, direction: PilotDataHistoryDirection): number | null {
+    return this.pilotDataHistory.sequence(databaseId, direction);
+  }
+
+  invalidatePilotDataHistoryCells(
+    databaseId: PageId,
+    cells: readonly Pick<PilotDataHistoryCellChange, 'rowId' | 'propertyId'>[],
+  ): void {
+    this.pilotDataHistory.invalidateCells(databaseId, cells);
+  }
+
+  private recordPilotDataHistory(databaseId: PageId, entry: PilotDataHistoryEntry): void {
+    // Pilot-data callbacks run immediately before their SaveQueue enqueue.
+    this.pilotDataHistory.record(databaseId, entry, this.queue.revision + 1);
+    const changes = isPilotDataHistoryBatch(entry) ? entry.changes : [entry];
+    const coordinates = changes.map(({ rowId, propertyId }) => ({ rowId, propertyId }));
+    for (const listener of [...this.pilotDataEditListeners]) {
+      try {
+        listener(databaseId, coordinates);
+      } catch {
+        // A history observer must not interrupt the already validated data edit.
+      }
+    }
   }
 
   patchPilotDataCell(input: {
@@ -1329,9 +1376,9 @@ export class WorkspaceSession {
           }
         }
         if (changes.length === 1) {
-          this.pilotDataHistory.record(database.id, changes[0]!);
+          this.recordPilotDataHistory(database.id, changes[0]!);
         } else if (changes.length > 1) {
-          this.pilotDataHistory.record(database.id, { kind: 'batch', changes });
+          this.recordPilotDataHistory(database.id, { kind: 'batch', changes });
         }
       });
       if (!result.ok) return { ok: false, code: 'read-only', message: result.error };
@@ -1356,7 +1403,7 @@ export class WorkspaceSession {
             value: null,
           };
         if (!samePilotDataCellValue(before, after)) {
-          this.pilotDataHistory.record(database.id, {
+          this.recordPilotDataHistory(database.id, {
             rowId: row.id,
             propertyId: property.id,
             before,
@@ -1459,14 +1506,17 @@ export class WorkspaceSession {
         this.unreadable.has(row.id) ||
         this.protectedReasons.has(row.id)
       ) {
+        this.pilotDataHistory.markConflict(database.id, direction, entry);
         return { ok: false, code: 'row-not-found', message: 'That history row is no longer available.' };
       }
       const properties = rowDb.database.properties.filter((candidate) => candidate.id === change.propertyId);
       if (properties.length === 0) {
+        this.pilotDataHistory.markConflict(database.id, direction, entry);
         return { ok: false, code: 'property-not-found', message: 'That history property no longer exists.' };
       }
       const property = properties[0]!;
       if (properties.length !== 1 || !isPilotDataEditableType(property.type)) {
+        this.pilotDataHistory.markConflict(database.id, direction, entry);
         return {
           ok: false,
           code: 'unsupported',
@@ -1474,6 +1524,7 @@ export class WorkspaceSession {
         };
       }
       if (rowDb.id !== database.id && property.type !== 'relation') {
+        this.pilotDataHistory.markConflict(database.id, direction, entry);
         return { ok: false, code: 'row-not-found', message: 'That history row is no longer available.' };
       }
       const expectedBefore = direction === 'undo' ? change.after : change.before;
@@ -1484,10 +1535,12 @@ export class WorkspaceSession {
         !isPilotDataHistoryCellValueForType(expectedBefore, property.type) ||
         !isPilotDataHistoryCellValueForType(target, property.type)
       ) {
+        this.pilotDataHistory.markConflict(database.id, direction, entry);
         return { ok: false, code: 'unsupported', message: 'That history cell is not a representable value.' };
       }
       const current = pilotDataCellValue(row.properties, property.id);
       if (!current || !samePilotDataCellValue(current, expectedBefore)) {
+        this.pilotDataHistory.markConflict(database.id, direction, entry);
         return { ok: false, code: 'stale-revision', message: 'That cell changed after this edit was recorded.' };
       }
 
@@ -1510,7 +1563,10 @@ export class WorkspaceSession {
     };
     const stateChanges = { pages: touchedRowIds, docs: new Set<PageId>(), removed: new Set<PageId>() };
     const refusal = this.validateChanges(stateChanges, nextState);
-    if (refusal) return { ok: false, code: 'read-only', message: refusal };
+    if (refusal) {
+      this.pilotDataHistory.markConflict(database.id, direction, entry);
+      return { ok: false, code: 'read-only', message: refusal };
+    }
 
     const previousState = this.state;
     const previousDatabaseRevision = this.pilotDataRevisions.get(database.id);
@@ -1518,11 +1574,12 @@ export class WorkspaceSession {
     this.state = nextState;
     this.refreshPilotDataRevisions(this.state);
     const stagedRevision = this.pilotDataRevision(database.id);
-    if (!this.pilotDataHistory.commitMove(database.id, direction, entry)) {
+    if (!this.pilotDataHistory.commitMove(database.id, direction, entry, this.queue.revision + 1)) {
       this.state = previousState;
       if (previousDatabaseRevision) this.pilotDataRevisions.set(database.id, previousDatabaseRevision);
       else this.pilotDataRevisions.delete(database.id);
       this.pilotDataRevisionClock = previousRevisionClock;
+      this.pilotDataHistory.markConflict(database.id, direction, entry);
       return { ok: false, code: 'stale-revision', message: 'That history step changed before it could be applied.' };
     }
     for (const touchedDbId of touchedDatabaseIds) {
@@ -1687,9 +1744,9 @@ export class WorkspaceSession {
         }
       }
       if (changes.length === 1) {
-        this.pilotDataHistory.record(database.id, changes[0]!);
+        this.recordPilotDataHistory(database.id, changes[0]!);
       } else if (changes.length > 1) {
-        this.pilotDataHistory.record(database.id, { kind: 'batch', changes });
+        this.recordPilotDataHistory(database.id, { kind: 'batch', changes });
       }
     });
     if (!result.ok) return { ok: false, code: 'read-only', message: result.error };
@@ -1877,8 +1934,8 @@ export class WorkspaceSession {
           changes.push({ rowId: cell.rowId, propertyId: cell.propertyId, before, after });
         }
       }
-      if (changes.length === 1) this.pilotDataHistory.record(database.id, changes[0]!);
-      else if (changes.length > 1) this.pilotDataHistory.record(database.id, { kind: 'batch', changes });
+      if (changes.length === 1) this.recordPilotDataHistory(database.id, changes[0]!);
+      else if (changes.length > 1) this.recordPilotDataHistory(database.id, { kind: 'batch', changes });
     });
     if (!result.ok) return { ok: false, code: 'read-only', message: result.error };
     return { ok: true, updatedCount: pending.length, revision: stagedRevision };
@@ -2115,8 +2172,8 @@ export class WorkspaceSession {
     }
   }
 
-  execute(command: Command): Result<WorkspaceState> {
-    return this.executeCommand(command);
+  execute(command: Command, options: { preservePilotDataHistory?: boolean } = {}): Result<WorkspaceState> {
+    return this.executeCommand(command, undefined, undefined, options);
   }
 
   private executePilotDataCommand(
@@ -2180,6 +2237,7 @@ export class WorkspaceSession {
       allowSequenceCreate?: boolean;
       allowSequenceSchemaWrite?: boolean;
       allowWhenFenced?: boolean;
+      preservePilotDataHistory?: boolean;
     } = {},
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
@@ -2211,7 +2269,7 @@ export class WorkspaceSession {
     if (state === this.state) return ok(state);
     const refusal = this.validateChanges(changes, state);
     if (refusal) return fail(refusal);
-    if (!pilotDataDatabaseId) {
+    if (!pilotDataDatabaseId && !options.preservePilotDataHistory) {
       const touched = [...changes.pages, ...changes.docs, ...changes.removed];
       for (const databaseId of pilotDataDatabasesForPages(this.state, touched)) {
         this.pilotDataHistory.invalidate(databaseId);
@@ -2246,8 +2304,8 @@ export class WorkspaceSession {
   }
 
   // runs several commands as one unit, nothing is applied if any of them fails
-  executeAll(commands: Command[]): Result<WorkspaceState> {
-    return this.executeBatch(commands);
+  executeAll(commands: Command[], options: { preservePilotDataHistory?: boolean } = {}): Result<WorkspaceState> {
+    return this.executeBatch(commands, undefined, undefined, options);
   }
 
   /** Applies a relation-default create or its toast undo as one isolated, durable save batch. */
@@ -2483,6 +2541,7 @@ export class WorkspaceSession {
       checkPages?: PageId[];
       rowMoveRecovery?: NonNullable<WriteBatch['rowMoveRecovery']>;
       allowWhenFenced?: boolean;
+      preservePilotDataHistory?: boolean;
     } = {},
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
@@ -2549,7 +2608,7 @@ export class WorkspaceSession {
     if (draft === this.state) return ok(draft);
     const refusal = this.validateChanges(all, draft);
     if (refusal) return fail(refusal);
-    if (!pilotDataDatabaseId) {
+    if (!pilotDataDatabaseId && !options.preservePilotDataHistory) {
       const touched = [...all.pages, ...all.docs, ...all.removed];
       for (const databaseId of pilotDataDatabasesForPages(this.state, touched)) {
         this.pilotDataHistory.invalidate(databaseId);
@@ -2911,6 +2970,9 @@ export class WorkspaceSession {
     await this.queue.flush();
     await this.writing;
     await this.queue.flush();
+    this.historyQueueUnsubscribe();
+    this.pilotDataHistory.clear();
+    this.historyBudget.clear();
     this.queue.dispose();
     this.repository.close();
     return true;

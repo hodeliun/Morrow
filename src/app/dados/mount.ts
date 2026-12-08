@@ -56,7 +56,8 @@ import {
   resolveVaultFileInfo,
 } from '../platform/attachments';
 import { openExternal } from '../platform/desktop';
-import { getSession } from '../workspace';
+import { contextualHistoryOwner, getSession, stepProperties } from '../workspace';
+import { registerUndoHistoryContext } from '../editor/commits';
 import {
   POLARIS_DADOS_MAX_COLUMN_WIDTH,
   POLARIS_DADOS_MAX_FROZEN_COLUMNS,
@@ -8997,14 +8998,21 @@ export function mountPolarisDados(
     }
     event.preventDefault();
     event.stopPropagation();
-    const inViewControls =
-      !!view &&
-      activeElement instanceof document.defaultView!.HTMLElement &&
-      element.contains(activeElement) &&
-      (!!activeElement.closest('[data-view-settings], [data-view-toolbar]') ||
-        (viewPanelOpen && activeElement === element));
-    if (inViewControls) void applyViewHistory(event.shiftKey ? 'redo' : 'undo');
-    else void applyHistory(event.shiftKey ? 'redo' : 'undo');
+    dispatchContextualHistory(event.shiftKey ? 'redo' : 'undo');
+  };
+
+  const dispatchContextualHistory = (direction: 'undo' | 'redo') => {
+    const linkedView = currentViewSnapshot?.status === 'ready'
+      ? {
+          pageId: currentViewSnapshot.pageId,
+          viewId: currentViewSnapshot.viewId,
+          sourceDatabaseId: currentViewSnapshot.sourceDatabaseId,
+        }
+      : undefined;
+    const owner = contextualHistoryOwner({ databaseId, ...(linkedView ? { linkedView } : {}) }, direction);
+    if (owner === 'data') void applyHistory(direction);
+    else if (owner === 'view') void applyViewHistory(direction);
+    else if (owner === 'page') stepProperties(direction, { kind: 'database', databaseId });
   };
 
   const onRootCopy = (event: ClipboardEvent) => {
@@ -9019,6 +9027,9 @@ export function mountPolarisDados(
   };
 
   const onAbort = () => cleanup();
+  const unregisterUndoHistoryContext = registerUndoHistoryContext(element, (direction) => {
+    dispatchContextualHistory(direction);
+  });
   const cleanup = () => {
     if (disposed) return;
     disposed = true;
@@ -9043,6 +9054,7 @@ export function mountPolarisDados(
     document.removeEventListener('pointercancel', onDocumentPointerCancel, true);
     document.removeEventListener('click', onDocumentClick, true);
     signal.removeEventListener('abort', onAbort);
+    unregisterUndoHistoryContext();
     container.replaceChildren();
     element.replaceChildren();
     for (const [name, previous] of previousAttributes) {

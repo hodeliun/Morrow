@@ -36,22 +36,29 @@ import { namedControlValuesEqual } from '../core/controls';
 import { isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
 import type { RowPropertyMapping } from '../core/rowMovePreview';
 import { displayTitle, isCalculatedProperty } from '../core/model';
-import type { NamedControlDef, NamedControlValue, PageId, PageMeta, PropDef, WorkspaceState } from '../core/model';
+import type { NamedControlDef, NamedControlValue, PageId, PageMeta, PropDef, ViewDef, WorkspaceState } from '../core/model';
 import type { Result } from '../core/result';
 import type { SaveStatus } from '../storage/saveQueue';
 import type { TemplateBatchInput, WorkspaceSession } from '../storage/session';
 import { getPreferences } from './platform/preferences';
 import { createPilotDataBackend } from '../storage/pilotData';
+import { encodedHistorySize } from '../storage/historyBudget';
+import { pilotLinkedViewHistorySequence } from '../storage/pilotLinkedViews';
+import type { PilotLinkedViewBinding } from '../storage/pilotLinkedViews';
 import type { DataApiRow } from './plugins/dataApi';
 import { createFormulaRelationProjectionContext } from './dados/formulaRelationProjection';
 import type { FormulaProjectionDatabaseSnapshot, FormulaProjectionSnapshotResult } from './dados/formulaRelationProjection';
 import { readFormulaDatabaseSnapshot } from './dados/formulaDatabaseSnapshot';
 import { setReadingVaultScope } from './readingPlace';
 import { toast } from './ui';
+import { t } from './i18n';
 
 let session: WorkspaceSession | null = null;
 let sessionGeneration = 0;
 const sessionListeners = new Set<() => void>();
+let historyQueueUnsubscribe: () => void = () => {};
+let historyCloseUnsubscribe: () => void = () => {};
+let historyDataEditUnsubscribe: () => void = () => {};
 
 function isFormulaTableRef(value: FormulaRuntimeValue | undefined): value is FormulaTableRef {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && value.formulaKind === 'table';
@@ -107,9 +114,25 @@ function toFormulaProjectionRuntimeValue(value: unknown): FormulaRuntimeValue {
 
 export function setSession(next: WorkspaceSession): void {
   if (session === next) return;
+  clearPropertyHistory();
+  historyQueueUnsubscribe();
+  historyCloseUnsubscribe();
+  historyDataEditUnsubscribe();
   setReadingVaultScope(next.location, next, Object.keys(next.getState().pages));
   session = next;
   sessionGeneration += 1;
+  historyQueueUnsubscribe = next.queue?.subscribe(() => syncPropertyHistoryProtection(next)) ?? (() => {});
+  historyDataEditUnsubscribe = next.subscribePilotDataEdits?.((_databaseId, changes) => {
+    if (session === next) pruneConflictingPropertyRedoForDataEdit(next, changes);
+  }) ?? (() => {});
+  historyCloseUnsubscribe = next.onClose?.(() => {
+    if (session !== next) return;
+    clearPropertyHistory();
+    historyQueueUnsubscribe();
+    historyQueueUnsubscribe = () => {};
+    historyDataEditUnsubscribe();
+    historyDataEditUnsubscribe = () => {};
+  }) ?? (() => {});
 
   const pilotData = createPilotDataBackend(next);
   const projectionScopes = new WeakMap<
@@ -389,18 +412,27 @@ export function run(command: Command): Result<WorkspaceState> {
   return runAll([command]);
 }
 
-export function runAll(commands: Command[]): Result<WorkspaceState> {
+export function runAll(
+  commands: Command[],
+  databaseViewContext?: DatabaseViewHistoryBinding,
+): Result<WorkspaceState> {
   const prepared = commands.map(withNoteDefaults);
   const before = propertySnapshots(prepared);
   const beforeControlValues = controlValueSnapshots(prepared);
   const prior = getState();
   const activeSession = getSession();
   const generation = getWorkspaceSessionGeneration();
+  const preservePilotDataHistory = Boolean(databaseViewContext) || prepared.every(
+    (command) => command.type === 'page.setProperties' || command.type === 'page.setFields',
+  );
+  const executeOptions = preservePilotDataHistory ? { preservePilotDataHistory: true } : undefined;
   const result =
-    prepared.length === 1 ? getSession().execute(prepared[0]!) : getSession().executeAll(prepared);
+    prepared.length === 1
+      ? getSession().execute(prepared[0]!, executeOptions)
+      : getSession().executeAll(prepared, executeOptions);
   if (!result.ok) toast(result.error, { tone: 'error' });
   else {
-    recordHistory(activeSession, generation, before, beforeControlValues, result.value);
+    recordHistory(activeSession, generation, before, beforeControlValues, result.value, databaseViewContext);
     runAutomations(prior, result.value, prepared);
   }
   return result;
@@ -597,7 +629,19 @@ function runAutomations(prior: WorkspaceState, next: WorkspaceState, commands: C
 const PROPERTY_COMMANDS = new Set<Command['type']>([
   'database.set', 'page.setProperties', 'page.setFields',
 ]);
-const MAX_PROPERTY_STEPS = 100;
+export type WorkspaceHistoryContext =
+  | { kind: 'page'; pageId: PageId }
+  | { kind: 'database'; databaseId: PageId }
+  | { kind: 'database-view'; databaseId: PageId; viewId: string };
+
+export interface DatabaseViewHistoryBinding {
+  databaseId: PageId;
+  viewId: string;
+}
+
+export type ContextualHistoryOwner = 'data' | 'view' | 'page' | null;
+
+const MAX_PROPERTY_STEPS_PER_CONTEXT = 10;
 type Snapshot = Array<{
   id: PageId;
   database: PageMeta['database'];
@@ -612,15 +656,39 @@ interface ControlValueChange {
   after: NamedControlValue;
 }
 interface WorkspaceHistoryStep {
+  id: string;
   session: WorkspaceSession;
   generation: number;
   location: string | null;
+  scopes: string[];
+  sequence: number;
+  direction: 'undo' | 'redo';
+  commitCandidate: number;
+  bytes: number;
+  protection: 'pending' | 'busy' | 'conflict' | 'ready';
   before: Snapshot | null;
   after: Snapshot | null;
   controlValues: ControlValueChange[];
 }
-let undoStack: WorkspaceHistoryStep[] = [];
-let redoStack: WorkspaceHistoryStep[] = [];
+interface DatabaseViewHistoryStep {
+  id: string;
+  session: WorkspaceSession;
+  generation: number;
+  location: string | null;
+  databaseId: PageId;
+  viewId: string;
+  sequence: number;
+  direction: 'undo' | 'redo';
+  commitCandidate: number;
+  bytes: number;
+  protection: 'pending' | 'busy' | 'conflict' | 'ready';
+  before: ViewDef;
+  after: ViewDef;
+}
+const undoStack: WorkspaceHistoryStep[] = [];
+const redoStack: WorkspaceHistoryStep[] = [];
+const databaseViewUndoStack: DatabaseViewHistoryStep[] = [];
+const databaseViewRedoStack: DatabaseViewHistoryStep[] = [];
 let replaying = false;
 let recorded = 0;
 
@@ -661,7 +729,20 @@ function recordHistory(
   before: Snapshot | null,
   beforeControlValues: Array<Omit<ControlValueChange, 'after'>>,
   afterState: WorkspaceState,
+  databaseViewContext?: DatabaseViewHistoryBinding,
 ): void {
+  let viewChange: { before: ViewDef; after: ViewDef } | null = null;
+  if (databaseViewContext && before) {
+    const databaseBefore = before.find((page) => page.id === databaseViewContext.databaseId)?.database;
+    const beforeView = databaseBefore?.views.find((view) => view.id === databaseViewContext.viewId);
+    const afterView = afterState.pages[databaseViewContext.databaseId]?.database?.views.find(
+      (view) => view.id === databaseViewContext.viewId,
+    );
+    if (beforeView && afterView && JSON.stringify(beforeView) !== JSON.stringify(afterView)) {
+      viewChange = { before: copyDatabaseView(beforeView), after: copyDatabaseView(afterView) };
+    }
+    before = before.filter((page) => page.id !== databaseViewContext.databaseId);
+  }
   let after = before ? snapshot(before.map((page) => page.id), afterState) : null;
   if (before && JSON.stringify(before) === JSON.stringify(after)) {
     before = null;
@@ -672,17 +753,69 @@ function recordHistory(
     if (!control || namedControlValuesEqual(control.value, change.before)) return [];
     return [{ ...change, after: control.value }];
   });
-  if (!before && controlValues.length === 0) return;
-  undoStack = [...undoStack, {
-    session: activeSession,
-    generation,
-    location: activeSession.location,
-    before,
-    after,
-    controlValues,
-  }].slice(-MAX_PROPERTY_STEPS);
-  redoStack = [];
-  recorded += 1;
+  if (!before && controlValues.length === 0 && !viewChange) return;
+  if (before && after) invalidateOverlappingPilotDataHistory(activeSession, before, after, afterState);
+  const scopes = historyScopeKeys(
+    [
+      ...(before?.map((page) => page.id) ?? []),
+      ...controlValues.map((change) => change.id),
+    ],
+    afterState,
+  );
+  if (scopes.length > 0) {
+    clearRedoForScopes(scopes, activeSession);
+    const commitCandidate = activeSession.queue.revision;
+    const protection = commitCandidate > activeSession.queue.committedRevision ? 'pending' : 'ready';
+    const step: WorkspaceHistoryStep = {
+      id: randomHistoryId(),
+      session: activeSession,
+      generation,
+      location: activeSession.location,
+      scopes,
+      sequence: activeSession.historyBudget.nextSequence(),
+      direction: 'undo',
+      commitCandidate,
+      bytes: encodedHistorySize({ before, after, controlValues }),
+      protection,
+      before,
+      after,
+      controlValues,
+    };
+    if (activeSession.historyBudget.register({
+      id: propertyHistoryBudgetId(step),
+      bytes: step.bytes,
+      sequence: step.sequence,
+      protected: protection !== 'ready',
+      evict: () => removeHistoryStep(step),
+    })) {
+      undoStack.push(step);
+      trimPropertyHistory(undoStack, step.session);
+      recorded += 1;
+    }
+  }
+  if (viewChange && databaseViewContext) {
+    recordDatabaseViewHistory(activeSession, generation, databaseViewContext, viewChange.before, viewChange.after);
+  }
+}
+
+function invalidateOverlappingPilotDataHistory(
+  activeSession: WorkspaceSession,
+  before: Snapshot,
+  after: Snapshot,
+  state: WorkspaceState,
+): void {
+  for (const beforePage of before) {
+    const afterPage = after.find((page) => page.id === beforePage.id);
+    const page = state.pages[beforePage.id];
+    const parent = page?.parentId ? state.pages[page.parentId] : undefined;
+    if (!afterPage || parent?.kind !== 'database') continue;
+    const changedProperties = changedRecordKeys(beforePage.properties ?? {}, afterPage.properties ?? {});
+    if (changedProperties.length === 0) continue;
+    activeSession.invalidatePilotDataHistoryCells?.(
+      parent.id,
+      changedProperties.map((propertyId) => ({ rowId: beforePage.id, propertyId })),
+    );
+  }
 }
 
 // how many property changes have been recorded, so a field can tell whether its own change was one
@@ -691,28 +824,80 @@ export function propertyChangeCount(): number {
 }
 
 export function clearPropertyHistory(): void {
-  undoStack = [];
-  redoStack = [];
+  for (const step of [...undoStack, ...redoStack]) removeHistoryStep(step);
+  for (const step of [...databaseViewUndoStack, ...databaseViewRedoStack]) removeDatabaseViewHistoryStep(step);
 }
 
 // puts the properties back as they were before the last change, false when there is nothing to undo
-export function stepProperties(direction: 'undo' | 'redo'): boolean {
+export function stepProperties(
+  direction: 'undo' | 'redo',
+  context?: WorkspaceHistoryContext,
+): boolean {
+  if (context?.kind === 'database-view')
+    return stepDatabaseViewHistory(direction, { databaseId: context.databaseId, viewId: context.viewId });
   const [from, to] = direction === 'undo' ? [undoStack, redoStack] : [redoStack, undoStack];
-  const step = from.pop();
+  const scopeKey = context ? workspaceHistoryScopeKey(context) : null;
+  const step = latestPropertyHistoryStep(from, scopeKey);
+  if (!context) {
+    const viewStep = latestDatabaseViewHistoryStepForSession(
+      direction === 'undo' ? databaseViewUndoStack : databaseViewRedoStack,
+    );
+    if (viewStep && (!step || viewStep.sequence > step.sequence)) {
+      return stepDatabaseViewHistory(direction, { databaseId: viewStep.databaseId, viewId: viewStep.viewId });
+    }
+  }
   if (!step) return false;
+  if (step.protection === 'conflict' || step.protection === 'busy') {
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
+  if (!isTopPropertyHistoryStep(step, from)) {
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
   if (
     session !== step.session || sessionGeneration !== step.generation ||
     step.session.location !== step.location || step.session.isClosed
-  ) return true;
+  ) {
+    removeHistoryStep(step);
+    return true;
+  }
+  const expected = direction === 'undo' ? step.after : step.before;
+  if (!historyStepMatchesSnapshot(step, direction, step.session.getState(), expected)) {
+    markPropertyHistoryConflict(step);
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
   const target = direction === 'undo' ? step.before : step.after;
+  const source = direction === 'undo' ? step.after : step.before;
   const pages = getState().pages;
-  const commands: Command[] = (target ?? []).flatMap(({ id, database, properties, extra }): Command[] => {
+  const commands: Command[] = (target ?? []).flatMap((targetPage): Command[] => {
+    const { id } = targetPage;
     const page = pages[id];
     if (!page) return [];
+    const sourcePage = source?.find((candidate) => candidate.id === id);
     const now = Date.now();
+    const database: NonNullable<PageMeta['database']> | undefined = sourcePage &&
+        !sameSnapshotValue(sourcePage.database, targetPage.database)
+      ? mergeChangedRecord(
+          page.database ?? {}, sourcePage.database ?? {}, targetPage.database ?? {},
+        ) as NonNullable<PageMeta['database']>
+      : undefined;
+    const beforeProperties = sourcePage?.properties ?? {};
+    const targetProperties = targetPage.properties ?? {};
+    const properties = sourcePage && changedRecordKeys(beforeProperties, targetProperties).length > 0
+      ? mergeChangedRecord(page.properties, beforeProperties, targetProperties)
+      : undefined;
+    const beforeExtra = sourcePage?.extra ?? {};
+    const targetExtra = targetPage.extra ?? {};
+    const extra = sourcePage && changedRecordKeys(beforeExtra, targetExtra).length > 0
+      ? mergeChangedRecord(page.extra, beforeExtra, targetExtra)
+      : undefined;
     return [
       ...(page.kind === 'database' && database ? [{ type: 'database.set' as const, id, database, now }] : []),
-      { type: 'page.setFields' as const, id, properties, extra, now },
+      ...(properties || extra
+        ? [{ type: 'page.setFields' as const, id, ...(properties ? { properties } : {}), ...(extra ? { extra } : {}), now }]
+        : []),
     ];
   });
   for (const change of step.controlValues) {
@@ -727,12 +912,20 @@ export function stepProperties(direction: 'undo' | 'redo'): boolean {
       expectedValue,
     ));
   }
-  if (commands.length === 0) return true;
+  if (commands.length === 0) {
+    markPropertyHistoryConflict(step);
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
+  step.protection = 'busy';
+  step.session.historyBudget.update(propertyHistoryBudgetId(step), { protected: true });
   replaying = true;
   try {
-    const result = step.session.executeAll(commands);
+    const result = step.session.executeAll(commands, {
+      preservePilotDataHistory: commands.every((command) => command.type !== 'database.set'),
+    });
     if (!result.ok) {
-      from.push(step);
+      restorePropertyHistoryProtection(step);
       toast(result.error, { tone: 'error' });
       return true;
     }
@@ -746,16 +939,95 @@ export function stepProperties(direction: 'undo' | 'redo'): boolean {
         return false;
       }
     })();
-    if (accepted) to.push(step);
+    if (accepted) movePropertyHistoryStep(step, from, to, direction);
     else {
-      from.push(step);
+      markPropertyHistoryConflict(step);
       toast(error instanceof Error ? error.message : String(error), { tone: 'error' });
     }
     return true;
   } finally {
     replaying = false;
   }
-  to.push(step);
+  movePropertyHistoryStep(step, from, to, direction);
+  return true;
+}
+
+export function stepDatabaseViewHistory(
+  direction: 'undo' | 'redo',
+  binding: DatabaseViewHistoryBinding,
+): boolean {
+  const [from, to] =
+    direction === 'undo'
+      ? [databaseViewUndoStack, databaseViewRedoStack]
+      : [databaseViewRedoStack, databaseViewUndoStack];
+  const step = latestDatabaseViewHistoryStep(from, binding);
+  if (!step) return false;
+  if (step.protection === 'conflict' || step.protection === 'busy') {
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
+  if (
+    session !== step.session || sessionGeneration !== step.generation ||
+    step.session.location !== step.location || step.session.isClosed
+  ) {
+    removeDatabaseViewHistoryStep(step);
+    return true;
+  }
+
+  const currentPage = step.session.getState().pages[step.databaseId];
+  const currentViews = currentPage?.kind === 'database' ? currentPage.database?.views ?? [] : [];
+  const currentMatches = currentViews.filter((view) => view.id === step.viewId);
+  const expected = direction === 'undo' ? step.after : step.before;
+  if (currentMatches.length !== 1 || JSON.stringify(currentMatches[0]) !== JSON.stringify(expected)) {
+    markDatabaseViewHistoryConflict(step);
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
+
+  const target = direction === 'undo' ? step.before : step.after;
+  if (currentPage?.kind !== 'database' || !currentPage.database) {
+    markDatabaseViewHistoryConflict(step);
+    toast(t('database.propertyHistoryConflict'), { tone: 'error' });
+    return true;
+  }
+  const database = {
+    ...currentPage.database,
+    views: currentPage.database.views.map((view) =>
+      view.id === step.viewId ? copyDatabaseView(target) : view,
+    ),
+  };
+  step.protection = 'busy';
+  step.session.historyBudget.update(databaseViewHistoryBudgetId(step), { protected: true });
+  replaying = true;
+  try {
+    const result = step.session.execute(
+      { type: 'database.set', id: step.databaseId, database, now: Date.now() },
+      { preservePilotDataHistory: true },
+    );
+    if (!result.ok) {
+      step.protection = step.commitCandidate > step.session.queue.committedRevision ? 'pending' : 'ready';
+      step.session.historyBudget.update(databaseViewHistoryBudgetId(step), {
+        protected: step.protection !== 'ready',
+      });
+      toast(result.error, { tone: 'error' });
+      return true;
+    }
+  } catch (error) {
+    const acceptedPage = step.session.getState().pages[step.databaseId];
+    const acceptedView = acceptedPage?.kind === 'database'
+      ? acceptedPage.database?.views.filter((view) => view.id === step.viewId)
+      : undefined;
+    if (acceptedView?.length === 1 && JSON.stringify(acceptedView[0]) === JSON.stringify(target)) {
+      moveDatabaseViewHistoryStep(step, from, to, direction);
+    } else {
+      markDatabaseViewHistoryConflict(step);
+      toast(error instanceof Error ? error.message : String(error), { tone: 'error' });
+    }
+    return true;
+  } finally {
+    replaying = false;
+  }
+  moveDatabaseViewHistoryStep(step, from, to, direction);
   return true;
 }
 
@@ -764,12 +1036,421 @@ function historyStepMatchesState(
   direction: 'undo' | 'redo',
   state: WorkspaceState,
 ): boolean {
-  const target = direction === 'undo' ? step.before : step.after;
-  if (target && JSON.stringify(snapshot(target.map((page) => page.id), state)) !== JSON.stringify(target)) return false;
+  const expected = direction === 'undo' ? step.before : step.after;
+  return historyStepMatchesSnapshot(step, direction === 'undo' ? 'redo' : 'undo', state, expected);
+}
+
+function historyStepMatchesSnapshot(
+  step: WorkspaceHistoryStep,
+  direction: 'undo' | 'redo',
+  state: WorkspaceState,
+  expected: Snapshot | null,
+): boolean {
+  for (const expectedPage of expected ?? []) {
+    const currentPage = state.pages[expectedPage.id];
+    if (!currentPage) return false;
+    const beforePage = step.before?.find((page) => page.id === expectedPage.id);
+    const afterPage = step.after?.find((page) => page.id === expectedPage.id);
+    if (!beforePage || !afterPage) {
+      if (!sameSnapshotValue(currentPage.database, expectedPage.database) ||
+        !sameSnapshotValue(currentPage.properties, expectedPage.properties) ||
+        !sameSnapshotValue(currentPage.extra, expectedPage.extra)) return false;
+      continue;
+    }
+    if (!recordChangesMatch(
+      currentPage.database ?? {}, beforePage.database ?? {}, afterPage.database ?? {}, expectedPage.database ?? {},
+    )) return false;
+    if (!recordChangesMatch(currentPage.properties, beforePage.properties ?? {}, afterPage.properties ?? {},
+      expectedPage.properties ?? {})) return false;
+    if (!recordChangesMatch(currentPage.extra, beforePage.extra ?? {}, afterPage.extra ?? {}, expectedPage.extra ?? {}))
+      return false;
+  }
   return step.controlValues.every((change) => {
     const control = state.pages[change.id]?.controls?.find((item) => item.id === change.controlId);
-    return Boolean(control && namedControlValuesEqual(control.value, direction === 'undo' ? change.before : change.after));
+    return Boolean(control && namedControlValuesEqual(control.value, direction === 'undo' ? change.after : change.before));
   });
+}
+
+function sameSnapshotValue(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function changedRecordKeys(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) => {
+    const hasBefore = Object.hasOwn(before, key);
+    const hasAfter = Object.hasOwn(after, key);
+    return hasBefore !== hasAfter || (hasBefore && !sameSnapshotValue(before[key], after[key]));
+  });
+}
+
+function mergeChangedRecord<T extends object>(
+  current: T,
+  before: object,
+  after: object,
+): T {
+  const beforeRecord = before as Record<string, unknown>;
+  const afterRecord = after as Record<string, unknown>;
+  const next = { ...current } as Record<string, unknown>;
+  for (const key of changedRecordKeys(beforeRecord, afterRecord)) {
+    if (Object.hasOwn(afterRecord, key)) next[key] = afterRecord[key];
+    else delete next[key];
+  }
+  return next as T;
+}
+
+function recordChangesMatch(
+  current: object,
+  before: object,
+  after: object,
+  expected: object,
+): boolean {
+  const currentRecord = current as Record<string, unknown>;
+  const beforeRecord = before as Record<string, unknown>;
+  const afterRecord = after as Record<string, unknown>;
+  const expectedRecord = expected as Record<string, unknown>;
+  return changedRecordKeys(beforeRecord, afterRecord).every((key) => {
+    const hasCurrent = Object.hasOwn(currentRecord, key);
+    const hasExpected = Object.hasOwn(expectedRecord, key);
+    return hasCurrent === hasExpected && (!hasExpected || sameSnapshotValue(currentRecord[key], expectedRecord[key]));
+  });
+}
+
+function historyScopeKeys(ids: PageId[], state: WorkspaceState): string[] {
+  const keys = new Set<string>();
+  for (const id of ids) {
+    const page = state.pages[id];
+    if (!page) continue;
+    const parent = page.parentId ? state.pages[page.parentId] : undefined;
+    const context: WorkspaceHistoryContext = page.kind === 'database'
+      ? { kind: 'database', databaseId: page.id }
+      : parent?.kind === 'database'
+        ? { kind: 'database', databaseId: parent.id }
+        : { kind: 'page', pageId: page.id };
+    keys.add(workspaceHistoryScopeKey(context));
+  }
+  return [...keys];
+}
+
+function workspaceHistoryScopeKey(context: WorkspaceHistoryContext): string {
+  if (context.kind === 'database') return JSON.stringify(['database', context.databaseId]);
+  if (context.kind === 'database-view')
+    return JSON.stringify(['database-view', context.databaseId, context.viewId]);
+  return JSON.stringify(['page', context.pageId]);
+}
+
+function latestPropertyHistoryStep(stack: WorkspaceHistoryStep[], scopeKey: string | null): WorkspaceHistoryStep | null {
+  let latest: WorkspaceHistoryStep | null = null;
+  for (const step of stack) {
+    if (scopeKey && !step.scopes.includes(scopeKey)) continue;
+    if (!latest || step.sequence > latest.sequence) latest = step;
+  }
+  return latest;
+}
+
+function isTopPropertyHistoryStep(step: WorkspaceHistoryStep, stack: WorkspaceHistoryStep[]): boolean {
+  return step.scopes.every((scope) => latestPropertyHistoryStep(stack, scope) === step);
+}
+
+function movePropertyHistoryStep(
+  step: WorkspaceHistoryStep,
+  from: WorkspaceHistoryStep[],
+  to: WorkspaceHistoryStep[],
+  direction: 'undo' | 'redo',
+): void {
+  const index = from.indexOf(step);
+  if (index >= 0) from.splice(index, 1);
+  step.direction = direction === 'undo' ? 'redo' : 'undo';
+  step.sequence = step.session.historyBudget.nextSequence();
+  step.commitCandidate = step.session.queue.revision;
+  step.protection = step.commitCandidate > step.session.queue.committedRevision ? 'pending' : 'ready';
+  to.push(step);
+  step.session.historyBudget.update(propertyHistoryBudgetId(step), {
+    sequence: step.sequence,
+    protected: step.protection !== 'ready',
+  });
+  trimPropertyHistory(to, step.session);
+}
+
+function markPropertyHistoryConflict(step: WorkspaceHistoryStep): void {
+  step.protection = 'conflict';
+  step.session.historyBudget.update(propertyHistoryBudgetId(step), { protected: true });
+}
+
+function restorePropertyHistoryProtection(step: WorkspaceHistoryStep): void {
+  step.protection = step.commitCandidate > step.session.queue.committedRevision ? 'pending' : 'ready';
+  step.session.historyBudget.update(propertyHistoryBudgetId(step), {
+    protected: step.protection !== 'ready',
+  });
+}
+
+function removeHistoryStepFrom(stack: WorkspaceHistoryStep[], id: string): void {
+  const index = stack.findIndex((step) => step.id === id);
+  if (index >= 0) stack.splice(index, 1);
+}
+
+function removeHistoryStep(step: WorkspaceHistoryStep): void {
+  removeHistoryStepFrom(undoStack, step.id);
+  removeHistoryStepFrom(redoStack, step.id);
+  step.session.historyBudget.remove(propertyHistoryBudgetId(step));
+}
+
+function clearRedoForScopes(scopes: string[], activeSession: WorkspaceSession): void {
+  for (const step of [...redoStack]) {
+    if (step.session === activeSession && step.scopes.some((scope) => scopes.includes(scope))) removeHistoryStep(step);
+  }
+}
+
+function pruneConflictingPropertyRedoForDataEdit(
+  activeSession: WorkspaceSession,
+  changes: readonly { rowId: PageId; propertyId: string }[],
+): void {
+  if (replaying || changes.length === 0) return;
+  const changedProperties = new Map<PageId, Set<string>>();
+  for (const change of changes) {
+    const properties = changedProperties.get(change.rowId) ?? new Set<string>();
+    properties.add(change.propertyId);
+    changedProperties.set(change.rowId, properties);
+  }
+  for (const step of [...redoStack]) {
+    if (step.session !== activeSession) continue;
+    const overlaps = [...changedProperties].some(([rowId, propertyIds]) => {
+      const before = step.before?.find((page) => page.id === rowId)?.properties ?? {};
+      const after = step.after?.find((page) => page.id === rowId)?.properties ?? {};
+      return changedRecordKeys(before, after).some((propertyId) => propertyIds.has(propertyId));
+    });
+    if (overlaps) removeHistoryStep(step);
+  }
+}
+
+function trimPropertyHistory(stack: WorkspaceHistoryStep[], activeSession: WorkspaceSession): void {
+  const scopes = new Set(stack.filter((step) => step.session === activeSession).flatMap((step) => step.scopes));
+  for (const scope of scopes) {
+    while (stack.filter((step) => step.session === activeSession && step.scopes.includes(scope)).length > MAX_PROPERTY_STEPS_PER_CONTEXT) {
+      // The per-context cap limits applicable history independently of save readiness; removing a
+      // snapshot does not remove the corresponding pending write from the session queue.
+      const oldest = stack
+        .filter((step) => step.session === activeSession && step.scopes.includes(scope))
+        .sort((left, right) => left.sequence - right.sequence)[0];
+      if (!oldest) break;
+      removeHistoryStep(oldest);
+    }
+  }
+}
+
+function syncPropertyHistoryProtection(activeSession: WorkspaceSession): void {
+  for (const step of [...undoStack, ...redoStack]) {
+    if (step.session !== activeSession || step.protection === 'conflict' || step.protection === 'busy') continue;
+    step.protection = step.commitCandidate > activeSession.queue.committedRevision ? 'pending' : 'ready';
+    activeSession.historyBudget.update(propertyHistoryBudgetId(step), {
+      protected: step.protection !== 'ready',
+    });
+  }
+  syncDatabaseViewHistoryProtection(activeSession);
+  trimPropertyHistory(undoStack, activeSession);
+  trimPropertyHistory(redoStack, activeSession);
+}
+
+function copyDatabaseView(view: ViewDef): ViewDef {
+  return JSON.parse(JSON.stringify(view)) as ViewDef;
+}
+
+function recordDatabaseViewHistory(
+  activeSession: WorkspaceSession,
+  generation: number,
+  binding: DatabaseViewHistoryBinding,
+  before: ViewDef,
+  after: ViewDef,
+): void {
+  clearRedoForDatabaseView(binding, activeSession);
+  const commitCandidate = activeSession.queue.revision;
+  const protection = commitCandidate > activeSession.queue.committedRevision ? 'pending' : 'ready';
+  const step: DatabaseViewHistoryStep = {
+    id: randomHistoryId(),
+    session: activeSession,
+    generation,
+    location: activeSession.location,
+    databaseId: binding.databaseId,
+    viewId: binding.viewId,
+    sequence: activeSession.historyBudget.nextSequence(),
+    direction: 'undo',
+    commitCandidate,
+    bytes: encodedHistorySize({ databaseId: binding.databaseId, viewId: binding.viewId, before, after }),
+    protection,
+    before,
+    after,
+  };
+  if (!activeSession.historyBudget.register({
+    id: databaseViewHistoryBudgetId(step),
+    bytes: step.bytes,
+    sequence: step.sequence,
+    protected: protection !== 'ready',
+    evict: () => removeDatabaseViewHistoryStep(step),
+  })) return;
+  databaseViewUndoStack.push(step);
+  trimDatabaseViewHistory(databaseViewUndoStack, activeSession, binding);
+}
+
+function clearRedoForDatabaseView(binding: DatabaseViewHistoryBinding, activeSession: WorkspaceSession): void {
+  for (const step of [...databaseViewRedoStack]) {
+    if (
+      step.session === activeSession && step.databaseId === binding.databaseId && step.viewId === binding.viewId
+    ) removeDatabaseViewHistoryStep(step);
+  }
+}
+
+function removeDatabaseViewHistoryStep(step: DatabaseViewHistoryStep): void {
+  removeDatabaseViewHistoryStepFrom(databaseViewUndoStack, step.id);
+  removeDatabaseViewHistoryStepFrom(databaseViewRedoStack, step.id);
+  step.session.historyBudget.remove(databaseViewHistoryBudgetId(step));
+}
+
+function removeDatabaseViewHistoryStepFrom(stack: DatabaseViewHistoryStep[], id: string): void {
+  const index = stack.findIndex((step) => step.id === id);
+  if (index >= 0) stack.splice(index, 1);
+}
+
+function databaseViewHistoryBudgetId(step: DatabaseViewHistoryStep): string {
+  return `database-view:${step.id}`;
+}
+
+function latestDatabaseViewHistoryStep(
+  stack: DatabaseViewHistoryStep[],
+  binding: DatabaseViewHistoryBinding,
+): DatabaseViewHistoryStep | null {
+  let latest: DatabaseViewHistoryStep | null = null;
+  for (const step of stack) {
+    if (step.databaseId !== binding.databaseId || step.viewId !== binding.viewId) continue;
+    if (!latest || step.sequence > latest.sequence) latest = step;
+  }
+  return latest;
+}
+
+function latestDatabaseViewHistoryStepForSession(stack: DatabaseViewHistoryStep[]): DatabaseViewHistoryStep | null {
+  let latest: DatabaseViewHistoryStep | null = null;
+  for (const step of stack) {
+    if (step.session !== session) continue;
+    if (!latest || step.sequence > latest.sequence) latest = step;
+  }
+  return latest;
+}
+
+function trimDatabaseViewHistory(
+  stack: DatabaseViewHistoryStep[],
+  activeSession: WorkspaceSession,
+  binding: DatabaseViewHistoryBinding,
+): void {
+  while (
+    stack.filter((step) =>
+      step.session === activeSession && step.databaseId === binding.databaseId && step.viewId === binding.viewId,
+    ).length > MAX_PROPERTY_STEPS_PER_CONTEXT
+  ) {
+    const oldest = stack
+      .filter((step) =>
+        step.session === activeSession && step.databaseId === binding.databaseId && step.viewId === binding.viewId,
+      )
+      .sort((left, right) => left.sequence - right.sequence)[0];
+    if (!oldest) break;
+    removeDatabaseViewHistoryStep(oldest);
+  }
+}
+
+function syncDatabaseViewHistoryProtection(activeSession: WorkspaceSession): void {
+  for (const step of [...databaseViewUndoStack, ...databaseViewRedoStack]) {
+    if (step.session !== activeSession || step.protection === 'conflict' || step.protection === 'busy') continue;
+    step.protection = step.commitCandidate > activeSession.queue.committedRevision ? 'pending' : 'ready';
+    activeSession.historyBudget.update(databaseViewHistoryBudgetId(step), {
+      protected: step.protection !== 'ready',
+    });
+  }
+  const bindings = new Map<string, DatabaseViewHistoryBinding>();
+  for (const step of [...databaseViewUndoStack, ...databaseViewRedoStack]) {
+    if (step.session !== activeSession) continue;
+    const binding = { databaseId: step.databaseId, viewId: step.viewId };
+    bindings.set(JSON.stringify(binding), binding);
+  }
+  for (const binding of bindings.values()) {
+    trimDatabaseViewHistory(databaseViewUndoStack, activeSession, binding);
+    trimDatabaseViewHistory(databaseViewRedoStack, activeSession, binding);
+  }
+}
+
+function markDatabaseViewHistoryConflict(step: DatabaseViewHistoryStep): void {
+  step.protection = 'conflict';
+  step.session.historyBudget.update(databaseViewHistoryBudgetId(step), { protected: true });
+}
+
+function moveDatabaseViewHistoryStep(
+  step: DatabaseViewHistoryStep,
+  from: DatabaseViewHistoryStep[],
+  to: DatabaseViewHistoryStep[],
+  direction: 'undo' | 'redo',
+): void {
+  removeDatabaseViewHistoryStepFrom(from, step.id);
+  step.direction = direction === 'undo' ? 'redo' : 'undo';
+  step.sequence = step.session.historyBudget.nextSequence();
+  step.commitCandidate = step.session.queue.revision;
+  step.protection = step.commitCandidate > step.session.queue.committedRevision ? 'pending' : 'ready';
+  to.push(step);
+  step.session.historyBudget.update(databaseViewHistoryBudgetId(step), {
+    sequence: step.sequence,
+    protected: step.protection !== 'ready',
+  });
+  const binding = { databaseId: step.databaseId, viewId: step.viewId };
+  trimDatabaseViewHistory(to, step.session, binding);
+}
+
+function propertyHistoryBudgetId(step: WorkspaceHistoryStep): string {
+  return `page:${step.id}`;
+}
+
+function randomHistoryId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+export function propertyHistorySequence(
+  direction: 'undo' | 'redo',
+  context?: WorkspaceHistoryContext,
+): number | null {
+  if (context?.kind === 'database-view')
+    return databaseViewHistorySequence(direction, { databaseId: context.databaseId, viewId: context.viewId });
+  const scopeKey = context ? workspaceHistoryScopeKey(context) : null;
+  const stack = direction === 'undo' ? undoStack : redoStack;
+  return latestPropertyHistoryStep(stack, scopeKey)?.sequence ?? null;
+}
+
+export function databaseViewHistorySequence(
+  direction: 'undo' | 'redo',
+  binding: DatabaseViewHistoryBinding,
+): number | null {
+  const stack = direction === 'undo' ? databaseViewUndoStack : databaseViewRedoStack;
+  return latestDatabaseViewHistoryStep(stack, binding)?.sequence ?? null;
+}
+
+export function contextualHistoryOwner(input: {
+  databaseId: PageId;
+  linkedView?: PilotLinkedViewBinding;
+  databaseViewId?: string;
+}, direction: 'undo' | 'redo'): ContextualHistoryOwner {
+  const current = getSession();
+  const candidates: Array<{ owner: Exclude<ContextualHistoryOwner, null>; sequence: number | null }> = [
+    { owner: 'data', sequence: current.pilotDataHistorySequence(input.databaseId, direction) },
+    {
+      owner: 'view',
+      sequence: input.databaseViewId !== undefined
+        ? databaseViewHistorySequence(direction, { databaseId: input.databaseId, viewId: input.databaseViewId })
+        : input.linkedView
+          ? pilotLinkedViewHistorySequence(current, input.linkedView, direction)
+          : null,
+    },
+    {
+      owner: 'page',
+      sequence: propertyHistorySequence(direction, { kind: 'database', databaseId: input.databaseId }),
+    },
+  ];
+  const latest = candidates
+    .filter((candidate): candidate is { owner: Exclude<ContextualHistoryOwner, null>; sequence: number } => candidate.sequence !== null)
+    .sort((left, right) => right.sequence - left.sequence)[0];
+  return latest?.owner ?? null;
 }
 
 export function useWorkspace(): WorkspaceState {

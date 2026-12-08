@@ -2422,6 +2422,7 @@ export const es: TranslationSchema = {
     codeAria: 'Código que muestra el otro ordenador',
   },
   database: {
+    propertyHistoryConflict: 'Este cambio ya no coincide con la página actual, así que no se deshizo.',
     fillMode: 'Modo de relleno',
     manual: 'Manual',
     defaultMode: 'Predeterminado',

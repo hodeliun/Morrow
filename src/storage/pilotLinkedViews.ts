@@ -31,6 +31,8 @@ import type {
 } from '../app/plugins/linkedViewApi';
 import { createPilotDataBackend } from './pilotData';
 import type { WorkspaceSession } from './session';
+import { encodedHistorySize } from './historyBudget';
+import type { SessionHistoryBudget } from './historyBudget';
 
 export interface PilotLinkedViewBinding {
   pageId: PageId;
@@ -56,8 +58,13 @@ export interface PilotLinkedViewStageHooks {
 }
 
 interface ConfigHistoryEntry {
+  id: string;
   before: LinkedViewConfig;
   after: LinkedViewConfig;
+  sequence: number;
+  commitCandidate: number;
+  bytes: number;
+  protection: 'ready' | 'pending' | 'conflict';
 }
 
 interface ViewHistory {
@@ -89,6 +96,7 @@ interface PendingMutation {
 }
 
 interface SessionState {
+  session: WorkspaceSession;
   id: string;
   views: Map<string, ViewState>;
   histories: Map<string, ViewHistory>;
@@ -134,6 +142,7 @@ function getSessionState(session: WorkspaceSession): SessionState {
   const existing = sessionStates.get(session);
   if (existing) return existing;
   const state: SessionState = {
+    session,
     id: randomSessionId(),
     views: new Map(),
     histories: new Map(),
@@ -145,12 +154,16 @@ function getSessionState(session: WorkspaceSession): SessionState {
   };
   sessionStates.set(session, state);
   state.unsubscribeSession = session.subscribe(() => refreshSessionViews(session, state, true));
-  state.unsubscribeQueue = session.queue.subscribe(() => publish(state));
+  state.unsubscribeQueue = session.queue.subscribe(() => {
+    setHistoryCommittedRevision(state, session.queue.committedRevision);
+    publish(state);
+  });
   state.unsubscribeClose = session.onClose(() => {
     state.unsubscribeSession();
     state.unsubscribeQueue();
     state.listeners.clear();
     state.views.clear();
+    for (const history of state.histories.values()) clearHistory(state, history);
     state.histories.clear();
   });
   return state;
@@ -158,6 +171,21 @@ function getSessionState(session: WorkspaceSession): SessionState {
 
 function createHistory(): ViewHistory {
   return { undo: [], redo: [] };
+}
+
+function setHistoryCommittedRevision(state: SessionState, revision: number): void {
+  const budget = stateSessionBudget(state);
+  for (const history of state.histories.values()) {
+    for (const step of [...history.undo, ...history.redo]) {
+      if (step.protection === 'conflict') continue;
+      step.protection = step.commitCandidate > revision ? 'pending' : 'ready';
+      budget.update(historyBudgetId(state, step), { protected: step.protection !== 'ready' });
+    }
+  }
+}
+
+function stateSessionBudget(state: SessionState): SessionHistoryBudget {
+  return state.session.historyBudget;
 }
 
 function getHistory(state: SessionState, binding: PilotLinkedViewBinding): ViewHistory {
@@ -168,6 +196,86 @@ function getHistory(state: SessionState, binding: PilotLinkedViewBinding): ViewH
     state.histories.set(key, history);
   }
   return history;
+}
+
+function recordConfigHistory(
+  state: SessionState,
+  history: ViewHistory,
+  before: LinkedViewConfig,
+  after: LinkedViewConfig,
+): void {
+  clearHistoryStack(state, history.redo);
+  const step: ConfigHistoryEntry = {
+    id: randomSessionId(),
+    before: copyConfig(before),
+    after: copyConfig(after),
+    sequence: stateSessionBudget(state).nextSequence(),
+    commitCandidate: state.session.queue.revision,
+    bytes: encodedHistorySize({ before, after }),
+    protection:
+      state.session.queue.revision > state.session.queue.committedRevision ? 'pending' : 'ready',
+  };
+  const registered = stateSessionBudget(state).register({
+    id: historyBudgetId(state, step),
+    bytes: step.bytes,
+    sequence: step.sequence,
+    protected: true,
+    evict: () => removeHistoryEntry(state, history, step),
+  });
+  if (!registered) return;
+  history.undo.push(step);
+  while (history.undo.length > MAX_HISTORY_STEPS) removeHistoryEntry(state, history, history.undo[0]!);
+}
+
+function clearHistory(state: SessionState, history: ViewHistory): void {
+  clearHistoryStack(state, history.undo);
+  clearHistoryStack(state, history.redo);
+}
+
+function clearHistoryStack(state: SessionState, stack: ConfigHistoryEntry[]): void {
+  for (const step of [...stack]) {
+    const history = [...state.histories.values()].find((candidate) =>
+      candidate.undo.includes(step) || candidate.redo.includes(step),
+    );
+    if (history) removeHistoryEntry(state, history, step);
+    else {
+      const index = stack.indexOf(step);
+      if (index >= 0) stack.splice(index, 1);
+      stateSessionBudget(state).remove(historyBudgetId(state, step));
+    }
+  }
+}
+
+function removeHistoryEntry(state: SessionState, history: ViewHistory, step: ConfigHistoryEntry): void {
+  removeFromHistoryStack(history.undo, step);
+  removeFromHistoryStack(history.redo, step);
+  stateSessionBudget(state).remove(historyBudgetId(state, step));
+}
+
+function removeFromHistoryStack(stack: ConfigHistoryEntry[], step: ConfigHistoryEntry): void {
+  const index = stack.indexOf(step);
+  if (index >= 0) stack.splice(index, 1);
+}
+
+function historyBudgetId(state: SessionState, step: ConfigHistoryEntry): string {
+  return `view:${state.id}:${step.id}`;
+}
+
+function markHistoryConflict(state: SessionState, step: ConfigHistoryEntry): void {
+  step.protection = 'conflict';
+  stateSessionBudget(state).update(historyBudgetId(state, step), { protected: true });
+}
+
+export function pilotLinkedViewHistorySequence(
+  session: WorkspaceSession,
+  binding: PilotLinkedViewBinding,
+  direction: 'undo' | 'redo',
+): number | null {
+  const state = sessionStates.get(session);
+  if (!state) return null;
+  const history = state.histories.get(historyKey(binding));
+  const stack = direction === 'undo' ? history?.undo : history?.redo;
+  return stack?.at(-1)?.sequence ?? null;
 }
 
 function locateViews(doc: DocNode | undefined, viewId: string): LocatedView {
@@ -495,8 +603,7 @@ function updateStateEntry(
   entry.revision = `${state.id}:${entry.nonce}:v${entry.revisionNumber}`;
   if (invalidateHistory) {
     const history = getHistory(state, entry.binding);
-    history.undo = [];
-    history.redo = [];
+    clearHistory(state, history);
   }
   return true;
 }
@@ -590,8 +697,13 @@ function snapshotWithHistory(analysis: Analysis, entry: ViewState, history: View
   if (current.status !== 'ready') return current;
   return deepFreeze({
     ...current,
-    history: { canUndo: history.undo.length > 0, canRedo: history.redo.length > 0 },
+    history: { canUndo: canStep(history.undo), canRedo: canStep(history.redo) },
   });
+}
+
+function canStep(stack: ConfigHistoryEntry[]): boolean {
+  const top = stack.at(-1);
+  return Boolean(top && top.protection !== 'conflict');
 }
 
 function analyzeSnapshotRevision(snapshot: LinkedViewSnapshot, revision: string): LinkedViewSnapshot {
@@ -1114,9 +1226,7 @@ export function createPilotLinkedViewBackend(
         publish(sessionState);
         return errorResult('stale-revision', 'The linked-view update was not accepted by every open page editor.');
       }
-      history.undo.push({ before: copyConfig(before.config), after: copyConfig(validated.config) });
-      if (history.undo.length > MAX_HISTORY_STEPS) history.undo.shift();
-      history.redo = [];
+      recordConfigHistory(sessionState, history, before.config, validated.config);
       const updated = current();
       const acceptedRevision = updated.entry.revision;
       publish(sessionState);
@@ -1143,11 +1253,13 @@ export function createPilotLinkedViewBackend(
       if (expectedRevision !== before.revision) return errorResult('stale-revision', 'The linked view changed after this snapshot was read.');
       const step = direction === 'undo' ? history.undo.at(-1) : history.redo.at(-1);
       if (!step) return deepFreeze({ status: 'no-op' as const, pageId: bound.pageId, viewId: bound.viewId, revision: before.revision, direction });
+      if (step.protection === 'conflict') {
+        return errorResult('stale-revision', 'The current config no longer matches this history step.');
+      }
       const expectedConfig = direction === 'undo' ? step.after : step.before;
       const targetConfig = direction === 'undo' ? step.before : step.after;
       if (configFingerprint(before.config) !== configFingerprint(expectedConfig)) {
-        history.undo = [];
-        history.redo = [];
+        markHistoryConflict(sessionState, step);
         publish(sessionState);
         return errorResult('stale-revision', 'The current config no longer matches this history step.');
       }
@@ -1221,8 +1333,17 @@ export function createPilotLinkedViewBackend(
       } else {
         history.redo.pop();
         history.undo.push(step);
-        if (history.undo.length > MAX_HISTORY_STEPS) history.undo.shift();
       }
+      step.sequence = stateSessionBudget(sessionState).nextSequence();
+      step.commitCandidate = sessionState.session.queue.revision;
+      step.protection = step.commitCandidate > sessionState.session.queue.committedRevision ? 'pending' : 'ready';
+      stateSessionBudget(sessionState).update(historyBudgetId(sessionState, step), {
+        sequence: step.sequence,
+        protected: step.protection !== 'ready',
+      });
+      const destination = direction === 'undo' ? history.redo : history.undo;
+      while (destination.length > MAX_HISTORY_STEPS)
+        removeHistoryEntry(sessionState, history, destination[0]!);
       const updated = current();
       const acceptedRevision = updated.entry.revision;
       publish(sessionState);

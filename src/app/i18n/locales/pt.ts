@@ -2417,6 +2417,7 @@ export const pt: TranslationSchema = {
     codeAria: 'Código mostrado no outro computador',
   },
   database: {
+    propertyHistoryConflict: 'Esta alteração não corresponde mais à página atual, então não foi desfeita.',
     fillMode: 'Preenchimento',
     manual: 'Manual',
     defaultMode: 'Padrão',

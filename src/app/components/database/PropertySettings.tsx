@@ -438,6 +438,7 @@ export function PropertySettings({
           className="text-input small"
           value={prop.name}
           editable
+          historyContext={{ kind: 'database', databaseId: dbId }}
           onCommit={(name) => {
             const clean = name.trim();
             if (
@@ -768,6 +769,7 @@ export function PropertySettings({
                   prop.display === 'bar' ? '0' : prop.display === 'scale' ? '1' : t('database.none')
                 }
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(text) => {
                   const trimmed = text.trim();
                   if (!trimmed) {
@@ -800,6 +802,7 @@ export function PropertySettings({
                   prop.display === 'bar' ? '100' : prop.display === 'scale' ? '5' : t('database.none')
                 }
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(text) => {
                   const trimmed = text.trim();
                   if (!trimmed) {
@@ -834,6 +837,7 @@ export function PropertySettings({
                 value={prop.step === undefined ? '' : String(prop.step)}
                 placeholder={prop.display === 'scale' ? '1' : t('database.none')}
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(text) => {
                   const trimmed = text.trim();
                   if (!trimmed) {
@@ -960,6 +964,7 @@ export function PropertySettings({
                 label={t('database.notifyWhen')}
                 value={prop.notifyWhen ?? ''}
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 placeholder={t('database.notifyWhenPlaceholder')}
                 onCommit={(text) =>
                   updateProp(dbId, prop.id, (current) => {
@@ -983,6 +988,7 @@ export function PropertySettings({
                 className="text-input small"
                 value={option.name}
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(name) =>
                   name.trim() &&
                   updateProp(dbId, prop.id, (current) => ({
@@ -1407,6 +1413,7 @@ function RowDefaultSequence({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         className="text-input small"
         value={String(sequence.start)}
         editable
+        historyContext={{ kind: 'database', databaseId: dbId }}
         onCommit={(text) => set('start', text)}
       />
       <DraftInput
@@ -1416,6 +1423,7 @@ function RowDefaultSequence({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         className="text-input small"
         value={String(sequence.increment)}
         editable
+        historyContext={{ kind: 'database', databaseId: dbId }}
         onCommit={(text) => set('increment', text)}
       />
       <small className="muted">{t('database.sequenceHelp')}</small>
@@ -1557,6 +1565,7 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
           className="text-input small"
           value={typeof value === 'number' ? formatDurationInput(value, prop.durationUnit) : ''}
           editable
+          historyContext={{ kind: 'database', databaseId: dbId }}
           rejectableCommit
           recordLocalHistory={false}
           placeholder={t('database.durationPlaceholder')}
@@ -1605,6 +1614,7 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
           className="text-input small"
           value={typeof value === 'number' ? String(value) : ''}
           editable
+          historyContext={{ kind: 'database', databaseId: dbId }}
           onCommit={(raw) => {
             const clean = raw.trim();
             if (!clean) setValue(undefined);
@@ -1631,6 +1641,7 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         className="text-input small"
         value={typeof value === 'string' ? value : ''}
         editable
+        historyContext={{ kind: 'database', databaseId: dbId }}
         onCommit={(raw) => setValue(raw === '' ? undefined : raw)}
       />
     </label>
