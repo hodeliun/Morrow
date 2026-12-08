@@ -5,7 +5,12 @@ import { describe, expect, it } from 'vitest';
 import { anchorSlice, replaceAnchorSlice } from '../core/anchors';
 import { docToMarkdown } from '../core/markdown/serialize';
 import { markdownToDoc } from '../core/markdown/parse';
-import { findUnrepresentablePageContent } from '../core/vault/compatibility';
+import {
+  findUnrepresentablePageContent,
+  findUnrepresentableVaultMetadata,
+  hasUnrepresentableDatabaseSchema,
+} from '../core/vault/compatibility';
+import { encodeFileIcon } from '../core/icons';
 import { splitFrontmatter } from '../core/vault/frontmatter';
 import { readPageText } from '../core/vault/pageFile';
 import type { VaultOp, VaultOpResult } from '../core/vault/plan';
@@ -187,6 +192,22 @@ async function expectProtectedSample(options: {
 }
 
 describe('E003 legacy YAML, Pilot 2.2, native 2.3.0 codecs, and safe refusal', () => {
+  it('accepts long encoded page file icons without widening database property icons', () => {
+    const icon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
+    expect(findUnrepresentablePageContent(`---\nicon: ${JSON.stringify(icon)}\n---\nBody\n`)).toBeNull();
+    expect(
+      findUnrepresentableVaultMetadata(
+        { version: 1, pages: { 'Legacy.md': { id: 'legacy-page', icon } } },
+        'workspace',
+      ),
+    ).toBeNull();
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        `---\nkind: database\ndatabase:\n  properties:\n    - id: title\n      name: Title\n      type: text\n      icon: ${JSON.stringify(icon)}\n  views: []\n---\n`,
+      ),
+    ).toBe(true);
+  });
+
   it('opens an editable Electron fork note, edits a neighboring paragraph, saves, and reopens preserving YAML and IDs', async () => {
     const { vault, session, pageIds } = await openObservedVault({
       [E003_ELECTRON_EDITABLE_PATH]: E003_ELECTRON_EDITABLE,

@@ -3,7 +3,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { closeDialog, toast } from '../ui';
 import { addCustomEmoji, CUSTOM_PREFIX, emojiName, removeCustomEmoji, useCustomEmoji } from '../customEmoji';
 import { pickFiles } from '../platform/files';
-import { Emoji, emojiSrc } from './Emoji';
+import { encodeLucideIcon, parsePageIcon } from '../../core/icons';
+import { Emoji, emojiSrc, LEGACY_LUCIDE_ICON_NAMES } from './Emoji';
 import { FLAT_ICON_GROUPS, FLAT_ICONS, FlatIcon, flatIconValue, parseFlatIcon } from './flatIcons';
 import type { FlatIconGroup } from './flatIcons';
 import { COLORS } from '../../core/model';
@@ -19,6 +20,24 @@ export interface EmojiEntry {
   group: number;
   order: number;
   tags: string[];
+}
+
+const LEGACY_ICON_COLORS: Array<{ color: string | null; label: TranslationKey }> = [
+  { color: null, label: 'emoji.automaticColor' },
+  { color: '#FFFFFF', label: 'colors.white' },
+  { color: '#EF4444', label: 'colors.red' },
+  { color: '#F97316', label: 'colors.orange' },
+  { color: '#EAB308', label: 'colors.yellow' },
+  { color: '#22C55E', label: 'colors.green' },
+  { color: '#06B6D4', label: 'colors.cyan' },
+  { color: '#3B82F6', label: 'colors.blue' },
+  { color: '#8B5CF6', label: 'colors.purple' },
+  { color: '#EC4899', label: 'colors.pink' },
+];
+const LEGACY_ICON_BATCH_SIZE = 240;
+
+function iconLabel(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
 }
 
 const GROUPS: Array<{ id: number; label: TranslationKey; icon: string }> = [
@@ -88,12 +107,22 @@ export function EmojiPicker({ title, current, onPick }: Props) {
   const [group, setGroup] = useState<number | null>(null);
   const [recent] = useState(readRecent);
   // flat icons sit beside the emoji, outlined or filled
-  const [tab, setTab] = useState<'emoji' | 'icons' | 'mine'>(() =>
-    current?.startsWith('icon:') ? 'icons' : current?.startsWith(CUSTOM_PREFIX) ? 'mine' : 'emoji',
+  const legacyCurrent = current ? parsePageIcon(current) : null;
+  const [tab, setTab] = useState<'emoji' | 'icons' | 'legacy' | 'mine'>(() =>
+    current?.startsWith('icon:')
+      ? 'icons'
+      : current?.startsWith(CUSTOM_PREFIX)
+        ? 'mine'
+        : legacyCurrent?.kind === 'lucide' || legacyCurrent?.kind === 'file'
+          ? 'legacy'
+          : 'emoji',
   );
   const picked = current ? parseFlatIcon(current) : null;
   const [filled, setFilled] = useState(() => picked?.filled ?? false);
   const [colour, setColour] = useState<ColorName | null>(() => picked?.color ?? null);
+  const [legacyColour, setLegacyColour] = useState(() =>
+    legacyCurrent?.kind === 'lucide' || legacyCurrent?.kind === 'file' ? legacyCurrent.color : null,
+  );
 
   useEffect(() => {
     let live = true;
@@ -144,6 +173,15 @@ export function EmojiPicker({ title, current, onPick }: Props) {
         <button
           type="button"
           role="tab"
+          aria-selected={tab === 'legacy'}
+          className={tab === 'legacy' ? 'is-active' : ''}
+          onClick={() => setTab('legacy')}
+        >
+          {t('emoji.legacyIcons')}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={tab === 'mine'}
           className={tab === 'mine' ? 'is-active' : ''}
           onClick={() => setTab('mine')}
@@ -160,6 +198,13 @@ export function EmojiPicker({ title, current, onPick }: Props) {
           setFilled={setFilled}
           colour={colour}
           setColour={setColour}
+          onPick={pick}
+        />
+      ) : tab === 'legacy' ? (
+        <LegacyIconGrid
+          current={current}
+          colour={legacyColour}
+          setColour={setLegacyColour}
           onPick={pick}
         />
       ) : (
@@ -251,6 +296,118 @@ export function EmojiPicker({ title, current, onPick }: Props) {
         </>
       )}
     </Dialog>
+  );
+}
+
+function LegacyIconGrid({
+  current,
+  colour,
+  setColour,
+  onPick,
+}: {
+  current: string | null;
+  colour: string | null;
+  setColour: (colour: string | null) => void;
+  onPick: (icon: string | null) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [visible, setVisible] = useState(LEGACY_ICON_BATCH_SIZE);
+  const names = useMemo(() => {
+    const folded = query.trim().toLowerCase();
+    return LEGACY_LUCIDE_ICON_NAMES.filter((name) => {
+      if (!folded) return true;
+      return name.toLowerCase().includes(folded) || iconLabel(name).toLowerCase().includes(folded);
+    });
+  }, [query]);
+  const parsed = current ? parsePageIcon(current) : null;
+  const selectedName = parsed?.kind === 'lucide' ? parsed.name : null;
+  const select = (name: string) => {
+    const value = encodeLucideIcon(name, colour);
+    if (value) onPick(value);
+  };
+  return (
+    <>
+      <div className="emoji-top">
+        <input
+          className="text-input"
+          data-autofocus
+          placeholder={t('emoji.searchIcons')}
+          aria-label={t('emoji.searchIcons')}
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setVisible(LEGACY_ICON_BATCH_SIZE);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && names[0]) select(names[0]);
+          }}
+        />
+        {current && (
+          <button type="button" className="button" onClick={() => onPick(null)}>
+            {t('common.remove')}
+          </button>
+        )}
+      </div>
+      <p className="muted small emoji-mine-help">{t('emoji.legacyFormatHelp')}</p>
+      <div className="icon-colours" role="radiogroup" aria-label={t('emoji.legacyIconColors')}>
+        {LEGACY_ICON_COLORS.map(({ color, label }) => (
+          <button
+            key={color ?? 'default'}
+            type="button"
+            role="radio"
+            aria-checked={colour === color}
+            aria-label={t(label)}
+            title={t(label)}
+            className={`icon-colour${colour === color ? ' is-active' : ''}`}
+            onClick={() => setColour(color)}
+          >
+            <span className="icon-colour-dot" style={color ? { backgroundColor: color } : undefined} />
+          </button>
+        ))}
+        <label className="icon-custom-colour">
+          <span className="sr-only">{t('emoji.customColor')}</span>
+          <input
+            type="color"
+            aria-label={t('emoji.customColor')}
+            value={colour ?? '#FFFFFF'}
+            onChange={(event) => setColour(event.target.value.toUpperCase())}
+          />
+        </label>
+      </div>
+      <div className="emoji-all" role="listbox" aria-label={t('emoji.legacyIcons')}>
+        <div className="emoji-grid icon-catalog-grid">
+          {names.slice(0, visible).map((name) => {
+            const value = encodeLucideIcon(name, colour);
+            if (!value) return null;
+            const active = selectedName === name && parsed?.kind === 'lucide' && parsed.color === colour;
+            return (
+              <button
+                key={name}
+                type="button"
+                role="option"
+                aria-selected={active}
+                title={iconLabel(name)}
+                aria-label={t('emoji.iconNamed', { name: iconLabel(name) })}
+                className={`emoji-choice${active ? ' is-active' : ''}`}
+                onClick={() => onPick(value)}
+              >
+                <Emoji emoji={value} />
+              </button>
+            );
+          })}
+        </div>
+        {names.length === 0 && <p className="muted">{t('emoji.noIconMatch', { query })}</p>}
+      </div>
+      {names.length > visible && (
+        <button
+          type="button"
+          className="button small load-icon-more"
+          onClick={() => setVisible((count) => count + LEGACY_ICON_BATCH_SIZE)}
+        >
+          {t('emoji.loadMore', { shown: visible, total: names.length })}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -368,10 +525,14 @@ function MineGrid({ current, onPick }: { current: string | null; onPick: (icon: 
   const [query, setQuery] = useState('');
   const shown = mine.filter((item) => item.name.includes(emojiName(query) || query.trim().toLowerCase()));
   const add = async () => {
-    const files = await pickFiles('image/png,image/jpeg,image/gif,image/webp,image/svg+xml', true);
-    let added = 0;
-    for (const file of files) if (await addCustomEmoji(file)) added++;
-    if (added < files.length) toast(t('emoji.mineTooLarge'), { tone: 'error' });
+    try {
+      const files = await pickFiles('image/png,image/jpeg,image/gif,image/webp,image/svg+xml', true);
+      let added = 0;
+      for (const file of files) if (await addCustomEmoji(file)) added++;
+      if (added < files.length) toast(t('emoji.invalidFile'), { tone: 'error' });
+    } catch {
+      toast(t('emoji.invalidFile'), { tone: 'error' });
+    }
   };
   return (
     <>

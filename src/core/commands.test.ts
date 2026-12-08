@@ -4,6 +4,7 @@ import { applyCommand } from './commands';
 import type { Command } from './commands';
 import { emptyWorkspace } from './model';
 import type { DatabaseDef, DocNode, PropDef, WorkspaceState } from './model';
+import { encodeFileIcon } from './icons';
 import { archivedPages, childrenOf, isEffectivelyTrashed, livePages } from './tree';
 
 function run(state: WorkspaceState, ...commands: Command[]): WorkspaceState {
@@ -66,6 +67,89 @@ describe('page creation and hierarchy', () => {
     });
     expect(state.pages.a!.title).toBe('Line one');
     expect(state.pages.a!.updatedAt).toBe(2);
+  });
+});
+
+describe('page cover focal points', () => {
+  it('keeps an image position, resets changed or removed covers, and rejects invalid values', () => {
+    const state = run(
+      emptyWorkspace(),
+      create('cover', null, { cover: 'attachments/cover.webp', coverPosition: 31 } as Partial<Command>),
+    );
+    expect(state.pages.cover?.coverPosition).toBe(31);
+
+    const same = applyCommand(state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'attachments/cover.webp',
+      now: 2,
+    });
+    expect(same.ok && same.value.state.pages.cover?.coverPosition).toBe(31);
+
+    const replaced = applyCommand(state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'attachments/other.webp',
+      now: 3,
+    });
+    expect(replaced.ok && replaced.value.state.pages.cover?.coverPosition).toBe(50);
+    if (!replaced.ok) return;
+
+    const adjusted = applyCommand(replaced.value.state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'attachments/other.webp',
+      coverPosition: 64,
+      now: 4,
+    });
+    expect(adjusted.ok && adjusted.value.state.pages.cover?.coverPosition).toBe(64);
+    if (!adjusted.ok) return;
+
+    const gradient = applyCommand(adjusted.value.state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'gradient-1',
+      coverPosition: 82,
+      now: 5,
+    });
+    expect(gradient.ok && gradient.value.state.pages.cover?.coverPosition).toBe(50);
+    if (!gradient.ok) return;
+
+    const removed = applyCommand(gradient.value.state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: null,
+      now: 6,
+    });
+    expect(removed.ok && removed.value.state.pages.cover?.coverPosition).toBe(50);
+    expect(
+      applyCommand(adjusted.value.state, {
+        type: 'page.setCover',
+        id: 'cover',
+        cover: 'attachments/other.webp',
+        coverPosition: 101,
+        now: 7,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it('keeps an image override when a page is duplicated or moved', () => {
+    const state = run(
+      emptyWorkspace(),
+      create('parent'),
+      create('image', null, { cover: 'attachments/cover.webp', coverPosition: 42 } as Partial<Command>),
+    );
+    const duplicated = applyCommand(state, {
+      type: 'page.duplicate',
+      id: 'image',
+      newId: 'image-copy',
+      now: 2,
+    });
+    expect(duplicated.ok && duplicated.value.state.pages['image-copy']?.coverPosition).toBe(42);
+    if (!duplicated.ok) return;
+
+    const moved = applyCommand(duplicated.value.state, { type: 'page.move', id: 'image-copy', parentId: 'parent' });
+    expect(moved.ok && moved.value.state.pages['image-copy']?.coverPosition).toBe(42);
   });
 });
 
@@ -978,5 +1062,21 @@ describe('page icons', () => {
       const set = applyCommand(made.value.state, { type: 'page.setIcon', id: 'p', icon, now: 2 });
       expect(set.ok).toBe(true);
     }
+  });
+
+  it('accepts legacy file icons beyond the general limit without widening other formats', () => {
+    const made = applyCommand(emptyWorkspace(), { type: 'page.create', id: 'p', parentId: null, now: 1 });
+    if (!made.ok) throw new Error(made.error);
+    const icon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
+    const set = applyCommand(made.value.state, { type: 'page.setIcon', id: 'p', icon, now: 2 });
+    expect(set.ok && set.value.state.pages.p?.icon).toBe(icon);
+
+    const unsupported = applyCommand(made.value.state, {
+      type: 'page.setIcon',
+      id: 'p',
+      icon: `icon:${'a'.repeat(70)}`,
+      now: 3,
+    });
+    expect(unsupported).toMatchObject({ ok: false, error: 'Invalid page icon.' });
   });
 });

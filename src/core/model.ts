@@ -440,6 +440,8 @@ export interface PageMeta {
   database: DatabaseDef | null;
   // a gradient such as gradient-3, or the path of an image in the vault
   cover: string | null;
+  // vertical image focus from 0 (top) to 100 (bottom), stored as morrowCoverPosition
+  coverPosition: number;
   // the page file is encrypted with a password, its content is only in memory while it is unlocked
   encrypted: boolean;
   /** Legacy T29 per-page choice. Missing/null means the published default: background on. */
@@ -447,6 +449,15 @@ export interface PageMeta {
 }
 
 export const COVER_GRADIENTS = 12;
+export const DEFAULT_COVER_POSITION = 50;
+
+export function validCoverPosition(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+export function normalizeCoverPosition(value: unknown): number {
+  return validCoverPosition(value) ? Math.round(value) : DEFAULT_COVER_POSITION;
+}
 
 export function validCover(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -665,6 +676,7 @@ export function newPageMeta(fields: Pick<PageMeta, 'id' | 'parentId'> & Partial<
     extra: {},
     database: null,
     cover: null,
+    coverPosition: DEFAULT_COVER_POSITION,
     encrypted: false,
     ...fields,
   };

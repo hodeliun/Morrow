@@ -7,6 +7,7 @@ import type { Placement } from '../vault/layout';
 import { scanMarkdownDestination } from './markdownLinkDestination';
 import { markdownHrefPath, markdownToDoc, markdownToPage } from './parse';
 import { docToMarkdown } from './serialize';
+import { encodeLucideIcon } from '../icons';
 
 const text = (value: string, marks?: string[]): DocNode =>
   marks
@@ -382,6 +383,31 @@ describe('markdown import', () => {
     const wide = markdownToDoc('> [!note|wide]- Folded\n> Body').content![0]!;
     expect(wide.attrs).toMatchObject({ meta: 'wide', fold: '-', title: 'Folded' });
     expect(docToMarkdown({ type: 'doc', content: [wide] }).trimEnd()).toBe('> [!note|wide]- Folded\n> Body');
+  });
+
+  it('round trips a colored legacy Lucide icon without splitting callout metadata', () => {
+    const icon = encodeLucideIcon('BookOpen', '#3B82F6')!;
+    const original: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'callout',
+          attrs: { tone: 'note', kind: 'note', icon, meta: 'wide' },
+          content: [p(text('Body'))],
+        },
+      ],
+    };
+    const markdown = docToMarkdown(original).trimEnd();
+    expect(markdown).toContain('morrow-icon64:');
+    expect(markdown).not.toContain(`icon:${icon}`);
+    const reopened = markdownToDoc(markdown);
+    expect(reopened.content?.[0]?.attrs).toMatchObject({ icon, meta: 'wide' });
+    expect(docToMarkdown(reopened).trimEnd()).toBe(markdown);
+
+    const emoji = markdownToDoc('> [!note|icon:🔥]\n> Body');
+    expect(emoji.content?.[0]?.attrs?.icon).toBe('🔥');
+    const none = markdownToDoc('> [!note|icon:none]\n> Body');
+    expect(none.content?.[0]?.attrs?.icon).toBe('none');
   });
 
   it('keeps a table header column through a save and load', () => {

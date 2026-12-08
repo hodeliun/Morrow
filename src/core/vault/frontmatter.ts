@@ -14,6 +14,7 @@ export const MANAGED_KEYS = new Set([
   'cover',
   'morrowControls',
   'morrowCalculatedResultBackground',
+  'morrowCoverPosition',
 ]);
 const MAX_KEY_LENGTH = 200;
 const MAX_EXTRA_KEYS = 200;

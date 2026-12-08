@@ -962,6 +962,9 @@ export const pt: TranslationSchema = {
     newerVersion:
       'Esta página tem conteúdo de uma versão mais nova do Morrow ({types}). Ela aparece como texto simples e está protegida contra alterações para que nada se perca.',
     cover: 'Capa',
+    coverPosition: 'Posição vertical',
+    coverPreview: 'Prévia da capa; arraste na vertical para ajustar o ponto focal',
+    chooseCoverPreview: 'Escolha uma cor ou imagem para pré-visualizar aqui',
     canvasUnreadable: 'Não foi possível ler este arquivo de quadro. Ele foi mantido intacto no disco.',
     contentUnreadable:
       'Não foi possível ler o conteúdo desta página. Ele foi mantido intacto no armazenamento e está protegido contra alterações. Um backup não o incluirá.',
@@ -2193,6 +2196,7 @@ export const pt: TranslationSchema = {
     mineEmpty: 'Ainda não há imagens suas.',
     mineTooLarge:
       'Algumas imagens ficaram de fora, cada uma pode ter até 1 MB em PNG, JPEG, GIF, WebP ou SVG.',
+    invalidFile: 'Cada imagem deve ser PNG, JPEG, GIF, WebP ou SVG seguro válido e ter até 1 MB.',
     removeMine: 'Remover :{name}:',
     iconGroups: {
       work: 'Trabalho',
@@ -2208,6 +2212,14 @@ export const pt: TranslationSchema = {
     },
     defaultColour: 'Cor padrão',
     icons: 'Ícones',
+    legacyIcons: 'Lucide legado',
+    legacyFormatHelp: 'Estes ícones mantêm o formato salvo. Ícones usa o catálogo e o formato atuais do Morrow 2.3.',
+    legacyIconColors: 'Cor do ícone legado',
+    automaticColor: 'Cor automática',
+    customColor: 'Cor personalizada',
+    iconNamed: 'Ícone {name}',
+    noIconMatch: 'Nenhum ícone Lucide corresponde a “{query}”.',
+    loadMore: 'Mostrar mais ({shown} de {total})',
     searchIcons: 'Buscar um ícone',
     iconStyle: 'Estilo do ícone',
     outline: 'Contorno',
@@ -2881,6 +2893,8 @@ export const pt: TranslationSchema = {
     richUnsupported: 'O conteúdo rico contém um bloco não suportado.',
   },
   colors: {
+    white: 'Branco',
+    cyan: 'Ciano',
     gray: 'Cinza',
     brown: 'Marrom',
     orange: 'Laranja',

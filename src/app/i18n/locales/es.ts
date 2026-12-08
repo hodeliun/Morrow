@@ -963,6 +963,9 @@ export const es: TranslationSchema = {
     newerVersion:
       'Esta página tiene contenido de una versión más reciente de Morrow ({types}). Se muestra como texto sin formato y está protegida contra cambios para que no se pierda nada.',
     cover: 'Portada',
+    coverPosition: 'Posición vertical',
+    coverPreview: 'Vista previa de la portada; arrastra en vertical para ajustar el punto focal',
+    chooseCoverPreview: 'Elige un color o imagen para previsualizarla aquí',
     canvasUnreadable: 'No se pudo leer este archivo de lienzo. Se ha dejado intacto en el disco.',
     contentUnreadable:
       'No se pudo leer el contenido de esta página. Se ha dejado intacto en el almacenamiento y está protegido contra cambios. Una copia de seguridad no lo incluirá.',
@@ -2198,6 +2201,7 @@ export const es: TranslationSchema = {
     mineEmpty: 'Aún no hay imágenes tuyas.',
     mineTooLarge:
       'Algunas imágenes se dejaron fuera, cada una puede tener hasta 1 MB en PNG, JPEG, GIF, WebP o SVG.',
+    invalidFile: 'Cada imagen debe ser PNG, JPEG, GIF, WebP o SVG seguro válido y pesar hasta 1 MB.',
     removeMine: 'Quitar :{name}:',
     iconGroups: {
       work: 'Trabajo',
@@ -2213,6 +2217,14 @@ export const es: TranslationSchema = {
     },
     defaultColour: 'Color predeterminado',
     icons: 'Iconos',
+    legacyIcons: 'Lucide anterior',
+    legacyFormatHelp: 'Estos iconos conservan su formato guardado. Iconos usa el catálogo y el formato actuales de Morrow 2.3.',
+    legacyIconColors: 'Color del icono anterior',
+    automaticColor: 'Color automático',
+    customColor: 'Color personalizado',
+    iconNamed: 'Icono {name}',
+    noIconMatch: 'Ningún icono Lucide coincide con “{query}”.',
+    loadMore: 'Mostrar más ({shown} de {total})',
     searchIcons: 'Buscar un icono',
     iconStyle: 'Estilo del icono',
     outline: 'Contorno',
@@ -2887,6 +2899,8 @@ export const es: TranslationSchema = {
     richUnsupported: 'El contenido enriquecido contiene un bloque no compatible.',
   },
   colors: {
+    white: 'Blanco',
+    cyan: 'Cian',
     gray: 'Gris',
     brown: 'Marrón',
     orange: 'Naranja',

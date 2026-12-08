@@ -7,6 +7,7 @@ import { parseLegacyColumnWidths } from '../columnWidths';
 import { imageWidthPercent } from '../imageSizing';
 import { imageMarkerComment, imageMarkerFromMetadata, legacyImageMarkerHasWidth } from './imageMarker';
 import { encodeInlineFormulaAttrs } from '../inlineFormula';
+import { validPageIcon } from '../icons';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
@@ -191,7 +192,7 @@ function block(node: DocNode, options: SerializeOptions): string | null {
       const icon = calloutIcon(node.attrs?.icon);
       const meta = [
         ...(typeof node.attrs?.meta === 'string' && node.attrs.meta ? [node.attrs.meta] : []),
-        ...(icon ? [`icon:${icon}`] : []),
+        ...(icon ? [calloutIconMetadata(icon)] : []),
       ];
       const metadata = meta.length ? `|${meta.join('|')}` : '';
       const title = typeof node.attrs?.title === 'string' && node.attrs.title ? ` ${node.attrs.title}` : '';
@@ -301,7 +302,42 @@ function isList(node: DocNode): boolean {
 export function calloutIcon(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const icon = value.trim();
-  return icon && icon.length <= 16 && !/[|\]\n]/.test(icon) ? icon : null;
+  return icon && !/[\r\n\t]/.test(icon) && validPageIcon(icon) ? icon : null;
+}
+
+const CALLOUT_ICON_ENCODING = 'morrow-icon64:';
+
+export function calloutIconMetadata(value: string): string {
+  if (
+    value.startsWith('morrow-icon:') ||
+    value.includes('|') ||
+    value.includes('[') ||
+    value.includes(']')
+  ) {
+    const bytes = new TextEncoder().encode(value);
+    const binary = String.fromCharCode(...bytes);
+    const encoded = btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+    return `${CALLOUT_ICON_ENCODING}${encoded}`;
+  }
+  return `icon:${value}`;
+}
+
+export function parseCalloutIconMetadata(value: string): string | null {
+  if (value.startsWith(CALLOUT_ICON_ENCODING)) {
+    const encoded = value.slice(CALLOUT_ICON_ENCODING.length);
+    if (!/^[A-Za-z0-9_-]{2,700}$/.test(encoded) || encoded.length % 4 === 1) return null;
+    try {
+      const base64 = encoded.replaceAll('-', '+').replaceAll('_', '/');
+      const binary = atob(base64 + '='.repeat((4 - (base64.length % 4)) % 4));
+      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      const icon = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return calloutIcon(icon);
+    } catch {
+      return null;
+    }
+  }
+  if (!value.startsWith('icon:')) return null;
+  return calloutIcon(value.slice(5));
 }
 
 export function imageWidth(value: unknown): number | null {

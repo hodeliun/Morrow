@@ -2786,6 +2786,7 @@ export class VaultRepository implements WorkspaceRepository {
       ...(typeof read.calculatedResultBackground === 'boolean'
         ? { calculatedResultBackground: read.calculatedResultBackground }
         : {}),
+      coverPosition: read.coverPosition,
       kind: read.kind ?? 'page',
       tags: read.tags,
       controls: read.controls,

@@ -4,6 +4,7 @@ import { normalizeDatabaseAction } from './tableActionSchema';
 import { isTimeZoneEligiblePropType } from './dateTimeDuration';
 import { isRecord, validateDoc } from './doc';
 import { normalizeExtra } from './vault/frontmatter';
+import { validPageIcon } from './icons';
 import {
   COLORS,
   DURATION_UNITS,
@@ -15,6 +16,8 @@ import {
   MAX_ICON_LENGTH,
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
+  DEFAULT_COVER_POSITION,
+  normalizeCoverPosition,
   PAGE_KINDS,
   PROP_TYPES,
   SCHEMA_VERSION,
@@ -103,8 +106,8 @@ export function normalizePage(raw: unknown): PageMeta | null {
   const num = (value: unknown, fallback: number) =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   const updatedAt = num(raw.updatedAt, num(raw.createdAt, 0));
-  const icon =
-    typeof raw.icon === 'string' && raw.icon && [...raw.icon].length <= MAX_ICON_LENGTH ? raw.icon : null;
+  const icon = typeof raw.icon === 'string' && raw.icon && validPageIcon(raw.icon) ? raw.icon : null;
+  const cover = validCover(raw.cover);
   return {
     id: raw.id,
     parentId:
@@ -133,7 +136,11 @@ export function normalizePage(raw: unknown): PageMeta | null {
     properties: normalizeProperties(raw.properties),
     extra: normalizeExtra(raw.extra),
     database: normalizeDatabase(raw.database),
-    cover: validCover(raw.cover),
+    cover,
+    coverPosition:
+      !cover || !cover.startsWith('gradient-')
+        ? normalizeCoverPosition(raw.coverPosition)
+        : DEFAULT_COVER_POSITION,
     encrypted: raw.encrypted === true,
     ...(typeof raw.calculatedResultBackground === 'boolean'
       ? { calculatedResultBackground: raw.calculatedResultBackground }

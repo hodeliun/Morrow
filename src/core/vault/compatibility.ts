@@ -3,6 +3,7 @@ import MarkdownIt from 'markdown-it';
 import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
+import { validPageIcon } from '../icons';
 import { markdownHrefPath, markdownToDoc } from '../markdown/parse';
 import { imageMarkerFromMetadata, isRepresentableLegacyImageMarker } from '../markdown/imageMarker';
 import { toggleLevel } from '../markdown/serialize';
@@ -464,7 +465,7 @@ export function findUnrepresentableVaultMetadata(raw: unknown, kind: 'workspace'
       }
       if (
         entry.icon !== undefined &&
-        (typeof entry.icon !== 'string' || [...entry.icon].length > MAX_ICON_LENGTH)
+        (typeof entry.icon !== 'string' || !validPageIcon(entry.icon))
       ) {
         return 'The Morrow workspace registry contains an icon this version cannot preserve.';
       }
@@ -526,7 +527,7 @@ function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string 
 
   if (Object.hasOwn(data, 'icon')) {
     const icon = data.icon;
-    if (icon !== null && icon !== '' && (typeof icon !== 'string' || [...icon].length > MAX_ICON_LENGTH)) {
+    if (icon !== null && icon !== '' && (typeof icon !== 'string' || !validPageIcon(icon))) {
       return 'The page icon uses a format this version cannot preserve.';
     }
   }

@@ -26,7 +26,7 @@ import { common, createLowlight } from 'lowlight';
 import { CALLOUT_TONES, calloutTone, COLORS } from '../../core/model';
 import type { CalloutTone, ColorName } from '../../core/model';
 import { tagClass } from '../../core/tags';
-import { emojiElement } from '../components/Emoji';
+import { mountEmojiGlyph } from '../components/Emoji';
 import { getPreferences, setPreferences } from '../platform/preferences';
 import { desktop, openExternal } from '../platform/desktop';
 import { openDialog } from '../ui';
@@ -786,6 +786,8 @@ export function calloutNodeView(): NodeViewRenderer {
     main.append(header, body);
     dom.append(icon, main);
     let shown = '';
+    const glyph = mountEmojiGlyph('', 'callout-icon-glyph');
+    icon.append(glyph.element);
     const sync = () => {
       const tone = (CALLOUT_TONES as readonly string[]).includes(String(current.attrs.tone))
         ? (current.attrs.tone as CalloutTone)
@@ -798,7 +800,7 @@ export function calloutNodeView(): NodeViewRenderer {
         typeof own === 'string' && own !== 'none'
           ? own
           : calloutEmoji(String(current.attrs.kind ?? tone), tone);
-      icon.replaceChildren(emojiElement(shown));
+      glyph.update(shown);
       icon.title = t('editor.changeIcon');
       icon.setAttribute('aria-label', `${t(TONE_LABELS[tone])}, ${icon.title}`);
       const text = String(current.attrs.title ?? '');
@@ -854,6 +856,7 @@ export function calloutNodeView(): NodeViewRenderer {
       ignoreMutation: (mutation) =>
         header.contains(mutation.target as globalThis.Node) ||
         icon.contains(mutation.target as globalThis.Node),
+      destroy: () => glyph.destroy(),
     };
   };
 }

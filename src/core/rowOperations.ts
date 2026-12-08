@@ -334,6 +334,7 @@ export function planDuplicateRows(
     ...(typeof source.calculatedResultBackground === 'boolean'
       ? { calculatedResultBackground: source.calculatedResultBackground }
       : {}),
+    coverPosition: source.coverPosition,
     extra: structuredClone(source.extra),
     properties,
     doc: structuredClone(doc),

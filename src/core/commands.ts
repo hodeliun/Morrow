@@ -25,8 +25,20 @@ import {
 } from './relations';
 import { parseFormula } from './legacyFormula';
 import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
-import { displayTitle, emptyDoc, isCalculatedProperty, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
+import {
+  DEFAULT_COVER_POSITION,
+  displayTitle,
+  emptyDoc,
+  isCalculatedProperty,
+  MAX_TITLE_LENGTH,
+  newPageMeta,
+  normalizeCoverPosition,
+  PAGE_KINDS,
+  validCover,
+  validCoverPosition,
+} from './model';
 import type { DatabaseDef, DocNode, FormulaReferenceBinding, NamedControlDef, NamedControlValue, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import { validPageIcon } from './icons';
 import { validateNumericConstraint } from './numberFormatting';
 import {
   namedControlValueError,
@@ -55,6 +67,7 @@ export type Command =
       hideTasks?: boolean;
       extra?: Record<string, unknown>;
       cover?: string | null;
+      coverPosition?: number;
       properties?: Record<string, PropValue>;
       database?: DatabaseDef | null;
       noteStyle?: NoteStyle;
@@ -76,7 +89,7 @@ export type Command =
   | { type: 'trash.empty' }
   | { type: 'task.setChecked'; pageId: PageId; index: number; checked: boolean; now: number }
   | { type: 'page.setTags'; id: PageId; tags: string[]; now: number }
-  | { type: 'page.setCover'; id: PageId; cover: string | null; now: number }
+  | { type: 'page.setCover'; id: PageId; cover: string | null; coverPosition?: number; now: number }
   | { type: 'page.setNoteStyle'; id: PageId; style: NoteStyle; now: number }
   | { type: 'page.setEncrypted'; id: PageId; encrypted: boolean; now: number }
   | { type: 'page.setKind'; id: PageId; kind: PageKind; now: number }
@@ -261,8 +274,18 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!page.ok) return page;
       const cover = command.cover === null ? null : validCover(command.cover);
       if (command.cover !== null && cover === null) return fail('Invalid cover.');
-      if (cover === page.value.cover) return unchanged(state);
-      return updatePage(state, { ...page.value, cover, updatedAt: command.now });
+      if (command.coverPosition !== undefined && !validCoverPosition(command.coverPosition))
+        return fail('Invalid cover position.');
+      const coverPosition =
+        cover === null || cover.startsWith('gradient-')
+          ? DEFAULT_COVER_POSITION
+          : command.coverPosition === undefined
+            ? cover === page.value.cover
+              ? page.value.coverPosition
+              : DEFAULT_COVER_POSITION
+            : normalizeCoverPosition(command.coverPosition);
+      if (cover === page.value.cover && coverPosition === page.value.coverPosition) return unchanged(state);
+      return updatePage(state, { ...page.value, cover, coverPosition, updatedAt: command.now });
     }
     case 'page.setNoteStyle': {
       const page = requirePage(state, command.id);
@@ -829,6 +852,8 @@ function createPage(
   )?.[1];
   if (extraResultBackground !== undefined && typeof extraResultBackground !== 'boolean')
     return fail('Invalid calculated result background setting.');
+  if (command.coverPosition !== undefined && !validCoverPosition(command.coverPosition))
+    return fail('Invalid cover position.');
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
@@ -872,6 +897,10 @@ function createPage(
       : typeof extraResultBackground === 'boolean'
         ? { calculatedResultBackground: extraResultBackground }
         : {}),
+    coverPosition:
+      cover === null || cover.startsWith('gradient-')
+        ? DEFAULT_COVER_POSITION
+        : normalizeCoverPosition(command.coverPosition),
     properties,
     database:
       kind === 'database' ? (normalizeDatabase(command.database) ?? { properties: [], views: [] }) : null,
@@ -1375,7 +1404,7 @@ export function normalizeTitle(title: unknown): string {
 
 function normalizeIcon(icon: unknown): Result<string | null> {
   if (icon === null || icon === undefined || icon === '') return ok(null);
-  if (typeof icon !== 'string' || [...icon].length > MAX_ICON_LENGTH) return fail('Invalid page icon.');
+  if (!validPageIcon(icon)) return fail('Invalid page icon.');
   return ok(icon);
 }
 

@@ -15,6 +15,7 @@ function makePage(overrides: Partial<PageMeta> & { id: string; title: string }):
     kind: 'page',
     icon: null,
     cover: null,
+    coverPosition: 50,
     tags: [],
     createdAt: 1,
     updatedAt: 1,

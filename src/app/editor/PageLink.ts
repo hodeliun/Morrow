@@ -5,7 +5,7 @@ import { FilePlus2, FileText } from 'lucide-react';
 import { parseWikiLink } from '../../core/markdown/parse';
 import type { WikiLink } from '../../core/markdown/parse';
 import type { PageId } from '../../core/model';
-import { emojiElement } from '../components/Emoji';
+import { mountEmojiGlyph } from '../components/Emoji';
 import type { MenuItem } from './SuggestionMenu';
 import { renderSuggestion } from './SuggestionMenu';
 import { t } from '../i18n';
@@ -157,6 +157,7 @@ export const PageLink = Node.create<PageLinkOptions>({
       const body = embedded ? document.createElement('span') : null;
       let lastHtml: string | null = null;
       let mounted: { id: PageId; anchor: string | null; unmount: () => void } | null = null;
+      let glyph: ReturnType<typeof mountEmojiGlyph> | null = null;
       if (wrapper && body) {
         wrapper.className = 'page-embed';
         wrapper.contentEditable = 'false';
@@ -178,9 +179,12 @@ export const PageLink = Node.create<PageLinkOptions>({
         dom.textContent = alias ?? (anchor ? `${name} › ${anchor}` : name);
         const icon = id ? (this.options.getIcon?.(id) ?? null) : null;
         if (icon) {
-          const image = emojiElement(icon);
-          image.classList.add('page-link-icon');
-          dom.prepend(image);
+          if (!glyph) glyph = mountEmojiGlyph(icon, 'page-link-icon');
+          else glyph.update(icon);
+          dom.prepend(glyph.element);
+        } else if (glyph) {
+          glyph.destroy();
+          glyph = null;
         }
         dom.href = id ? `#/page/${id}` : '#';
         dom.dataset.pageId = id ?? '';
@@ -265,6 +269,7 @@ export const PageLink = Node.create<PageLinkOptions>({
         destroy: () => {
           unsubscribe();
           mounted?.unmount();
+          glyph?.destroy();
         },
       };
     };

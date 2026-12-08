@@ -18,7 +18,7 @@ import { canvasDoc, emptyCanvas } from '../core/canvas';
 import { applyCommand } from '../core/commands';
 import type { Command } from '../core/commands';
 import { defaultDatabase } from '../core/database';
-import { displayTitle, newPageMeta } from '../core/model';
+import { DEFAULT_COVER_POSITION, displayTitle, newPageMeta } from '../core/model';
 import type { FileId, FileMeta, PageId, PageKind, PageMeta, PropValue, Snapshot } from '../core/model';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
 import { mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
@@ -42,6 +42,7 @@ import {
   planMarkdownImport,
   planRestore,
   referencedFileIds,
+  unreferencedFileIds,
   safeFileName,
   workspaceMarkdownFiles,
 } from '../core/portability';
@@ -261,7 +262,9 @@ export function ensureToday(date = new Date()): PageId | null {
           extra: templatePlan.extra,
           ...(templatePlan.noteStyle ? { noteStyle: templatePlan.noteStyle } : {}),
           ...(Object.keys(templatePlan.properties).length ? { properties: templatePlan.properties } : {}),
-          ...(templatePlan.cover ? { cover: templatePlan.cover } : {}),
+          ...(templatePlan.cover
+            ? { cover: templatePlan.cover, coverPosition: templatePlan.coverPosition }
+            : {}),
         }
       : {}),
   };
@@ -415,6 +418,7 @@ interface TemplateFieldsPlan {
   extraChanged: boolean;
   propertiesChanged: boolean;
   cover: string | null;
+  coverPosition: number;
 }
 
 const NOTE_STYLE_FIELDS = new Set(['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width']);
@@ -478,6 +482,7 @@ function planTemplateFields(
     ),
   );
   const properties = { ...carried, ...page.properties };
+  const cover = !page.cover && template.cover ? template.cover : null;
   return {
     extra: normalizedExtra,
     pageExtraAdditions,
@@ -486,7 +491,9 @@ function planTemplateFields(
     properties,
     extraChanged: !sameTemplateValue(normalizedExtra, page.extra),
     propertiesChanged: !sameTemplateValue(properties, page.properties),
-    cover: !page.cover && template.cover ? template.cover : null,
+    cover,
+    coverPosition:
+      cover && !cover.startsWith('gradient-') ? template.coverPosition : DEFAULT_COVER_POSITION,
   };
 }
 
@@ -495,6 +502,7 @@ interface TemplateCreationPlan {
   noteStyle: NoteStyle | null;
   properties: Record<string, PropValue>;
   cover: string | null;
+  coverPosition: number;
 }
 
 function planTemplateCreation(
@@ -529,7 +537,7 @@ function planTemplateCreation(
   const properties = Object.fromEntries(
     Object.entries(plan.properties).map(([key, value]) => [key, fillProperties(value)]),
   );
-  return { extra, noteStyle, properties, cover: plan.cover };
+  return { extra, noteStyle, properties, cover: plan.cover, coverPosition: plan.coverPosition };
 }
 
 function fillTemplateValue(value: unknown, values: { title: string; date: Date }): unknown {
@@ -590,7 +598,8 @@ export async function applyTemplateTo(pageId: PageId, templateId: PageId): Promi
   if (plan.propertiesChanged) fields.properties = plan.properties;
   if (Object.keys(fields).length)
     commands.push({ type: 'page.setFields', id: pageId, ...fields, now });
-  if (plan.cover) commands.push({ type: 'page.setCover', id: pageId, cover: plan.cover, now });
+  if (plan.cover)
+    commands.push({ type: 'page.setCover', id: pageId, cover: plan.cover, coverPosition: plan.coverPosition, now });
 
   const styleCommand: Command | null = plan.noteStyle
     ? { type: 'page.setNoteStyle', id: pageId, style: plan.noteStyle, now }
@@ -670,7 +679,7 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
     extra: plan.extra,
     ...(Object.keys(plan.properties).length ? { properties: plan.properties } : {}),
     ...(plan.noteStyle ? { noteStyle: plan.noteStyle } : {}),
-    ...(plan.cover ? { cover: plan.cover } : {}),
+    ...(plan.cover ? { cover: plan.cover, coverPosition: plan.coverPosition } : {}),
     ...(template.kind === 'database' && template.database
       ? { kind: 'database' as const, database: template.database }
       : {}),
@@ -718,7 +727,8 @@ export function saveAsTemplate(id: PageId): void {
         extra[createdNoteStyleKey] = createdExtra[createdNoteStyleKey];
       run({ type: 'page.setFields', id: copy, extra, now });
     }
-    if (page.cover) run({ type: 'page.setCover', id: copy, cover: page.cover, now });
+    if (page.cover)
+      run({ type: 'page.setCover', id: copy, cover: page.cover, coverPosition: page.coverPosition, now });
   }
   if (result.ok)
     toast(t('toasts.savedAsTemplate', { title: displayTitle(page) }), {
@@ -1046,7 +1056,7 @@ async function removeFilesLeftBehind(files: Set<FileId>): Promise<void> {
   try {
     await getSession().flush();
     const used = await usedFileIds();
-    const unused = [...files].filter((id) => !used.has(getSession().currentFileId(id)));
+    const unused = unreferencedFileIds(files, used, (id) => getSession().currentFileId(id));
     if (unused.length) await getSession().deleteFiles(unused);
   } catch (error) {
     console.warn('Morrow could not remove the files of deleted pages:', error);

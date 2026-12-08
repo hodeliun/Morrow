@@ -16,7 +16,7 @@ import {
   BACKGROUND_PATTERN,
   EMBED_TITLE_COMMENT,
   PREVIEW_COMMENT,
-  calloutIcon,
+  parseCalloutIconMetadata,
   LETTERS_COMMENT,
   HEADER_COLUMN,
   imageWidth,
@@ -1714,9 +1714,9 @@ function toCallout(quote: DocNode): DocNode {
   if (match[3]) attrs.fold = match[3];
   // morrow keeps a callout's icon as icon:🔥 in the metadata, anything else there is kept as it was
   const meta = (match[2] ?? '').split('|').filter((part) => part.trim());
-  const icon = meta.find((part) => part.startsWith('icon:'));
-  if (icon && calloutIcon(icon.slice(5))) attrs.icon = calloutIcon(icon.slice(5));
-  const others = meta.filter((part) => part !== icon);
+  const iconIndex = meta.findIndex((part) => parseCalloutIconMetadata(part) !== null);
+  if (iconIndex >= 0) attrs.icon = parseCalloutIconMetadata(meta[iconIndex]!);
+  const others = meta.filter((_part, index) => index !== iconIndex);
   if (others.length) attrs.meta = others.join('|');
   const content = body.length ? [{ ...first, content: body }, ...rest] : rest;
   return {

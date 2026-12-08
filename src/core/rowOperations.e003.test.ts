@@ -4,6 +4,7 @@ import { applyCommand } from './commands';
 import type { Command } from './commands';
 import { emptyWorkspace } from './model';
 import type { DatabaseDef, DocNode, PageId, PropDef, PropValue, ViewDef, WorkspaceState } from './model';
+import { encodeFileIcon } from './icons';
 import {
   createRowClipboardPayload,
   parseRowClipboardText,
@@ -143,6 +144,7 @@ describe('row clipboard v1', () => {
   });
 
   it('reads and preserves the historical v1 page metadata shape', () => {
+    const legacyFileIcon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
     const historical = {
       version: 1,
       kind: 'morrow-row-clipboard',
@@ -154,7 +156,7 @@ describe('row clipboard v1', () => {
             id: 'legacy-row',
             parentId: 'db-main',
             title: 'Legacy row',
-            icon: null,
+            icon: legacyFileIcon,
             kind: 'page',
             order: 0,
             createdAt: 1,
@@ -169,8 +171,8 @@ describe('row clipboard v1', () => {
             properties: { label: 'legacy' },
             extra: { source: 'historical-v1' },
             database: null,
-            cover: null,
-            coverPosition: 42,
+            cover: 'attachments/cover.webp',
+            coverPosition: 42.5,
             noteStyle: { font: 'serif', fontSize: 18, lineHeight: 1.6, blockSpacing: 8, width: 'wide' },
             calculatedResultBackground: false,
             encrypted: false,
@@ -187,10 +189,11 @@ describe('row clipboard v1', () => {
     expect(parsed.value.rows[0]?.page.extra).toMatchObject({
       source: 'historical-v1',
       controls: [],
-      coverPosition: 42,
       noteStyle: historical.rows[0]!.page.noteStyle,
       calculatedResultBackground: false,
     });
+    expect(parsed.value.rows[0]?.page.icon).toBe(legacyFileIcon);
+    expect(parsed.value.rows[0]?.page.coverPosition).toBe(43);
 
     const reserialized = serializeRowClipboard(parsed.value);
     expect(reserialized.ok).toBe(true);
@@ -199,7 +202,9 @@ describe('row clipboard v1', () => {
     const wirePage = JSON.parse(reserialized.value.slice('morrow-row-clipboard:v1\n'.length)).rows[0].page;
     expect(wirePage).toMatchObject({
       controls: [],
-      coverPosition: 42,
+      icon: legacyFileIcon,
+      cover: 'attachments/cover.webp',
+      coverPosition: 42.5,
       noteStyle: historical.rows[0]!.page.noteStyle,
       calculatedResultBackground: false,
       extra: { source: 'historical-v1' },
@@ -210,6 +215,80 @@ describe('row clipboard v1', () => {
       'favorite', 'dailyDate', 'lastOpenedAt', 'tags', 'controls', 'properties', 'extra', 'database', 'cover',
       'coverPosition', 'noteStyle', 'calculatedResultBackground', 'encrypted',
     ].includes(key))).toBe(true);
+
+    const gradientHistorical = structuredClone(historical);
+    gradientHistorical.rows[0]!.page.cover = 'gradient-1';
+    const gradientBytes = `morrow-row-clipboard:v1\n${JSON.stringify(gradientHistorical)}`;
+    const gradient = parseRowClipboardText(gradientBytes);
+    expect(gradient.ok).toBe(true);
+    if (!gradient.ok) return;
+    expect(gradient.value.rows[0]?.page.coverPosition).toBe(50);
+    expect(serializeRowClipboard(gradient.value)).toMatchObject({ ok: true, value: gradientBytes });
+
+    parsed.value.rows[0]!.page.coverPosition = 24;
+    const edited = serializeRowClipboard(parsed.value);
+    expect(edited.ok).toBe(true);
+    if (edited.ok) {
+      const editedPage = JSON.parse(edited.value.slice('morrow-row-clipboard:v1\n'.length)).rows[0].page;
+      expect(editedPage.coverPosition).toBe(24);
+    }
+  });
+
+  it('preserves top-level T29 false with a custom cover position through create, serialize, and parse', () => {
+    const { state } = makeTableState({
+      rows: [{ id: 'row-a', title: 'Alpha', calculatedResultBackground: false }],
+    });
+    state.pages['row-a']!.cover = 'attachments/cover.webp';
+    state.pages['row-a']!.coverPosition = 42;
+
+    const payload = createRowClipboardPayload(state, 'db-main', ['row-a']);
+    expect(payload.ok).toBe(true);
+    if (!payload.ok) return;
+    const serialized = serializeRowClipboard(payload.value);
+    expect(serialized.ok).toBe(true);
+    if (!serialized.ok) return;
+    const parsed = parseRowClipboardText(serialized.value);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const wirePage = JSON.parse(serialized.value.slice('morrow-row-clipboard:v1\n'.length)).rows[0].page;
+    expect(wirePage).toMatchObject({
+      cover: 'attachments/cover.webp',
+      coverPosition: 42,
+      calculatedResultBackground: false,
+    });
+    expect(parsed.value.rows[0]?.page.coverPosition).toBe(42);
+    expect(parsed.value.rows[0]?.page.extra.calculatedResultBackground).toBe(false);
+
+    const legacyExtra = makeTableState({
+      rows: [{ id: 'row-a', title: 'Alpha', extra: { calculatedResultBackground: false } }],
+    });
+    const legacyPayload = createRowClipboardPayload(legacyExtra.state, 'db-main', ['row-a']);
+    expect(legacyPayload.ok).toBe(true);
+    if (!legacyPayload.ok) return;
+    const legacySerialized = serializeRowClipboard(legacyPayload.value);
+    expect(legacySerialized.ok).toBe(true);
+    if (!legacySerialized.ok) return;
+    const legacyWirePage = JSON.parse(
+      legacySerialized.value.slice('morrow-row-clipboard:v1\n'.length),
+    ).rows[0].page;
+    expect(legacyWirePage.calculatedResultBackground).toBe(false);
+
+    const conflicting = makeTableState({
+      rows: [{
+        id: 'row-a',
+        title: 'Alpha',
+        calculatedResultBackground: false,
+        extra: { calculatedResultBackground: true },
+      }],
+    });
+    const conflictingPayload = createRowClipboardPayload(conflicting.state, 'db-main', ['row-a']);
+    expect(conflictingPayload.ok).toBe(true);
+    if (!conflictingPayload.ok) return;
+    expect(serializeRowClipboard(conflictingPayload.value)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('conflict'),
+    });
   });
 
   it('omits the hide-tasks default and refuses to emit an unrepresentable true value', () => {

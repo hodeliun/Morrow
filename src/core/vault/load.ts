@@ -4,7 +4,8 @@ import { isEncryptedText } from '../crypto';
 import { validateDoc, isRecord } from '../doc';
 import { markdownHrefPath, markdownToDoc } from '../markdown/parse';
 import type { ParseOptions } from '../markdown/parse';
-import { MAX_ICON_LENGTH, newPageMeta } from '../model';
+import { newPageMeta } from '../model';
+import { validPageIcon } from '../icons';
 import type { DocNode, PageId, PageMeta, WorkspaceState } from '../model';
 import { foldText } from '../search';
 import { compareSiblings } from '../tree';
@@ -110,7 +111,7 @@ export function readRegistry(raw: unknown): Map<string, RegistryEntry> {
     if (value.hideTasks === true) entry.hideTasks = true;
     if (num(value.trashed) !== undefined) entry.trashed = num(value.trashed)!;
     if (typeof value.parent === 'string' && ID_PATTERN.test(value.parent)) entry.parent = value.parent;
-    if (typeof value.icon === 'string' && [...value.icon].length <= MAX_ICON_LENGTH) entry.icon = value.icon;
+    if (typeof value.icon === 'string' && validPageIcon(value.icon)) entry.icon = value.icon;
     result.set(path, entry);
   }
   return result;
@@ -290,6 +291,7 @@ export function loadVault(scan: VaultScan, newId: () => string, now = Date.now()
     page.cover = read.cover;
     if (typeof read.calculatedResultBackground === 'boolean')
       page.calculatedResultBackground = read.calculatedResultBackground;
+    page.coverPosition = read.coverPosition;
     if (read.kind) page.kind = read.kind;
     page.tags = read.tags;
     page.controls = read.controls;

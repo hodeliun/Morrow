@@ -1,5 +1,5 @@
 import { validateDoc, walk } from './doc';
-import { emptyDoc } from './model';
+import { DEFAULT_COVER_POSITION, emptyDoc } from './model';
 import type { DocNode, PageId, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
 import { normalizeDatabase, normalizePage } from './migrations';
 import { normalizeExtra } from './vault/frontmatter';
@@ -33,6 +33,11 @@ const LEGACY_PAGE_METADATA_FIELDS = [
   'controls', 'coverPosition', 'noteStyle', 'calculatedResultBackground',
 ] as const;
 const legacyPageMetadataPresence = new WeakMap<object, ReadonlySet<string>>();
+const legacyCoverPositionWire = new WeakMap<object, {
+  value: number;
+  normalized: number;
+  cover: string | null;
+}>();
 const NAMED_CONTROL_CLIPBOARD_ERROR =
   'Rows with named controls cannot be represented in the historical v1 clipboard format.';
 
@@ -63,6 +68,13 @@ function canonical(value: unknown): string {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
     return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
   });
+}
+
+function unchangedCoverPositionWire(page: Record<string, unknown>): number | undefined {
+  const original = legacyCoverPositionWire.get(page);
+  return original && original.cover === page.cover && original.normalized === page.coverPosition
+    ? original.value
+    : undefined;
 }
 
 function boundedPlainJson(value: unknown, depth = 0): boolean {
@@ -137,6 +149,14 @@ export function createRowClipboardPayload(
       return fail(NAMED_CONTROL_CLIPBOARD_ERROR);
     const rowPage = structuredClone(page);
     delete rowPage.controls;
+    const presentMetadata = new Set(
+      LEGACY_PAGE_METADATA_FIELDS.filter((field) =>
+        field === 'coverPosition'
+          ? rowPage.coverPosition !== DEFAULT_COVER_POSITION || Object.hasOwn(rowPage.extra, field)
+          : Object.hasOwn(rowPage, field) || Object.hasOwn(rowPage.extra, field),
+      ),
+    );
+    legacyPageMetadataPresence.set(rowPage, presentMetadata);
     rows.push({ page: rowPage, doc: structuredClone(validDoc.value) });
   }
 
@@ -169,10 +189,23 @@ export function serializeRowClipboard(value: unknown): Result<string> {
         delete page[field];
         continue;
       }
+      if (field === 'coverPosition') {
+        const original = unchangedCoverPositionWire(entry.page as unknown as Record<string, unknown>);
+        const metadata = original ?? (Object.hasOwn(page, field) ? page[field] : extra[field]);
+        if (!validLegacyPageMetadata(field, metadata))
+          return fail(`The historical “${field}” metadata cannot be preserved safely in the v1 clipboard format.`);
+        if (Object.hasOwn(extra, field) && canonical(extra[field]) !== canonical(metadata))
+          return fail(`The historical “${field}” metadata conflicts with the page field.`);
+        page[field] = metadata;
+        delete extra[field];
+        continue;
+      }
       if (!Object.hasOwn(extra, field)) continue;
       const metadata = extra[field];
       if (!validLegacyPageMetadata(field, metadata))
         return fail(`The historical “${field}” metadata cannot be preserved safely in the v1 clipboard format.`);
+      if (Object.hasOwn(page, field) && canonical(page[field]) !== canonical(metadata))
+        return fail(`The historical “${field}” metadata conflicts with the page field.`);
       page[field] = metadata;
       delete extra[field];
     }
@@ -269,15 +302,24 @@ export function validateRowClipboardPayload(value: unknown): Result<RowClipboard
         Object.hasOwn(pageInput, field) || Object.hasOwn(extra, field),
       ),
     );
+    let coverPositionWire: number | undefined;
     for (const field of LEGACY_PAGE_METADATA_FIELDS) {
       if (!presentMetadata.has(field)) continue;
-      const metadata = Object.hasOwn(entry.page, field) ? entry.page[field] : extra[field];
+      const original = field === 'coverPosition' ? unchangedCoverPositionWire(entry.page) : undefined;
+      const metadata = original ??
+        (Object.hasOwn(entry.page, field) ? entry.page[field] : extra[field]);
       if (!validLegacyPageMetadata(field, metadata))
         return fail(`Clipboard data contains historical “${field}” metadata this version cannot preserve exactly.`);
       if (Object.hasOwn(extra, field) && canonical(extra[field]) !== canonical(metadata))
         return fail(`Clipboard data contains conflicting “${field}” metadata.`);
-      extra[field] = metadata;
-      delete pageInput[field];
+      if (field === 'coverPosition') {
+        coverPositionWire = metadata as number;
+        pageInput.coverPosition = metadata;
+        delete extra[field];
+      } else {
+        extra[field] = metadata;
+        delete pageInput[field];
+      }
     }
     const normalizedExtra = normalizeExtra(extra);
     if (canonical(normalizedExtra) !== canonical(extra))
@@ -300,6 +342,13 @@ export function validateRowClipboardPayload(value: unknown): Result<RowClipboard
       return fail(NAMED_CONTROL_CLIPBOARD_ERROR);
     ids.add(page.id);
     legacyPageMetadataPresence.set(page, presentMetadata);
+    if (coverPositionWire !== undefined) {
+      legacyCoverPositionWire.set(page, {
+        value: coverPositionWire,
+        normalized: page.coverPosition,
+        cover: page.cover,
+      });
+    }
     rows.push({ page, doc: doc.value });
   }
 

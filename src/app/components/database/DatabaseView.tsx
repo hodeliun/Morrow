@@ -4716,7 +4716,15 @@ function Card({
           <span className={`db-cover cover-${coverGradient}`} data-cover={coverGradient} />
         ) : (
           <span className="db-cover" data-cover={coverFileId ?? undefined}>
-            {image ? <img src={image} alt="" /> : <span className="db-cover-empty" />}
+            {image ? (
+              <img
+                src={image}
+                alt=""
+                style={row.cover && !row.cover.startsWith('gradient-') ? { objectPosition: `center ${row.coverPosition}%` } : undefined}
+              />
+            ) : (
+              <span className="db-cover-empty" />
+            )}
           </span>
         ))}
       <span className="db-card-title">

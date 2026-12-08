@@ -950,6 +950,9 @@ export const en = {
     newerVersion:
       'This page contains content from a newer version of Morrow ({types}). It is shown as plain text and protected from changes so nothing is lost.',
     cover: 'Cover',
+    coverPosition: 'Vertical position',
+    coverPreview: 'Cover preview; drag vertically to adjust the focal point',
+    chooseCoverPreview: 'Choose a colour or picture to preview it here',
     canvasUnreadable: 'This canvas file could not be read. It has been left untouched on disk.',
     contentUnreadable:
       'The content of this page could not be read. It has been left untouched in storage and is protected from changes. Saving a backup will not include it.',
@@ -2170,6 +2173,7 @@ export const en = {
     mineHelp: 'Pictures of your own, kept in the vault. Use one as a page icon, or write :name: in a page.',
     mineEmpty: 'No pictures of your own yet.',
     mineTooLarge: 'Some pictures were left out, each can be up to 1 MB as PNG, JPEG, GIF, WebP or SVG.',
+    invalidFile: 'Each picture must be a valid PNG, JPEG, GIF, WebP or safe SVG up to 1 MB.',
     removeMine: 'Remove :{name}:',
     iconGroups: {
       work: 'Work',
@@ -2185,6 +2189,14 @@ export const en = {
     },
     defaultColour: 'Default colour',
     icons: 'Icons',
+    legacyIcons: 'Lucide legacy',
+    legacyFormatHelp: 'These icons keep their saved format. Icons uses Morrow 2.3’s current catalogue and format.',
+    legacyIconColors: 'Legacy icon color',
+    automaticColor: 'Automatic color',
+    customColor: 'Custom color',
+    iconNamed: '{name} icon',
+    noIconMatch: 'No Lucide icon matches “{query}”.',
+    loadMore: 'Show more ({shown} of {total})',
     searchIcons: 'Find an icon',
     iconStyle: 'Icon style',
     outline: 'Outline',
@@ -2851,6 +2863,8 @@ export const en = {
     richUnsupported: 'Rich content contains an unsupported block.',
   },
   colors: {
+    white: 'White',
+    cyan: 'Cyan',
     gray: 'Grey',
     brown: 'Brown',
     orange: 'Orange',

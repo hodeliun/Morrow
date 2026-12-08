@@ -16,8 +16,10 @@ import {
   createBackup,
   parseBackup,
   referencedFileIds,
+  unreferencedFileIds,
   workspaceMarkdownFiles,
 } from './portability';
+import { encodeFileIcon } from './icons';
 import { searchWorkspace } from './search';
 import { collectTasks } from './tasks';
 import { activePages, childrenOf, flattenTree, livePages } from './tree';
@@ -296,6 +298,36 @@ describe('checklists left out of Tasks', () => {
 });
 
 describe('backups with files', () => {
+  it('protects page and callout file icons from attachment cleanup', () => {
+    const pageIcon = encodeFileIcon('attachments/page-icon.svg', '#3B82F6')!;
+    const calloutIcon = encodeFileIcon('attachments/callout-icon.svg', '#EF4444')!;
+    const state = run(emptyWorkspace(), {
+      type: 'page.create',
+      id: 'icon-owner',
+      parentId: null,
+      now: 1,
+      icon: pageIcon,
+      doc: {
+        type: 'doc',
+        content: [
+          {
+            type: 'callout',
+            attrs: { tone: 'note', kind: 'note', icon: calloutIcon },
+            content: [{ type: 'paragraph' }],
+          },
+        ],
+      },
+    });
+    const used = referencedFileIds(state);
+    expect([...used].sort()).toEqual(['attachments/callout-icon.svg', 'attachments/page-icon.svg']);
+
+    const cleanup = unreferencedFileIds(
+      ['attachments/page-icon.svg', 'attachments/callout-icon.svg', 'attachments/unused.svg'],
+      used,
+    );
+    expect(cleanup).toEqual(['attachments/unused.svg']);
+  });
+
   it('counts covers and pictures on a canvas as used files', () => {
     let state = run(emptyWorkspace(), {
       type: 'page.create',

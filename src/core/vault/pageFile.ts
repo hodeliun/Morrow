@@ -10,6 +10,7 @@ import {
 import { validateVaultFilePath } from '../vaultFiles';
 import { MAX_RICH_CELL_LENGTH } from '../richCell';
 import { isRecord } from '../doc';
+import { validPageIcon } from '../icons';
 import { normalizeDatabase } from '../migrations';
 import { normalizeNamedControls } from '../controls';
 import {
@@ -23,6 +24,8 @@ import {
   MAX_ICON_LENGTH,
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
+  DEFAULT_COVER_POSITION,
+  normalizeCoverPosition,
   validCover,
 } from '../model';
 import type {
@@ -72,6 +75,7 @@ export interface ReadPage {
   icon: string | null;
   cover: string | null;
   calculatedResultBackground: boolean | null;
+  coverPosition: number;
   kind: PageKind | null;
   tags: string[];
   controls: NamedControlDef[];
@@ -92,8 +96,8 @@ export function readPageText(text: string): ReadPage {
     typeof data.title === 'string' && data.title.trim()
       ? data.title.replace(/[\r\n\t]+/g, ' ').slice(0, MAX_TITLE_LENGTH)
       : null;
-  const icon =
-    typeof data.icon === 'string' && data.icon && [...data.icon].length <= MAX_ICON_LENGTH ? data.icon : null;
+  const icon = typeof data.icon === 'string' && data.icon && validPageIcon(data.icon) ? data.icon : null;
+  const cover = validCover(data.cover);
   const kind = FILE_KINDS.has(data.kind as PageKind) ? (data.kind as PageKind) : null;
   const hasCalculatedResultBackground = Object.hasOwn(data, 'morrowCalculatedResultBackground');
   const rawCalculatedResultBackground = data.morrowCalculatedResultBackground;
@@ -122,9 +126,13 @@ export function readPageText(text: string): ReadPage {
   return {
     title,
     icon,
-    cover: validCover(data.cover),
     calculatedResultBackground:
       typeof rawCalculatedResultBackground === 'boolean' ? rawCalculatedResultBackground : null,
+    cover,
+    coverPosition:
+      cover && !cover.startsWith('gradient-')
+        ? normalizeCoverPosition(data.morrowCoverPosition)
+        : DEFAULT_COVER_POSITION,
     kind,
     tags: readTags(data.tags ?? data.tag),
     controls: controls ?? [],
@@ -166,6 +174,13 @@ export function managedFrontmatter(
   if (page.cover && page.kind !== 'canvas') out.set('cover', page.cover);
   if (typeof page.calculatedResultBackground === 'boolean' && page.kind !== 'canvas')
     out.set('morrowCalculatedResultBackground', page.calculatedResultBackground);
+  if (
+    page.cover &&
+    !page.cover.startsWith('gradient-') &&
+    page.kind !== 'canvas' &&
+    page.coverPosition !== DEFAULT_COVER_POSITION
+  )
+    out.set('morrowCoverPosition', page.coverPosition);
   const controls = page.controls ?? [];
   if (controls.length > 0 && page.kind !== 'canvas') out.set('morrowControls', controls);
   if (FILE_KINDS.has(page.kind)) out.set('kind', page.kind);
@@ -225,6 +240,14 @@ function preserveEquivalentManagedValues(
     },
     { keys: ['icon'], same: sameValue(original.icon, managed.get('icon') ?? null) },
     { keys: ['cover'], same: sameValue(original.cover, validCover(managed.get('cover'))) },
+    {
+      keys: ['morrowCoverPosition'],
+      same:
+        sameValue(original.cover, validCover(managed.get('cover'))) &&
+        (original.cover === null || original.cover.startsWith('gradient-')
+          ? true
+          : sameValue(original.coverPosition, normalizeCoverPosition(managed.get('morrowCoverPosition')))),
+    },
     { keys: ['kind'], same: sameValue(original.kind, managed.get('kind') ?? null) },
     { keys: ['morrowControls'], same: sameValue(original.controls ?? [], managed.get('morrowControls') ?? []) },
     {
