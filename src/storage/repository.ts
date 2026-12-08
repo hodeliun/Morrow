@@ -5,6 +5,11 @@ import { readWorkspace } from '../core/migrations';
 import type { LoadedWorkspace } from '../core/migrations';
 import { SCHEMA_VERSION } from '../core/model';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, Snapshot, WorkspaceState } from '../core/model';
+import type { NoteStyle } from '../core/noteStyle';
+import type {
+  ExplicitMorrowNoteStyleSnapshot,
+  MorrowNoteStyleRestoreContext,
+} from '../core/vault/frontmatter';
 import { errorMessage, fail, ok } from '../core/result';
 import type { AttachmentLayout } from '../core/vault/paths';
 import type { Result } from '../core/result';
@@ -17,6 +22,10 @@ export interface WriteBatch {
   quietPageIds?: PageId[];
   /** Pages that must remain unchanged on disk while applying related row edits. */
   checkPages?: PageId[];
+  /** One isolated note-style write; it can not share a batch with other workspace mutations. */
+  noteStylePages?: PageId[];
+  /** One isolated conditional inverse for the most recent style batch. */
+  noteStyleRestore?: NoteStyleRestore;
   /** One simple cross-database row move that requires a durable replay journal. */
   rowMoveRecovery?: {
     rowId: PageId;
@@ -27,6 +36,31 @@ export interface WriteBatch {
   snapshots?: Snapshot[];
   // the whole workspace at the time of the write, file based storage lays out pages from it
   state?: WorkspaceState;
+}
+
+export interface InheritedNoteStyleRestore {
+  readonly kind: 'restore-inherited';
+  readonly pageId: PageId;
+  readonly appliedStyle: NoteStyle;
+  readonly context: MorrowNoteStyleRestoreContext;
+}
+
+export interface ExplicitNoteStyleRestore {
+  readonly kind: 'restore-explicit';
+  readonly pageId: PageId;
+  readonly appliedStyle: NoteStyle;
+  readonly context: ExplicitMorrowNoteStyleSnapshot;
+}
+
+export type NoteStyleRestore = InheritedNoteStyleRestore | ExplicitNoteStyleRestore;
+
+export type NoteStyleRestoreContext =
+  | { readonly kind: 'inherited'; readonly context: MorrowNoteStyleRestoreContext }
+  | { readonly kind: 'explicit'; readonly context: ExplicitMorrowNoteStyleSnapshot };
+
+export interface NoteStyleWriteReceipt {
+  readonly op: 'check' | 'write';
+  readonly restoreContext: NoteStyleRestoreContext | null;
 }
 
 /** A storage failure with retry semantics the save queue can preserve across its timer. */
@@ -72,6 +106,13 @@ export interface WorkspaceRepository {
   validateWrite?(batch: WriteBatch): string | null;
   // resolves only after the transaction commits, rejects on any failure
   write(batch: WriteBatch): Promise<void>;
+  /** Performs an isolated style write and may capture a private source receipt for conditional undo. */
+  writeNoteStyle?(
+    batch: WriteBatch,
+    options: { readonly captureRestoreContext: boolean },
+  ): Promise<NoteStyleWriteReceipt>;
+  /** Read-only check used by a batch preview to exclude sources the writer cannot safely restore. */
+  canWriteNoteStyleSource?(pageId: PageId, style: NoteStyle): boolean;
   markInitialized(): Promise<void>;
   // stores files and returns their metadata, the ids may differ from the ones passed in. storage that
   // keeps files beside notes puts them where the layout says for the page they were added to

@@ -13,8 +13,16 @@ import { isDocEmpty, isRecord } from '../core/doc';
 import { snapshotDue } from '../core/history';
 import { emptyWorkspace } from '../core/model';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, Snapshot, WorkspaceState } from '../core/model';
-import { isValidNoteStyleInput, mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
-import type { NoteStyle } from '../core/noteStyle';
+import {
+  isValidNoteStyleInput,
+  matchesAppliedNoteStyleValues,
+  mergeNoteStyleExtra,
+  noteStyleValue,
+  projectNoteStyle,
+  restoreNoteStyleExtra,
+} from '../core/noteStyle';
+import type { NoteStyle, StoredNoteStyle } from '../core/noteStyle';
+import { decodeExplicitMorrowNoteStyleSnapshot } from '../core/vault/frontmatter';
 import { normalizeExtra } from '../core/vault/frontmatter';
 import { sameValue } from '../core/vault/pageFile';
 import { fail, ok } from '../core/result';
@@ -28,7 +36,16 @@ import type {
   PilotDataHistorySnapshot,
 } from './pilotDataHistory';
 import { openRepository, WorkspaceWriteError } from './repository';
-import type { ExternalPatch, FilePlace, StoredFile, WorkspaceRepository, WriteBatch } from './repository';
+import type {
+  ExternalPatch,
+  FilePlace,
+  NoteStyleRestore,
+  NoteStyleRestoreContext,
+  NoteStyleWriteReceipt,
+  StoredFile,
+  WorkspaceRepository,
+  WriteBatch,
+} from './repository';
 import { SaveQueue } from './saveQueue';
 import type { SaveQueueOptions, SaveStatus } from './saveQueue';
 
@@ -46,6 +63,7 @@ export type NoteStyleFailureCode =
   | 'session-closed'
   | 'page-not-found'
   | 'unsupported'
+  | 'inaccessible'
   | 'read-only'
   | 'trashed'
   | 'stale-revision'
@@ -55,6 +73,21 @@ export type NoteStyleFailureCode =
 
 export type NoteStyleResult =
   | { ok: true; value: NoteStyleSnapshot }
+  | { ok: false; code: NoteStyleFailureCode; message: string };
+type NoteStyleFailure = Extract<NoteStyleResult, { ok: false }>;
+
+export interface NoteStyleHostAuthorization {
+  isCurrent(): boolean;
+  onWriteStarted(): void;
+}
+
+export type NoteStyleCaptureResult =
+  | {
+      ok: true;
+      value: NoteStyleSnapshot;
+      op: NoteStyleWriteReceipt['op'];
+      restoreContext: NoteStyleRestoreContext | null;
+    }
   | { ok: false; code: NoteStyleFailureCode; message: string };
 
 export interface TemplateBatchInput {
@@ -253,13 +286,11 @@ export class WorkspaceSession {
     return this.repository.readMeta?.(name) ?? Promise.resolve(null);
   }
 
-  /** Reads an ordinary note's saved style and returns a session-local revision for compare-and-save. */
+  /** Reads a physical Markdown page's style and returns a session-local compare-and-save revision. */
   readNoteStyle(pageId: PageId): NoteStyleResult {
-    if (this.closed) return noteStyleFailure('session-closed', 'The workspace session is closed.');
-    const page = ownPage(this.state.pages, pageId);
-    if (!page) return noteStyleFailure('page-not-found', 'That page no longer exists.');
-    if (page.kind !== 'page')
-      return noteStyleFailure('unsupported', 'Note styles can only be read on ordinary pages.');
+    const targetError = this.noteStyleTargetError(pageId);
+    if (targetError) return targetError;
+    const page = ownPage(this.state.pages, pageId)!;
     return {
       ok: true,
       value: {
@@ -268,6 +299,36 @@ export class WorkspaceSession {
         style: projectNoteStyle(noteStyleValue(page.extra)),
       },
     };
+  }
+
+  /** True for an ordinary page or physical journal/template Markdown source. */
+  hasWritableNoteStyleSource(pageId: PageId): boolean {
+    if (this.closed) return false;
+    const page = ownPage(this.state.pages, pageId);
+    if (
+      !page ||
+      (page.kind !== 'page' && page.kind !== 'journal' && page.kind !== 'templates') ||
+      page.encrypted ||
+      isEffectivelyTrashed(this.state.pages, pageId) ||
+      this.unreadable.has(pageId) ||
+      this.protectedReasons.has(pageId)
+    )
+      return false;
+    const parent = page.parentId ? this.state.pages[page.parentId] : undefined;
+    if (
+      parent?.kind === 'database' ||
+      (parent && (this.unreadable.has(parent.id) || this.protectedReasons.has(parent.id)))
+    )
+      return false;
+    return this.pathOf(pageId)?.toLowerCase().endsWith('.md') === true;
+  }
+
+  /** Requires the repository's previewed one-file writer and a restorable YAML source. */
+  canWriteNoteStyleSource(pageId: PageId, style: NoteStyle): boolean {
+    return (
+      this.hasWritableNoteStyleSource(pageId) &&
+      this.repository.canWriteNoteStyleSource?.(pageId, style) === true
+    );
   }
 
   /** A session-local revision shared by note content and page metadata. */
@@ -315,12 +376,285 @@ export class WorkspaceSession {
     style: NoteStyle;
     expectedRevision: string;
   }): Promise<NoteStyleResult> {
-    const { pageId, expectedRevision } = input;
-    const targetError = this.noteStyleTargetError(pageId);
+    const targetError = this.noteStyleTargetError(input.pageId);
     if (targetError) return targetError;
     if (this.isMutationFenced) return noteStyleFailure('read-only', MUTATION_FENCE_MESSAGE);
-    if (!isValidNoteStyleInput(input.style)) return noteStyleFailure('invalid-style', 'Invalid note style.');
+    if (!isValidNoteStyleInput(input.style))
+      return noteStyleFailure('invalid-style', 'Invalid note style.');
+    return this.writeNoteStyleMutation(input.pageId, input.expectedRevision, {
+      type: 'page.setNoteStyle',
+      id: input.pageId,
+      style: input.style,
+      now: Date.now(),
+    });
+  }
 
+  /** @internal Batch path; returns the source receipt only after the one-file write is acknowledged. */
+  setNoteStyleWithRestoreContext(input: {
+    pageId: PageId;
+    style: NoteStyle;
+    expectedRevision: string;
+    hostAuthorization?: NoteStyleHostAuthorization;
+  }): Promise<NoteStyleCaptureResult> {
+    return this.setNoteStyleBatchTarget(input, true);
+  }
+
+  /** Restores only Morrow-owned style fields, leaving formula settings and future fields intact. */
+  async restoreNoteStyle(input: {
+    pageId: PageId;
+    style: StoredNoteStyle | null;
+    expectedRevision: string;
+  }): Promise<NoteStyleResult> {
+    const targetError = this.noteStyleTargetError(input.pageId);
+    if (targetError) return targetError;
+    if (this.isMutationFenced) return noteStyleFailure('read-only', MUTATION_FENCE_MESSAGE);
+    if (input.style !== null && !isValidNoteStyleInput(input.style))
+      return noteStyleFailure('invalid-style', 'Invalid note style.');
+    const style = input.style === null
+      ? null
+      : {
+          font: input.style.font,
+          fontSize: input.style.fontSize,
+          lineHeight: input.style.lineHeight,
+          blockSpacing: input.style.blockSpacing,
+          width: input.style.width,
+        };
+    return this.writeNoteStyleMutation(input.pageId, input.expectedRevision, {
+      type: 'page.restoreNoteStyle',
+      id: input.pageId,
+      style,
+      now: Date.now(),
+    });
+  }
+
+  /** @internal Conditional inverse of a confirmed inherited-style write. */
+  restoreInheritedNoteStyle(input: {
+    pageId: PageId;
+    expectedRevision: string;
+    appliedStyle: NoteStyle;
+    context: Extract<NoteStyleRestoreContext, { kind: 'inherited' }>['context'];
+    hostAuthorization?: NoteStyleHostAuthorization;
+  }): Promise<NoteStyleResult> {
+    return this.restoreNoteStyleBatchTarget(
+      {
+        kind: 'restore-inherited',
+        pageId: input.pageId,
+        appliedStyle: input.appliedStyle,
+        context: input.context,
+      },
+      input.expectedRevision,
+      input.hostAuthorization,
+    );
+  }
+
+  /** @internal Conditional inverse of a confirmed explicit-style write. */
+  restoreExplicitNoteStyle(input: {
+    pageId: PageId;
+    expectedRevision: string;
+    appliedStyle: NoteStyle;
+    context: Extract<NoteStyleRestoreContext, { kind: 'explicit' }>['context'];
+    hostAuthorization?: NoteStyleHostAuthorization;
+  }): Promise<NoteStyleResult> {
+    return this.restoreNoteStyleBatchTarget(
+      {
+        kind: 'restore-explicit',
+        pageId: input.pageId,
+        appliedStyle: input.appliedStyle,
+        context: input.context,
+      },
+      input.expectedRevision,
+      input.hostAuthorization,
+    );
+  }
+
+  private async restoreNoteStyleBatchTarget(
+    restore: NoteStyleRestore,
+    expectedRevision: string,
+    hostAuthorization?: NoteStyleHostAuthorization,
+  ): Promise<NoteStyleResult> {
+    const { pageId, appliedStyle } = restore;
+    const hostIsCurrent = () => {
+      try {
+        return hostAuthorization?.isCurrent() !== false;
+      } catch {
+        return false;
+      }
+    };
+    const hostFailure = () => noteStyleFailure('read-only', 'The style undo is no longer authorized.');
+    if (!hostIsCurrent()) return hostFailure();
+    if (!isValidNoteStyleInput(appliedStyle)) return noteStyleFailure('invalid-style', 'Invalid note style.');
+
+    const checkCurrent = (requireSaved: boolean): NoteStyleResult | null => {
+      if (!hostIsCurrent()) return hostFailure();
+      if (this.isMutationFenced) return noteStyleFailure('read-only', MUTATION_FENCE_MESSAGE);
+      const targetError = this.noteStyleTargetError(pageId);
+      if (targetError) return targetError;
+      if (expectedRevision !== this.noteStyleRevision(pageId))
+        return noteStyleFailure('stale-revision', 'The note changed after this style batch was applied.');
+      const page = ownPage(this.state.pages, pageId);
+      if (!page || !matchesAppliedNoteStyleValues(noteStyleValue(page.extra), appliedStyle))
+        return noteStyleFailure('stale-revision', 'The applied note style has changed.');
+      if (!this.canWriteNoteStyleSource(pageId, appliedStyle))
+        return noteStyleFailure('inaccessible', 'The note no longer has a safely writable Markdown style source.');
+      if (requireSaved && this.queue.status.state !== 'saved')
+        return noteStyleFailure('read-only', 'Pending workspace changes must be saved before undoing this style.');
+      return null;
+    };
+
+    const initialError = checkCurrent(false);
+    if (initialError) return initialError;
+    if (!(await this.queue.flush()))
+      return noteStyleFailure('save-failed', this.queue.status.error ?? 'Pending changes could not be saved.');
+    const afterFlushError = checkCurrent(true);
+    if (afterFlushError) return afterFlushError;
+
+    let acknowledged = false;
+    try {
+      return await this.exclusive(async (): Promise<NoteStyleResult> => {
+        const beforeDispatchError = checkCurrent(true);
+        if (beforeDispatchError) return beforeDispatchError;
+        const before = ownPage(this.state.pages, pageId);
+        if (!before) return noteStyleFailure('page-not-found', 'That page no longer exists.');
+        const restoredExtra = restore.kind === 'restore-inherited'
+          ? restoreNoteStyleExtra(before.extra, null)
+          : applyExplicitStyleRestore(before.extra, restore.context);
+        if (!restoredExtra)
+          return noteStyleFailure('unsupported', 'The original note style can no longer be restored safely.');
+        const styledPage: PageMeta = {
+          ...before,
+          extra: restoredExtra,
+          updatedAt: Date.now(),
+        };
+        const candidate: WorkspaceState = {
+          ...this.state,
+          pages: { ...this.state.pages, [pageId]: styledPage },
+        };
+        const changes = { pages: new Set([pageId]), docs: new Set<PageId>(), removed: new Set<PageId>() };
+        const refusal = this.validateChanges(changes, candidate);
+        if (refusal) return noteStyleFailure('read-only', refusal);
+        const batch: WriteBatch = {
+          pages: [styledPage],
+          docs: [],
+          removed: [],
+          noteStylePages: [pageId],
+          noteStyleRestore: restore,
+          state: candidate,
+        };
+
+        try {
+          await this.repository.markInitialized();
+        } catch (error) {
+          return noteStyleFailure('save-failed', error instanceof Error ? error.message : 'The vault could not be initialized.');
+        }
+        const afterInitializationError = checkCurrent(true);
+        if (afterInitializationError) return afterInitializationError;
+        try {
+          hostAuthorization?.onWriteStarted();
+        } catch {
+          return hostFailure();
+        }
+        try {
+          await this.repository.write(batch);
+          acknowledged = true;
+        } catch (error) {
+          if (error instanceof WorkspaceWriteError && error.code === 'save-conflict')
+            return noteStyleFailure('save-conflict', error.message);
+          if (error instanceof WorkspaceWriteError && error.code === 'unsafe-note-style')
+            return noteStyleFailure('stale-revision', error.message);
+          return noteStyleFailure(
+            'save-failed',
+            error instanceof Error ? error.message : 'The note style could not be restored on disk.',
+          );
+        }
+
+        try {
+          const latest = ownPage(this.state.pages, pageId);
+          if (
+            latest &&
+            matchesAppliedNoteStyleValues(noteStyleValue(latest.extra), appliedStyle)
+          ) {
+            const latestExtra = restore.kind === 'restore-inherited'
+              ? restoreNoteStyleExtra(latest.extra, null)
+              : applyExplicitStyleRestore(latest.extra, restore.context);
+            if (latestExtra) {
+              this.state = {
+                ...this.state,
+                pages: {
+                  ...this.state.pages,
+                  [pageId]: { ...latest, extra: latestExtra, updatedAt: Math.max(latest.updatedAt, styledPage.updatedAt) },
+                },
+              };
+            }
+          }
+          this.bumpNoteStyleRevisions([pageId]);
+          this.refreshPilotDataRevisions(this.state);
+          this.notifyStyleListenersSafely();
+        } catch {
+          // Keep the confirmed disk restore even if an observer or derived view fails afterward.
+        }
+        const current = ownPage(this.state.pages, pageId);
+        return {
+          ok: true,
+          value: {
+            pageId,
+            revision: this.noteStyleRevision(pageId),
+            style: current ? projectNoteStyle(noteStyleValue(current.extra)) : null,
+          },
+        };
+      });
+    } catch (error) {
+      if (acknowledged) {
+        try {
+          this.bumpNoteStyleRevisions([pageId]);
+          this.notifyStyleListenersSafely();
+        } catch {
+          // The repository has confirmed the inverse; observer failures do not undo that ACK.
+        }
+        const current = ownPage(this.state.pages, pageId);
+        return {
+          ok: true,
+          value: {
+            pageId,
+            revision: this.noteStyleRevision(pageId),
+            style: current ? projectNoteStyle(noteStyleValue(current.extra)) : null,
+          },
+        };
+      }
+      if (error instanceof WorkspaceWriteError && error.code === 'save-conflict')
+        return noteStyleFailure('save-conflict', error.message);
+      return noteStyleFailure(
+        'save-failed',
+        error instanceof Error ? error.message : 'The note style could not be restored on disk.',
+      );
+    }
+  }
+
+  private async setNoteStyleBatchTarget(
+    input: {
+      pageId: PageId;
+      style: NoteStyle;
+      expectedRevision: string;
+      hostAuthorization?: NoteStyleHostAuthorization;
+    },
+    captureRestoreContext: boolean,
+  ): Promise<NoteStyleCaptureResult> {
+    const styleFailure = (code: NoteStyleFailureCode, message: string): NoteStyleFailure =>
+      noteStyleFailure(code, message);
+    const hostIsCurrent = () => {
+      try {
+        return input.hostAuthorization?.isCurrent() !== false;
+      } catch {
+        return false;
+      }
+    };
+    const hostFailure = (): NoteStyleFailure => styleFailure('read-only', 'The style operation is no longer authorized.');
+    const initialError = this.noteStyleTargetError(input.pageId);
+    if (initialError) return initialError;
+    if (this.isMutationFenced) return styleFailure('read-only', MUTATION_FENCE_MESSAGE);
+    if (!isValidNoteStyleInput(input.style)) return styleFailure('invalid-style', 'Invalid note style.');
+    if (!hostIsCurrent()) return hostFailure();
+    if (input.expectedRevision !== this.noteStyleRevision(input.pageId))
+      return styleFailure('stale-revision', 'This note changed while its style batch was being prepared.');
     const style: NoteStyle = {
       font: input.style.font,
       fontSize: input.style.fontSize,
@@ -331,6 +665,183 @@ export class WorkspaceSession {
         ? { formulaResultBackground: input.style.formulaResultBackground }
         : {}),
     };
+
+    const checkCurrent = (requireSaved: boolean): NoteStyleFailure | null => {
+      if (!hostIsCurrent()) return hostFailure();
+      if (this.isMutationFenced) return styleFailure('read-only', MUTATION_FENCE_MESSAGE);
+      const targetError = this.noteStyleTargetError(input.pageId);
+      if (targetError) return targetError;
+      if (input.expectedRevision !== this.noteStyleRevision(input.pageId))
+        return styleFailure(
+          'stale-revision',
+          'This note changed while its style editor was open. Reopen it to review the latest version.',
+        );
+      if (!this.canWriteNoteStyleSource(input.pageId, style))
+        return styleFailure('inaccessible', 'The note has no safely writable Markdown style source.');
+      if (requireSaved && this.queue.status.state !== 'saved')
+        return styleFailure('read-only', 'Pending workspace changes must be saved before styling this note.');
+      return null;
+    };
+
+    if (!(await this.queue.flush()))
+      return styleFailure('save-failed', this.queue.status.error ?? 'Pending changes could not be saved.');
+    const afterFlushError = checkCurrent(true);
+    if (afterFlushError) return afterFlushError;
+
+    const acknowledgedReceipt: { value: NoteStyleWriteReceipt | null } = { value: null };
+    let acknowledgedPage: PageMeta | null = null;
+    try {
+      return await this.exclusive(async (): Promise<NoteStyleCaptureResult> => {
+        const beforeDispatchError = checkCurrent(true);
+        if (beforeDispatchError) return beforeDispatchError;
+
+        const before = ownPage(this.state.pages, input.pageId);
+        if (!before) return styleFailure('page-not-found', 'That page no longer exists.');
+        const applied = applyCommand(this.state, {
+          type: 'page.setNoteStyle',
+          id: input.pageId,
+          style,
+          now: Date.now(),
+        });
+        if (!applied.ok) return styleFailure('unsupported', applied.error);
+        const { state: candidate, changes } = applied.value;
+        if (!changes.pages.has(input.pageId)) {
+          const unchanged = ownPage(this.state.pages, input.pageId);
+          return {
+            ok: true,
+            value: {
+              pageId: input.pageId,
+              revision: this.noteStyleRevision(input.pageId),
+              style: projectNoteStyle(unchanged?.extra ? noteStyleValue(unchanged.extra) : undefined),
+            },
+            op: 'check',
+            restoreContext: null,
+          };
+        }
+        const refusal = this.validateChanges(changes, candidate);
+        if (refusal) return styleFailure('read-only', refusal);
+        const styledPage = ownPage(candidate.pages, input.pageId);
+        if (!styledPage) return styleFailure('page-not-found', 'That page no longer exists.');
+        const batch: WriteBatch = {
+          pages: [styledPage],
+          docs: [],
+          removed: [],
+          noteStylePages: [input.pageId],
+          state: candidate,
+        };
+
+        try {
+          await this.repository.markInitialized();
+        } catch (error) {
+          return styleFailure('save-failed', error instanceof Error ? error.message : 'The vault could not be initialized.');
+        }
+        const afterInitializationError = checkCurrent(true);
+        if (afterInitializationError) return afterInitializationError;
+        if (!this.repository.writeNoteStyle)
+          return styleFailure('inaccessible', 'This vault does not provide the isolated note-style writer.');
+
+        const immediatelyBeforeDispatchError = checkCurrent(true);
+        if (immediatelyBeforeDispatchError) return immediatelyBeforeDispatchError;
+        try {
+          input.hostAuthorization?.onWriteStarted();
+        } catch {
+          return hostFailure();
+        }
+        try {
+          acknowledgedReceipt.value = await this.repository.writeNoteStyle(batch, { captureRestoreContext });
+        } catch (error) {
+          if (error instanceof WorkspaceWriteError && error.code === 'save-conflict')
+            return styleFailure('save-conflict', error.message);
+          if (error instanceof WorkspaceWriteError && error.code === 'unsafe-note-style')
+            return styleFailure('unsupported', error.message);
+          return styleFailure(
+            'save-failed',
+            error instanceof Error ? error.message : 'The note style could not be confirmed on disk.',
+          );
+        }
+
+        // The repository has ACKed the source write. From this point observer or view updates can
+        // not turn it into a refusal or erase the receipt.
+        try {
+          const latest = ownPage(this.state.pages, input.pageId);
+          const previousStyle = noteStyleValue(before.extra);
+          const expectedStyle = noteStyleValue(styledPage.extra);
+          const latestStyle = latest?.kind === 'page' || latest?.kind === 'journal' || latest?.kind === 'templates'
+            ? noteStyleValue(latest.extra)
+            : undefined;
+          if (
+            latest &&
+            (sameStyleValue(latestStyle, previousStyle) || sameStyleValue(latestStyle, expectedStyle))
+          ) {
+            const extra = mergeNoteStyleExtra(latest.extra, style);
+            if (extra) {
+              const updated = {
+                ...latest,
+                extra,
+                updatedAt: Math.max(latest.updatedAt, styledPage.updatedAt),
+              };
+              this.state = {
+                ...this.state,
+                pages: { ...this.state.pages, [input.pageId]: updated },
+              };
+              acknowledgedPage = updated;
+            }
+          }
+          this.bumpNoteStyleRevisions([input.pageId]);
+          this.refreshPilotDataRevisions(this.state);
+          this.notifyStyleListenersSafely();
+        } catch {
+          // Preserve the ACK even if a subscriber or derived view throws after the write.
+        }
+        const current = acknowledgedPage ?? ownPage(this.state.pages, input.pageId);
+        return {
+          ok: true,
+          value: {
+            pageId: input.pageId,
+            revision: this.noteStyleRevision(input.pageId),
+            style: current ? projectNoteStyle(noteStyleValue(current.extra)) : style,
+          },
+          op: acknowledgedReceipt.value.op,
+          restoreContext: acknowledgedReceipt.value.restoreContext,
+        };
+      });
+    } catch (error) {
+      if (acknowledgedReceipt.value) {
+        try {
+          this.bumpNoteStyleRevisions([input.pageId]);
+          this.notifyStyleListenersSafely();
+        } catch {
+          // A post-ACK observer can not remove the persisted batch receipt.
+        }
+        const current = acknowledgedPage ?? ownPage(this.state.pages, input.pageId);
+        return {
+          ok: true,
+          value: {
+            pageId: input.pageId,
+            revision: this.noteStyleRevision(input.pageId),
+            style: current ? projectNoteStyle(noteStyleValue(current.extra)) : style,
+          },
+          op: acknowledgedReceipt.value.op,
+          restoreContext: acknowledgedReceipt.value.restoreContext,
+        };
+      }
+      if (error instanceof WorkspaceWriteError && error.code === 'save-conflict')
+        return styleFailure('save-conflict', error.message);
+      return styleFailure(
+        'save-failed',
+        error instanceof Error ? error.message : 'The note style could not be confirmed on disk.',
+      );
+    }
+  }
+
+  private async writeNoteStyleMutation(
+    pageId: PageId,
+    expectedRevision: string,
+    command: Extract<Command, { type: 'page.setNoteStyle' | 'page.restoreNoteStyle' }>,
+  ): Promise<NoteStyleResult> {
+    const targetError = this.noteStyleTargetError(pageId);
+    if (targetError) return targetError;
+    if (this.isMutationFenced) return noteStyleFailure('read-only', MUTATION_FENCE_MESSAGE);
     if (expectedRevision !== this.noteStyleRevision(pageId))
       return noteStyleFailure('stale-revision', 'This note changed while its style editor was open. Reopen it to review the latest version.');
 
@@ -352,7 +863,7 @@ export class WorkspaceSession {
         const current = ownPage(this.state.pages, pageId);
         if (!current) return noteStyleFailure('page-not-found', 'That page no longer exists.');
         const beforeStyle = noteStyleValue(current.extra);
-        const applied = applyCommand(this.state, { type: 'page.setNoteStyle', id: pageId, style, now: Date.now() });
+        const applied = applyCommand(this.state, { ...command, now: Date.now() });
         if (!applied.ok) return noteStyleFailure('unsupported', applied.error);
         const { state: candidate, changes } = applied.value;
         const refusal = this.validateChanges(changes, candidate);
@@ -382,7 +893,9 @@ export class WorkspaceSession {
               'The note style changed while it was being saved; reopen the editor to review the latest version.',
             );
           }
-          const extra = mergeNoteStyleExtra(latest.extra, style);
+          const extra = command.type === 'page.setNoteStyle'
+            ? mergeNoteStyleExtra(latest.extra, command.style)
+            : restoreNoteStyleExtra(latest.extra, command.style);
           if (!extra)
             return noteStyleFailure('unsupported', 'This note style uses an unsupported format and was left unchanged.');
           this.state = {
@@ -1671,7 +2184,7 @@ export class WorkspaceSession {
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced && !options.allowWhenFenced) return fail(MUTATION_FENCE_MESSAGE);
-    if (command.type === 'page.setNoteStyle')
+    if (command.type === 'page.setNoteStyle' || command.type === 'page.restoreNoteStyle')
       return fail('Note styles must be changed through the typed note-style operation.');
     if (
       command.type === 'database.set' &&
@@ -1974,6 +2487,8 @@ export class WorkspaceSession {
   ): Result<WorkspaceState> {
     if (this.closed) return fail('The workspace session is closed.');
     if (this.isMutationFenced && !options.allowWhenFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (commands.some((command) => command.type === 'page.restoreNoteStyle'))
+      return fail('Note styles must be changed through the typed note-style operation.');
     const styleCommands = commands.filter((command) => command.type === 'page.setNoteStyle');
     if (
       styleCommands.some((command) => command.id !== options.templateStylePageId) ||
@@ -2220,16 +2735,24 @@ export class WorkspaceSession {
     return this.repository.validateWrite?.(batch) ?? null;
   }
 
-  private noteStyleTargetError(pageId: PageId): NoteStyleResult | null {
+  private noteStyleTargetError(pageId: PageId): NoteStyleFailure | null {
     if (this.closed) return noteStyleFailure('session-closed', 'The workspace session is closed.');
     const page = ownPage(this.state.pages, pageId);
     if (!page) return noteStyleFailure('page-not-found', 'That page no longer exists.');
-    if (page.kind !== 'page')
-      return noteStyleFailure('unsupported', 'Note styles can only be saved on ordinary pages.');
+    if (page.kind !== 'page' && page.kind !== 'journal' && page.kind !== 'templates')
+      return noteStyleFailure('unsupported', 'Note styles can only be saved on physical Markdown pages.');
     if (isEffectivelyTrashed(this.state.pages, pageId))
       return noteStyleFailure('trashed', 'A page in the trash cannot be styled.');
-    if (this.unreadable.has(pageId) || this.protectedReasons.has(pageId))
+    const parent = page.parentId ? this.state.pages[page.parentId] : undefined;
+    if (
+      parent?.kind === 'database' ||
+      this.unreadable.has(pageId) ||
+      this.protectedReasons.has(pageId) ||
+      (parent && (this.unreadable.has(parent.id) || this.protectedReasons.has(parent.id)))
+    )
       return noteStyleFailure('read-only', this.protectionMessage(pageId));
+    if (!this.hasWritableNoteStyleSource(pageId))
+      return noteStyleFailure('inaccessible', 'The page does not have a physical Markdown source.');
     return null;
   }
 
@@ -2244,6 +2767,16 @@ export class WorkspaceSession {
 
   private bumpNoteStyleRevisions(ids: Iterable<PageId>): void {
     for (const id of new Set(ids)) this.noteStyleRevisions.set(id, ++this.noteStyleRevisionClock);
+  }
+
+  private notifyStyleListenersSafely(): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener();
+      } catch {
+        // A view observer can not revoke an acknowledged one-file style write.
+      }
+    }
   }
 
   private refreshPilotDataRevisions(state: WorkspaceState): void {
@@ -2388,7 +2921,23 @@ function ownPage(pages: Record<PageId, PageMeta>, id: PageId): PageMeta | undefi
   return Object.hasOwn(pages, id) ? pages[id] : undefined;
 }
 
-function noteStyleFailure(code: NoteStyleFailureCode, message: string): NoteStyleResult {
+function applyExplicitStyleRestore(
+  extra: Readonly<Record<string, unknown>>,
+  snapshot: Extract<NoteStyleRestoreContext, { kind: 'explicit' }>['context'],
+): Record<string, unknown> | null {
+  const patch = decodeExplicitMorrowNoteStyleSnapshot(snapshot);
+  const styleKey = Object.keys(extra).find((key) => key.toLowerCase() === 'morrownoteStyle'.toLowerCase());
+  if (!patch || !styleKey || !isRecord(extra[styleKey])) return null;
+  const style: Record<string, unknown> = { ...(extra[styleKey] as Record<string, unknown>) };
+  for (const field of patch.remove) delete style[field];
+  for (const [field, value] of Object.entries(patch.set)) style[field] = value;
+  const next = { ...extra };
+  if (Object.keys(style).length === 0) delete next[styleKey];
+  else setOwnPropertyValue(next, styleKey, style);
+  return next;
+}
+
+function noteStyleFailure(code: NoteStyleFailureCode, message: string): NoteStyleFailure {
   return { ok: false, code, message };
 }
 

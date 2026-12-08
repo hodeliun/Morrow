@@ -33,6 +33,8 @@ export function resolveFormulaResultBackground(
 
 const NOTE_STYLE_FIELDS = ['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width'] as const;
 
+export type StoredNoteStyle = Pick<NoteStyle, (typeof NOTE_STYLE_FIELDS)[number]>;
+
 export function isValidNoteStyle(value: unknown): value is NoteStyle {
   if (!isRecord(value)) return false;
   return (
@@ -93,6 +95,15 @@ export function noteStyleValue(extra: Readonly<Record<string, unknown>>): unknow
   return key === undefined ? undefined : extra[key];
 }
 
+/** Compares a fully applied style while allowing a newer writer to carry extra YAML fields. */
+export function matchesAppliedNoteStyleValues(value: unknown, applied: NoteStyle): boolean {
+  return (
+    isRecord(value) &&
+    isValidNoteStyleInput(applied) &&
+    NOTE_STYLE_FIELDS.every((field) => Object.hasOwn(value, field) && value[field] === applied[field])
+  );
+}
+
 /** Merges owned style fields and refuses an unknown non-object representation. */
 export function mergeNoteStyleExtra(
   extra: Readonly<Record<string, unknown>>,
@@ -105,6 +116,28 @@ export function mergeNoteStyleExtra(
   if (current !== undefined && !isRecord(current)) return null;
   const nextStyle = { ...(isRecord(current) ? current : {}), ...style };
   return { ...extra, [key]: nextStyle };
+}
+
+/** Restores the fields owned by Morrow while preserving future style fields and formula settings. */
+export function restoreNoteStyleExtra(
+  extra: Readonly<Record<string, unknown>>,
+  style: StoredNoteStyle | null,
+): Record<string, unknown> | null {
+  const key = Object.keys(extra).find((candidate) => candidate.toLowerCase() === 'morrownoteStyle'.toLowerCase());
+  const current = key === undefined ? undefined : extra[key];
+  if (current !== undefined && !isRecord(current)) return null;
+
+  const nextExtra = { ...extra };
+  const nextStyle = { ...(isRecord(current) ? current : {}) };
+  for (const field of NOTE_STYLE_FIELDS) {
+    if (style === null) delete nextStyle[field];
+    else nextStyle[field] = style[field];
+  }
+
+  const styleKey = key ?? 'morrowNoteStyle';
+  if (Object.keys(nextStyle).length === 0) delete nextExtra[styleKey];
+  else Object.defineProperty(nextExtra, styleKey, { value: nextStyle, enumerable: true, configurable: true, writable: true });
+  return nextExtra;
 }
 
 /** Defaults used by the earlier per-note editor. Legacy formula-background values remain enabled. */

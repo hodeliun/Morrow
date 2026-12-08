@@ -574,6 +574,14 @@ function AppearanceSettings() {
           </button>
         </SettingRow>
         <SettingRow
+          label={t('settings.appearance.existingNoteStyles')}
+          help={t('settings.appearance.existingNoteStylesHelp')}
+        >
+          <button type="button" className="button" onClick={() => openDialog({ kind: 'noteStyleBatch' })}>
+            {t('settings.appearance.reviewNoteStyleBatch')}
+          </button>
+        </SettingRow>
+        <SettingRow
           label={t('settings.appearance.resultBackgroundForNewNotes')}
           help={t('settings.appearance.resultBackgroundForNewNotesHelp')}
         >

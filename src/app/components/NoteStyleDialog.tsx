@@ -14,6 +14,7 @@ const FAILURE_KEYS: Record<NoteStyleFailureCode, TranslationKey> = {
   'session-closed': 'noteStyle.errors.sessionClosed',
   'page-not-found': 'noteStyle.errors.pageNotFound',
   unsupported: 'noteStyle.errors.unsupported',
+  inaccessible: 'noteStyle.errors.unsupported',
   'read-only': 'noteStyle.errors.readOnly',
   trashed: 'noteStyle.errors.trashed',
   'stale-revision': 'noteStyle.errors.staleRevision',

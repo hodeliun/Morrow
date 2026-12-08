@@ -15,6 +15,7 @@ import { EncryptDialog } from './EncryptDialog';
 import { HistoryDialog } from './HistoryDialog';
 import { MathDialog } from './MathDialog';
 import { NoteStyleDialog } from './NoteStyleDialog';
+import { NoteStyleBatchDialog } from './NoteStyleBatchDialog';
 import { Dialog } from './primitives';
 import { SettingsDialog } from './Settings';
 import { useTranslation } from '../i18n';
@@ -110,6 +111,8 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <NoteStyleDialog pageId={dialog.pageId} />;
     case 'defaultNoteStyle':
       return <NoteStyleDialog />;
+    case 'noteStyleBatch':
+      return <NoteStyleBatchDialog />;
     case 'emoji':
       return <EmojiPicker title={dialog.title} current={dialog.current} onPick={dialog.onPick} />;
     case 'source':

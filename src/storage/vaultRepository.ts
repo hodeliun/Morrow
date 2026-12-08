@@ -25,7 +25,7 @@ import type {
 } from '../core/model';
 import { errorMessage, fail, ok } from '../core/result';
 import type { Result } from '../core/result';
-import { childrenOf } from '../core/tree';
+import { childrenOf, isEffectivelyTrashed } from '../core/tree';
 import { validateVaultFilePath } from '../core/vaultFiles';
 import {
   findUnrepresentableInlineFormulaContext,
@@ -58,7 +58,18 @@ import {
   UnsafeFrontmatterUpdateError,
 } from '../core/vault/pageFile';
 import type { PageSource } from '../core/vault/pageFile';
-import { isUnambiguousFrontmatter, splitFrontmatter } from '../core/vault/frontmatter';
+import {
+  captureExplicitMorrowNoteStyleFile,
+  captureInheritedMorrowNoteStyleContext,
+  findKey,
+  isUnambiguousFrontmatter,
+  restoreExplicitMorrowNoteStyleFile,
+  restoreInheritedMorrowNoteStyleFile,
+  splitFrontmatter,
+  updateMorrowNoteStyleFile,
+} from '../core/vault/frontmatter';
+import { isValidNoteStyleInput } from '../core/noteStyle';
+import type { NoteStyle } from '../core/noteStyle';
 import {
   ATTACHMENTS_DIR,
   basename,
@@ -81,7 +92,15 @@ import { movedPath, planMoves, replayRename, withFolderMove } from '../core/vaul
 import type { FolderMoves, VaultOp, VaultOpGuard, VaultOpResult } from '../core/vault/plan';
 import type { LoadedWorkspace } from '../core/migrations';
 import { WorkspaceWriteError } from './repository';
-import type { ExternalPatch, FilePlace, StoredFile, WorkspaceRepository, WriteBatch } from './repository';
+import type {
+  ExternalPatch,
+  FilePlace,
+  NoteStyleRestoreContext,
+  NoteStyleWriteReceipt,
+  StoredFile,
+  WorkspaceRepository,
+  WriteBatch,
+} from './repository';
 import type { VaultBridge, VaultChange } from './vaultBridge';
 import {
   classifySimpleRowMoveStage,
@@ -398,6 +417,40 @@ export class VaultRepository implements WorkspaceRepository {
     return placement ? (placement.file ?? placement.folder) : null;
   }
 
+  canWriteNoteStyleSource(pageId: PageId, style: NoteStyle): boolean {
+    const state = this.currentState() ?? this.lastState;
+    const page = state?.pages[pageId];
+    const placement = this.layout.get(pageId);
+    const text = this.texts.get(pageId);
+    const parent = page?.parentId ? state?.pages[page.parentId] : undefined;
+    if (
+      !page ||
+      (page.kind !== 'page' && page.kind !== 'journal' && page.kind !== 'templates') ||
+      page.encrypted ||
+      isEffectivelyTrashed(state?.pages ?? {}, pageId) ||
+      parent?.kind === 'database' ||
+      !placement?.file ||
+      extension(placement.file).toLowerCase() !== 'md' ||
+      text === undefined ||
+      this.locked.has(pageId) ||
+      this.protectedReasons.has(pageId)
+    )
+      return false;
+
+    const split = splitFrontmatter(text);
+    if (split.error) return false;
+    const styleKey = split.data ? findKey(split.data, 'morrowNoteStyle') : undefined;
+    let context: NoteStyleRestoreContext | null;
+    if (styleKey) {
+      const captured = captureExplicitMorrowNoteStyleFile(text);
+      context = captured ? { kind: 'explicit', context: captured } : null;
+    } else {
+      const captured = captureInheritedMorrowNoteStyleContext(text);
+      context = captured ? { kind: 'inherited', context: captured } : null;
+    }
+    return context !== null && updateMorrowNoteStyleFile(text, style) !== null;
+  }
+
   // lets edits made elsewhere be read against the live workspace, not the last saved one
   attachState(getState: () => WorkspaceState): void {
     this.currentState = getState;
@@ -573,6 +626,10 @@ export class VaultRepository implements WorkspaceRepository {
   }
 
   async write(batch: WriteBatch): Promise<void> {
+    if ((batch.noteStylePages?.length ?? 0) > 0 || batch.noteStyleRestore) {
+      await this.writeNoteStyleBatch(batch, false);
+      return;
+    }
     if (!batch.rowMoveRecovery) return this.writeBatch(batch);
     try {
       await this.writeBatch(batch);
@@ -580,6 +637,182 @@ export class VaultRepository implements WorkspaceRepository {
       // A failed row move must not be retried by timer, flush, close, or the old in-memory session.
       this.requiresRowMoveReopen = true;
       throw error;
+    }
+  }
+
+  async writeNoteStyle(
+    batch: WriteBatch,
+    options: { readonly captureRestoreContext: boolean },
+  ): Promise<NoteStyleWriteReceipt> {
+    return this.writeNoteStyleBatch(batch, options.captureRestoreContext);
+  }
+
+  private async writeNoteStyleBatch(
+    batch: WriteBatch,
+    captureRestoreContext: boolean,
+  ): Promise<NoteStyleWriteReceipt> {
+    const state = batch.state ?? this.lastState;
+    const pageId = batch.noteStyleRestore?.pageId ?? batch.noteStylePages?.[0];
+    const isolated =
+      pageId !== undefined &&
+      batch.noteStylePages?.length === 1 &&
+      batch.noteStylePages[0] === pageId &&
+      batch.pages.length === 1 &&
+      batch.pages[0]?.id === pageId &&
+      batch.docs.length === 0 &&
+      batch.removed.length === 0 &&
+      (batch.checkPages?.length ?? 0) === 0 &&
+      (batch.quietPageIds?.length ?? 0) === 0 &&
+      (batch.snapshots?.length ?? 0) === 0;
+    if (!state || !isolated)
+      throw new WorkspaceWriteError('unsafe-note-style', 'A note-style write must target one Markdown page.', false);
+    if (captureRestoreContext && batch.noteStyleRestore)
+      throw new WorkspaceWriteError('unsafe-note-style', 'A style restore can not capture a new apply receipt.', false);
+
+    const page = state.pages[pageId];
+    const before = this.lastState?.pages[pageId];
+    const placement = this.layout.get(pageId);
+    const sourceText = this.texts.get(pageId);
+    const parent = page?.parentId ? state.pages[page.parentId] : undefined;
+    if (
+      !page ||
+      !before ||
+      (page.kind !== 'page' && page.kind !== 'journal' && page.kind !== 'templates') ||
+      page.encrypted ||
+      isEffectivelyTrashed(state.pages, pageId) ||
+      parent?.kind === 'database' ||
+      !placement?.file ||
+      extension(placement.file).toLowerCase() !== 'md' ||
+      sourceText === undefined ||
+      this.locked.has(pageId) ||
+      this.protectedReasons.has(pageId)
+    )
+      throw new WorkspaceWriteError(
+        'unsafe-note-style',
+        'The page has no writable Markdown source for its note style.',
+        false,
+      );
+    const refusal = this.validateWrite(batch);
+    if (refusal)
+      throw new WorkspaceWriteError('unsafe-note-style', refusal, false);
+
+    let nextText: string | null;
+    let restoreContext: NoteStyleRestoreContext | null = null;
+    if (batch.noteStyleRestore) {
+      const restore = batch.noteStyleRestore;
+      nextText = restore.kind === 'restore-inherited'
+        ? restoreInheritedMorrowNoteStyleFile(sourceText, restore.appliedStyle, restore.context)
+        : restoreExplicitMorrowNoteStyleFile(sourceText, restore.appliedStyle, restore.context);
+      if (nextText === null)
+        throw new WorkspaceWriteError(
+          'save-conflict',
+          'The note style source no longer matches the confirmed batch and was left unchanged.',
+          false,
+        );
+    } else {
+      const styleKey = findKey(page.extra, 'morrowNoteStyle');
+      const rawStyle = styleKey ? page.extra[styleKey] : undefined;
+      const style = noteStyleWriteInput(rawStyle);
+      if (!style)
+        throw new WorkspaceWriteError('unsafe-note-style', 'The note style write is not representable.', false);
+
+      if (captureRestoreContext) {
+        const original = splitFrontmatter(sourceText);
+        const originalStyleKey = original.data ? findKey(original.data, 'morrowNoteStyle') : undefined;
+        if (original.error) {
+          throw new WorkspaceWriteError('unsafe-note-style', 'The note style source can not be safely restored.', false);
+        }
+        if (originalStyleKey) {
+          const context = captureExplicitMorrowNoteStyleFile(sourceText);
+          if (!context)
+            throw new WorkspaceWriteError('unsafe-note-style', 'The original note style can not be safely restored.', false);
+          restoreContext = { kind: 'explicit', context };
+        } else {
+          const context = captureInheritedMorrowNoteStyleContext(sourceText);
+          if (!context)
+            throw new WorkspaceWriteError('unsafe-note-style', 'The original note style can not be safely restored.', false);
+          restoreContext = { kind: 'inherited', context };
+        }
+      }
+      nextText = updateMorrowNoteStyleFile(sourceText, style);
+      if (nextText === null)
+        throw new WorkspaceWriteError('unsafe-note-style', 'The note style source can not be safely updated.', false);
+    }
+
+    if (nextText === sourceText) return { op: 'check', restoreContext: null };
+    await this.commitNoteStyleSource(pageId, placement.file, sourceText, nextText, state);
+    return { op: 'write', restoreContext };
+  }
+
+  private async commitNoteStyleSource(
+    pageId: PageId,
+    path: string,
+    beforeText: string,
+    nextText: string,
+    state: WorkspaceState,
+  ): Promise<void> {
+    const parsed = readPageText(nextText);
+    if (!parsed.source || parsed.error)
+      throw new WorkspaceWriteError('unsafe-note-style', 'The updated note style source could not be verified.', false);
+    const operation: VaultOp = { op: 'write', path, text: nextText, expect: beforeText, id: pageId };
+    const layout = new Map(this.layout);
+    const next = new Map(this.layout);
+    const plannedSources = new Map<PageId, PageSource>([[pageId, parsed.source]]);
+    this.wroteAt.set(path.toLowerCase(), Date.now());
+    this.saving++;
+    let acknowledged = false;
+    try {
+      let results: VaultOpResult[] | null = null;
+      try {
+        results = await this.bridge.apply([operation]);
+      } catch (error) {
+        // A bridge observer can throw after the filesystem accepted the one-file CAS. Recover the
+        // ACK from the exact target bytes so that a confirmed write keeps its undo receipt.
+        try {
+          acknowledged = (await this.bridge.readText(path)) === nextText;
+        } catch {
+          acknowledged = false;
+        }
+        if (!acknowledged) throw error;
+      }
+
+      if (!acknowledged) {
+        const result = results?.[0];
+        if (!result || !result.ok) {
+          const conflict = result && !result.ok && result.code === 'conflict';
+          throw new WorkspaceWriteError(
+            conflict ? 'save-conflict' : 'save-failed',
+            conflict
+              ? 'The note changed on disk; its bytes were preserved and the style change was refused.'
+              : result && !result.ok
+                ? result.message
+                : 'The vault stopped before confirming the note-style write.',
+            false,
+          );
+        }
+        acknowledged = true;
+      }
+
+      try {
+        this.applied(operation, layout, next, plannedSources);
+        this.layout = layout;
+        this.lastState = state;
+      } catch {
+        // The source write is already acknowledged; repository observers cannot revoke that fact.
+        this.texts.set(pageId, nextText);
+        this.sources.set(pageId, parsed.source);
+      }
+    } finally {
+      this.saving--;
+      if (this.saving === 0 && this.held.length > 0) {
+        const held = this.held;
+        this.held = [];
+        try {
+          this.onChanges(held);
+        } catch {
+          // A post-ACK vault observer can not turn an accepted style write into a refusal.
+        }
+      }
     }
   }
 
@@ -2820,6 +3053,21 @@ export class VaultRepository implements WorkspaceRepository {
     if (!valid.ok) return { ok: false };
     return { ok: true, page, doc: valid.value, source: read.source, ...(database ? { database } : {}) };
   }
+}
+
+function noteStyleWriteInput(value: unknown): NoteStyle | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const source = value as Record<string, unknown>;
+  const style: Record<string, unknown> = {
+    font: source.font,
+    fontSize: source.fontSize,
+    lineHeight: source.lineHeight,
+    blockSpacing: source.blockSpacing,
+    width: source.width,
+  };
+  if (typeof source.formulaResultBackground === 'boolean')
+    style.formulaResultBackground = source.formulaResultBackground;
+  return isValidNoteStyleInput(style) ? style : null;
 }
 
 function linksTo(doc: DocNode, ids: Set<PageId>): boolean {

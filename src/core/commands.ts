@@ -16,8 +16,8 @@ import { bindFormulaReferences } from './formulaBindings';
 import type { FormulaBindingDatabase } from './formulaBindings';
 import { bindPageFormulaReferences, documentResults } from './namedReferenceNetwork';
 import { encodeInlineFormulaAttrs } from './inlineFormula';
-import { isValidNoteStyleInput, mergeNoteStyleExtra } from './noteStyle';
-import type { NoteStyle } from './noteStyle';
+import { isValidNoteStyleInput, mergeNoteStyleExtra, restoreNoteStyleExtra } from './noteStyle';
+import type { NoteStyle, StoredNoteStyle } from './noteStyle';
 import { conditionalFormatRuleConfigurationProblem, formulaResult } from './database';
 import type { LegacyFormulaContextFactory } from './database';
 import {
@@ -94,6 +94,7 @@ export type Command =
   | { type: 'page.setTags'; id: PageId; tags: string[]; now: number }
   | { type: 'page.setCover'; id: PageId; cover: string | null; coverPosition?: number; now: number }
   | { type: 'page.setNoteStyle'; id: PageId; style: NoteStyle; now: number }
+  | { type: 'page.restoreNoteStyle'; id: PageId; style: StoredNoteStyle | null; now: number }
   | { type: 'page.setEncrypted'; id: PageId; encrypted: boolean; now: number }
   | { type: 'page.setKind'; id: PageId; kind: PageKind; now: number }
   // merges values into a database row, null clears a value
@@ -293,9 +294,21 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
     case 'page.setNoteStyle': {
       const page = requirePage(state, command.id);
       if (!page.ok) return page;
-      if (page.value.kind !== 'page') return fail('Note styles can only be saved on ordinary pages.');
+      if (page.value.kind !== 'page' && page.value.kind !== 'journal' && page.value.kind !== 'templates')
+        return fail('Note styles can only be saved on physical Markdown pages.');
       if (!isValidNoteStyleInput(command.style)) return fail('Invalid note style.');
       const extra = mergeNoteStyleExtra(page.value.extra, command.style);
+      if (!extra) return fail('This note style uses an unsupported format and was left unchanged.');
+      if (JSON.stringify(extra) === JSON.stringify(page.value.extra)) return unchanged(state);
+      return updatePage(state, { ...page.value, extra, updatedAt: command.now });
+    }
+    case 'page.restoreNoteStyle': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind !== 'page' && page.value.kind !== 'journal' && page.value.kind !== 'templates')
+        return fail('Note styles can only be restored on physical Markdown pages.');
+      if (command.style !== null && !isValidNoteStyleInput(command.style)) return fail('Invalid note style.');
+      const extra = restoreNoteStyleExtra(page.value.extra, command.style);
       if (!extra) return fail('This note style uses an unsupported format and was left unchanged.');
       if (JSON.stringify(extra) === JSON.stringify(page.value.extra)) return unchanged(state);
       return updatePage(state, { ...page.value, extra, updatedAt: command.now });
