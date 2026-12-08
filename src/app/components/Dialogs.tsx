@@ -83,6 +83,11 @@ function ConfirmDialog({ confirm }: { confirm: Confirm }) {
       }
     >
       <p>{confirm.body}</p>
+      {confirm.details && confirm.details.length > 0 && (
+        <ul className="confirm-details">
+          {confirm.details.map((detail, index) => <li key={`${index}-${detail}`}>{detail}</li>)}
+        </ul>
+      )}
     </Dialog>
   );
 }

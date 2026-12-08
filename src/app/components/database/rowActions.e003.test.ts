@@ -36,16 +36,25 @@ let root: ReturnType<typeof createRoot> | null = null;
 class FailingRowWriteMemoryVault extends MemoryVault {
   failNextRowWrite = false;
   failPageId: string | null = null;
+  failAfterActionWrites: number | null = null;
 
   override async apply(operations: VaultOp[]): Promise<VaultOpResult[]> {
-    const failedIndex = this.failPageId
-      ? operations.findIndex((operation) => operation.op === 'write' && operation.id === this.failPageId)
-      : this.failNextRowWrite
-        ? operations.findIndex((operation) => operation.op === 'write' && operation.path.startsWith('Actions/'))
-        : -1;
+    const failedIndex = this.failAfterActionWrites !== null
+      ? (() => {
+          let seen = 0;
+          return operations.findIndex((operation) =>
+            operation.op === 'write' && operation.path.startsWith('Actions/') && ++seen > this.failAfterActionWrites!,
+          );
+        })()
+      : this.failPageId
+        ? operations.findIndex((operation) => operation.op === 'write' && operation.id === this.failPageId)
+        : this.failNextRowWrite
+          ? operations.findIndex((operation) => operation.op === 'write' && operation.path.startsWith('Actions/'))
+          : -1;
     if (failedIndex < 0) return super.apply(operations);
     this.failNextRowWrite = false;
     this.failPageId = null;
+    this.failAfterActionWrites = null;
     const completed = failedIndex > 0 ? await super.apply(operations.slice(0, failedIndex)) : [];
     return [...completed, { ok: false, code: 'error', message: 'injected row write failure' }];
   }
@@ -82,7 +91,16 @@ function LiveDatabase({ dbId }: { dbId: string }) {
 
 async function openDatabase(
   withSequence = false,
-  viewOptions: { groupBy?: string | null; groupOrder?: string[]; limit?: number } = {},
+  viewOptions: {
+    groupBy?: string | null;
+    groupOrder?: string[];
+    limit?: number;
+    withDistribution?: boolean;
+    distributionCurrency?: string;
+    distributionPrecision?: number;
+    distributionTotal?: number;
+    distributionCount?: number;
+  } = {},
   vault: MemoryVault = new MemoryVault(),
 ): Promise<WorkspaceSession> {
   activeVault = vault;
@@ -105,6 +123,19 @@ async function openDatabase(
         properties: [
           { id: 'label', name: 'Label', type: 'text', options: [] },
           { id: 'checked', name: 'Checked', type: 'checkbox', options: [] },
+          ...(viewOptions.withDistribution ? [
+            {
+              id: 'total', name: 'Total', type: 'number' as const, options: [], display: 'currency' as const,
+              currency: viewOptions.distributionCurrency ?? 'USD',
+              ...(viewOptions.distributionPrecision === undefined ? {} : { precision: viewOptions.distributionPrecision }),
+            },
+            { id: 'count', name: 'Parts', type: 'number' as const, options: [], min: 1, max: 100 },
+            {
+              id: 'amount', name: 'Amount', type: 'number' as const, options: [], display: 'currency' as const,
+              currency: viewOptions.distributionCurrency ?? 'USD',
+              ...(viewOptions.distributionPrecision === undefined ? {} : { precision: viewOptions.distributionPrecision }),
+            },
+          ] : []),
         ],
         views: [
           {
@@ -120,6 +151,13 @@ async function openDatabase(
             ...(viewOptions.limit === undefined ? {} : { limit: viewOptions.limit }),
           },
         ],
+        ...(viewOptions.withDistribution ? {
+          automations: [{
+            id: 'mark-standard-share',
+            when: { prop: 'amount', value: 33.33 },
+            then: { prop: 'checked', value: true },
+          }],
+        } : {}),
       },
     },
     {
@@ -128,7 +166,13 @@ async function openDatabase(
       parentId: 'db-actions',
       title: 'Alpha',
       now: 2,
-      properties: { label: 'A', checked: false },
+      properties: {
+        label: 'A', checked: false,
+        ...(viewOptions.withDistribution ? {
+          total: viewOptions.distributionTotal ?? 100,
+          count: viewOptions.distributionCount ?? 3,
+        } : {}),
+      },
       extra: { source: 'synthetic', nested: { keep: true } },
       doc: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Alpha note' }] }] },
     },
@@ -248,11 +292,45 @@ async function addTableAction(name: string, disableWhenChecked = false): Promise
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(nameInput, name);
     nameInput.dispatchEvent(new Event('input', { bubbles: true }));
     if (disableWhenChecked) {
-      const condition = panel.querySelector<HTMLSelectElement>('.db-table-action-new select');
+      const condition = panel.querySelector<HTMLSelectElement>('[data-action-config="disabledWhen"]');
       if (!condition) throw new Error('Could not find the disabled condition selector.');
       condition.value = 'checked';
       condition.dispatchEvent(new Event('change', { bubbles: true }));
     }
+  });
+  const addButton = [...panel.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(
+    (button) => button.textContent?.includes('Add button'),
+  );
+  if (!addButton) throw new Error('Could not find the add table action button.');
+  await act(async () => addButton.click());
+  await flushTicks(2);
+}
+
+async function addCurrencyDistributionAction(name: string): Promise<void> {
+  const optionsButton = host?.querySelector<HTMLButtonElement>('button.db-options-button');
+  if (!optionsButton) throw new Error('Could not find the table options button.');
+  await act(async () => optionsButton.click());
+  await flushTicks(1);
+  const actionsItem = document.body.querySelector<HTMLButtonElement>('[data-action="db-table-actions"]');
+  if (!actionsItem) throw new Error('Could not find the table actions settings.');
+  await act(async () => actionsItem.click());
+  await flushTicks(1);
+  const panel = document.body.querySelector<HTMLElement>('.db-table-actions-settings');
+  const nameInput = panel?.querySelector<HTMLInputElement>('input[placeholder="e.g. Create follow-up"]');
+  const operation = panel?.querySelector<HTMLSelectElement>('[data-action-config="operation"]');
+  if (!panel || !nameInput || !operation) throw new Error('The table actions settings did not open.');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(nameInput, name);
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    operation.value = 'distributeCurrency';
+    operation.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await flushTicks(1);
+  const amount = panel.querySelector<HTMLSelectElement>('[data-action-config="amount"]');
+  if (!amount) throw new Error('Could not find the amount property selector.');
+  await act(async () => {
+    amount.value = 'amount';
+    amount.dispatchEvent(new Event('change', { bubbles: true }));
   });
   const addButton = [...panel.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(
     (button) => button.textContent?.includes('Add button'),
@@ -1432,4 +1510,437 @@ describe('named table row actions (#396)', () => {
       expect(getUi().toasts.at(-1)?.tone).toBe('error');
     },
   );
+});
+
+describe('currency distribution table action (#400)', () => {
+  it('explains when a tiny total needs its leftover cents spread across final parts', async () => {
+    await openDatabase(false, { withDistribution: true, distributionTotal: 0.03, distributionCount: 5 });
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(activeSession!.getState());
+
+    await act(async () => tableActionButton('Split total').click());
+    const preview = getUi().confirm;
+    expect(preview?.details).toEqual([
+      'Part 1: $0.00',
+      'Part 2: $0.00',
+      'Part 3: $0.01',
+      'Part 4: $0.01',
+      'Part 5: $0.01',
+    ]);
+    expect(preview?.body).toContain('Equal rounding would reverse the amount’s sign');
+    expect(liveIds(activeSession!.getState())).toEqual(beforeIds);
+    await act(async () => {
+      closeConfirm();
+      preview?.onCancel?.();
+    });
+  });
+
+  it('shows the exact cents before any effect, supports cancel, then creates and undoes one bounded batch', async () => {
+    const session = await openDatabase(false, { withDistribution: true });
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    const configuredAction = session.getState().pages['db-actions']?.database?.actions?.[0];
+    const serialized = readPageText(activeVault?.text('Actions.md') ?? '');
+    expect(serialized.database?.actions).toEqual([configuredAction]);
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(session.getState());
+    const beforePaths = activeVault?.paths();
+
+    await act(async () => tableActionButton('Split total').click());
+    const preview = getUi().confirm;
+    expect(preview?.details).toEqual([
+      'Part 1: $33.33',
+      'Part 2: $33.33',
+      'Part 3: $33.34',
+    ]);
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+    expect(activeVault?.paths()).toEqual(beforePaths);
+    await act(async () => {
+      closeConfirm();
+      preview?.onCancel?.();
+    });
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+
+    await act(async () => tableActionButton('Split total').click());
+    const confirmation = getUi().confirm;
+    expect(confirmation?.details).toEqual(preview?.details);
+    await act(async () => {
+      closeConfirm();
+      await confirmation?.onConfirm();
+    });
+
+    const created = rowsOf(session.getState(), 'db-actions').filter((row) =>
+      row.id !== 'row-alpha' && row.title.startsWith('Split total '),
+    );
+    expect(created.map((row) => row.properties.amount)).toEqual([33.33, 33.33, 33.34]);
+    expect(created.map((row) => row.properties.checked)).toEqual([true, true, undefined]);
+    expect(created.reduce((sum, row) => sum + Math.round(Number(row.properties.amount) * 100), 0)).toBe(10_000);
+    expect(liveIds(session.getState())).toHaveLength(beforeIds.length + 3);
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    const undo = getUi().toasts.at(-1)?.action;
+    await act(async () => undo?.run());
+    expect(created.every((row) => session.getState().pages[row.id]?.trashedAt !== null)).toBe(true);
+  });
+
+  it('recovers a partial row-file write by retrying the same staged ids without duplicating rows', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(session.getState());
+    vault.failAfterActionWrites = 1;
+
+    await act(async () => tableActionButton('Split total').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+
+    const staged = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '));
+    expect(staged).toHaveLength(3);
+    expect(liveIds(session.getState()).filter((id) => !beforeIds.includes(id))).toHaveLength(3);
+    expect(getUi().toasts.at(-1)?.tone).toBe('error');
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    const firstDurableRows = vault.paths().filter((path) => /^Actions\/Split total [123]\.md$/i.test(path));
+    expect(firstDurableRows).toHaveLength(1);
+
+    await act(async () => tableActionButton('Split total').click());
+    const retryConfirmation = getUi().confirm;
+    expect(retryConfirmation?.details).toEqual([
+      'Part 1: $33.33',
+      'Part 2: $33.33',
+      'Part 3: $33.34',
+    ]);
+    await act(async () => {
+      closeConfirm();
+      await retryConfirmation?.onConfirm();
+    });
+
+    const recovered = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '));
+    expect(recovered.map((row) => row.id)).toEqual(staged.map((row) => row.id));
+    expect(recovered.map((row) => row.properties.amount)).toEqual([33.33, 33.33, 33.34]);
+    expect(liveIds(session.getState()).filter((id) => !beforeIds.includes(id))).toHaveLength(3);
+    expect(vault.paths().filter((path) => /^Actions\/Split total [123]\.md$/i.test(path))).toHaveLength(3);
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+  });
+
+  it('clears a failed attempt after its Undo is saved so the same selection can start a new batch', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(session.getState());
+    vault.failAfterActionWrites = 1;
+
+    await act(async () => tableActionButton('Split total').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+    const firstBatch = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '));
+    const firstBatchIds = firstBatch.map((row) => row.id);
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(firstBatch).toHaveLength(3);
+    expect(undo?.label).toBe('Undo');
+
+    await act(async () => undo?.run());
+    expect(firstBatchIds.every((id) => session.getState().pages[id]?.trashedAt !== null)).toBe(true);
+
+    await act(async () => tableActionButton('Split total').click());
+    const secondConfirmation = getUi().confirm;
+    expect(secondConfirmation?.details).toEqual(['Part 1: $33.33', 'Part 2: $33.33', 'Part 3: $33.34']);
+    await act(async () => {
+      closeConfirm();
+      await secondConfirmation?.onConfirm();
+    });
+
+    const secondBatch = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '));
+    expect(secondBatch).toHaveLength(3);
+    expect(secondBatch.every((row) => !firstBatchIds.includes(row.id))).toBe(true);
+    expect(liveIds(session.getState()).filter((id) => !beforeIds.includes(id))).toEqual(secondBatch.map((row) => row.id));
+    expect(Object.values(session.getState().pages).filter((page) => page.title.startsWith('Split total '))).toHaveLength(6);
+  });
+
+  it('retries a failed pending Undo flush before showing another distribution preview', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    vault.failAfterActionWrites = 1;
+
+    await act(async () => tableActionButton('Split total').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+    const firstBatch = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '));
+    const firstBatchIds = firstBatch.map((row) => row.id);
+    expect(firstBatch).toHaveLength(3);
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+
+    const originalFlush = session.flush.bind(session);
+    let failUndoFlush = true;
+    let retryFlush: Promise<boolean> | null = null;
+    vi.spyOn(session, 'flush').mockImplementation(() => {
+      if (failUndoFlush) {
+        failUndoFlush = false;
+        return Promise.resolve(false);
+      }
+      retryFlush = originalFlush();
+      return retryFlush;
+    });
+    await act(async () => undo?.run());
+    expect(firstBatchIds.every((id) => session.getState().pages[id]?.trashedAt !== null)).toBe(true);
+    expect(getUi().toasts.at(-1)?.message).toContain('Undo is staged but not saved');
+
+    await act(async () => {
+      tableActionButton('Split total').click();
+      await Promise.resolve();
+      expect(retryFlush).not.toBeNull();
+      await retryFlush!;
+    });
+
+    expect(getUi().confirm).toBeNull();
+    expect(getUi().toasts.at(-1)?.message).toBe('Undo saved.');
+    expect(firstBatchIds.every((id) => session.getState().pages[id]?.trashedAt !== null)).toBe(true);
+    expect(liveIds(session.getState())).not.toContain(firstBatchIds[0]);
+
+    await act(async () => tableActionButton('Split total').click());
+    const nextConfirmation = getUi().confirm;
+    expect(nextConfirmation?.details).toEqual(['Part 1: $33.33', 'Part 2: $33.33', 'Part 3: $33.34']);
+    await act(async () => {
+      closeConfirm();
+      await nextConfirmation?.onConfirm();
+    });
+    const allBatches = Object.values(session.getState().pages).filter((page) => page.title.startsWith('Split total '));
+    expect(allBatches).toHaveLength(6);
+    expect(allBatches.filter((page) => !firstBatchIds.includes(page.id)).map((page) => page.id)).toHaveLength(3);
+  });
+
+  it('keeps batch B reserved when the historical Undo for batch A runs after B is reordered', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+
+    await act(async () => tableActionButton('Split total').click());
+    const confirmationA = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await confirmationA?.onConfirm();
+    });
+    const undoA = getUi().toasts.at(-1)?.action;
+    expect(undoA?.label).toBe('Undo');
+    const batchAIds = rowsOf(session.getState(), 'db-actions')
+      .filter((row) => row.title.startsWith('Split total '))
+      .map((row) => row.id);
+    expect(batchAIds).toHaveLength(3);
+
+    vault.failAfterActionWrites = 1;
+    await act(async () => tableActionButton('Split total').click());
+    const confirmationB = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await confirmationB?.onConfirm();
+    });
+    const batchBIds = rowsOf(session.getState(), 'db-actions')
+      .filter((row) => row.title.startsWith('Split total ') && !batchAIds.includes(row.id))
+      .map((row) => row.id);
+    expect(batchBIds).toHaveLength(3);
+
+    for (const id of batchBIds) {
+      expect(session.execute({ type: 'page.move', id, parentId: 'db-actions' }).ok).toBe(true);
+    }
+    expect(rowsOf(session.getState(), 'db-actions').slice(-3).map((row) => row.id)).toEqual(batchBIds);
+
+    await act(async () => undoA?.run());
+    expect(batchAIds.every((id) => session.getState().pages[id]?.trashedAt !== null)).toBe(true);
+
+    await act(async () => tableActionButton('Split total').click());
+    const retryConfirmation = getUi().confirm;
+    expect(retryConfirmation?.details).toEqual(['Part 1: $33.33', 'Part 2: $33.33', 'Part 3: $33.34']);
+    await act(async () => {
+      closeConfirm();
+      await retryConfirmation?.onConfirm();
+    });
+
+    const allBatches = Object.values(session.getState().pages).filter((page) => page.title.startsWith('Split total '));
+    expect(allBatches).toHaveLength(6);
+    expect(allBatches.filter((page) => !batchAIds.includes(page.id)).map((page) => page.id)).toEqual(batchBIds);
+    expect(batchBIds.every((id) => session.getState().pages[id]?.trashedAt === null)).toBe(true);
+  });
+
+  it('keeps its staged ids when one generated row is trashed during a partially failed flush', async () => {
+    const vault = new PausedActionRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    vault.pauseActionRowWrite = true;
+    vault.failPausedActionRowWrite = true;
+    let enterRowWrite!: () => void;
+    let releaseRowWrite!: () => void;
+    const rowWriteStarted = new Promise<void>((resolve) => (enterRowWrite = resolve));
+    const rowWriteGate = new Promise<void>((resolve) => (releaseRowWrite = resolve));
+    vault.onActionRowWriteStarted = enterRowWrite;
+    vault.waitForActionRowWrite = rowWriteGate;
+
+    await act(async () => tableActionButton('Split total').click());
+    const firstConfirmation = getUi().confirm;
+    let actionRun: void | Promise<void>;
+    await act(async () => {
+      closeConfirm();
+      actionRun = firstConfirmation?.onConfirm();
+      await rowWriteStarted;
+    });
+    const staged = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '));
+    const stagedIds = staged.map((row) => row.id);
+    expect(staged).toHaveLength(3);
+    await act(async () => {
+      expect(session.execute({ type: 'page.trash', id: staged[0]!.id, now: 30 }).ok).toBe(true);
+      releaseRowWrite();
+      await actionRun;
+    });
+    expect(getUi().toasts.at(-1)?.tone).toBe('error');
+    expect(stagedIds.filter((id) => session.getState().pages[id]?.trashedAt !== null)).toHaveLength(1);
+
+    await act(async () => tableActionButton('Split total').click());
+    const retryConfirmation = getUi().confirm;
+    expect(retryConfirmation?.details).toEqual(['Part 1: $33.33', 'Part 2: $33.33', 'Part 3: $33.34']);
+    await act(async () => {
+      closeConfirm();
+      await retryConfirmation?.onConfirm();
+    });
+
+    const allGenerated = Object.values(session.getState().pages).filter((page) => page.title.startsWith('Split total '));
+    expect(allGenerated.map((row) => row.id)).toEqual(stagedIds);
+    expect(allGenerated.filter((row) => row.trashedAt === null)).toHaveLength(2);
+    expect(allGenerated.filter((row) => row.trashedAt !== null)).toHaveLength(1);
+  });
+
+  it('refuses to retry staged ids after the currency schema changes', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    vault.failAfterActionWrites = 1;
+
+    await act(async () => tableActionButton('Split total').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+    const stagedIds = rowsOf(session.getState(), 'db-actions')
+      .filter((row) => row.title.startsWith('Split total '))
+      .map((row) => row.id);
+    expect(stagedIds).toHaveLength(3);
+
+    const database = session.getState().pages['db-actions']!.database!;
+    await act(async () => {
+      expect(session.execute({
+        type: 'database.set',
+        id: 'db-actions',
+        now: 40,
+        database: {
+          ...database,
+          properties: database.properties.map((property) =>
+            property.id === 'total' || property.id === 'amount' ? { ...property, currency: 'EUR' } : property,
+          ),
+        },
+      }).ok).toBe(true);
+    });
+
+    await act(async () => tableActionButton('Split total').click());
+    expect(getUi().confirm).toBeNull();
+    expect(getUi().toasts.at(-1)?.message).toContain('pending rows changed');
+    expect(rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total '))
+      .map((row) => row.id)).toEqual(stagedIds);
+  });
+
+  it('shows JPY rateio cents with two fraction digits when its column precision is unset', async () => {
+    const session = await openDatabase(false, {
+      withDistribution: true,
+      distributionCurrency: 'JPY',
+    });
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    await act(async () => tableActionButton('Split total').click());
+    const preview = getUi().confirm;
+    expect(preview?.details?.join(' ')).toMatch(/33\.33.*33\.33.*33\.34/);
+    expect(preview?.body).toContain('100.00');
+    await act(async () => {
+      closeConfirm();
+      preview?.onCancel?.();
+    });
+  });
+
+  it('preserves a generated row edited while its first write is in flight', async () => {
+    const vault = new PausedActionRowWriteMemoryVault();
+    const session = await openDatabase(false, { withDistribution: true }, vault);
+    await mountDatabase();
+    await addCurrencyDistributionAction('Split total');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+
+    let enterRowWrite!: () => void;
+    let releaseRowWrite!: () => void;
+    const rowWriteStarted = new Promise<void>((resolve) => (enterRowWrite = resolve));
+    const rowWriteGate = new Promise<void>((resolve) => (releaseRowWrite = resolve));
+    vault.pauseActionRowWrite = true;
+    vault.onActionRowWriteStarted = enterRowWrite;
+    vault.waitForActionRowWrite = rowWriteGate;
+
+    await act(async () => tableActionButton('Split total').click());
+    const confirmation = getUi().confirm;
+    let actionRun: void | Promise<void>;
+    await act(async () => {
+      closeConfirm();
+      actionRun = confirmation?.onConfirm();
+      await rowWriteStarted;
+    });
+
+    const staged = rowsOf(session.getState(), 'db-actions').find((row) => row.title === 'Split total 1');
+    expect(staged).toBeDefined();
+    await act(async () => {
+      expect(session.execute({
+        type: 'page.setProperties', id: staged!.id, values: { amount: 33.32 }, now: 30,
+      }).ok).toBe(true);
+      releaseRowWrite();
+      await actionRun;
+    });
+
+    expect(session.getState().pages[staged!.id]?.properties.amount).toBe(33.32);
+    expect(getUi().toasts.at(-1)?.tone).toBe('error');
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+    await act(async () => undo?.run());
+    expect(session.getState().pages[staged!.id]).toMatchObject({
+      title: 'Split total 1',
+      trashedAt: null,
+      properties: { amount: 33.32 },
+    });
+    expect(rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total ')))
+      .toHaveLength(3);
+  });
 });

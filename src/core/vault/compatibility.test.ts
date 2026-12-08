@@ -153,6 +153,30 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     }
   });
 
+  it('round-trips a configured exact-cent distribution action and rejects invalid column links', () => {
+    const properties = [
+      { id: 'total', name: 'Total', type: 'number', display: 'currency', currency: 'USD', precision: 2 },
+      { id: 'count', name: 'Parts', type: 'number' },
+      { id: 'amount', name: 'Amount', type: 'number', display: 'currency', currency: 'USD', precision: 2 },
+    ];
+    const action = {
+      id: 'split-total',
+      name: 'Split total',
+      type: 'distributeCurrency',
+      totalProp: 'total',
+      countProp: 'count',
+      amountProp: 'amount',
+    };
+    expect(hasUnrepresentableDatabaseSchema(databaseNote({ properties, views: [], actions: [action] }))).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(databaseNote({
+        properties,
+        views: [],
+        actions: [{ ...action, amountProp: 'missing-column' }],
+      })),
+    ).toBe(true);
+  });
+
   it('accepts historical numeric sequence fields and rejects ambiguous sequence definitions', () => {
     expect(
       hasUnrepresentableDatabaseSchema(

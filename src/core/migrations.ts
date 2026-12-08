@@ -1,5 +1,6 @@
 import { normalizeAutomations } from './automations';
 import { normalizeNamedControls } from './controls';
+import { normalizeDatabaseAction } from './tableActionSchema';
 import { isTimeZoneEligiblePropType } from './dateTimeDuration';
 import { isRecord, validateDoc } from './doc';
 import { normalizeExtra } from './vault/frontmatter';
@@ -552,28 +553,7 @@ export function normalizeDatabase(raw: unknown): DatabaseDef | null {
     properties,
     views,
     ...(Array.isArray(raw.actions) && raw.actions.length
-      ? {
-          actions: raw.actions.flatMap((candidate) => {
-            if (!isRecord(candidate) || !validId(candidate.id) || typeof candidate.name !== 'string') return [];
-            const name = candidate.name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
-            if (!name || candidate.type !== 'createRow') return [];
-            const disabledWhen = isRecord(candidate.disabledWhen) ? candidate.disabledWhen : null;
-            const property = disabledWhen
-              ? properties.find((item) => item.id === disabledWhen.prop && item.type === 'checkbox')
-              : undefined;
-            const op = disabledWhen?.op === 'checked' || disabledWhen?.op === 'unchecked'
-              ? disabledWhen.op
-              : undefined;
-            return [{
-              id: candidate.id,
-              name,
-              type: 'createRow' as const,
-              ...(property && op
-                ? { disabledWhen: { prop: property.id, op, value: null } }
-                : {}),
-            }];
-          }),
-        }
+      ? { actions: raw.actions.flatMap((candidate) => normalizeDatabaseAction(candidate, properties) ?? []) }
       : {}),
     ...(raw.legacyFormulaDialect === 'polaris-dados-v1'
       ? { legacyFormulaDialect: 'polaris-dados-v1' as const }

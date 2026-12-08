@@ -54,6 +54,7 @@ export type Dialog =
 export interface Confirm {
   title: string;
   body: string;
+  details?: string[];
   confirmLabel: string;
   danger?: boolean;
   /** Return false to keep this confirmation open and skip its action. */

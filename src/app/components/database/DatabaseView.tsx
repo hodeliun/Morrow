@@ -81,6 +81,13 @@ import { planGridFill, validateGridFillRelationTargets } from '../../../core/gri
 import type { GridFillColumn, GridFillMode, GridFillPlan, GridFillResult, GridFillRow } from '../../../core/gridFill';
 import { sameValue } from '../../../core/vault/pageFile';
 import { childrenOf, isEffectivelyTrashed } from '../../../core/tree';
+import { planCurrencyDistribution, MAX_CURRENCY_DISTRIBUTION_ROWS } from '../../../core/tableActionDistribution';
+import type { CurrencyDistributionPlan } from '../../../core/tableActionDistribution';
+import {
+  currencyCodeForProperty,
+  currencyNumberPrecision,
+  isCurrencyNumberProperty,
+} from '../../../core/tableActionSchema';
 import {
   createRowClipboardPayload,
   serializeRowClipboard,
@@ -232,8 +239,23 @@ interface PendingTableActionAttempt {
   undo: ReturnType<typeof rowCreationUndoAction>;
 }
 
+interface PendingCurrencyDistributionAttempt {
+  actionSnapshot: string;
+  sourceSnapshot: string;
+  schemaSnapshot: string;
+  distribution: CurrencyDistributionPlan;
+  observed: RowOperationPlan;
+  rowSnapshots: Record<PageId, string | null>;
+  undoPending: boolean;
+  undo: { label: string; run: () => void | Promise<void> };
+}
+
 // Retry identity lives only in this session. A process crash between writes is not an atomic transaction.
 const pendingTableActionAttempts = new WeakMap<ReturnType<typeof getSession>, Map<string, PendingTableActionAttempt>>();
+const pendingCurrencyDistributionAttempts = new WeakMap<
+  ReturnType<typeof getSession>,
+  Map<string, PendingCurrencyDistributionAttempt>
+>();
 const activeTableActionRuns = new WeakMap<ReturnType<typeof getSession>, Set<string>>();
 
 function tableActionAttemptKey(databaseId: PageId, actionId: string, sourceRowId: PageId): string {
@@ -245,6 +267,17 @@ function tableActionAttemptsFor(session: ReturnType<typeof getSession>): Map<str
   if (!attempts) {
     attempts = new Map();
     pendingTableActionAttempts.set(session, attempts);
+  }
+  return attempts;
+}
+
+function currencyDistributionAttemptsFor(
+  session: ReturnType<typeof getSession>,
+): Map<string, PendingCurrencyDistributionAttempt> {
+  let attempts = pendingCurrencyDistributionAttempts.get(session);
+  if (!attempts) {
+    attempts = new Map();
+    pendingCurrencyDistributionAttempts.set(session, attempts);
   }
   return attempts;
 }
@@ -264,6 +297,48 @@ function tableActionPageSnapshot(session: ReturnType<typeof getSession>, id: Pag
   if (!page) return null;
   const { lastOpenedAt: _lastOpenedAt, ...stablePage } = page;
   return JSON.stringify({ page: stablePage, doc: state.docs[id] }) ?? null;
+}
+
+function formatCurrencyDistributionAmount(value: number, property: PropDef): string {
+  return formatPropNumber(value, { ...property, display: 'currency', precision: 2 }, dateLocale());
+}
+
+function currencyDistributionSchemaSnapshot(database: DatabaseDef | null | undefined): string {
+  return JSON.stringify({
+    properties: database?.properties ?? [],
+    automations: database?.automations ?? [],
+  });
+}
+
+function reconcileCurrencyDistributionRows(
+  attempt: PendingCurrencyDistributionAttempt,
+  session: ReturnType<typeof getSession>,
+): boolean {
+  const state = session.getState();
+  for (const id of attempt.observed.rowIds) {
+    const snapshot = tableActionPageSnapshot(session, id);
+    if (snapshot === attempt.rowSnapshots[id]) continue;
+    const record = attempt.observed.records.find((candidate) => candidate.id === id);
+    const page = state.pages[id];
+    if (!record?.after || !page) return false;
+    const withoutLifecycleFields = (value: PageMeta) => {
+      const {
+        lastOpenedAt: _lastOpenedAt,
+        order: _order,
+        parentId: _parentId,
+        trashedAt: _trashedAt,
+        updatedAt: _updatedAt,
+        ...stablePage
+      } = value;
+      return stablePage;
+    };
+    if (
+      JSON.stringify(withoutLifecycleFields(record.after)) !== JSON.stringify(withoutLifecycleFields(page)) ||
+      JSON.stringify(record.afterDoc ?? null) !== JSON.stringify(state.docs[id] ?? null)
+    ) return false;
+    attempt.rowSnapshots[id] = snapshot;
+  }
+  return true;
 }
 
 function rowUndoProblem(
@@ -1259,8 +1334,27 @@ function TableActionsPanel({
 }) {
   const [name, setName] = useState('');
   const [disabledWhen, setDisabledWhen] = useState('');
+  const [actionType, setActionType] = useState<DatabaseActionDef['type']>('createRow');
+  const [totalPropId, setTotalPropId] = useState('');
+  const [countPropId, setCountPropId] = useState('');
+  const [amountPropId, setAmountPropId] = useState('');
   const checkboxProperties = database.properties.filter((property) => property.type === 'checkbox');
-  const canAdd = Boolean(name.trim()) && (database.actions?.length ?? 0) < 20;
+  const currencyProperties = database.properties.filter(
+    (property) => isCurrencyNumberProperty(property) && property.fillMode !== 'calculated' && currencyNumberPrecision(property) === 2,
+  );
+  const countProperties = database.properties.filter(
+    (property) => property.type === 'number' && property.fillMode !== 'calculated' && property.display === undefined &&
+      property.currency === undefined && property.format?.currency === undefined,
+  );
+  const selectedTotalProperty = currencyProperties.find((property) => property.id === totalPropId) ?? currencyProperties[0];
+  const selectedCountProperty = countProperties.find((property) => property.id === countPropId) ?? countProperties[0];
+  const amountCurrencyProperties = currencyProperties.filter(
+    (property) => currencyCodeForProperty(property) === currencyCodeForProperty(selectedTotalProperty),
+  );
+  const selectedAmountProperty = amountCurrencyProperties.find((property) => property.id === amountPropId) ??
+    amountCurrencyProperties[0];
+  const canAdd = Boolean(name.trim()) && (database.actions?.length ?? 0) < 20 &&
+    (actionType === 'createRow' || Boolean(selectedTotalProperty && selectedCountProperty && selectedAmountProperty));
   const add = () => {
     const clean = name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
     if (!clean) {
@@ -1288,12 +1382,28 @@ function TableActionsPanel({
       return;
     }
     const property = checkboxProperties.find((candidate) => candidate.id === disabledWhen);
-    const action: DatabaseActionDef = {
-      id: newId(),
-      name: clean,
-      type: 'createRow',
-      ...(property ? { disabledWhen: { prop: property.id, op: 'checked', value: null } } : {}),
-    };
+    const action: DatabaseActionDef | null = actionType === 'createRow'
+      ? {
+          id: newId(),
+          name: clean,
+          type: 'createRow',
+          ...(property ? { disabledWhen: { prop: property.id, op: 'checked', value: null } } : {}),
+        }
+      : selectedTotalProperty && selectedCountProperty && selectedAmountProperty
+        ? {
+            id: newId(),
+            name: clean,
+            type: 'distributeCurrency',
+            totalProp: selectedTotalProperty.id,
+            countProp: selectedCountProperty.id,
+            amountProp: selectedAmountProperty.id,
+            ...(property ? { disabledWhen: { prop: property.id, op: 'checked', value: null } } : {}),
+          }
+        : null;
+    if (!action) {
+      toast(t('database.tableActionDistributionNeedsColumns'), { tone: 'error' });
+      return;
+    }
     if (!updateDatabase(dbId, (current) => ({ ...current, actions: [...(current.actions ?? []), action] }))) {
       toast(t('database.rowActionUnavailable'), { tone: 'error' });
       return;
@@ -1360,11 +1470,69 @@ function TableActionsPanel({
             onChange={(event) => setName(event.target.value)}
           />
         </label>
+        <label>
+          <span>{t('database.tableActionOperation')}</span>
+          <select
+            className="text-input small"
+            data-action-config="operation"
+            value={actionType}
+            disabled={!editable}
+            onChange={(event) => setActionType(event.target.value as DatabaseActionDef['type'])}
+          >
+            <option value="createRow">{t('database.tableActionCreateRow')}</option>
+            <option value="distributeCurrency">{t('database.tableActionDistributeCurrency')}</option>
+          </select>
+        </label>
+        {actionType === 'distributeCurrency' && (
+          <>
+            <label>
+              <span>{t('database.tableActionTotalColumn')}</span>
+              <select
+                className="text-input small"
+                data-action-config="total"
+                value={selectedTotalProperty?.id ?? ''}
+                disabled={!editable || currencyProperties.length === 0}
+                onChange={(event) => setTotalPropId(event.target.value)}
+              >
+                {currencyProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>{t('database.tableActionCountColumn')}</span>
+              <select
+                className="text-input small"
+                data-action-config="count"
+                value={selectedCountProperty?.id ?? ''}
+                disabled={!editable || countProperties.length === 0}
+                onChange={(event) => setCountPropId(event.target.value)}
+              >
+                {countProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>{t('database.tableActionAmountColumn')}</span>
+              <select
+                className="text-input small"
+                data-action-config="amount"
+                value={selectedAmountProperty?.id ?? ''}
+                disabled={!editable || amountCurrencyProperties.length === 0}
+                onChange={(event) => setAmountPropId(event.target.value)}
+              >
+                {amountCurrencyProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+              </select>
+            </label>
+            <p className="muted small">{t('database.tableActionDistributionLimit', { limit: MAX_CURRENCY_DISTRIBUTION_ROWS })}</p>
+            {currencyProperties.length === 0 || countProperties.length === 0 ? (
+              <p className="muted small">{t('database.tableActionDistributionNeedsColumns')}</p>
+            ) : null}
+          </>
+        )}
         {checkboxProperties.length > 0 && (
           <label>
             <span>{t('database.tableActionDisabledWhen')}</span>
             <select
               className="text-input small"
+              data-action-config="disabledWhen"
               value={disabledWhen}
               disabled={!editable}
               onChange={(event) => setDisabledWhen(event.target.value)}
@@ -3206,7 +3374,351 @@ function TableView({
     pendingTableActionRef.current = actionId;
     setPendingTableActionId(actionId);
   };
+  const makeCurrencyDistributionUndo = (
+    observed: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    actionKey: string,
+    attempts: Map<string, PendingCurrencyDistributionAttempt>,
+    activeKeys: Set<string>,
+    getAttempt: () => PendingCurrencyDistributionAttempt | null,
+  ) => ({
+    label: t('toasts.undo'),
+    run: async () => {
+      if (!isCurrentWorkspaceSession(session, generation) || session.isClosed || activeKeys.has(actionKey)) return;
+      activeKeys.add(actionKey);
+      try {
+        const attempt = getAttempt();
+        if (attempt?.undoPending) {
+          if (!(await session.flush())) {
+            toast(t('database.tableActionUndoNotSaved', {
+              error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+            }), { tone: 'error', action: attempt.undo });
+            return;
+          }
+          attempt.undoPending = false;
+          if (attempts.get(actionKey) === attempt) attempts.delete(actionKey);
+          for (const id of observed.rowIds) session.clearDefaultRowCreationPending(id);
+          toast(t('database.tableActionUndoSaved'), { tone: 'info' });
+          return;
+        }
+        const current = session.getState();
+        const problem = rowUndoProblem(editableRef.current, session, generation, observed);
+        if (problem) {
+          toast(problem, { tone: 'error' });
+          return;
+        }
+        const commands = planUndoRowOperation(current, observed, Date.now(), protectedRowIds(session));
+        if (!commands.ok) {
+          toast(commands.error, { tone: 'error' });
+          return;
+        }
+        if (session.getState() !== current || !isCurrentWorkspaceSession(session, generation)) {
+          toast(t('database.rowActionStale'), { tone: 'error' });
+          return;
+        }
+        const applied = runRowCommands(commands.value);
+        if (!applied.ok) return;
+        const undoAttempt = getAttempt();
+        if (undoAttempt) undoAttempt.undoPending = true;
+        if (!(await session.flush())) {
+          toast(t('database.tableActionUndoNotSaved', {
+            error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+          }), { tone: 'error', ...(undoAttempt ? { action: undoAttempt.undo } : {}) });
+          return;
+        }
+        if (undoAttempt) {
+          undoAttempt.undoPending = false;
+          if (attempts.get(actionKey) === undoAttempt) attempts.delete(actionKey);
+        }
+        for (const id of observed.rowIds) session.clearDefaultRowCreationPending(id);
+        toast(t('database.tableActionUndoSaved'), { tone: 'info' });
+      } finally {
+        activeKeys.delete(actionKey);
+      }
+    },
+  });
+  const runCurrencyDistributionAction = (action: Extract<DatabaseActionDef, { type: 'distributeCurrency' }>) => {
+    if (pendingTableActionRef.current !== null || runningTableActionRef.current !== null) return;
+    const disabledReason = tableActionDisabledReason(action);
+    if (disabledReason) return;
+    const sourceRow = selectedActionRow;
+    if (!sourceRow) return;
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const generation = getWorkspaceSessionGeneration();
+    const initialState = session.getState();
+    const initialDatabase = initialState.pages[dbId];
+    const initialSource = initialState.pages[sourceRow.id];
+    if (!initialDatabase || !initialSource) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+    const actionKey = tableActionAttemptKey(dbId, action.id, sourceRow.id);
+    const activeKeys = activeTableActionKeysFor(session);
+    if (activeKeys.has(actionKey)) return;
+    const attempts = currencyDistributionAttemptsFor(session);
+    const actionSnapshot = JSON.stringify(action);
+    const schemaSnapshot = currencyDistributionSchemaSnapshot(initialDatabase.database);
+    const priorAttempt = attempts.get(actionKey);
+    if (priorAttempt?.undoPending) {
+      if (activeKeys.has(actionKey)) return;
+      activeKeys.add(actionKey);
+      setTableActionPending(action.id);
+      runningTableActionRef.current = action.id;
+      void (async () => {
+        try {
+          if (!isCurrentWorkspaceSession(session, generation) || session.isClosed) return;
+          const saved = await session.flush();
+          if (!isCurrentWorkspaceSession(session, generation)) return;
+          if (!saved) {
+            toast(t('database.tableActionUndoNotSaved', {
+              error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+            }), { tone: 'error', action: priorAttempt.undo });
+            return;
+          }
+          priorAttempt.undoPending = false;
+          if (attempts.get(actionKey) === priorAttempt) attempts.delete(actionKey);
+          for (const id of priorAttempt.observed.rowIds) session.clearDefaultRowCreationPending(id);
+          toast(t('database.tableActionUndoSaved'), { tone: 'info' });
+        } finally {
+          runningTableActionRef.current = null;
+          if (pendingTableActionRef.current === action.id) setTableActionPending(null);
+          activeKeys.delete(actionKey);
+        }
+      })();
+      return;
+    }
+    let distribution: CurrencyDistributionPlan;
+    if (priorAttempt) {
+      const sourceSnapshot = tableActionPageSnapshot(session, sourceRow.id);
+      const rowsUnchanged = reconcileCurrencyDistributionRows(priorAttempt, session);
+      if (
+        priorAttempt.actionSnapshot !== actionSnapshot ||
+        priorAttempt.schemaSnapshot !== schemaSnapshot ||
+        priorAttempt.sourceSnapshot !== sourceSnapshot ||
+        !rowsUnchanged
+      ) {
+        toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: priorAttempt.undo });
+        return;
+      }
+      distribution = priorAttempt.distribution;
+    } else {
+      const planned = planCurrencyDistribution(
+        initialState,
+        dbId,
+        sourceRow.id,
+        action,
+        newId,
+        0,
+      );
+      if (!planned.ok) {
+        toast(planned.error, { tone: 'error' });
+        return;
+      }
+      distribution = planned.value;
+    }
+    const database = initialDatabase.database;
+    const totalProperty = database?.properties.find((property) => property.id === action.totalProp);
+    const amountProperty = database?.properties.find((property) => property.id === action.amountProp);
+    if (!database || !totalProperty || !amountProperty) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+    const amountPreview = distribution.amountValues.map((value, index) =>
+      t('database.tableActionDistributePreviewRow', {
+        index: index + 1,
+        amount: formatCurrencyDistributionAmount(value, amountProperty),
+      }),
+    );
+    const releaseActionLock = () => {
+      if (pendingTableActionRef.current === action.id) setTableActionPending(null);
+      activeKeys.delete(actionKey);
+    };
+    activeKeys.add(actionKey);
+    setTableActionPending(action.id);
+    confirmAction({
+      title: t('database.tableActionConfirmTitle', { name: action.name }),
+      body: t(distribution.usedRemainderFallback
+        ? 'database.tableActionDistributeSmallAmountBody'
+        : 'database.tableActionDistributeConfirmBody', {
+        count: distribution.amountValues.length,
+        row: displayTitle(sourceRow),
+        database: displayTitle(initialDatabase),
+        total: formatCurrencyDistributionAmount(distribution.totalCents / 100, totalProperty),
+      }),
+      details: amountPreview,
+      confirmLabel: t('database.tableActionDistributeConfirm'),
+      onCancel: releaseActionLock,
+      onConfirm: () => {
+        if (runningTableActionRef.current !== null) {
+          releaseActionLock();
+          return;
+        }
+        runningTableActionRef.current = action.id;
+        return (async () => {
+          const currentProblem = () => {
+            if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
+              return t('database.rowActionUnavailable');
+            if (
+              !rowIdsRef.current.includes(sourceRow.id) ||
+              selectedIdsRef.current.size !== 1 ||
+              !selectedIdsRef.current.has(sourceRow.id)
+            ) return t('database.rowActionStale');
+            const currentState = session.getState();
+            const currentDatabase = currentState.pages[dbId];
+            const currentSource = currentState.pages[sourceRow.id];
+            const rowProblem = rowActionProblem(
+              editableRef.current,
+              session,
+              generation,
+              dbId,
+              [sourceRow.id],
+            );
+            if (rowProblem) return rowProblem;
+            const currentAction = currentDatabase?.database?.actions?.find((candidate) => candidate.id === action.id);
+            if (
+              currentState !== initialState || currentDatabase !== initialDatabase || currentSource !== initialSource ||
+              !currentAction || JSON.stringify(currentAction) !== actionSnapshot
+            ) return t('database.rowActionStale');
+            if (action.disabledWhen) {
+              const conditionProperty = currentDatabase.database?.properties.find(
+                (property) => property.id === action.disabledWhen!.prop && property.type === 'checkbox',
+              );
+              if (!conditionProperty) return t('database.tableActionConditionChanged');
+              try {
+                if (matchesFilter(currentSource!, { id: action.id, ...action.disabledWhen }, currentDatabase.database!))
+                  return t('database.tableActionConditionChanged');
+              } catch {
+                return t('database.tableActionConditionChanged');
+              }
+            }
+            return null;
+          };
+          const reportPending = (attempt: PendingCurrencyDistributionAttempt, error: string) => {
+            toast(t('database.tableActionRowsNotSaved', { error }), { tone: 'error', action: attempt.undo });
+          };
+          try {
+            const problem = currentProblem();
+            if (problem) {
+              toast(problem, { tone: 'error' });
+              return;
+            }
+            let attempt = attempts.get(actionKey);
+            if (attempt) {
+              const currentDatabase = session.getState().pages[dbId]?.database;
+              const rowsUnchanged = reconcileCurrencyDistributionRows(attempt, session);
+              if (
+                attempt.actionSnapshot !== actionSnapshot ||
+                attempt.schemaSnapshot !== currencyDistributionSchemaSnapshot(currentDatabase) ||
+                attempt.sourceSnapshot !== tableActionPageSnapshot(session, sourceRow.id) ||
+                !rowsUnchanged
+              ) {
+                toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: attempt.undo });
+                return;
+              }
+            } else {
+              const plannedForExecution = planCurrencyDistribution(
+                initialState,
+                dbId,
+                sourceRow.id,
+                action,
+                (() => {
+                  let nextId = 0;
+                  const rowIds = distribution.operation.rowIds;
+                  return () => rowIds[nextId++]!;
+                })(),
+                Date.now(),
+              );
+              if (!plannedForExecution.ok) {
+                toast(plannedForExecution.error, { tone: 'error' });
+                return;
+              }
+              distribution = plannedForExecution.value;
+              const applied = runRowCommands(distribution.operation.commands);
+              if (!applied.ok) return;
+              const observed = observeRowOperation(distribution.operation, session.getState());
+              const rowSnapshots = Object.fromEntries(
+                observed.rowIds.map((id) => [id, tableActionPageSnapshot(session, id)]),
+              ) as Record<PageId, string | null>;
+              let ownedAttempt: PendingCurrencyDistributionAttempt | null = null;
+              const undo = makeCurrencyDistributionUndo(
+                observed,
+                session,
+                generation,
+                actionKey,
+                attempts,
+                activeKeys,
+                () => ownedAttempt,
+              );
+              attempt = {
+                actionSnapshot,
+                sourceSnapshot: tableActionPageSnapshot(session, sourceRow.id) ?? '',
+                schemaSnapshot,
+                distribution,
+                observed,
+                rowSnapshots,
+                undoPending: false,
+                undo,
+              };
+              ownedAttempt = attempt;
+              attempts.set(actionKey, attempt);
+            }
+            const saved = await session.flush();
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            if (!saved) {
+              const currentDatabase = session.getState().pages[dbId]?.database;
+              if (
+                attempt.schemaSnapshot !== currencyDistributionSchemaSnapshot(currentDatabase) ||
+                !reconcileCurrencyDistributionRows(attempt, session)
+              ) {
+                toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: attempt.undo });
+              } else {
+                reportPending(attempt, session.saveStatus.error ?? t('database.tableActionSavePending'));
+              }
+              return;
+            }
+            const currentDatabase = session.getState().pages[dbId]?.database;
+            if (
+              attempt.schemaSnapshot !== currencyDistributionSchemaSnapshot(currentDatabase) ||
+              !reconcileCurrencyDistributionRows(attempt, session)
+            ) {
+              toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: attempt.undo });
+              return;
+            }
+            if (attempts.get(actionKey) === attempt) attempts.delete(actionKey);
+            for (const id of attempt.observed.rowIds) session.clearDefaultRowCreationPending(id);
+            toast(t('database.tableActionRowsCreated', { count: attempt.distribution.amountValues.length }), {
+              action: attempt.undo,
+            });
+            const focusId = [...attempt.observed.rowIds].reverse().find((id) => {
+              const row = session.getState().pages[id];
+              return row?.parentId === dbId && row.trashedAt === null;
+            });
+            if (focusId) setFocusNew(focusId);
+          } catch (error) {
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            const attempt = attempts.get(actionKey);
+            if (attempt) reportPending(attempt, error instanceof Error ? error.message : String(error));
+            else toast(t('database.tableActionFailed', { error: error instanceof Error ? error.message : String(error) }), { tone: 'error' });
+          } finally {
+            runningTableActionRef.current = null;
+            releaseActionLock();
+          }
+        })();
+      },
+    });
+  };
   const runTableAction = (action: DatabaseActionDef) => {
+    if (action.type === 'distributeCurrency') {
+      runCurrencyDistributionAction(action);
+      return;
+    }
     if (pendingTableActionRef.current !== null || runningTableActionRef.current !== null) return;
     const disabledReason = tableActionDisabledReason(action);
     if (disabledReason) {

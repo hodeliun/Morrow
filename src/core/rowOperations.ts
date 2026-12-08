@@ -165,6 +165,41 @@ export function planInsertRow(
   ]);
 }
 
+/** Plans several inserted rows as one atomic workspace command batch. */
+export function planInsertRowsAfter(
+  state: WorkspaceState,
+  databaseId: PageId,
+  anchorRowId: PageId,
+  rows: readonly { id: PageId; title: string; properties: Record<string, PropValue> }[],
+  now: number,
+  protectedIds: ReadonlySet<PageId> = new Set(),
+): Result<RowOperationPlan> {
+  const database = validateTable(state, databaseId, protectedIds);
+  if (!database.ok) return database;
+  if (databaseHasSequenceDefaults(database.value))
+    return fail('Rows in this table must be created through the durable sequence reservation flow.');
+  if (rows.length === 0) return fail('This row operation would not change anything.');
+  if (rows.length > MAX_ROW_CLIPBOARD_ROWS)
+    return fail(`A row operation can include at most ${MAX_ROW_CLIPBOARD_ROWS} rows.`);
+  const siblings = childrenOf(state.pages, databaseId);
+  const anchorIndex = siblings.findIndex((row) => row.id === anchorRowId);
+  if (anchorIndex < 0 || isEffectivelyTrashed(state.pages, anchorRowId))
+    return fail('The row used for insertion is no longer in this table.');
+  const ids = rows.map((row) => row.id);
+  if (new Set(ids).size !== ids.length || ids.some((id) => state.pages[id]))
+    return fail('A new row id is already in use.');
+  const commands = rows.map((row, index): Command => ({
+    type: 'page.create',
+    id: row.id,
+    parentId: databaseId,
+    title: row.title,
+    properties: row.properties,
+    now,
+    index: anchorIndex + index + 1,
+  }));
+  return makePlan(state, 'insert', databaseId, ids, commands);
+}
+
 export function planTrashRows(
   state: WorkspaceState,
   databaseId: PageId,

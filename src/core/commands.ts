@@ -10,6 +10,7 @@ import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
 import { isRecord, literalizeNamedControls, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
+import { tableActionsIssue } from './tableActionSchema';
 import { bindFormulaReferences } from './formulaBindings';
 import type { FormulaBindingDatabase } from './formulaBindings';
 import { isValidNoteStyleInput, mergeNoteStyleExtra } from './noteStyle';
@@ -467,8 +468,8 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (page.value.kind !== 'database') return fail('That page is not a database.');
       if (hasInvalidSequenceDefinition(command.database)) return fail('Invalid numeric sequence configuration.');
       if (hasInvalidRelationDefaultDefinition(command.database)) return fail('Invalid relation row default configuration.');
-      if (hasInvalidTableActionCondition(command.database)) {
-        return fail('Remove or reconfigure table actions that use this checkbox before deleting it or changing its type.');
+      if (hasInvalidTableActions(command.database)) {
+        return fail('Remove or reconfigure unsupported table actions before changing the table columns.');
       }
       const database = normalizeDatabase(command.database);
       if (!database) return fail('Invalid database.');
@@ -569,20 +570,12 @@ function hasInvalidRelationDefaultDefinition(database: unknown): boolean {
   });
 }
 
-function hasInvalidTableActionCondition(database: unknown): boolean {
-  if (!isRecord(database) || !Array.isArray(database.actions)) return false;
-  const properties = Array.isArray(database.properties) ? database.properties.filter(isRecord) : [];
-  return database.actions.some((rawAction) => {
-    if (!isRecord(rawAction) || !Object.hasOwn(rawAction, 'disabledWhen')) return false;
-    const condition = rawAction.disabledWhen;
-    if (
-      !isRecord(condition) ||
-      typeof condition.prop !== 'string' ||
-      (condition.op !== 'checked' && condition.op !== 'unchecked') ||
-      condition.value !== null
-    ) return true;
-    return properties.find((property) => property.id === condition.prop)?.type !== 'checkbox';
-  });
+function hasInvalidTableActions(database: unknown): boolean {
+  if (!isRecord(database)) return false;
+  const properties = Array.isArray(database.properties)
+    ? database.properties.filter(isRecord) as unknown as PropDef[]
+    : [];
+  return tableActionsIssue(database.actions, properties) !== null;
 }
 
 function preserveSequenceHighWater(current: DatabaseDef | null, next: DatabaseDef): DatabaseDef {

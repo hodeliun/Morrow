@@ -295,14 +295,28 @@ export interface FilterRule {
   value: PropValue;
 }
 
-/** A table button for a named, guarded row operation. */
-export interface DatabaseActionDef {
+/** Shared fields for a named, guarded table action. */
+interface DatabaseActionBase {
   id: string;
   name: string;
-  type: 'createRow';
   /** The button is disabled when this declarative row filter matches the selected source row. */
   disabledWhen?: { prop: string; op: 'checked' | 'unchecked'; value: null };
 }
+
+/** A table button that creates one empty row. */
+export interface DatabaseCreateRowActionDef extends DatabaseActionBase {
+  type: 'createRow';
+}
+
+/** A table button that distributes one currency value into bounded rows. */
+export interface DatabaseDistributeCurrencyActionDef extends DatabaseActionBase {
+  type: 'distributeCurrency';
+  totalProp: string;
+  countProp: string;
+  amountProp: string;
+}
+
+export type DatabaseActionDef = DatabaseCreateRowActionDef | DatabaseDistributeCurrencyActionDef;
 
 export interface SortRule {
   // a property id, or title, created or updated

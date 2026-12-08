@@ -654,6 +654,13 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
             name: action.name,
             type: action.type,
             ...(action.disabledWhen ? { disabledWhen: { ...action.disabledWhen } } : {}),
+            ...(action.type === 'distributeCurrency'
+              ? {
+                  totalProp: action.totalProp,
+                  countProp: action.countProp,
+                  amountProp: action.amountProp,
+                }
+              : {}),
           })),
         }
       : {}),

@@ -23,10 +23,11 @@ import {
   VIEW_TYPES,
   WIDGET_KINDS,
 } from '../model';
-import type { DocNode, DurationUnit, PropType } from '../model';
+import type { DocNode, DurationUnit, PropDef, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
 import { normalizeNamedControls } from '../controls';
 import { parseColumnLayoutTag, parseLegacyColumnWidths } from '../columnWidths';
+import { tableActionsIssue } from '../tableActionSchema';
 import { dirname, isImagePath, resolveRelative } from './paths';
 import { validateVaultFilePath } from '../vaultFiles';
 import {
@@ -535,33 +536,9 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   if (raw.actions !== undefined) {
-    if (raw.actions.length > 20) return 'The database has more table actions than this version can preserve.';
-    const ids = new Set<string>();
-    const names = new Set<string>();
-    const propertyTypes = new Map<string, unknown>();
-    for (const property of raw.properties ?? []) {
-      if (isRecord(property) && typeof property.id === 'string') propertyTypes.set(property.id, property.type);
-    }
-    for (const action of raw.actions) {
-      if (!isRecord(action) || unknownKey(action, new Set(['id', 'name', 'type', 'disabledWhen']))) {
-        return 'A table action has fields this version cannot preserve.';
-      }
-      if (
-        typeof action.id !== 'string' || !ID.test(action.id) ||
-        typeof action.name !== 'string' || !action.name.trim() || /[\r\n\t]/.test(action.name) || action.name.length > 80 ||
-        action.type !== 'createRow' || ids.has(action.id) || names.has(action.name.trim().toLowerCase())
-      ) return 'A table action uses a shape this version cannot preserve.';
-      ids.add(action.id);
-      names.add(action.name.trim().toLowerCase());
-      if (action.disabledWhen !== undefined) {
-        const condition = action.disabledWhen;
-        if (
-          !isRecord(condition) || unknownKey(condition, new Set(['prop', 'op', 'value'])) ||
-          typeof condition.prop !== 'string' || propertyTypes.get(condition.prop) !== 'checkbox' ||
-          (condition.op !== 'checked' && condition.op !== 'unchecked') || condition.value !== null
-        ) return 'A table action condition uses a format this version cannot preserve.';
-      }
-    }
+    const properties = (Array.isArray(raw.properties) ? raw.properties.filter(isRecord) : []) as unknown as PropDef[];
+    const actionIssue = tableActionsIssue(raw.actions, properties);
+    if (actionIssue) return actionIssue;
   }
   return null;
 }
