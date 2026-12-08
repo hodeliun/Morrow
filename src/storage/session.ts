@@ -1374,6 +1374,7 @@ export class WorkspaceSession {
     afterCreate?: (before: WorkspaceState, after: WorkspaceState) => void,
     resolveIndex?: (state: WorkspaceState) => number | null,
     onStaged?: (rowId: PageId) => void,
+    validateBeforeStage?: () => Promise<string | null>,
   ): Promise<Result<PageId>> {
     const previous = this.sequenceCreationTail;
     let release!: () => void;
@@ -1397,6 +1398,10 @@ export class WorkspaceSession {
           );
         }
         if (this.state.pages[command.id]?.parentId === databaseId) return ok(command.id);
+
+        const initialGuardError = await validateBeforeStage?.();
+        if (initialGuardError) return fail(initialGuardError);
+        if (this.closed || this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
 
         const parent = this.state.pages[databaseId];
         const database = parent?.kind === 'database' ? parent.database : null;
@@ -1487,6 +1492,18 @@ export class WorkspaceSession {
         if (!preflight.ok) return fail(preflight.error);
 
         const counterChanged = nextProperties.some((property, index) => property !== database.properties[index]);
+        const reservedSequenceSnapshot = JSON.stringify(nextProperties
+          .filter((property) =>
+            property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+          )
+          .map((property) => ({
+            id: property.id,
+            sequence: property.defaultSequence,
+            next: property.sequenceNext,
+            min: property.min,
+            max: property.max,
+            step: property.step,
+          })));
         if (counterChanged) {
           const reserved = this.executeCommand(
             { type: 'database.set', id: databaseId, database: databaseWithReservation, now: Date.now() },
@@ -1501,16 +1518,28 @@ export class WorkspaceSession {
                 'The sequence reservation could not be saved. No row was created; retry after the save recovers.',
             );
           }
+          const postReservationGuardError = await validateBeforeStage?.();
+          if (postReservationGuardError) {
+            return fail(postReservationGuardError);
+          }
+          if (this.closed || this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
         }
 
         const currentDatabase = this.state.pages[databaseId]?.database;
         if (
           !currentDatabase ||
-          nextProperties.some((reserved) =>
-            reserved.defaultSequence &&
-            currentDatabase.properties.find((property) => property.id === reserved.id)?.sequenceNext !==
-              reserved.sequenceNext,
-          )
+          (counterChanged && JSON.stringify(currentDatabase.properties
+            .filter((property) =>
+              property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+            )
+            .map((property) => ({
+              id: property.id,
+              sequence: property.defaultSequence,
+              next: property.sequenceNext,
+              min: property.min,
+              max: property.max,
+              step: property.step,
+            }))) !== reservedSequenceSnapshot)
         ) {
           return fail('The database sequence changed while the row was being reserved. Reopen the database and retry.');
         }
@@ -1712,6 +1741,7 @@ export class WorkspaceSession {
     expectedState: WorkspaceState = this.state,
     checkPages: PageId[] = [],
     onStaged?: (rowId: PageId) => void,
+    validateBeforeStage?: () => Promise<string | null>,
   ): Promise<DefaultRelationBatchResult> {
     if (this.closed) return { ok: false, error: 'The workspace session is closed.', staged: false };
     if (this.isMutationFenced) return { ok: false, error: MUTATION_FENCE_MESSAGE, staged: false };
@@ -1739,6 +1769,18 @@ export class WorkspaceSession {
         return {
           ok: false,
           error: 'The workspace changed while saves finished. Review the relation change and retry.',
+          staged: false,
+        };
+      }
+      const guardError = await validateBeforeStage?.();
+      if (guardError) return { ok: false, error: guardError, staged: false };
+      if (this.closed || !this.isMutationFenced) {
+        return { ok: false, error: 'The workspace changed while the relation change was being checked.', staged: false };
+      }
+      if (this.state !== expectedState) {
+        return {
+          ok: false,
+          error: 'The workspace changed while the relation change was being checked. Review the relation change and retry.',
           staged: false,
         };
       }
@@ -2050,6 +2092,21 @@ export class WorkspaceSession {
 
   listVaultFiles(): Promise<FileMeta[]> {
     return this.repository.listVaultFiles ? this.repository.listVaultFiles() : this.repository.listFiles();
+  }
+
+  async listRegularVaultFiles(ids: readonly FileId[]): Promise<ReadonlySet<FileId>> {
+    const checked = ids.filter((id) => {
+      const path = validateVaultFilePath(id);
+      return path.ok && path.value === id;
+    });
+    if (!this.repository.listRegularVaultFiles || checked.length === 0) return new Set();
+    try {
+      const found = await this.repository.listRegularVaultFiles(checked);
+      const expected = new Set(checked);
+      return new Set(found.filter((id) => expected.has(id)));
+    } catch {
+      return new Set();
+    }
   }
 
   async hasVaultFile(id: FileId): Promise<boolean> {

@@ -2322,6 +2322,16 @@ export class VaultRepository implements WorkspaceRepository {
     return this.bridge.exists(path);
   }
 
+  async listRegularVaultFiles(ids: readonly FileId[]): Promise<readonly FileId[]> {
+    if (!this.bridge.listRegularFiles || ids.length === 0) return [];
+    const checked = ids.filter((id) => {
+      const result = validateVaultFilePath(id);
+      return result.ok && result.value === id;
+    });
+    const found = new Set(await this.bridge.listRegularFiles(checked));
+    return checked.filter((id) => found.has(id));
+  }
+
   onFilesChange(listener: () => void): () => void {
     this.filesListeners.add(listener);
     return () => this.filesListeners.delete(listener);

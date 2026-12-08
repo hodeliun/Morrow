@@ -9,6 +9,7 @@ import {
 } from '../../../core/database';
 import type { DatabaseDef, PageId, PropDef, PropValue, RelationLimit, SelectOption, ViewDef } from '../../../core/model';
 import { isEffectivelyTrashed } from '../../../core/tree';
+import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath } from '../../../core/vaultFiles';
 import { adoptRows } from '../../../core/properties';
 import {
   planCreateRelationProperty,
@@ -20,6 +21,7 @@ import {
 } from '../../../core/relations';
 import { newId } from '../../platform/files';
 import { toast } from '../../ui';
+import { t } from '../../i18n';
 import {
   createSequencedDatabaseRow,
   getSession,
@@ -64,6 +66,25 @@ function notifyDefaultRowSaveFailure(session: WorkspaceSession): void {
   );
 }
 
+function mediaDefaultsForCreation(database: DatabaseDef | null | undefined, values: Record<string, PropValue>): PropDef[] {
+  return database?.properties.filter(
+    (property) => isVaultFilePropType(property.type) && property.fillMode === 'default' &&
+      !Object.hasOwn(values, property.id),
+  ) ?? [];
+}
+
+function relationDefaultsForCreation(database: DatabaseDef | null | undefined, values: Record<string, PropValue>): PropDef[] {
+  return database?.properties.filter(
+    (property) => property.type === 'relation' && property.fillMode === 'default' &&
+      (property.defaultRelationRowIds?.length ?? 0) > 0 && !Object.hasOwn(values, property.id),
+  ) ?? [];
+}
+
+function hasEffectiveMediaDefault(property: PropDef): boolean {
+  return Boolean(property.defaultFormula) ||
+    (Object.hasOwn(property, 'defaultValue') && property.defaultValue !== null && property.defaultValue !== '');
+}
+
 export function databaseOf(id: PageId): DatabaseDef | null {
   return getState().pages[id]?.database ?? null;
 }
@@ -75,9 +96,16 @@ export function updateDatabase(
   change: (database: DatabaseDef) => DatabaseDef,
   addKeys: string[] = [],
 ): boolean {
+  const session = getSession();
+  const state = session.getState();
+  const page = state.pages[id];
   const current = databaseOf(id);
-  if (!current) return false;
-  const adopted = adoptRows(change(current), rowsOf(getState(), id), newId, addKeys);
+  if (
+    !current || !page || page.kind !== 'database' || page.encrypted ||
+    session.unreadable.has(id) || session.protectedReasons.has(id) ||
+    isEffectivelyTrashed(state.pages, id)
+  ) return false;
+  const adopted = adoptRows(change(current), rowsOf(state, id), newId, addKeys);
   const now = Date.now();
   return runAll([
     { type: 'database.set', id, database: adopted.database, now },
@@ -96,8 +124,8 @@ export function addColumnsFromPages(id: PageId, keys: string[]): boolean {
   return updateDatabase(id, (database) => database, keys);
 }
 
-export function updateProp(dbId: PageId, propId: string, change: (prop: PropDef) => PropDef): void {
-  updateDatabase(dbId, (database) => ({
+export function updateProp(dbId: PageId, propId: string, change: (prop: PropDef) => PropDef): boolean {
+  return updateDatabase(dbId, (database) => ({
     ...database,
     properties: database.properties.map((prop) => (prop.id === propId ? change(prop) : prop)),
   }));
@@ -200,14 +228,94 @@ export async function createRowAsync(
   const previous = pending.get(requestKey);
   const id = requestedId ?? previous?.id ?? newId();
   const sourceDatabase = currentState.pages[dbId]?.database;
-  const defaultRelationProperties = sourceDatabase?.properties.filter(
-    (property) =>
-      property.type === 'relation' && property.fillMode === 'default' &&
-      (property.defaultRelationRowIds?.length ?? 0) > 0 && !Object.hasOwn(values, property.id),
-  ) ?? [];
-  const requiresDurableDefaultSave = defaultRelationProperties.length > 0;
+  const sourceMediaDefaults = mediaDefaultsForCreation(sourceDatabase, values);
+  const mediaDefaultSnapshot = JSON.stringify(sourceMediaDefaults);
+  const mediaDefaults = sourceMediaDefaults.filter(hasEffectiveMediaDefault);
+  let creationValues = values;
+  const validateMediaDefaults = async (allowMutationFence = false) => {
+    const stateBefore = capturedSession.getState();
+    const databasePage = stateBefore.pages[dbId];
+    if (
+      !isCurrentWorkspaceSession(capturedSession, sessionGeneration) || capturedSession.isClosed ||
+      (!allowMutationFence && capturedSession.isMutationFenced) ||
+      capturedSession.saveStatus.errorCode === 'save-conflict'
+    ) return { ok: false as const, error: t('database.defaultFileUnavailable') };
+    if (JSON.stringify(mediaDefaultsForCreation(databasePage?.database, values)) !== mediaDefaultSnapshot) {
+      return { ok: false as const, error: t('database.defaultFileChanged') };
+    }
+    if (
+      !databasePage || databasePage.kind !== 'database' || !databasePage.database ||
+      databasePage.encrypted || capturedSession.unreadable.has(dbId) ||
+      capturedSession.protectedReasons.has(dbId) || isEffectivelyTrashed(stateBefore.pages, dbId)
+    ) return { ok: false as const, error: t('database.defaultFileUnavailable') };
 
-  if (!previous && currentState.pages[id]) {
+    const currentMediaDefaults = mediaDefaultsForCreation(databasePage.database, values)
+      .filter(hasEffectiveMediaDefault);
+    if (currentMediaDefaults.length === 0) return { ok: true as const, state: stateBefore, properties: values };
+    const fileDefaults: Array<{ id: string; name: string; type: 'file' | 'image'; path: string }> = [];
+    for (const property of currentMediaDefaults) {
+      if (property.defaultFormula) {
+        return {
+          ok: false as const,
+          error: t('database.defaultFileFormulaUnsupported', { name: property.name }),
+        };
+      }
+      if (!isVaultFilePropType(property.type) || typeof property.defaultValue !== 'string') {
+        return { ok: false as const, error: t('database.invalidVaultFilePath', { name: property.name }) };
+      }
+      const checked = validateVaultFilePath(property.defaultValue);
+      if (!checked.ok || checked.value !== property.defaultValue) {
+        return { ok: false as const, error: t('database.invalidVaultFilePath', { name: property.name }) };
+      }
+      fileDefaults.push({ id: property.id, name: property.name, type: property.type, path: checked.value });
+    }
+    const regularFiles = await capturedSession.listRegularVaultFiles(fileDefaults.map((file) => file.path));
+    if (
+      !isCurrentWorkspaceSession(capturedSession, sessionGeneration) ||
+      capturedSession.isClosed ||
+      (!allowMutationFence && capturedSession.isMutationFenced) ||
+      capturedSession.saveStatus.errorCode === 'save-conflict'
+    ) return { ok: false as const, error: t('database.defaultFileUnavailable') };
+    const latestState = capturedSession.getState();
+    const latestDatabasePage = latestState.pages[dbId];
+    if (
+      !latestDatabasePage || latestDatabasePage.kind !== 'database' || !latestDatabasePage.database ||
+      latestDatabasePage.encrypted || capturedSession.unreadable.has(dbId) ||
+      capturedSession.protectedReasons.has(dbId) || isEffectivelyTrashed(latestState.pages, dbId)
+    ) {
+      return { ok: false as const, error: t('database.defaultFileUnavailable') };
+    }
+    const latestMediaDefaults = mediaDefaultsForCreation(latestDatabasePage.database, values);
+    if (JSON.stringify(latestMediaDefaults) !== mediaDefaultSnapshot) {
+      return { ok: false as const, error: t('database.defaultFileChanged') };
+    }
+    const properties = { ...values };
+    for (const fileDefault of fileDefaults) {
+      if (!regularFiles.has(fileDefault.path) || (fileDefault.type === 'image' && !isVaultImageFile(fileDefault.path))) {
+        return {
+          ok: false as const,
+          error: fileDefault.type === 'image' && regularFiles.has(fileDefault.path)
+            ? t('database.invalidVaultImage', { name: fileDefault.name })
+            : t('database.defaultFileMissing', { name: fileDefault.name, path: fileDefault.path }),
+        };
+      }
+      properties[fileDefault.id] = fileDefault.path;
+    }
+    return { ok: true as const, state: latestState, properties };
+  };
+
+  let creationState = currentState;
+  if (!previous && mediaDefaults.length > 0) {
+    const checked = await validateMediaDefaults();
+    if (!checked.ok) {
+      toast(checked.error, { tone: 'error' });
+      return null;
+    }
+    creationState = checked.state;
+    creationValues = checked.properties;
+  }
+
+  if (!previous && creationState.pages[id]) {
     toast('That row ID is already in use. Retry with a new create action.', { tone: 'error' });
     return null;
   }
@@ -239,11 +347,24 @@ export async function createRowAsync(
     }
     capturedSession.clearAllDefaultRowCreationsPending();
     pending.clear();
+    if (!isCurrentWorkspaceSession(capturedSession, sessionGeneration)) return null;
+    const checked = await validateMediaDefaults();
+    if (!checked.ok) {
+      toast(checked.error, { tone: 'error' });
+      return null;
+    }
+    creationState = checked.state;
+    creationValues = checked.properties;
   }
   if (!isCurrentWorkspaceSession(capturedSession, sessionGeneration)) return null;
 
+  const creationDatabase = creationState.pages[dbId]?.database;
+  const defaultRelationProperties = relationDefaultsForCreation(creationDatabase, creationValues);
+  const relationDefaultSnapshot = JSON.stringify(defaultRelationProperties);
+  const requiresDurableDefaultSave = defaultRelationProperties.length > 0;
+
   const index = position
-    ? rowInsertionIndex(currentState, dbId, position.anchorRowId, position.placement)
+    ? rowInsertionIndex(creationState, dbId, position.anchorRowId, position.placement)
     : null;
   if (position && index === null) {
     toast('The row used for insertion is no longer in this table.', { tone: 'error' });
@@ -257,10 +378,10 @@ export async function createRowAsync(
     parentId: dbId,
     now: Date.now(),
     title,
-    properties: values,
+    properties: creationValues,
     ...(index !== null ? { index } : {}),
   };
-  if (databaseHasSequenceDefaults(sourceDatabase)) {
+  if (databaseHasSequenceDefaults(creationDatabase)) {
     if (requiresDurableDefaultSave) capturedSession.beginDefaultRowCreation(id);
     const resolveIndex = position
       ? (state: ReturnType<typeof getState>) => {
@@ -287,7 +408,20 @@ export async function createRowAsync(
           return rowInsertionIndex(state, dbId, position.anchorRowId, position.placement);
         }
       : undefined;
-    const result = await createSequencedDatabaseRow(command, resolveIndex, position?.onStaged);
+    const result = await createSequencedDatabaseRow(
+      command,
+      resolveIndex,
+      position?.onStaged,
+      async () => {
+        const checked = await validateMediaDefaults();
+        if (!checked.ok) return checked.error;
+        if (
+          JSON.stringify(relationDefaultsForCreation(checked.state.pages[dbId]?.database, checked.properties)) !==
+          relationDefaultSnapshot
+        ) return t('database.defaultRelationChanged');
+        return null;
+      },
+    );
     if (!requiresDurableDefaultSave && !result.ok) return null;
     if (!result.ok && !capturedSession.getState().pages[id]) {
       if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
@@ -300,7 +434,17 @@ export async function createRowAsync(
     if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
   } else {
     if (requiresDurableDefaultSave) {
-      const result = await capturedSession.applyDefaultRelationBatch(id, [command], currentState, [], position?.onStaged);
+      const result = await capturedSession.applyDefaultRelationBatch(
+        id,
+        [command],
+        creationState,
+        [],
+        position?.onStaged,
+        async () => {
+          const checked = await validateMediaDefaults(true);
+          return checked.ok ? null : checked.error;
+        },
+      );
       if (!result.ok) {
         if (result.staged) {
           const pageSignature = createdRowSignature(capturedSession, id);

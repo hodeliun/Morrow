@@ -40,10 +40,18 @@ import { planPropertyConversion, previewPropertyConversion } from '../../../core
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { inspectInverseRelation } from '../../../core/relations';
 import { isEffectivelyTrashed, livePages } from '../../../core/tree';
+import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../../core/vaultFiles';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { confirmAction, toast } from '../../ui';
-import { getSession, runAll, useWorkspace } from '../../workspace';
+import {
+  getSession,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  runAll,
+  subscribeWorkspaceSession,
+  useWorkspace,
+} from '../../workspace';
 import { Popover } from '../Popover';
 import { Select } from '../Select';
 import { Switch } from '../primitives';
@@ -66,7 +74,7 @@ import {
   withCurrentCatalogOption,
 } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
-import { DraftInput } from './PropertyValue';
+import { DraftInput, VaultFilePicker } from './PropertyValue';
 import { FormulaEditor, MAX_FORMULA_LENGTH } from './FormulaEditor';
 import { bindFormulaReferences } from '../../../core/formulaBindings';
 import { adjustFormulaBindings } from './formulaEditorModel';
@@ -1187,6 +1195,8 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
   'duration',
   'select',
   'multiSelect',
+  'file',
+  'image',
   'relation',
 ]);
 
@@ -1206,7 +1216,11 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         ...(prop.defaultFormula !== undefined ? ['formula' as const] : []),
         'relation' as const,
       ]
-    : ['literal' as const, 'formula' as const, ...(prop.type === 'number' ? ['sequence' as const] : [])];
+    : [
+        'literal' as const,
+        ...(supportsCalculated ? ['formula' as const] : []),
+        ...(prop.type === 'number' ? ['sequence' as const] : []),
+      ];
   const modes = [
     'manual',
     ...(supportsDefault ? ['default'] : []),
@@ -1397,6 +1411,10 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
       return { ...current, defaultValue: next };
     });
   const label = t('database.defaultValue');
+
+  if (isVaultFilePropType(prop.type)) {
+    return <RowDefaultFile dbId={dbId} prop={prop} label={label} />;
+  }
 
   if (prop.type === 'checkbox') {
     return (
@@ -1665,6 +1683,178 @@ function RowDefaultRelation({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
       </select>
       <small className="muted">{t('database.defaultRelationHelp')}</small>
     </label>
+  );
+}
+
+function RowDefaultFile({
+  dbId,
+  prop,
+  label,
+}: {
+  dbId: PageId;
+  prop: PropDef;
+  label: string;
+}) {
+  const state = useWorkspace();
+  const databasePage = state.pages[dbId];
+  const path = typeof prop.defaultValue === 'string' && prop.defaultValue ? prop.defaultValue : null;
+  const [picker, setPicker] = useState<{
+    anchor: HTMLElement;
+    session: ReturnType<typeof getSession>;
+    generation: number;
+    instance: number;
+    databaseSnapshot: string;
+  } | null>(null);
+  const pickerInstance = useRef(0);
+  const choiceAttempt = useRef(0);
+
+  const closePicker = () => {
+    pickerInstance.current += 1;
+    choiceAttempt.current += 1;
+    setPicker(null);
+  };
+
+  useEffect(() => () => {
+    pickerInstance.current += 1;
+    choiceAttempt.current += 1;
+  }, []);
+
+  useEffect(() => {
+    if (!picker) return;
+    const invalidateIfChanged = () => {
+      const currentDatabase = picker.session.getState().pages[dbId]?.database ?? null;
+      if (
+        pickerInstance.current === picker.instance &&
+        isCurrentWorkspaceSession(picker.session, picker.generation) && !picker.session.isClosed &&
+        JSON.stringify(currentDatabase) === picker.databaseSnapshot
+      ) return;
+      pickerInstance.current += 1;
+      choiceAttempt.current += 1;
+      setPicker(null);
+    };
+    const unsubscribeSession = picker.session.subscribe(invalidateIfChanged);
+    const unsubscribeClose = picker.session.onClose(invalidateIfChanged);
+    const unsubscribeWorkspace = subscribeWorkspaceSession(invalidateIfChanged);
+    invalidateIfChanged();
+    return () => {
+      unsubscribeSession();
+      unsubscribeClose();
+      unsubscribeWorkspace();
+    };
+  }, [dbId, picker]);
+
+  const chooseDefault = async (nextPath: string | null): Promise<boolean> => {
+    const openPicker = picker;
+    if (!openPicker) return false;
+    const attempt = ++choiceAttempt.current;
+    const { session, generation } = openPicker;
+    const isPickerCurrent = () =>
+      pickerInstance.current === openPicker.instance && choiceAttempt.current === attempt &&
+      isCurrentWorkspaceSession(session, generation) && !session.isClosed && openPicker.anchor.isConnected;
+    const isCurrent = () => isCurrentWorkspaceSession(session, generation) && !session.isClosed;
+    const databaseAvailable = () => {
+      const currentState = session.getState();
+      const currentPage = currentState.pages[dbId];
+      return Boolean(
+        currentPage && currentPage.kind === 'database' && currentPage.database &&
+          !currentPage.encrypted && !session.unreadable.has(dbId) &&
+          !session.protectedReasons.has(dbId) && !isEffectivelyTrashed(currentState.pages, dbId) &&
+          JSON.stringify(currentPage.database) === openPicker.databaseSnapshot,
+      );
+    };
+
+    if (!isPickerCurrent()) return false;
+    if (!databaseAvailable()) {
+      toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+      return false;
+    }
+
+    let checkedPath: string | null = null;
+    if (nextPath !== null) {
+      const checked = validateVaultFilePath(nextPath);
+      if (!checked.ok || checked.value !== nextPath) {
+        toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
+        return false;
+      }
+      checkedPath = checked.value;
+      const regularFiles = await session.listRegularVaultFiles([checked.value]);
+      if (!isPickerCurrent()) return false;
+      if (!isCurrent() || !databaseAvailable()) {
+        toast(t('database.defaultFileChanged'), { tone: 'error' });
+        return false;
+      }
+      if (!regularFiles.has(checked.value)) {
+        toast(t('database.defaultFileMissing', { name: prop.name, path: checkedPath }), { tone: 'error' });
+        return false;
+      }
+      if (prop.type === 'image' && !isVaultImageFile(checked.value)) {
+        toast(t('database.invalidVaultImage', { name: prop.name }), { tone: 'error' });
+        return false;
+      }
+    }
+
+    if (!isPickerCurrent()) return false;
+    const currentProperty = session.getState().pages[dbId]?.database?.properties.find(
+      (candidate) => candidate.id === prop.id,
+    );
+    if (!currentProperty || currentProperty.type !== prop.type || !databaseAvailable()) {
+      toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+      return false;
+    }
+    const saved = updateProp(dbId, prop.id, (current) => {
+      if (checkedPath === null) {
+        const { defaultValue: _defaultValue, ...rest } = current;
+        return rest;
+      }
+      return { ...current, fillMode: 'default', defaultValue: checkedPath };
+    });
+    if (!saved) {
+      toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+      return false;
+    }
+    return true;
+  };
+
+  return (
+    <div className="field">
+      <span>{label}</span>
+      <button
+        type="button"
+        className="prop-select"
+        data-action="prop-default-file"
+        data-file-path={path ?? ''}
+        aria-label={`${label}: ${path ?? t('database.empty')}`}
+        title={path ?? label}
+        onClick={(event) => {
+          const session = getSession();
+          const instance = ++pickerInstance.current;
+          choiceAttempt.current += 1;
+          setPicker({
+            anchor: event.currentTarget,
+            session,
+            generation: getWorkspaceSessionGeneration(),
+            instance,
+            databaseSnapshot: JSON.stringify(session.getState().pages[dbId]?.database ?? null),
+          });
+        }}
+      >
+        {path ? vaultFileLabel(path) : t('database.empty')}
+      </button>
+      {picker && databasePage && (
+        <VaultFilePicker
+          prop={prop}
+          row={databasePage}
+          value={path}
+          anchor={picker.anchor}
+          targetSession={picker.session}
+          targetGeneration={picker.generation}
+          allowUpload={false}
+          showThumbnails={false}
+          onChoose={chooseDefault}
+          onClose={closePicker}
+        />
+      )}
+    </div>
   );
 }
 

@@ -49,6 +49,7 @@ import type { PageId } from '../core/model';
 import { isEffectivelyTrashed } from '../core/tree';
 import {
   createPage,
+  createPageAsync,
   createTemplatesPage,
   duplicatePage,
   exportAllMarkdown,
@@ -239,7 +240,7 @@ export const ACTIONS: Action[] = [
     shortcut: 'Alt+Shift+N',
     keywords: 'child nested',
     enabled: onLivePage,
-    run: ({ pageId }) => pageId && createPage({ parentId: pageId }),
+    run: ({ pageId }) => pageId && void createPageAsync({ parentId: pageId }),
   },
   {
     id: 'page.newDatabase',

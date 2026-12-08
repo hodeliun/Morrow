@@ -4,7 +4,7 @@ import type { ContactPropType } from '../../../core/contacts';
 import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
 import { Check, ExternalLink, FileText, Image as ImageIcon, Mail, Paperclip, Pencil, Phone, Plus, Upload, X } from 'lucide-react';
 import type { CompositionEvent as ReactCompositionEvent } from 'react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CELL_EDIT_START_EVENT,
   isImeComposingEvent,
@@ -38,7 +38,14 @@ import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../.
 import { openPage } from '../../router';
 import { fileUrl, openVaultFile, resolveVaultFileInfo, storeFiles, type VaultFileResolution } from '../../platform/attachments';
 import { pickFiles } from '../../platform/files';
-import { getSession, propertyChangeCount, stepProperties, useWorkspace } from '../../workspace';
+import {
+  getSession,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  propertyChangeCount,
+  stepProperties,
+  useWorkspace,
+} from '../../workspace';
 import { PageIcon } from '../Sidebar';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
@@ -1594,50 +1601,79 @@ function VaultFileCell({
   );
 }
 
-function VaultPickerThumb({ file }: { file: FileMeta }) {
+function VaultPickerThumb({
+  file,
+  targetSession,
+  loadPreview = true,
+}: {
+  file: FileMeta;
+  targetSession?: ReturnType<typeof getSession>;
+  loadPreview?: boolean;
+}) {
   const [url, setUrl] = useState<string | null>(null);
   const isImage = isVaultImageFile(file.id, file.type);
   useEffect(() => {
-    if (!isImage) return;
+    if (!isImage || !loadPreview) return;
     let live = true;
-    void fileUrl(file.id).then((next) => {
+    void fileUrl(file.id, targetSession).then((next) => {
       if (live) setUrl(next);
     });
     return () => {
       live = false;
     };
-  }, [file.id, isImage]);
+  }, [file.id, isImage, loadPreview, targetSession]);
+  if (!loadPreview) return isImage ? <ImageIcon size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />;
   if (isImage && url) {
     return <img className="prop-file-thumb" src={url} alt="" loading="lazy" draggable={false} />;
   }
   return isImage ? <ImageIcon size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />;
 }
 
-function VaultFilePicker({
+export function VaultFilePicker({
   prop,
   row,
   value,
   anchor,
   onClose,
+  onChoose,
+  allowUpload = true,
+  targetSession,
+  targetGeneration,
+  showThumbnails = true,
 }: {
   prop: PropDef;
   row: PageMeta;
   value: string | null;
   anchor: HTMLElement;
   onClose: () => void;
+  onChoose?: (path: string | null) => boolean | void | Promise<boolean | void>;
+  allowUpload?: boolean;
+  targetSession?: ReturnType<typeof getSession>;
+  targetGeneration?: number;
+  showThumbnails?: boolean;
 }) {
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<FileMeta[]>([]);
+  const session = targetSession ?? getSession();
+  const generation = targetGeneration ?? getWorkspaceSessionGeneration();
+  const choiceRevision = useRef(0);
+  useEffect(() => () => {
+    choiceRevision.current += 1;
+  }, []);
+  const isCurrent = useCallback(
+    () => isCurrentWorkspaceSession(session, generation) && !session.isClosed,
+    [session, generation],
+  );
 
   useEffect(() => {
     let live = true;
-    const session = getSession();
+    if (!isCurrent()) return () => { live = false; };
     const refresh = () => {
       void session
         .listVaultFiles()
         .catch(() => [])
         .then((list) => {
-          if (live) setFiles(list);
+          if (live && isCurrent()) setFiles(list);
         });
     };
     refresh();
@@ -1646,7 +1682,7 @@ function VaultFilePicker({
       live = false;
       unsubscribe();
     };
-  }, []);
+  }, [session, isCurrent]);
 
   const candidates = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -1661,24 +1697,44 @@ function VaultFilePicker({
       );
   }, [files, prop.type, query]);
 
-  const choose = (path: string | null) => {
+  const close = () => {
+    choiceRevision.current += 1;
+    onClose();
+  };
+
+  const choose = async (path: string | null) => {
+    const revision = ++choiceRevision.current;
+    const anchorConnected = () => !(anchor instanceof HTMLElement) || anchor.isConnected;
+    if (!isCurrent() || !anchorConnected()) {
+      close();
+      return;
+    }
     if (path !== null) {
       const checked = validateVaultFilePath(path);
       if (!checked.ok) {
         toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
         return;
       }
-      setValue(row.id, prop.id, checked.value);
+      if (onChoose) {
+        if ((await onChoose(checked.value)) === false) return;
+        if (choiceRevision.current !== revision || !isCurrent() || !anchorConnected()) return;
+      } else {
+        setValue(row.id, prop.id, checked.value);
+      }
+    } else if (onChoose) {
+      if ((await onChoose(null)) === false) return;
+      if (choiceRevision.current !== revision || !isCurrent() || !anchorConnected()) return;
     } else {
       setValue(row.id, prop.id, null);
     }
-    onClose();
+    if (choiceRevision.current !== revision || !isCurrent() || !anchorConnected()) return;
+    close();
   };
 
   return (
     <Popover
       anchor={anchor}
-      onClose={onClose}
+      onClose={close}
       label={prop.type === 'image' ? t('database.chooseImage') : t('database.chooseFile')}
       className="option-picker db-file-picker"
     >
@@ -1693,7 +1749,7 @@ function VaultFilePicker({
         onKeyDown={(event) => {
           if (event.key !== 'Enter') return;
           event.preventDefault();
-          if (candidates[0]) choose(candidates[0].id);
+          if (candidates[0]) void choose(candidates[0].id);
         }}
       />
       <ul className="option-list" role="listbox">
@@ -1705,9 +1761,9 @@ function VaultFilePicker({
               aria-selected={value === file.id}
               data-file-option={file.id}
               className="option-row"
-              onClick={() => choose(file.id)}
+              onClick={() => void choose(file.id)}
             >
-              <VaultPickerThumb file={file} />
+              <VaultPickerThumb file={file} targetSession={session} loadPreview={showThumbnails} />
               <span className="db-file-option-meta">
                 <span>{file.name}</span>
                 <span className="db-file-option-path">{file.id}</span>
@@ -1719,25 +1775,27 @@ function VaultFilePicker({
         {candidates.length === 0 && <li className="muted small">{t('database.noVaultFilesMatch')}</li>}
       </ul>
       <div className="popover-actions">
-        <button
-          type="button"
-          className="button small"
-          data-action="file-upload"
-          onClick={() =>
-            void pickFiles(prop.type === 'image' ? 'image/*' : '*', false).then(async (picked) => {
-              const [stored] = await storeFiles(picked, row.id);
-              if (stored) choose(stored.id);
-            })
-          }
-        >
-          <Upload size={13} /> {t('database.uploadVaultFile')}
-        </button>
+        {allowUpload && (
+          <button
+            type="button"
+            className="button small"
+            data-action="file-upload"
+            onClick={() =>
+              void pickFiles(prop.type === 'image' ? 'image/*' : '*', false).then(async (picked) => {
+                const [stored] = await storeFiles(picked, row.id);
+                if (stored) void choose(stored.id);
+              })
+            }
+          >
+            <Upload size={13} /> {t('database.uploadVaultFile')}
+          </button>
+        )}
         {value && (
           <button
             type="button"
             className="button small"
             data-action="file-clear"
-            onClick={() => choose(null)}
+            onClick={() => void choose(null)}
           >
             <X size={13} /> {t('database.clear')}
           </button>

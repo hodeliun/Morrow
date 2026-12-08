@@ -1,10 +1,11 @@
 import type { VaultScan } from '../../core/vault/load';
-import { encodePathForUrl } from '../../core/vault/paths';
+import { basename, dirname, encodePathForUrl, isPageFile } from '../../core/vault/paths';
+import { validateVaultFilePath } from '../../core/vaultFiles';
 import type { VaultOp, VaultOpResult } from '../../core/vault/plan';
 import type { VaultBridge, VaultChange } from '../../storage/vaultBridge';
 import { useEffect, useState } from 'react';
 import { desktop, nativeFileUrl } from './desktop';
-import type { DesktopVaultApi } from './desktop';
+import type { DesktopVaultApi, VaultFilePage } from './desktop';
 
 // the vault as the desktop shell exposes it, every call goes through the shell's path checks
 export function desktopVaultBridge(api: DesktopVaultApi, root: string): VaultBridge {
@@ -23,9 +24,56 @@ export function desktopVaultBridge(api: DesktopVaultApi, root: string): VaultBri
       : {}),
     exists: (path) => api.exists(path),
     listFiles: (dir) => api.list(dir),
+    listRegularFiles: (paths) => listRegularFilesByMetadata(api, paths),
     onChange: (listener) => api.onChanges((changes) => listener(changes as VaultChange[])),
     fileUrl: (path) => nativeFileUrl('vault', encodePathForUrl(path)),
   };
+}
+
+async function listRegularFilesByMetadata(
+  api: DesktopVaultApi,
+  requestedPaths: readonly string[],
+): Promise<readonly string[]> {
+  const generation = api.currentGeneration?.() ?? null;
+  if (generation === null || !Number.isSafeInteger(generation) || generation < 0) return [];
+
+  const groups = new Map<string, Map<string, string>>();
+  for (const path of new Set(requestedPaths)) {
+    const checked = validateVaultFilePath(path);
+    if (!checked.ok || checked.value !== path || isPageFile(path)) continue;
+    const directory = dirname(path);
+    const names = groups.get(directory) ?? new Map<string, string>();
+    names.set(basename(path), path);
+    groups.set(directory, names);
+  }
+
+  const regular = new Set<string>();
+  for (const [directory, names] of groups) {
+    let cursor: string | null = null;
+    const seenCursors = new Set<string>();
+    const resolvedInDirectory = new Set<string>();
+    for (let pageCount = 0; pageCount < 1000; pageCount++) {
+      const page: VaultFilePage | null = await api.listFilesPage(directory, cursor, 500).catch(() => null);
+      if (
+        !page || page.generation !== generation || api.currentGeneration?.() !== generation ||
+        (page.status !== 'ready' && page.status !== 'empty')
+      ) return [];
+      for (const entry of page.entries) {
+        const expected = names.get(entry.name);
+        if (!expected || entry.path !== expected) continue;
+        resolvedInDirectory.add(expected);
+        if (entry.kind === 'file') {
+          regular.add(expected);
+        }
+      }
+      if (resolvedInDirectory.size >= names.size || page.nextCursor === null) break;
+      if (seenCursors.has(page.nextCursor)) return [];
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
+      if (pageCount === 999) return [];
+    }
+  }
+  return api.currentGeneration?.() === generation ? [...regular] : [];
 }
 
 export function vaultName(root: string): string {

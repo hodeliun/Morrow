@@ -110,6 +110,8 @@ export interface WorkspaceRepository {
   listFiles(): Promise<FileMeta[]>;
   listVaultFiles?(): Promise<FileMeta[]>;
   hasVaultFile?(id: FileId): Promise<boolean>;
+  /** Metadata-only regular-file probe. Implementations must not read file contents. */
+  listRegularVaultFiles?(ids: readonly FileId[]): Promise<readonly FileId[]>;
   onFilesChange?(listener: () => void): () => void;
   deleteFiles(ids: FileId[]): Promise<void>;
   listSnapshots(pageId: PageId): Promise<Snapshot[]>;
@@ -229,6 +231,13 @@ class IndexedDbRepository implements WorkspaceRepository {
       cursor = await cursor.continue();
     }
     return metas;
+  }
+
+  async listRegularVaultFiles(ids: readonly FileId[]): Promise<readonly FileId[]> {
+    const tx = this.db.transaction('files', 'readonly');
+    const found = await Promise.all(ids.map(async (id) => (await tx.store.getKey(id)) === id ? id : null));
+    await tx.done;
+    return found.filter((id): id is FileId => id !== null);
   }
 
   async deleteFiles(ids: FileId[]): Promise<void> {

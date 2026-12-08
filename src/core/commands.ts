@@ -919,6 +919,14 @@ function createPage(
       }
       const hasFormula = Boolean(prop.defaultFormula);
       if (
+        isVaultFilePropType(prop.type) &&
+        (hasFormula || (Object.hasOwn(prop, 'defaultValue') && !isBlankDefaultValue(prop.defaultValue)))
+      ) {
+        return fail(
+          `Default for ${prop.name}: file and image references must be checked against vault metadata before creating rows.`,
+        );
+      }
+      if (
         prop.type === 'relation' && prop.inversePropertyId &&
         (hasFormula || (Object.hasOwn(prop, 'defaultValue') && !isBlankDefaultValue(prop.defaultValue)))
       ) {

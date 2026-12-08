@@ -465,6 +465,7 @@ export async function createSequencedDatabaseRow(
   command: Extract<Command, { type: 'page.create' }>,
   resolveIndex?: (state: WorkspaceState) => number | null,
   onStaged?: (rowId: PageId) => void,
+  validateBeforeStage?: () => Promise<string | null>,
 ): Promise<Result<PageId>> {
   const capturedSession = getSession();
   const generation = sessionGeneration;
@@ -475,6 +476,14 @@ export async function createSequencedDatabaseRow(
   const guardedOnStaged = onStaged
     ? (rowId: PageId) => { if (isCurrent()) onStaged(rowId); }
     : undefined;
+  const guardedValidateBeforeStage = validateBeforeStage
+    ? async () => {
+        if (!isCurrent() || capturedSession.isClosed) return 'The workspace changed before the row could be created.';
+        const error = await validateBeforeStage();
+        if (!isCurrent() || capturedSession.isClosed) return 'The workspace changed while the row was being checked.';
+        return error;
+      }
+    : undefined;
   const result = await capturedSession.createSequencedDatabaseRow(
     command,
     (before, after) => {
@@ -482,6 +491,7 @@ export async function createSequencedDatabaseRow(
     },
     guardedResolveIndex,
     guardedOnStaged,
+    guardedValidateBeforeStage,
   );
   if (!isCurrent()) return { ok: false, error: 'The workspace changed while creating the row. Reopen it and retry.' };
   if (!result.ok) toast(result.error, { tone: 'error' });

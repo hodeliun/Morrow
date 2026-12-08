@@ -33,6 +33,8 @@ export interface VaultBridge {
   replaceFile?(path: string, data: ArrayBuffer): Promise<void>;
   exists(path: string): Promise<boolean>;
   listFiles(dir: string): Promise<VaultFileInfo[]>;
+  /** Returns paths proven to be regular vault files using metadata only. */
+  listRegularFiles?(paths: readonly string[]): Promise<readonly string[]>;
   onChange(listener: (changes: VaultChange[]) => void): () => void;
   fileUrl(path: string): string | null;
 }

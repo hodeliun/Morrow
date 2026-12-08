@@ -214,6 +214,10 @@ export class MemoryVault implements VaultBridge {
       }));
   }
 
+  async listRegularFiles(paths: readonly string[]): Promise<readonly string[]> {
+    return paths.filter((path) => this.files.has(path) && !this.dirs.has(path) && !isPageFile(path));
+  }
+
   onChange(listener: (changes: VaultChange[]) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

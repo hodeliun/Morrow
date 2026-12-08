@@ -51,6 +51,7 @@ import { normalizeExtra } from '../core/vault/frontmatter';
 import { sameValue } from '../core/vault/pageFile';
 import type { BackupFile } from '../core/portability';
 import { childrenOf, descendantsOf, isEffectivelyTrashed, livePages } from '../core/tree';
+import { isVaultFilePropType } from '../core/vaultFiles';
 import { commitEditors } from './editor/commits';
 import { storeFiles } from './platform/attachments';
 import { desktop } from './platform/desktop';
@@ -63,6 +64,7 @@ import type { PaneId } from './tabs';
 import { dateLocale, t } from './i18n';
 import { confirmAction, setUi, toast } from './ui';
 import { getSession, getState, getWorkspaceSessionGeneration, run, runAll, runTemplateBatch } from './workspace';
+import { createRowAsync } from './components/database/data';
 
 export function expandPage(id: PageId | null): void {
   if (!id) return;
@@ -88,6 +90,33 @@ export function createPage(
     ...(options.index !== undefined ? { index: options.index } : {}),
   });
   if (!result.ok) return null;
+  expandPage(parentId);
+  if (options.open !== false) {
+    setUi({ focusTitle: id, mobileSidebar: false });
+    openPage(id);
+  }
+  return id;
+}
+
+/** Async entry point for real UI menus that may create a row with file/image defaults. */
+export async function createPageAsync(
+  options: { parentId?: PageId | null; title?: string; index?: number; open?: boolean; kind?: PageKind } = {},
+): Promise<PageId | null> {
+  const parentId = options.parentId ?? null;
+  const kind = options.kind ?? 'page';
+  const database = parentId ? getState().pages[parentId]?.database : undefined;
+  const hasMediaDefault = database?.properties.some(
+    (property) => isVaultFilePropType(property.type) && property.fillMode === 'default' &&
+      (Boolean(property.defaultFormula) ||
+        (Object.hasOwn(property, 'defaultValue') && property.defaultValue !== null && property.defaultValue !== '')),
+  ) ?? false;
+  if (!hasMediaDefault) return createPage(options);
+  if (kind !== 'page' || options.index !== undefined) {
+    toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+    return null;
+  }
+  const id = await createRowAsync(parentId!, {}, options.title ?? '', newId());
+  if (!id) return null;
   expandPage(parentId);
   if (options.open !== false) {
     setUi({ focusTitle: id, mobileSidebar: false });
