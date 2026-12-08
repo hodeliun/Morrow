@@ -31,6 +31,7 @@ export interface SaveQueueOptions {
 export class SaveQueue {
   private readonly dirtyPages = new Set<PageId>();
   private readonly dirtyDocs = new Set<PageId>();
+  private readonly dirtyFileRetargets = new Set<PageId>();
   private readonly removed = new Set<PageId>();
   private readonly checkPages = new Set<PageId>();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -110,7 +111,10 @@ export class SaveQueue {
   }
 
   hasPending(): boolean {
-    return this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0 || this.inFlight !== null;
+    return (
+      this.dirtyPages.size + this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0 ||
+      this.inFlight !== null
+    );
   }
 
   get failedBeforeMutation(): boolean {
@@ -120,9 +124,13 @@ export class SaveQueue {
   /** Drop an isolated staged batch only when its guarded preflight failed before any mutation. */
   discardPreMutationConflict(): boolean {
     if (
-      this.inFlight !== null || this.writing.size > 0 || !this.failedBeforeMutation ||
+      this.inFlight !== null ||
+      this.writing.size > 0 ||
+      this.dirtyFileRetargets.size > 0 ||
+      !this.failedBeforeMutation ||
       this.current.errorCode !== 'save-conflict'
-    ) return false;
+    )
+      return false;
     this.clearTimer();
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
@@ -144,7 +152,8 @@ export class SaveQueue {
 
   private hasNonQuietPendingChanges(): boolean {
     return (
-      this.dirtyDocs.size + this.removed.size > 0 || [...this.dirtyPages].some((id) => !this.quiet.has(id))
+      this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0 ||
+      [...this.dirtyPages].some((id) => !this.quiet.has(id))
     );
   }
 
@@ -181,8 +190,20 @@ export class SaveQueue {
       this.removed.add(id);
       this.dirtyPages.delete(id);
       this.dirtyDocs.delete(id);
+      this.dirtyFileRetargets.delete(id);
     }
     if (!this.hasPending()) return;
+    if (this.current.state !== 'error') this.setStatus({ ...this.current, state: 'pending' });
+    this.schedule(this.current.state === 'error' ? this.retryDelay() : this.delayMs);
+  }
+
+  // File-reference retargets need a save but are not user edits. External changes can be accepted and
+  // incorporated before retrying the retarget.
+  enqueueFileRetargets(ids: readonly PageId[]): void {
+    if (this.disposed || ids.length === 0) return;
+    for (const id of ids) this.dirtyFileRetargets.add(id);
+    this.retryBlocked = false;
+    this.lastFailureBeforeMutation = false;
     if (this.current.state !== 'error') this.setStatus({ ...this.current, state: 'pending' });
     this.schedule(this.current.state === 'error' ? this.retryDelay() : this.delayMs);
   }
@@ -191,7 +212,7 @@ export class SaveQueue {
   async flush(): Promise<boolean> {
     this.clearTimer();
     while (this.inFlight) await this.inFlight;
-    if (this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0) {
+    if (this.dirtyPages.size + this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0) {
       this.inFlight = this.writeOnce();
       await this.inFlight;
     }
@@ -207,17 +228,23 @@ export class SaveQueue {
   private async writeOnce(): Promise<void> {
     const pages = [...this.dirtyPages];
     const docs = [...this.dirtyDocs];
+    const fileRetargets = [...this.dirtyFileRetargets];
     const removed = [...this.removed];
     const checkPages = [...this.checkPages];
     const rowMoveRecovery = this.rowMoveRecovery;
     this.rowMoveRecovery = null;
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
+    this.dirtyFileRetargets.clear();
     this.removed.clear();
     this.checkPages.clear();
     const quietPages = new Set(pages.filter((id) => this.quiet.has(id)));
     const quietOnly =
-      pages.length > 0 && docs.length === 0 && removed.length === 0 && quietPages.size === pages.length;
+      pages.length > 0 &&
+      docs.length === 0 &&
+      fileRetargets.length === 0 &&
+      removed.length === 0 &&
+      quietPages.size === pages.length;
     this.quiet.clear();
     this.writing = new Set([...pages, ...docs, ...removed]);
     const writtenBatch: { value: WriteBatch | null; revision: number } = {
@@ -236,6 +263,7 @@ export class SaveQueue {
           pages: [],
           docs: [],
           removed: [],
+          ...(fileRetargets.length > 0 ? { fileRetargets } : {}),
           quietPageIds: [...quietPages].filter((id) => state.pages[id]),
           ...(checkPages.length > 0 ? { checkPages } : {}),
           ...(rowMoveRecovery ? { rowMoveRecovery } : {}),
@@ -264,7 +292,8 @@ export class SaveQueue {
       this.committedRevisionClock = Math.max(this.committedRevisionClock, writtenBatch.revision);
       this.writing.clear();
       this.inFlight = null;
-      const more = this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0;
+      const more =
+        this.dirtyPages.size + this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0;
       const moreReal = this.hasNonQuietPendingChanges();
       if (!quietOnly || this.current.state === 'error')
         this.setStatus({
@@ -282,6 +311,7 @@ export class SaveQueue {
       for (const id of checkPages) this.checkPages.add(id);
       if (rowMoveRecovery) this.rowMoveRecovery ??= rowMoveRecovery;
       for (const id of docs) if (!this.removed.has(id)) this.dirtyDocs.add(id);
+      for (const id of fileRetargets) if (!this.removed.has(id)) this.dirtyFileRetargets.add(id);
       for (const id of removed) this.removed.add(id);
       for (const id of pages) {
         if (this.removed.has(id)) {

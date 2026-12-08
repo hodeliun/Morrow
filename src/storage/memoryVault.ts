@@ -2,7 +2,13 @@
 import type { VaultScan } from '../core/vault/load';
 import { dirname, isHiddenPath, isPageFile, MORROW_DIR } from '../core/vault/paths';
 import type { VaultOp, VaultOpGuard, VaultOpResult } from '../core/vault/plan';
-import type { VaultBridge, VaultChange, VaultFileInfo } from './vaultBridge';
+import type {
+  VaultBridge,
+  VaultCatalogFileVersion,
+  VaultChange,
+  VaultFileInfo,
+  VaultFileRenameResult,
+} from './vaultBridge';
 
 export class MemoryVault implements VaultBridge {
   readonly root = '/vault';
@@ -10,9 +16,11 @@ export class MemoryVault implements VaultBridge {
   readonly dirs = new Set<string>();
   readonly trashed: string[] = [];
   private readonly modifiedAt = new Map<string, number>();
+  private readonly identities = new Map<string, string>();
   private listeners = new Set<(changes: VaultChange[]) => void>();
   // real time, so files the tests change look newer than what morrow wrote, as they would on disk
   private clock = Date.now();
+  private nextIdentity = 0;
 
   constructor(initial: Record<string, string> = {}) {
     for (const [path, text] of Object.entries(initial)) this.put(path, text);
@@ -21,6 +29,7 @@ export class MemoryVault implements VaultBridge {
   private put(path: string, data: string | ArrayBuffer, mtime = this.clock): void {
     this.files.set(path, data);
     this.modifiedAt.set(path, mtime);
+    if (!this.identities.has(path)) this.identities.set(path, `memory:${++this.nextIdentity}`);
     for (let dir = dirname(path); dir; dir = dirname(dir)) this.dirs.add(dir);
   }
 
@@ -128,16 +137,22 @@ export class MemoryVault implements VaultBridge {
         if (isFile) {
           const data = this.files.get(op.from)!;
           const mtime = this.modifiedAt.get(op.from) ?? this.clock;
+          const identity = this.identities.get(op.from);
           this.files.delete(op.from);
           this.modifiedAt.delete(op.from);
+          this.identities.delete(op.from);
           this.put(op.to, data, mtime);
+          if (identity) this.identities.set(op.to, identity);
         } else {
           for (const [path, data] of [...this.files]) {
             if (!path.startsWith(`${op.from}/`)) continue;
             const mtime = this.modifiedAt.get(path) ?? this.clock;
+            const identity = this.identities.get(path);
             this.files.delete(path);
             this.modifiedAt.delete(path);
+            this.identities.delete(path);
             this.put(op.to + path.slice(op.from.length), data, mtime);
+            if (identity) this.identities.set(op.to + path.slice(op.from.length), identity);
           }
           for (const dir of [...this.dirs]) {
             if (dir === op.from || dir.startsWith(`${op.from}/`)) {
@@ -152,6 +167,7 @@ export class MemoryVault implements VaultBridge {
       case 'remove':
         if (this.files.delete(op.path)) {
           this.modifiedAt.delete(op.path);
+          this.identities.delete(op.path);
           this.trashed.push(op.path);
         }
         return { ok: true };
@@ -162,6 +178,7 @@ export class MemoryVault implements VaultBridge {
         }
         this.files.delete(op.path);
         this.modifiedAt.delete(op.path);
+        this.identities.delete(op.path);
         return { ok: true };
       case 'rmdir': {
         const busy = [...this.files.keys(), ...this.dirs].some((path) => path.startsWith(`${op.path}/`));
@@ -204,6 +221,16 @@ export class MemoryVault implements VaultBridge {
     return this.files.has(path) || this.dirs.has(path);
   }
 
+  async fileVersion(path: string): Promise<VaultCatalogFileVersion | null> {
+    const data = this.files.get(path);
+    if (data === undefined) return null;
+    return {
+      size: typeof data === 'string' ? new TextEncoder().encode(data).byteLength : data.byteLength,
+      modified: this.modifiedAt.get(path) ?? null,
+      identity: this.identities.get(path) ?? null,
+    };
+  }
+
   async listFiles(dir: string): Promise<VaultFileInfo[]> {
     return [...this.files]
       .filter(([path]) => path.startsWith(`${dir}/`))
@@ -216,6 +243,32 @@ export class MemoryVault implements VaultBridge {
 
   async listRegularFiles(paths: readonly string[]): Promise<readonly string[]> {
     return paths.filter((path) => this.files.has(path) && !this.dirs.has(path) && !isPageFile(path));
+  }
+
+  async renameCatalogFile(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+  ): Promise<VaultFileRenameResult> {
+    const result = (status: VaultFileRenameResult['status'], nextPath: string | null = null) => ({
+      generation,
+      status,
+      path: nextPath,
+    });
+    const data = this.files.get(path);
+    if (data === undefined) return result('notFound');
+    const size = typeof data === 'string' ? new TextEncoder().encode(data).byteLength : data.byteLength;
+    if (
+      expected.size !== size ||
+      expected.modified !== (this.modifiedAt.get(path) ?? null) ||
+      !expected.identity || expected.identity !== (this.identities.get(path) ?? null)
+    )
+      return result('stale');
+    const to = [dirname(path), name].filter(Boolean).join('/');
+    if (this.files.has(to) || this.dirs.has(to)) return result('exists');
+    const [applied] = await this.apply([{ op: 'rename', from: path, to }]);
+    return applied?.ok ? result('renamed', to) : result('failed');
   }
 
   onChange(listener: (changes: VaultChange[]) => void): () => void {
@@ -235,6 +288,7 @@ export class MemoryVault implements VaultBridge {
       if (text === null) {
         this.files.delete(path);
         this.modifiedAt.delete(path);
+        this.identities.delete(path);
       } else this.put(path, text, this.clock);
       // files other than pages are only named, as the watcher does
       if (isPageFile(path)) reported.push({ path, text, mtime: this.clock, birthtime: this.clock });

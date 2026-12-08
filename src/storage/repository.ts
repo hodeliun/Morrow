@@ -12,12 +12,15 @@ import type {
 } from '../core/vault/frontmatter';
 import { errorMessage, fail, ok } from '../core/result';
 import type { AttachmentLayout } from '../core/vault/paths';
+import type { VaultCatalogFileVersion } from './vaultBridge';
 import type { Result } from '../core/result';
 
 export interface WriteBatch {
   pages: PageMeta[];
   docs: Array<{ id: PageId; doc: DocNode }>;
   removed: PageId[];
+  /** Pages whose file references must be rewritten after a resource was renamed. */
+  fileRetargets?: PageId[];
   /** Pages whose only queued change is navigation metadata such as lastOpenedAt. */
   quietPageIds?: PageId[];
   /** Pages that must remain unchanged on disk while applying related row edits. */
@@ -119,6 +122,14 @@ export interface WorkspaceRepository {
   putFiles(files: StoredFile[], place?: FilePlace): Promise<FileMeta[]>;
   // where a file is now, for one whose folder was renamed along with a page since it was read
   currentFileId?(id: FileId): FileId;
+  /** Renames one catalog-listed regular file and returns pages whose saved references need retargeting. */
+  renameVaultFile?(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+    state: WorkspaceState,
+  ): Promise<Result<{ path: string; affectedPages: PageId[] }>>;
   // writes new contents over a stored file, such as a pdf with highlights added. absent where storage can't
   replaceFile?(id: FileId, data: ArrayBuffer): Promise<void>;
   // a url the page can load the file from directly, null when it has to be read into memory

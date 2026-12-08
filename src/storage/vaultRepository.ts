@@ -101,7 +101,22 @@ import type {
   WorkspaceRepository,
   WriteBatch,
 } from './repository';
-import type { VaultBridge, VaultChange } from './vaultBridge';
+import type { VaultBridge, VaultCatalogFileVersion, VaultChange } from './vaultBridge';
+import {
+  classifyVaultResourceRename,
+  parseVaultResourceRenameJournal,
+  retargetVaultResourceRenameNote,
+  serializeVaultResourceRenameJournal,
+  vaultResourceCaseCollisionCouldMatch,
+  vaultResourceInventoryLookup,
+  vaultResourceRenameOriginalInventory,
+  VAULT_RESOURCE_RENAME_JOURNAL_PATH,
+} from './vaultResourceRenameRecovery';
+import type {
+  VaultResourceInventoryLookup,
+  VaultResourceRenameJournal,
+  VaultResourceRenameReference,
+} from './vaultResourceRenameRecovery';
 import {
   classifySimpleRowMoveStage,
   expectedSimpleRowMoveAfterText,
@@ -118,6 +133,8 @@ interface RenderedPage {
   source: PageSource | null;
   linksChange?: boolean;
 }
+
+type VaultFileLookup = VaultResourceInventoryLookup;
 
 interface SimpleRowMoveDiskState {
   sourceExists: boolean;
@@ -280,7 +297,7 @@ function pendingTargetsForSource(
 
   if (body !== null) {
     for (const span of markdownRetargetSpans(body)) {
-      if (span.kind === 'markdown') {
+      if (span.kind === 'markdown' || span.kind === 'image') {
         const destination = markdownHrefPath(span.raw);
         if (destination) sourceKeys.markdown.add(destination.path);
       } else if (span.target) {
@@ -383,6 +400,9 @@ export class VaultRepository implements WorkspaceRepository {
   private readonly pendingLinkRetargets = new Map<PageId, Map<string, PendingLinkRetarget>>();
   // pages whose attachment, cover or canvas file references still need to catch up after a partial save
   private readonly pendingFileRetargets = new Set<PageId>();
+  // original note path for pending file retargets whose note was moved before its rewrite completed
+  private readonly pendingFileRetargetBefore = new Map<PageId, { path: string; others: VaultFileLookup }>();
+  private pendingResourceRename: { journal: VaultResourceRenameJournal; text: string } | null = null;
   // when morrow last wrote each path, lower case. a page moved and rewritten is renamed first and written
   // after, and the file watcher can catch it in between, still holding the text from before the move. such
   // a file is older than morrow's write, so it is not taken for an edit made elsewhere
@@ -459,6 +479,7 @@ export class VaultRepository implements WorkspaceRepository {
   async load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>> {
     try {
       await this.recoverPendingSimpleRowMove();
+      await this.recoverPendingVaultResourceRename();
       const [scan, registryText, recentText] = await Promise.all([
         this.bridge.scan(),
         this.bridge.readText(REGISTRY_PATH),
@@ -545,6 +566,7 @@ export class VaultRepository implements WorkspaceRepository {
       ...batch.pages.map((page) => page.id),
       ...batch.docs.map((record) => record.id),
       ...batch.removed,
+      ...(batch.fileRetargets ?? []),
       ...(batch.snapshots ?? []).map((snapshot) => snapshot.pageId),
     ]);
     for (const id of touched) if (this.locked.has(id)) return this.protectionMessage(id);
@@ -569,6 +591,7 @@ export class VaultRepository implements WorkspaceRepository {
     }
 
     const removed = new Set(batch.removed.filter((id) => !state.pages[id]));
+    for (const id of batch.fileRetargets ?? []) this.pendingFileRetargets.add(id);
     const previous = new Map([...this.layout].filter(([id]) => !removed.has(id)));
     const next = placePages(state, previous, this.folderOnly, this.reserved);
     for (const id of this.locked) {
@@ -851,6 +874,8 @@ export class VaultRepository implements WorkspaceRepository {
       if (op.op === 'rename' && !isPageFile(op.from)) planned = withFolderMove(planned, op.from, op.to);
     const fileWas = (fileId: string) => movedPath(this.fileMoves, fileId);
     const fileAt = (fileId: string) => movedPath(planned, fileId);
+    const beforeResourceLookup = fileLookup(this.others);
+    const plannedResourceLookup = fileLookup([...this.others].map(fileAt));
 
     const oldTargets = linkTargets(previous);
     const newTargets = linkTargets(next);
@@ -1054,6 +1079,8 @@ export class VaultRepository implements WorkspaceRepository {
         (targetId, kind, destination) => rememberLinkRetarget(id, targetId, kind, destination),
         fileWas,
         fileAt,
+        beforeResourceLookup,
+        plannedResourceLookup,
       );
       if (rendered.linksChange) plannedFileRetargets.add(id);
       const text = rendered.text;
@@ -1222,6 +1249,8 @@ export class VaultRepository implements WorkspaceRepository {
         rowMoveJournal?.rowId,
       );
       if (rowMoveJournal && journalText) await this.completeSimpleRowMoveJournal(rowMoveJournal, journalText);
+      if (batch.fileRetargets?.length && this.pendingResourceRename)
+        await this.completePendingVaultResourceRename();
     } catch (error) {
       if (rowMoveJournal && journalText) {
         const unmoved = await this.isUnmovedSimpleRowMove(rowMoveJournal, journalText);
@@ -1243,7 +1272,10 @@ export class VaultRepository implements WorkspaceRepository {
     for (const id of nonQuietMetaChanged) this.pendingDatabaseChildren.delete(id);
     for (const id of removed) this.pendingDatabaseChildren.delete(id);
     for (const id of noOpPendingRetargets) this.pendingLinkRetargets.delete(id);
-    for (const id of noOpPendingFileRetargets) this.pendingFileRetargets.delete(id);
+    for (const id of noOpPendingFileRetargets) {
+      this.pendingFileRetargets.delete(id);
+      this.pendingFileRetargetBefore.delete(id);
+    }
     this.lastState = state;
     this.registryText = registry.workspace;
     if (!batch.rowMoveRecovery) this.recentText = registry.recent;
@@ -1756,6 +1788,233 @@ export class VaultRepository implements WorkspaceRepository {
     await this.deleteSimpleRowMoveJournal(journal, text, 'complete');
   }
 
+  private async resourceRenameVersions(journal: VaultResourceRenameJournal) {
+    if (!this.bridge.fileVersion) return null;
+    try {
+      const [source, destination] = await Promise.all([
+        this.bridge.fileVersion(journal.sourcePath),
+        this.bridge.fileVersion(journal.destinationPath),
+      ]);
+      return { source, destination };
+    } catch {
+      return null;
+    }
+  }
+
+  private async deleteVaultResourceRenameJournal(
+    journalText: string,
+    noteGuards: Array<{ path: string; expect: string | null }> = [],
+  ): Promise<void> {
+    if ((await this.bridge.readText(VAULT_RESOURCE_RENAME_JOURNAL_PATH)) !== journalText)
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-conflict',
+        'The resource rename journal changed before it could be cleared; it was preserved.',
+        false,
+      );
+    const guards = [
+      { path: VAULT_RESOURCE_RENAME_JOURNAL_PATH, expect: journalText },
+      ...noteGuards,
+    ];
+    const [deleted] = await this.bridge.apply([
+      { op: 'delete', path: VAULT_RESOURCE_RENAME_JOURNAL_PATH, guards },
+    ]);
+    if (!deleted?.ok)
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-required',
+        'The resource rename was verified but its journal could not be cleared; reopen the vault to retry safely.',
+        false,
+      );
+  }
+
+  private async recoverPendingVaultResourceRename(): Promise<void> {
+    const journalText = await this.bridge.readText(VAULT_RESOURCE_RENAME_JOURNAL_PATH);
+    if (journalText === null) return;
+    const decoded = parseVaultResourceRenameJournal(journalText);
+    if (!decoded.ok)
+      throw new WorkspaceWriteError('vault-resource-rename-journal-invalid', decoded.error, false);
+    const journal = decoded.value;
+    const versions = await this.resourceRenameVersions(journal);
+    const classified = versions ? classifyVaultResourceRename(journal, versions) : null;
+    if (!classified?.ok)
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-conflict',
+        classified?.error ?? 'The file identity could not be checked; the journal and files were preserved.',
+        false,
+      );
+    if (classified.value === 'ready') {
+      await this.deleteVaultResourceRenameJournal(journalText);
+      return;
+    }
+
+    const scan = await this.bridge.scan();
+    const loaded = loadVault(scan, this.newId);
+    const scannedText = new Map(scan.files.map((file) => [file.path.toLowerCase(), file.text]));
+    const originalInventoryResult = vaultResourceRenameOriginalInventory(journal, scan.others);
+    if (!originalInventoryResult.ok)
+      throw new WorkspaceWriteError('vault-resource-rename-recovery-conflict', originalInventoryResult.error, false);
+    const originalInventory = originalInventoryResult.value;
+    const refsByPage = new Map<string, VaultResourceRenameReference[]>();
+    for (const reference of journal.references) {
+      refsByPage.set(reference.pageId, [...(refsByPage.get(reference.pageId) ?? []), reference]);
+    }
+    const operations: VaultOp[] = [];
+    for (const [pageId, references] of refsByPage) {
+      const path = loaded.layout.get(pageId)?.file;
+      if (!path || loaded.unreadable.includes(pageId))
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-conflict',
+          'A recorded link page cannot be identified and read safely; its journal was preserved.',
+          false,
+        );
+      const text = scannedText.get(path.toLowerCase());
+      if (text === undefined)
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-conflict',
+          'A recorded link page disappeared during recovery; its journal was preserved.',
+          false,
+        );
+      const rewritten = retargetVaultResourceRenameNote(
+        text,
+        pageId,
+        path,
+        journal,
+        references,
+        originalInventory,
+      );
+      if (!rewritten.ok)
+        throw new WorkspaceWriteError('vault-resource-rename-recovery-conflict', rewritten.error, false);
+      if (rewritten.value !== text) {
+        operations.push({
+          op: 'write',
+          path,
+          text: rewritten.value,
+          expect: text,
+          guards: [{ path: VAULT_RESOURCE_RENAME_JOURNAL_PATH, expect: journalText }],
+        });
+      }
+    }
+    if (operations.length > 0) {
+      const results = await this.bridge.apply(operations);
+      if (results.length !== operations.length || results.some((result) => !result.ok))
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-interrupted',
+          'Link recovery stopped at a guarded note write. The journal remains for an idempotent retry.',
+          false,
+        );
+    }
+
+    const finalScan = operations.length > 0 ? await this.bridge.scan() : scan;
+    const finalLoaded = operations.length > 0 ? loadVault(finalScan, this.newId) : loaded;
+    const finalText = new Map(finalScan.files.map((file) => [file.path.toLowerCase(), file.text]));
+    const finalOriginalInventoryResult = vaultResourceRenameOriginalInventory(journal, finalScan.others);
+    if (!finalOriginalInventoryResult.ok)
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-conflict',
+        finalOriginalInventoryResult.error,
+        false,
+      );
+    const finalOriginalInventory = finalOriginalInventoryResult.value;
+    const finalGuards: Array<{ path: string; expect: string | null }> = [];
+    for (const [pageId, references] of refsByPage) {
+      const path = finalLoaded.layout.get(pageId)?.file;
+      if (!path || finalLoaded.unreadable.includes(pageId))
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-conflict',
+          'A recorded link page cannot be verified after replay; its journal was preserved.',
+          false,
+        );
+      const text = finalText.get(path.toLowerCase());
+      if (text === undefined)
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-conflict',
+          'A recorded link page disappeared before journal cleanup; its journal was preserved.',
+          false,
+        );
+      const finalRewrite = retargetVaultResourceRenameNote(
+        text,
+        pageId,
+        path,
+        journal,
+        references,
+        finalOriginalInventory,
+      );
+      if (!finalRewrite.ok || finalRewrite.value !== text)
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-conflict',
+          finalRewrite.ok
+            ? 'A recorded link still points to the old file; its journal was preserved.'
+            : finalRewrite.error,
+          false,
+        );
+      finalGuards.push({ path, expect: text });
+    }
+    const finalVersions = await this.resourceRenameVersions(journal);
+    const finalStage = finalVersions ? classifyVaultResourceRename(journal, finalVersions) : null;
+    if (!finalStage?.ok || finalStage.value !== 'renamed')
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-conflict',
+        'The renamed file identity changed before recovery completed; its journal was preserved.',
+        false,
+      );
+    await this.deleteVaultResourceRenameJournal(journalText, finalGuards);
+  }
+
+  private async completePendingVaultResourceRename(): Promise<void> {
+    const pending = this.pendingResourceRename;
+    if (!pending) return;
+    const versions = await this.resourceRenameVersions(pending.journal);
+    const classified = versions ? classifyVaultResourceRename(pending.journal, versions) : null;
+    if (!classified?.ok || classified.value !== 'renamed')
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-required',
+        'The renamed file could not be verified after saving its links; its journal was preserved for recovery.',
+        false,
+      );
+    const guards: Array<{ path: string; expect: string | null }> = [];
+    const scan = await this.bridge.scan();
+    const originalInventoryResult = vaultResourceRenameOriginalInventory(pending.journal, scan.others);
+    if (!originalInventoryResult.ok)
+      throw new WorkspaceWriteError(
+        'vault-resource-rename-recovery-required',
+        originalInventoryResult.error,
+        false,
+      );
+    const originalInventory = originalInventoryResult.value;
+    const grouped = new Map<string, VaultResourceRenameReference[]>();
+    for (const reference of pending.journal.references)
+      grouped.set(reference.pageId, [...(grouped.get(reference.pageId) ?? []), reference]);
+    for (const [pageId, references] of grouped) {
+      const path = this.layout.get(pageId)?.file;
+      if (!path) continue;
+      const text = await this.bridge.readText(path);
+      if (text === null)
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-required',
+          'A link page disappeared before the rename journal could be cleared.',
+          false,
+        );
+      const rewritten = retargetVaultResourceRenameNote(
+        text,
+        pageId,
+        path,
+        pending.journal,
+        references,
+        originalInventory,
+      );
+      if (!rewritten.ok || rewritten.value !== text)
+        throw new WorkspaceWriteError(
+          'vault-resource-rename-recovery-required',
+          rewritten.ok
+            ? 'A link still points to the old file; its rename journal was preserved for retry.'
+            : rewritten.error,
+          false,
+        );
+      guards.push({ path, expect: text });
+    }
+    await this.deleteVaultResourceRenameJournal(pending.text, guards);
+    this.pendingResourceRename = null;
+  }
+
   private wantsFile(state: WorkspaceState, id: PageId): boolean {
     const page = state.pages[id];
     const doc = state.docs[id];
@@ -1785,8 +2044,10 @@ export class VaultRepository implements WorkspaceRepository {
     pendingTargets: PendingLinkTargets,
     pendingFileRetarget: boolean,
     rememberLinkRetarget: (targetId: PageId, kind: PendingLinkRetarget['kind'], destination: string) => void,
-    fileWas: (fileId: string) => string = (fileId) => fileId,
-    fileAt: (fileId: string) => string = (fileId) => fileId,
+    fileWas: (fileId: string) => string,
+    fileAt: (fileId: string) => string,
+    beforeResourceLookup: VaultFileLookup,
+    plannedResourceLookup: VaultFileLookup,
   ): RenderedPage {
     const page = state.pages[id]!;
     const placement = layout.get(id)!;
@@ -1803,8 +2064,49 @@ export class VaultRepository implements WorkspaceRepository {
     // a folder that just got a note of its own, for its tags, properties or kind, has no text yet
     const doc = state.docs[id] ?? emptyDoc();
     const dir = dirname(placement.file!);
-    const beforeDir = before?.file ? dirname(before.file) : before ? dirname(before.folder) : dir;
+    const pendingBefore = this.pendingFileRetargetBefore.get(id);
+    const beforeDir = pendingBefore
+      ? dirname(pendingBefore.path)
+      : before?.file
+        ? dirname(before.file)
+        : before
+          ? dirname(before.folder)
+          : dir;
+    const beforeResources = pendingBefore?.others ?? beforeResourceLookup;
+    const movedMarkdownTarget = (rawHref: string, preserveSuffix = false): string | null => {
+      const parsed = markdownHrefPath(rawHref);
+      if (!parsed) return null;
+      const previous = resolveFile(beforeDir, rawHref, beforeResources.index, beforeResources.names, true);
+      if (!previous) return null;
+      const current = fileAt(previous.fileId);
+      if (!plannedResourceLookup.index.has(current.toLowerCase())) return null;
+      const stillResolves = resolveFile(
+        dir,
+        rawHref,
+        plannedResourceLookup.index,
+        plannedResourceLookup.names,
+        true,
+      );
+      if (stillResolves?.fileId.toLowerCase() === current.toLowerCase()) return null;
+      const target = parsed.path.startsWith('/') ? `/${current}` : relativePath(dir, current);
+      if (target === parsed.path) return null;
+      return preserveSuffix ? retargetMarkdownHref(rawHref, target) : target;
+    };
+    const resourceRenameTarget = (href: string, preserveSuffix = false): string | null => {
+      const hrefPath = markdownHrefPath(href)?.path;
+      const pending = this.pendingResourceRename?.journal;
+      if (!hrefPath || !pending) return null;
+      if (
+        !pending.references.some((reference) => reference.pageId === id && reference.hrefPath === hrefPath)
+      ) return null;
+      const target = hrefPath.startsWith('/')
+        ? `/${pending.destinationPath}`
+        : relativePath(dir, pending.destinationPath);
+      return preserveSuffix ? retargetMarkdownHref(href, target) : target;
+    };
     const markdownTarget = (href: string): string | null => {
+      const resourceTarget = resourceRenameTarget(href);
+      if (resourceTarget) return resourceTarget;
       const hrefPath = markdownHrefPath(href)?.path;
       const pendingTargetId = hrefPath ? pendingTargets.markdown.get(hrefPath) : undefined;
       if (pendingTargetId) {
@@ -1812,26 +2114,37 @@ export class VaultRepository implements WorkspaceRepository {
         if (targetPath) rememberLinkRetarget(pendingTargetId, 'markdown', href);
         return targetPath;
       }
-      if (!resolveOld) return null;
-      const targetId = resolveMarkdownPageLink(href, beforeDir, resolveOld);
-      if (!targetId || (!movedPages.has(id) && !movedPages.has(targetId))) return null;
-      const targetPath = markdownPageTargetPath(targetId, href, dir, layout, resolveCurrent);
-      if (targetPath) rememberLinkRetarget(targetId, 'markdown', href);
-      return targetPath;
+      if (resolveOld) {
+        const targetId = resolveMarkdownPageLink(href, beforeDir, resolveOld);
+        if (targetId && (movedPages.has(id) || movedPages.has(targetId))) {
+          const targetPath = markdownPageTargetPath(targetId, href, dir, layout, resolveCurrent);
+          if (targetPath) rememberLinkRetarget(targetId, 'markdown', href);
+          if (targetPath) return targetPath;
+        }
+      }
+      const path = markdownHrefPath(href)?.path;
+      return path ? movedMarkdownTarget(path) : null;
     };
-    const wikiTarget = (target: string): string | null => {
+    const wikiTarget = (target: string, embed: boolean): string | null => {
+      if (embed) {
+        const resourceTarget = resourceRenameTarget(target, true);
+        if (resourceTarget) return resourceTarget;
+      }
       const pendingTargetId = pendingTargets.wiki.get(target);
       if (pendingTargetId) {
         const targetName = targets.get(pendingTargetId) ?? null;
         if (targetName) rememberLinkRetarget(pendingTargetId, 'wiki', target);
         return targetName;
       }
-      if (!resolveOld) return null;
-      const targetId = resolveOld.resolve(target, beforeDir);
-      if (!targetId || !retargeted.has(targetId)) return null;
-      const targetName = targets.get(targetId) ?? null;
-      if (targetName) rememberLinkRetarget(targetId, 'wiki', target);
-      return targetName;
+      if (resolveOld) {
+        const targetId = resolveOld.resolve(target, beforeDir);
+        if (targetId && retargeted.has(targetId)) {
+          const targetName = targets.get(targetId) ?? null;
+          if (targetName) rememberLinkRetarget(targetId, 'wiki', target);
+          if (targetName) return targetName;
+        }
+      }
+      return embed ? movedMarkdownTarget(target, true) : null;
     };
     let source = this.sources.get(id) ?? null;
     const sourceBody = source?.body ?? null;
@@ -1842,15 +2155,19 @@ export class VaultRepository implements WorkspaceRepository {
     const linksChange = fileRefsOf(doc, null, false).some(
       (fileId) => relativePath(dirBefore, fileWas(fileId)) !== relativePath(dir, fileAt(fileId)),
     );
-    const needsDocBodyForPendingFiles = pendingFileRetarget && fileRefsOf(doc, null, false).length > 0;
-    if (source && source.body !== null && (edited || linksChange || needsDocBodyForPendingFiles)) {
+    if (source && source.body !== null && (edited || (linksChange && !pendingFileRetarget))) {
       source = { ...source, body: null };
     }
     let body: string;
     if (source && source.body !== null) {
       body =
-        resolveOld || pendingTargets.markdown.size > 0 || pendingTargets.wiki.size > 0
-          ? retargetLinks(source.body, wikiTarget, markdownTarget)
+        resolveOld || pendingTargets.markdown.size > 0 || pendingTargets.wiki.size > 0 || pendingFileRetarget
+          ? retargetLinks(source.body, wikiTarget, markdownTarget, (href) => {
+              const resourceTarget = resourceRenameTarget(href);
+              if (resourceTarget) return resourceTarget;
+              const path = markdownHrefPath(href)?.path;
+              return path ? movedMarkdownTarget(path) : null;
+            })
           : source.body;
       if (body !== source.body) {
         source = { ...source, body };
@@ -1955,6 +2272,7 @@ export class VaultRepository implements WorkspaceRepository {
     let pending = ops;
     const layout = new Map(this.layout);
     const preAppliedLayout = new Map(layout);
+    const preAppliedOthers = fileLookup(this.others);
     const fileMovesBefore = this.fileMoves;
     const confirmedMovedPages = new Set<PageId>();
     const writtenReferrers = new Set<PageId>();
@@ -2051,6 +2369,21 @@ export class VaultRepository implements WorkspaceRepository {
             false,
           );
         }
+        if (
+          !failed.ok &&
+          failed.code === 'conflict' &&
+          op.op === 'write' &&
+          op.id &&
+          plannedFileRetargets.has(op.id) &&
+          this.pendingResourceRename
+        ) {
+          throw new WorkspaceWriteError(
+            'vault-resource-rename-recovery-conflict',
+            'A link note changed on disk while its resource rename was pending. Its bytes were preserved; reopen the vault to replay the link change safely.',
+            false,
+            !mutationStarted,
+          );
+        }
         if (!failed.ok && failed.code === 'conflict' && op.op === 'write' && op.id) {
           if (guardedLinkReferrers.has(op.id)) {
             throw new WorkspaceWriteError(
@@ -2119,7 +2452,13 @@ export class VaultRepository implements WorkspaceRepository {
       );
       if (confirmedMovedPages.size > 0 || this.fileMoves !== fileMovesBefore) {
         for (const id of plannedFileRetargets) {
-          if (!writtenFileReferrers.has(id)) this.pendingFileRetargets.add(id);
+          if (!writtenFileReferrers.has(id)) {
+            this.pendingFileRetargets.add(id);
+            const originalPath = preAppliedLayout.get(id)?.file;
+            if (originalPath && !this.pendingFileRetargetBefore.has(id)) {
+              this.pendingFileRetargetBefore.set(id, { path: originalPath, others: preAppliedOthers });
+            }
+          }
         }
       }
       this.layout = layout;
@@ -2197,6 +2536,7 @@ export class VaultRepository implements WorkspaceRepository {
         if (op.id) {
           this.pendingLinkRetargets.delete(op.id);
           this.pendingFileRetargets.delete(op.id);
+          this.pendingFileRetargetBefore.delete(op.id);
           this.texts.set(op.id, op.text);
           const source = plannedSources.get(op.id);
           if (source) this.sources.set(op.id, source);
@@ -2226,6 +2566,7 @@ export class VaultRepository implements WorkspaceRepository {
           this.sources.delete(id);
           this.pendingLinkRetargets.delete(id);
           this.pendingFileRetargets.delete(id);
+          this.pendingFileRetargetBefore.delete(id);
           this.folderOnly.delete(id);
           this.locked.delete(id);
           this.protectedReasons.delete(id);
@@ -2558,6 +2899,239 @@ export class VaultRepository implements WorkspaceRepository {
     const path = this.currentFileId(checked.value);
     if (isPageFile(path) || !validateVaultFilePath(path).ok) return false;
     return this.bridge.exists(path);
+  }
+
+  async renameVaultFile(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+    state: WorkspaceState,
+  ): Promise<Result<{ path: string; affectedPages: PageId[] }>> {
+    if (this.locked.size > 0) return fail('vault-file-rename-protected');
+    const checked = validateVaultFilePath(path);
+    const destination = joinPath(dirname(path), name);
+    const checkedDestination = validateVaultFilePath(destination);
+    if (
+      !checked.ok ||
+      checked.value !== path ||
+      isPageFile(path) ||
+      !name ||
+      name !== name.trim() ||
+      /[\\/\0\r\n]/.test(name) ||
+      name.endsWith('.') ||
+      name.endsWith(' ') ||
+      isPageFile(destination) ||
+      !checkedDestination.ok ||
+      checkedDestination.value !== destination
+    )
+      return fail('vault-file-rename-invalid');
+    if (destination === path) return ok({ path, affectedPages: [] });
+    if (
+      path.toLowerCase() === destination.toLowerCase() ||
+      !this.bridge.renameCatalogFile ||
+      !this.bridge.fileVersion ||
+      !expected.identity
+    ) return fail('vault-file-rename-unavailable');
+    const expectedVersionMatches = (actual: VaultCatalogFileVersion | null) =>
+      actual !== null &&
+      actual.identity === expected.identity &&
+      actual.size === expected.size &&
+      actual.modified === expected.modified;
+    let before: VaultCatalogFileVersion | null;
+    try {
+      before = await this.bridge.fileVersion(path);
+      if (!expectedVersionMatches(before)) return fail(before?.identity ? 'vault-file-rename-stale' : 'vault-file-rename-unavailable');
+      if (await this.bridge.exists(destination)) return fail('vault-file-rename-exists');
+      if ((await this.bridge.readText(VAULT_RESOURCE_RENAME_JOURNAL_PATH)) !== null)
+        return fail('vault-file-rename-recovery-required');
+    } catch {
+      return fail('vault-file-rename-unavailable');
+    }
+
+    const scan = await this.bridge.scan().catch(() => null);
+    if (!scan || !scan.others.includes(path))
+      return fail('vault-file-rename-unavailable');
+    const destinationKey = destination.toLowerCase();
+    if (scan.others.some((other) => other.toLowerCase() === destinationKey))
+      return fail('vault-file-rename-exists');
+    const resourceLookup = fileLookup(scan.others);
+    if (resourceLookup.caseCollisions.has(path.toLowerCase()))
+      return fail('vault-file-rename-ambiguous-reference');
+    const scannedNotes = new Map(scan.files.map((file) => [file.path.toLowerCase(), file.text]));
+    const scannedNoteTextByPath = new Map(scan.files.map((file) => [file.path, file.text]));
+    const stateNotePaths = new Set(
+      Object.keys(state.pages)
+        .map((id) => this.layout.get(id)?.file?.toLowerCase())
+        .filter((notePath): notePath is string => notePath !== undefined),
+    );
+    if (scan.files.some((file) => !stateNotePaths.has(file.path.toLowerCase())))
+      return fail('vault-file-rename-stale');
+    const refs = new Map<string, VaultResourceRenameReference>();
+    const guardedNoteText = new Map<string, string>();
+    const affectedPages = new Set<PageId>();
+    for (const [id, page] of Object.entries(state.pages)) {
+      if (this.locked.has(id)) continue;
+      const sourcePath = this.layout.get(id)?.file;
+      if (!sourcePath) continue;
+      const currentText = scannedNotes.get(sourcePath.toLowerCase());
+      const baseline = this.texts.get(id);
+      if (currentText === undefined || baseline === undefined || currentText !== baseline)
+        return fail('vault-file-rename-stale');
+      guardedNoteText.set(sourcePath, currentText);
+      const dir = dirname(sourcePath);
+      for (const span of markdownRetargetSpans(readPageText(currentText).body)) {
+        const wikiEmbed = span.kind === 'wiki' && span.raw.startsWith('!');
+        if (span.kind === 'wiki' && !wikiEmbed) continue;
+        const href = span.kind === 'wiki' ? span.target : span.raw;
+        if (!href) continue;
+        const parsed = markdownHrefPath(href);
+        if (!parsed) continue;
+        if (vaultResourceCaseCollisionCouldMatch(dir, href, resourceLookup, path))
+          return fail('vault-file-rename-ambiguous-reference');
+        const resolved = resolveFile(dir, href, resourceLookup.index, resourceLookup.names);
+        if (resolved?.fileId !== path) continue;
+        const unambiguous = resolveFile(dir, href, resourceLookup.index, resourceLookup.names, true);
+        if (unambiguous?.fileId !== path)
+          return fail('vault-file-rename-ambiguous-reference');
+        const reference: VaultResourceRenameReference = { pageId: id, sourcePath, hrefPath: parsed.path };
+        refs.set(`${id}\0${parsed.path}`, reference);
+        affectedPages.add(id);
+      }
+      const richReferences = fileRefsOf(state.docs[id], page.cover, page.kind === 'canvas').some(
+        (fileId) => this.currentFileId(fileId).toLowerCase() === path.toLowerCase(),
+      );
+      if (richReferences) {
+        if (![...refs.values()].some((reference) => reference.pageId === id))
+          return fail('vault-file-rename-unavailable');
+        affectedPages.add(id);
+      }
+    }
+    const journal: VaultResourceRenameJournal = {
+      version: 1,
+      id: this.newId(),
+      sourcePath: path,
+      destinationPath: destination,
+      identity: expected.identity,
+      size: expected.size ?? before!.size ?? 0,
+      modified: expected.modified,
+      references: [...refs.values()],
+    };
+    const encoded = serializeVaultResourceRenameJournal(journal);
+    if (!encoded.ok) return fail(encoded.error);
+    const journalGuards: Array<{ path: string; expect: string | null }> = [];
+    for (const notePath of new Set(journal.references.map((reference) => reference.sourcePath))) {
+      const expect = guardedNoteText.get(notePath);
+      if (expect === undefined) return fail('vault-file-rename-stale');
+      journalGuards.push({ path: notePath, expect });
+    }
+    try {
+      const [saved] = await this.bridge.apply([
+        {
+          op: 'write',
+          path: VAULT_RESOURCE_RENAME_JOURNAL_PATH,
+          text: encoded.value,
+          expect: null,
+          guards: journalGuards,
+        },
+      ]);
+      if (!saved?.ok) return fail(saved?.code === 'conflict' ? 'vault-file-rename-stale' : 'vault-file-rename-failed');
+    } catch {
+      return fail('vault-file-rename-failed');
+    }
+
+    // Recheck after the journal is durable so a new case-folded destination cannot slip past the first scan.
+    const secondScan = await this.bridge.scan().catch(() => null);
+    if (!secondScan || !secondScan.others.includes(path))
+      return fail('vault-file-rename-recovery-required');
+    const secondSource = await this.bridge.fileVersion(path).catch(() => null);
+    if (!expectedVersionMatches(secondSource)) return fail('vault-file-rename-recovery-required');
+    const secondDestinationOccupied = secondScan.others.some((other) => other.toLowerCase() === destinationKey);
+    const secondLookup = fileLookup(secondScan.others);
+    const secondNotes = new Map(secondScan.files.map((file) => [file.path, file.text]));
+    const notesChanged =
+      secondNotes.size !== scan.files.length ||
+      secondScan.files.some((file) => scannedNoteTextByPath.get(file.path) !== file.text) ||
+      scan.files.some((file) => !secondNotes.has(file.path));
+    const preRenameConflict = secondDestinationOccupied
+      ? 'vault-file-rename-exists'
+      : secondLookup.caseCollisions.has(path.toLowerCase())
+        ? 'vault-file-rename-ambiguous-reference'
+        : notesChanged
+          ? 'vault-file-rename-stale'
+          : null;
+    if (preRenameConflict) {
+      try {
+        await this.deleteVaultResourceRenameJournal(encoded.value);
+      } catch {
+        return fail('vault-file-rename-recovery-required');
+      }
+      return fail(preRenameConflict);
+    }
+
+    let result;
+    try {
+      result = await this.bridge.renameCatalogFile(path, name, generation, expected);
+    } catch {
+      result = null;
+    }
+    const [currentSource, currentDestination] = await Promise.all([
+      this.bridge.fileVersion(path).catch(() => null),
+      this.bridge.fileVersion(destination).catch(() => null),
+    ]);
+    const stage = classifyVaultResourceRename(journal, {
+      source: currentSource,
+      destination: currentDestination,
+    });
+    if (!stage.ok) return fail('vault-file-rename-recovery-required');
+    if (stage.value === 'ready') {
+      try {
+        await this.deleteVaultResourceRenameJournal(encoded.value);
+      } catch {
+        return fail('vault-file-rename-recovery-required');
+      }
+      const status = result?.status ?? 'failed';
+      const errors = {
+        stale: 'vault-file-rename-stale',
+        notFound: 'vault-file-rename-missing',
+        exists: 'vault-file-rename-exists',
+        blocked: 'vault-file-rename-blocked',
+        invalidResource: 'vault-file-rename-invalid',
+        unavailable: 'vault-file-rename-unavailable',
+        failed: 'vault-file-rename-failed',
+        renamed: '',
+      } as const;
+      return fail(errors[status]);
+    }
+    const movedTo = destination;
+    if (result?.status === 'renamed' && result.path !== destination)
+      return fail('vault-file-rename-recovery-required');
+    this.fileMoves = withFolderMove(this.fileMoves, path, movedTo);
+    const moved: FolderMoves = [[path, movedTo]];
+    this.others = new Set([...this.others].map((other) => movedPath(moved, other)));
+    this.others.add(movedTo);
+
+    for (const [id, page] of Object.entries(state.pages)) {
+      if (this.locked.has(id)) continue;
+      const referenced = fileRefsOf(state.docs[id], page.cover, page.kind === 'canvas').some(
+        (fileId) => this.currentFileId(fileId).toLowerCase() === movedTo.toLowerCase(),
+      );
+      if (!referenced && !affectedPages.has(id)) continue;
+      this.pendingFileRetargets.add(id);
+      affectedPages.add(id);
+    }
+    if (journal.references.length === 0) {
+      try {
+        await this.deleteVaultResourceRenameJournal(encoded.value);
+      } catch {
+        this.pendingResourceRename = { journal, text: encoded.value };
+        return fail('vault-file-rename-refs-pending');
+      }
+    } else {
+      this.pendingResourceRename = { journal, text: encoded.value };
+    }
+    this.notifyFilesChanged();
+    return ok({ path: movedTo, affectedPages: [...affectedPages] });
   }
 
   async listRegularVaultFiles(ids: readonly FileId[]): Promise<readonly FileId[]> {
@@ -2909,6 +3483,7 @@ export class VaultRepository implements WorkspaceRepository {
             this.sources.delete(id);
             this.pendingLinkRetargets.delete(id);
             this.pendingFileRetargets.delete(id);
+            this.pendingFileRetargetBefore.delete(id);
             this.folderOnly.delete(id);
             this.locked.delete(id);
             this.protectedReasons.delete(id);
@@ -3098,6 +3673,10 @@ function fileRefsOf(doc: DocNode | undefined, cover: string | null, canvas: bool
   return [...refs, ...fileIdsInDoc(doc).filter(Boolean)];
 }
 
+function fileLookup(paths: Iterable<string>): VaultFileLookup {
+  return vaultResourceInventoryLookup(paths);
+}
+
 function linksToMarkdownPage(doc: DocNode | undefined, ids: Set<PageId>): boolean {
   if (!doc || ids.size === 0) return false;
   let found = false;
@@ -3148,8 +3727,9 @@ function markdownPageTargetPath(
 // rewrites only source ranges emitted by Morrow's configured Markdown parser
 export function retargetLinks(
   body: string,
-  newWikiTarget: (target: string) => string | null,
+  newWikiTarget: (target: string, embed: boolean) => string | null,
   newMarkdownTarget?: (href: string) => string | null,
+  newImageTarget?: (href: string) => string | null,
 ): string {
   const edits: Array<{ start: number; end: number; text: string }> = [];
   for (const span of markdownRetargetSpans(body)) {
@@ -3157,7 +3737,7 @@ export function retargetLinks(
       const bang = span.raw.startsWith('!') ? '!' : '';
       const inner = span.raw.slice(bang.length + 2, -2);
       const originalTarget = span.target ?? parseWikiLink(inner, bang === '!').target;
-      const target = newWikiTarget(originalTarget);
+      const target = newWikiTarget(originalTarget, bang === '!');
       if (!target || target === originalTarget) continue;
       if (span.targetStart !== undefined && span.targetEnd !== undefined) {
         edits.push({ start: span.targetStart, end: span.targetEnd, text: target });
@@ -3168,7 +3748,7 @@ export function retargetLinks(
       continue;
     }
 
-    const targetPath = newMarkdownTarget?.(span.raw);
+    const targetPath = span.kind === 'image' ? newImageTarget?.(span.raw) : newMarkdownTarget?.(span.raw);
     if (!targetPath) continue;
     const href = retargetMarkdownHref(span.raw, targetPath);
     if (href !== span.raw) edits.push({ start: span.start, end: span.end, text: href });

@@ -7,12 +7,14 @@ use cap_fs_ext::{ambient_authority, DirExt, FollowSymlinks, OpenOptionsFollowExt
 use cap_std::fs::Dir as CapabilityDir;
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapabilityMetadataExt;
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt as CapabilityOpenOptionsExt;
 #[cfg(windows)]
 use cap_std::fs::OpenOptionsExt as CapabilityOpenOptionsExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as StdMetadataExt;
@@ -55,6 +57,7 @@ pub struct VaultFileMetadata {
     pub kind: String,
     pub size: Option<u64>,
     pub modified: Option<f64>,
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -94,6 +97,27 @@ pub enum VaultFileActionStatus {
 pub struct VaultFileActionResult {
     pub generation: u64,
     pub status: VaultFileActionStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VaultFileRenameStatus {
+    Renamed,
+    NotFound,
+    Blocked,
+    InvalidResource,
+    Stale,
+    Exists,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileRenameResult {
+    pub generation: u64,
+    pub status: VaultFileRenameStatus,
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,6 +610,7 @@ pub(crate) fn list_page(
             kind: if kind.is_dir() { "folder" } else { "file" }.into(),
             size: kind.is_file().then_some(info.len()),
             modified: (modified > 0.0).then_some(modified),
+            identity: entry_identity(&directory, &file_name, &info),
         });
     }
     files.sort_by(|left: &VaultFileMetadata, right: &VaultFileMetadata| {
@@ -625,6 +650,449 @@ pub(crate) fn list_page(
         None
     };
     page
+}
+
+/// Renames one listed regular file using metadata only; its contents are never opened or copied.
+pub(crate) fn rename_file(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+    new_name: &str,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: Option<&str>,
+) -> VaultFileRenameResult {
+    let result = |status, path| VaultFileRenameResult {
+        generation: snapshot.generation,
+        status,
+        path,
+    };
+    let invalid = || result(VaultFileRenameStatus::InvalidResource, None);
+    let Some(expected_identity) = expected_identity else {
+        return result(VaultFileRenameStatus::Unavailable, None);
+    };
+    let Some((directory_path, name)) = requested.rsplit_once('/') else {
+        if requested.is_empty() || requested.starts_with('/') {
+            return invalid();
+        }
+        return rename_file_in_directory(
+            snapshot,
+            "",
+            requested,
+            new_name,
+            expected_size,
+            expected_modified,
+            expected_identity,
+        );
+    };
+    if directory_path.split('/').any(is_protected_name) {
+        return result(VaultFileRenameStatus::Blocked, None);
+    }
+    rename_file_in_directory(
+        snapshot,
+        directory_path,
+        name,
+        new_name,
+        expected_size,
+        expected_modified,
+        expected_identity,
+    )
+}
+
+fn rename_file_in_directory(
+    snapshot: &CatalogSnapshot,
+    directory_path: &str,
+    requested_name: &str,
+    new_name: &str,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: &str,
+) -> VaultFileRenameResult {
+    let result = |status, path| VaultFileRenameResult {
+        generation: snapshot.generation,
+        status,
+        path,
+    };
+    let source_path = if directory_path.is_empty() {
+        requested_name.to_owned()
+    } else {
+        format!("{directory_path}/{requested_name}")
+    };
+    let target_path = relative_child_path(&snapshot.real_root, directory_path, new_name);
+    if requested_name.is_empty()
+        || requested_name.contains('/')
+        || requested_name.contains('\\')
+        || requested_name.contains('\0')
+        || is_protected_name(requested_name)
+        || is_page_file(requested_name)
+        || !valid_resource_name(new_name)
+        || target_path.is_none()
+        || is_protected_name(new_name)
+        || is_page_file(new_name)
+    {
+        return result(VaultFileRenameStatus::InvalidResource, None);
+    }
+    let Some(target_path) = target_path else {
+        return result(VaultFileRenameStatus::InvalidResource, None);
+    };
+    let Some(root_relative_source) = relative_path(&snapshot.real_root, &source_path) else {
+        return result(VaultFileRenameStatus::InvalidResource, None);
+    };
+    if to_relative(&snapshot.real_root, &root_relative_source) != source_path {
+        return result(VaultFileRenameStatus::Blocked, None);
+    }
+    if source_path.to_lowercase() == target_path.to_lowercase() && source_path != target_path {
+        return result(VaultFileRenameStatus::InvalidResource, None);
+    }
+
+    let directory = match metadata_directory(snapshot, directory_path) {
+        Ok(directory) => directory,
+        Err(FilePageStatus::Unavailable) => {
+            return result(VaultFileRenameStatus::Unavailable, None)
+        }
+        Err(FilePageStatus::NotFound) => return result(VaultFileRenameStatus::NotFound, None),
+        Err(FilePageStatus::Blocked) => return result(VaultFileRenameStatus::Blocked, None),
+        Err(_) => return result(VaultFileRenameStatus::Failed, None),
+    };
+    let source_name = match canonical_child_name(&directory, requested_name) {
+        Ok(name) => name,
+        Err(FilePageStatus::NotFound) => return result(VaultFileRenameStatus::NotFound, None),
+        Err(FilePageStatus::Blocked) => return result(VaultFileRenameStatus::Blocked, None),
+        Err(_) => return result(VaultFileRenameStatus::Failed, None),
+    };
+    let metadata = match directory.symlink_metadata(&source_name) {
+        Ok(metadata) => metadata,
+        Err(error) => return result(path_rename_status(&error), None),
+    };
+    if is_alias(&metadata) || has_hidden_attribute(&metadata) {
+        return result(VaultFileRenameStatus::Blocked, None);
+    }
+    if is_offline_placeholder(&metadata) {
+        return result(VaultFileRenameStatus::Unavailable, None);
+    }
+    if !metadata.is_file() {
+        return result(VaultFileRenameStatus::InvalidResource, None);
+    }
+    let modified = millis(metadata.modified().map(cap_std::time::SystemTime::into_std));
+    let current_modified = (modified > 0.0).then_some(modified);
+    if Some(metadata.len()) != expected_size
+        || current_modified != expected_modified
+        || entry_identity(&directory, &source_name, &metadata).as_deref() != Some(expected_identity)
+    {
+        return result(VaultFileRenameStatus::Stale, None);
+    }
+
+    let case_only = requested_name.to_lowercase() == new_name.to_lowercase();
+    if !case_only {
+        match directory.symlink_metadata(new_name) {
+            Ok(_) => return result(VaultFileRenameStatus::Exists, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return result(path_rename_status(&error), None),
+        }
+    }
+    if let Err(error) = rename_without_replacing(
+        &directory,
+        &source_name,
+        new_name,
+        expected_size,
+        expected_modified,
+        expected_identity,
+    ) {
+        let status = if error.kind() == io::ErrorKind::InvalidData {
+            VaultFileRenameStatus::Stale
+        } else {
+            path_rename_status(&error)
+        };
+        return result(status, None);
+    }
+    result(VaultFileRenameStatus::Renamed, Some(target_path))
+}
+
+fn valid_resource_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|character| {
+            character.is_control() || matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return false;
+    }
+    if let Some(number) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        if matches!(
+            number,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Moves the directory entry without opening or copying its contents, and never replaces a
+/// destination that appears after the metadata check.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_without_replacing(
+    directory: &CapabilityDir,
+    source: &OsStr,
+    target: &str,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: &str,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    // rustix requires an access mode; O_PATH still creates a metadata-only descriptor.
+    options.read(true);
+    options.custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.follow(FollowSymlinks::No);
+    let pinned = directory.open_with(source, &options)?;
+    let pinned_metadata = pinned.metadata()?;
+    let pinned_modified = millis(
+        pinned_metadata
+            .modified()
+            .map(cap_std::time::SystemTime::into_std),
+    );
+    if is_alias(&pinned_metadata)
+        || !pinned_metadata.is_file()
+        || Some(pinned_metadata.len()) != expected_size
+        || (pinned_modified > 0.0).then_some(pinned_modified) != expected_modified
+        || identity_from_metadata(&pinned_metadata).as_deref() != Some(expected_identity)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The listed file identity changed.",
+        ));
+    }
+
+    let target_name = target;
+    let source = std::ffi::CString::new(source.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source name."))?;
+    let target = std::ffi::CString::new(target_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid target name."))?;
+    let result = unsafe {
+        libc::renameat2(
+            directory.as_raw_fd(),
+            source.as_ptr(),
+            directory.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        let target_metadata = directory.symlink_metadata(OsStr::new(target_name))?;
+        if is_alias(&target_metadata)
+            || identity_from_metadata(&target_metadata).as_deref() != Some(expected_identity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The renamed file identity changed.",
+            ));
+        }
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn rename_without_replacing(
+    directory: &CapabilityDir,
+    source: &OsStr,
+    target: &str,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: &str,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    // O_EVTONLY remains metadata-only; the read flag supplies rustix's required access mode.
+    options.read(true);
+    options.custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.follow(FollowSymlinks::No);
+    let pinned = directory.open_with(source, &options)?;
+    let pinned_metadata = pinned.metadata()?;
+    let pinned_modified = millis(
+        pinned_metadata
+            .modified()
+            .map(cap_std::time::SystemTime::into_std),
+    );
+    if is_alias(&pinned_metadata)
+        || !pinned_metadata.is_file()
+        || Some(pinned_metadata.len()) != expected_size
+        || (pinned_modified > 0.0).then_some(pinned_modified) != expected_modified
+        || identity_from_metadata(&pinned_metadata).as_deref() != Some(expected_identity)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The listed file identity changed.",
+        ));
+    }
+
+    let target_name = target;
+    let source = std::ffi::CString::new(source.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source name."))?;
+    let target = std::ffi::CString::new(target_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid target name."))?;
+    let result = unsafe {
+        libc::renameatx_np(
+            directory.as_raw_fd(),
+            source.as_ptr(),
+            directory.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        let target_metadata = directory.symlink_metadata(OsStr::new(target_name))?;
+        if is_alias(&target_metadata)
+            || identity_from_metadata(&target_metadata).as_deref() != Some(expected_identity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The renamed file identity changed.",
+            ));
+        }
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_without_replacing(
+    directory: &CapabilityDir,
+    source: &OsStr,
+    target: &str,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: &str,
+) -> io::Result<()> {
+    use cap_std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Wdk::Storage::FileSystem::{
+        FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+        FILE_RENAME_INFORMATION_0,
+    };
+    use windows::Win32::Foundation::{RtlNtStatusToDosError, HANDLE};
+    use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut options = OpenOptions::new();
+    options.access_mode(0x0001_0000 | FILE_READ_ATTRIBUTES.0);
+    options.share_mode(0x0000_0005);
+    options.follow(FollowSymlinks::No);
+    let file = directory.open_with(source, &options)?;
+    let metadata = file.metadata()?;
+    let opened_modified = millis(metadata.modified().map(cap_std::time::SystemTime::into_std));
+    if is_alias(&metadata)
+        || has_hidden_attribute(&metadata)
+        || !metadata.is_file()
+        || Some(metadata.len()) != expected_size
+        || (opened_modified > 0.0).then_some(opened_modified) != expected_modified
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The listed resource changed before it could be renamed.",
+        ));
+    }
+    if identity_from_windows_handle(HANDLE(file.as_raw_handle() as _))? != expected_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The listed file identity changed before it could be renamed.",
+        ));
+    }
+    let filename: Vec<u16> = target.encode_utf16().collect();
+    let filename_bytes = filename
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|length| u32::try_from(length).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The new name is too long."))?;
+    let filename_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let info_length = std::mem::size_of::<FILE_RENAME_INFORMATION>() + filename_bytes as usize;
+    let words = info_length.div_ceil(std::mem::size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    unsafe {
+        info.write(FILE_RENAME_INFORMATION {
+            Anonymous: FILE_RENAME_INFORMATION_0 {
+                ReplaceIfExists: false,
+            },
+            RootDirectory: HANDLE::default(),
+            FileNameLength: filename_bytes,
+            FileName: [0],
+        });
+        std::ptr::copy_nonoverlapping(
+            filename.as_ptr(),
+            storage
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(filename_offset)
+                .cast::<u16>(),
+            filename.len(),
+        );
+        let status = NtSetInformationFile(
+            HANDLE(file.as_raw_handle() as _),
+            &mut status_block,
+            storage.as_ptr().cast(),
+            u32::try_from(info_length).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "The new name is too long.")
+            })?,
+            FileRenameInformation,
+        );
+        if status.0 != 0 {
+            let error = RtlNtStatusToDosError(status);
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+    }
+    if identity_from_windows_handle(HANDLE(file.as_raw_handle() as _))? != expected_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The renamed file identity changed.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
+fn rename_without_replacing(
+    _directory: &CapabilityDir,
+    _source: &OsStr,
+    _target: &str,
+    _expected_size: Option<u64>,
+    _expected_modified: Option<f64>,
+    _expected_identity: &str,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Safe catalog rename is unavailable on this platform.",
+    ))
+}
+
+fn path_rename_status(error: &io::Error) -> VaultFileRenameStatus {
+    match error.kind() {
+        io::ErrorKind::NotFound => VaultFileRenameStatus::NotFound,
+        io::ErrorKind::PermissionDenied => VaultFileRenameStatus::Blocked,
+        io::ErrorKind::AlreadyExists => VaultFileRenameStatus::Exists,
+        _ => VaultFileRenameStatus::Failed,
+    }
 }
 
 pub(crate) fn supports_open_extension(extension: &str) -> bool {
@@ -1187,6 +1655,69 @@ fn windows_file_identity(handle: HANDLE) -> io::Result<WindowsFileIdentity> {
 }
 
 #[cfg(windows)]
+fn identity_from_windows_handle(handle: HANDLE) -> io::Result<String> {
+    let identity = windows_file_identity(handle)?;
+    let file_id = identity
+        .file_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!(
+        "windows:{:016x}:{file_id}",
+        identity.volume_serial_number
+    ))
+}
+
+#[cfg(unix)]
+fn identity_from_metadata(metadata: &cap_std::fs::Metadata) -> Option<String> {
+    let device = metadata.dev();
+    let inode = metadata.ino();
+    (inode != 0).then(|| format!("unix:{device:x}:{inode:x}"))
+}
+
+#[cfg(unix)]
+fn entry_identity(
+    _directory: &CapabilityDir,
+    _name: &OsStr,
+    metadata: &cap_std::fs::Metadata,
+) -> Option<String> {
+    identity_from_metadata(metadata)
+}
+
+#[cfg(windows)]
+fn entry_identity(
+    directory: &CapabilityDir,
+    name: &OsStr,
+    metadata: &cap_std::fs::Metadata,
+) -> Option<String> {
+    use cap_std::fs::OpenOptions;
+    use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    if is_offline_placeholder(metadata) || is_alias(metadata) || !metadata.is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES.0);
+    options.share_mode(0x0000_0007);
+    options.follow(FollowSymlinks::No);
+    let file = directory.open_with(name, &options).ok()?;
+    let opened = file.metadata().ok()?;
+    if is_offline_placeholder(&opened) || is_alias(&opened) || !opened.is_file() {
+        return None;
+    }
+    identity_from_windows_handle(HANDLE(file.as_raw_handle() as _)).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn entry_identity(
+    _directory: &CapabilityDir,
+    _name: &OsStr,
+    _metadata: &cap_std::fs::Metadata,
+) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
 fn compare_windows_file_id_results(
     left: io::Result<WindowsFileIdentity>,
     right: io::Result<WindowsFileIdentity>,
@@ -1587,6 +2118,157 @@ mod tests {
         }
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result, Err(VaultMediaReadStatus::OfflinePlaceholder));
+    }
+
+    #[test]
+    fn catalog_file_rename_checks_the_listed_metadata_and_preserves_bytes() {
+        let root = test_root("rename-file");
+        fs::create_dir_all(root.join("Media")).unwrap();
+        let original = b"synthetic PDF bytes\0\xff";
+        let existing = b"leave this destination alone";
+        fs::write(root.join("Media/Guide.pdf"), original).unwrap();
+        fs::write(root.join("Media/Existing.pdf"), existing).unwrap();
+        let snapshot = snapshot_for(&root, 120);
+        let listed = list_page(&snapshot, "Media", None, None);
+        let guide = listed
+            .entries
+            .iter()
+            .find(|entry| entry.path == "Media/Guide.pdf")
+            .unwrap();
+        let original_hash = Sha256::digest(original);
+        let existing_hash = Sha256::digest(existing);
+
+        for invalid_name in ["COM¹", "LPT³.log"] {
+            let invalid = rename_file(
+                &snapshot,
+                "Media/Guide.pdf",
+                invalid_name,
+                guide.size,
+                guide.modified,
+                guide.identity.as_deref(),
+            );
+            assert_eq!(invalid.status, VaultFileRenameStatus::InvalidResource);
+        }
+
+        let renamed = rename_file(
+            &snapshot,
+            "Media/Guide.pdf",
+            "Guide final.pdf",
+            guide.size,
+            guide.modified,
+            guide.identity.as_deref(),
+        );
+        assert_eq!(renamed.status, VaultFileRenameStatus::Renamed);
+        assert_eq!(renamed.path.as_deref(), Some("Media/Guide final.pdf"));
+        assert_eq!(
+            Sha256::digest(fs::read(root.join("Media/Guide final.pdf")).unwrap()),
+            original_hash
+        );
+
+        let collision = rename_file(
+            &snapshot,
+            "Media/Guide final.pdf",
+            "Existing.pdf",
+            guide.size,
+            guide.modified,
+            guide.identity.as_deref(),
+        );
+        assert_eq!(collision.status, VaultFileRenameStatus::Exists);
+        assert_eq!(
+            Sha256::digest(fs::read(root.join("Media/Existing.pdf")).unwrap()),
+            existing_hash
+        );
+        let directory = metadata_directory(&snapshot, "Media").unwrap();
+        let no_replace = rename_without_replacing(
+            &directory,
+            OsStr::new("Guide final.pdf"),
+            "Existing.pdf",
+            guide.size,
+            guide.modified,
+            guide.identity.as_deref().unwrap(),
+        );
+        assert_eq!(no_replace.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            Sha256::digest(fs::read(root.join("Media/Existing.pdf")).unwrap()),
+            existing_hash
+        );
+
+        drop(directory);
+        fs::write(
+            root.join("Media/Guide final.pdf"),
+            b"externally changed bytes",
+        )
+        .unwrap();
+        let stale = rename_file(
+            &snapshot,
+            "Media/Guide final.pdf",
+            "Stale target.pdf",
+            guide.size,
+            guide.modified,
+            guide.identity.as_deref(),
+        );
+        assert_eq!(stale.status, VaultFileRenameStatus::Stale);
+        assert!(root.join("Media/Guide final.pdf").exists());
+        assert!(!root.join("Media/Stale target.pdf").exists());
+
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_placeholder_is_refused_without_changing_its_bytes() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+
+        let root = test_root("rename-offline-placeholder");
+        fs::create_dir_all(root.join("Media")).unwrap();
+        let source = root.join("Media/OnlineOnly.wav");
+        fs::write(&source, b"synthetic online-only audio bytes\0\xff").unwrap();
+        let original_hash = Sha256::digest(fs::read(&source).unwrap());
+        let snapshot = snapshot_for(&root, 121);
+        let listed = list_page(&snapshot, "Media", None, None);
+        let placeholder = listed.entries.first().unwrap();
+        let wide_source: Vec<u16> = source
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(wide_source.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_OFFLINE),
+            )
+            .unwrap();
+        }
+        let renamed = rename_file(
+            &snapshot,
+            "Media/OnlineOnly.wav",
+            "Renamed.wav",
+            placeholder.size,
+            placeholder.modified,
+            placeholder.identity.as_deref(),
+        );
+        assert_eq!(renamed.status, VaultFileRenameStatus::Unavailable);
+        assert!(source.exists());
+        assert!(!root.join("Media/Renamed.wav").exists());
+
+        drop(snapshot);
+        let wide_target: Vec<u16> = source
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(wide_target.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0x80),
+            )
+            .unwrap();
+        }
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), original_hash);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn snapshot_for(root: &Path, generation: u64) -> CatalogSnapshot {

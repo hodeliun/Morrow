@@ -1057,6 +1057,28 @@ async fn vault_files_page(
 }
 
 #[tauri::command]
+async fn vault_rename_catalog_file(
+    generation: u64,
+    path: String,
+    name: String,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: Option<String>,
+) -> Res<vault::VaultFileRenameResult> {
+    blocking(move || {
+        vault::rename_catalog_file(
+            generation,
+            &path,
+            &name,
+            expected_size,
+            expected_modified,
+            expected_identity.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 async fn vault_catalog_read_image(generation: u64, path: String) -> Res<Response> {
     blocking(move || vault::read_catalog_image(generation, &path))
         .await?
@@ -3247,6 +3269,7 @@ pub fn run() {
             vault_exists,
             vault_list,
             vault_files_page,
+            vault_rename_catalog_file,
             vault_catalog_read_image,
             vault_catalog_read_pdf,
             vault_catalog_media_info,

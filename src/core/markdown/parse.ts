@@ -110,6 +110,40 @@ md.inline.ruler.at(
   { alt: linkRuleDefinition.alt },
 );
 
+const imageRuleDefinition = md.inline.ruler.__rules__.find((rule) => rule.name === 'image');
+const markdownImageRule = imageRuleDefinition?.fn as
+  ((state: StateInline, silent: boolean) => boolean) | undefined;
+if (!imageRuleDefinition || !markdownImageRule) throw new Error('markdown-it image rule is unavailable');
+md.inline.ruler.at(
+  'image',
+  (state, silent) => {
+    const imageStart = state.pos;
+    const labelEnd =
+      state.src.charCodeAt(imageStart) === 0x21
+        ? state.md.helpers.parseLinkLabel(state, imageStart + 1, true)
+        : -1;
+    const tokenStart = state.tokens.length;
+    const matched = markdownImageRule(state, silent);
+    if (matched && !silent && labelEnd >= 0 && state.src.charCodeAt(labelEnd + 1) === 0x28) {
+      const imageToken = state.tokens.slice(tokenStart).find((token) => token.type === 'image');
+      if (imageToken) {
+        const meta: Record<string, unknown> = {
+          ...(imageToken.meta ?? {}),
+          morrowMarkdownHrefScanned: true,
+        };
+        const destination = scanMarkdownDestination(state.src, labelEnd + 1, 16_384);
+        if (destination && destination.close === state.pos - 1) {
+          meta.markdownHref = state.src.slice(destination.start, destination.end);
+          meta.morrowMarkdownHrefRange = { start: destination.start, end: destination.end };
+        }
+        imageToken.meta = meta;
+      }
+    }
+    return matched;
+  },
+  { alt: imageRuleDefinition.alt },
+);
+
 const MAX_INPUT = 5_000_000;
 // a checkbox is [ ] or [x], and notion's exports also write an empty box as [] or with a non-breaking space
 const TASK_PREFIX = /^\[([ \u00a0xX]?)\](?:\s+|$)/;
@@ -989,7 +1023,7 @@ export function markdownToPage(
 }
 
 export interface MarkdownRetargetSpan {
-  kind: 'markdown' | 'wiki';
+  kind: 'image' | 'markdown' | 'wiki';
   start: number;
   end: number;
   raw: string;
@@ -1085,14 +1119,22 @@ export function markdownRetargetSpans(source: string): MarkdownRetargetSpan[] {
               });
             }
           }
-        } else if (token.type === 'link_open' && meta?.morrowMarkdownHrefScanned === true) {
+        } else if (
+          (token.type === 'link_open' || token.type === 'image') &&
+          meta?.morrowMarkdownHrefScanned === true
+        ) {
           const range = sourceRange(meta.morrowMarkdownHrefRange);
           const href = typeof meta.markdownHref === 'string' ? meta.markdownHref : null;
           const mapped = range ? mapRange(range.start, range.end) : null;
           if (href !== null && mapped) {
             const raw = source.slice(mapped.start, mapped.end);
             if (sourceMatches(raw, href))
-              spans.push({ kind: 'markdown', start: mapped.start, end: mapped.end, raw });
+              spans.push({
+                kind: token.type === 'image' ? 'image' : 'markdown',
+                start: mapped.start,
+                end: mapped.end,
+                raw,
+              });
           }
         }
         if (token.children) visit(token.children);

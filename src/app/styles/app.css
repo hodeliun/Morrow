@@ -1588,6 +1588,11 @@ button.crumb:hover {
   overflow-wrap: anywhere;
 }
 
+.vault-catalog-rename-error {
+  display: block;
+  margin-top: 4px;
+}
+
 .vault-catalog-entry-kind {
   color: var(--text-muted);
   font-size: var(--text-sm);

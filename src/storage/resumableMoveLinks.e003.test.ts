@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Command } from '../core/commands';
 import { walk } from '../core/doc';
 import type { DocNode, PageId } from '../core/model';
+import { resolveFile } from '../core/vault/load';
 import type { VaultOp, VaultOpResult } from '../core/vault/plan';
 import { MemoryVault } from './memoryVault';
 import { WorkspaceSession } from './session';
@@ -243,7 +244,7 @@ describe('E003 #360 resumable move/rename with native 2.3 and legacy links', () 
       const updatedIndex = vault.text('Index.md')!;
       expect(updatedIndex).toContain('customIndex: untouched-key');
       expect(updatedIndex).toContain('cover: Archive/Target Renamed/attachments/pic.png');
-      expect(updatedIndex).toContain('![](<Archive/Target Renamed/attachments/pic.png>)');
+      expect(updatedIndex).toContain('![](Archive/Target%20Renamed/attachments/pic.png)');
 
       const updatedCanvas = JSON.parse(vault.text('Board.canvas')!) as {
         nodes: Array<{ id: string; file: string }>;
@@ -344,6 +345,7 @@ describe('E003 #360 resumable move/rename with native 2.3 and legacy links', () 
       '[Target](./Target.md?mode=edit#^block-7)',
       '',
       '![local](attachments/local.png)',
+      '[Manual](Manual.pdf?download=1#top)',
       '',
     ].join('\n');
     const vault = new PartialFailureVault(
@@ -351,6 +353,7 @@ describe('E003 #360 resumable move/rename with native 2.3 and legacy links', () 
         'Notes/Source.md': `${sourceHeader}\n${sourceBody}`,
         'Notes/Target.md': '# Target\n',
         'Notes/attachments/local.png': 'LOCALPNG',
+        'Manual.pdf': 'PDF-BYTES',
         'Archive/Keep.md': '# Keep\n',
       }),
     );
@@ -358,6 +361,7 @@ describe('E003 #360 resumable move/rename with native 2.3 and legacy links', () 
     const sourceId = pageIdAt(session, 'Notes/Source.md');
     const targetId = pageIdAt(session, 'Notes/Target.md');
     const archiveId = pageIdAt(session, 'Archive');
+    expect(JSON.stringify(session.getState().docs[sourceId])).toContain('"fileId":"Notes/attachments/local.png"');
 
     try {
       vault.attempts.length = 0;
@@ -377,12 +381,25 @@ describe('E003 #360 resumable move/rename with native 2.3 and legacy links', () 
       expect(converged).toContain('customTag: keep-me');
       expect(converged).toContain('[Target](../Notes/Target.md?mode=edit#^block-7)');
       expect(converged).toContain('![local](../Notes/attachments/local.png)');
+      expect(converged).toContain('[Manual](Manual.pdf?download=1#top)');
+      expect(converged).not.toContain('../Notes/Manual.pdf');
 
       await session.close();
       const reopened = await open(vault);
       try {
         const reopenedSource = pageIdAt(reopened, 'Archive/Source.md');
         expect(reopenedSource).toBe(sourceId);
+        expect(vault.text('Archive/Source.md')).toContain('[Manual](Manual.pdf?download=1#top)');
+        const resourcePaths = (await vault.scan()).others;
+        const resourceIndex = new Map(resourcePaths.map((path) => [path.toLowerCase(), path]));
+        const resourceNames = new Map<string, string[]>();
+        for (const path of resourcePaths) {
+          const name = path.split('/').pop()!.toLowerCase();
+          resourceNames.set(name, [...(resourceNames.get(name) ?? []), path]);
+        }
+        expect(
+          resolveFile('Archive', 'Manual.pdf?download=1#top', resourceIndex, resourceNames)?.fileId,
+        ).toBe('Manual.pdf');
         expect(allPageLinks(reopened.getState().docs[reopenedSource]!)[0]?.attrs).toMatchObject({
           id: targetId,
           markdownHref: '../Notes/Target.md?mode=edit#^block-7',

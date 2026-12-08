@@ -14,6 +14,7 @@ import type {
   VaultPdfReadStatus,
 } from './desktop';
 import type { OpenApplication } from './fileOpening';
+import type { VaultFileRenameResult } from '../../storage/vaultBridge';
 import { createVaultFilePageSession, usesLegacyMobileSystemOpen } from './vaultCatalogBridge';
 
 interface NativeInfo {
@@ -397,6 +398,15 @@ export function tauriBridge(): DesktopBridge | null {
       list: (path) => invoke('vault_list', { path }),
       listFilesPage: (directory, cursor = null, limit = 100) =>
         vaultFilePages.listFilesPage(directory, cursor, limit),
+      renameCatalogFile: (path, name, generation, expected) =>
+        invoke<VaultFileRenameResult>('vault_rename_catalog_file', {
+          path,
+          name,
+          generation,
+          expectedSize: expected.size,
+          expectedModified: expected.modified,
+          expectedIdentity: expected.identity,
+        }),
       actOnFile: (path, generation, action, applicationId) =>
         vaultFilePages.actOnFile(path, generation, action, applicationId),
       readCatalogImage: (path, generation) => vaultFilePages.readImageAtGeneration(path, generation),

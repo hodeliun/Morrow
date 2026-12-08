@@ -19,6 +19,21 @@ export interface VaultFileInfo {
   mtime: number;
 }
 
+export interface VaultCatalogFileVersion {
+  size: number | null;
+  modified: number | null;
+  identity: string | null;
+}
+
+export type VaultFileRenameStatus =
+  'renamed' | 'notFound' | 'blocked' | 'invalidResource' | 'stale' | 'exists' | 'unavailable' | 'failed';
+
+export interface VaultFileRenameResult {
+  generation: number;
+  status: VaultFileRenameStatus;
+  path: string | null;
+}
+
 // everything the vault storage needs from the file system, the desktop shell provides it
 export interface VaultBridge {
   readonly root: string;
@@ -35,6 +50,14 @@ export interface VaultBridge {
   listFiles(dir: string): Promise<VaultFileInfo[]>;
   /** Returns paths proven to be regular vault files using metadata only. */
   listRegularFiles?(paths: readonly string[]): Promise<readonly string[]>;
+  /** Reads path identity metadata only; null means the path is absent or its identity is unavailable. */
+  fileVersion?(path: string): Promise<VaultCatalogFileVersion | null>;
+  renameCatalogFile?(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+  ): Promise<VaultFileRenameResult>;
   onChange(listener: (changes: VaultChange[]) => void): () => void;
   fileUrl(path: string): string | null;
 }

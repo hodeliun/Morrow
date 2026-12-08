@@ -25,9 +25,42 @@ export function desktopVaultBridge(api: DesktopVaultApi, root: string): VaultBri
     exists: (path) => api.exists(path),
     listFiles: (dir) => api.list(dir),
     listRegularFiles: (paths) => listRegularFilesByMetadata(api, paths),
+    fileVersion: (path) => fileVersionByMetadata(api, path),
+    ...(api.renameCatalogFile
+      ? {
+          renameCatalogFile: (path, name, generation, expected) =>
+            api.renameCatalogFile!(path, name, generation, expected),
+        }
+      : {}),
     onChange: (listener) => api.onChanges((changes) => listener(changes as VaultChange[])),
     fileUrl: (path) => nativeFileUrl('vault', encodePathForUrl(path)),
   };
+}
+
+async function fileVersionByMetadata(
+  api: DesktopVaultApi,
+  path: string,
+): Promise<{ size: number | null; modified: number | null; identity: string | null } | null> {
+  const checked = validateVaultFilePath(path);
+  const generation = api.currentGeneration?.() ?? null;
+  if (!checked.ok || checked.value !== path || isPageFile(path) || generation === null) return null;
+  const directory = dirname(path);
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+  for (let count = 0; count < 1000; count++) {
+    const page: VaultFilePage | null = await api.listFilesPage(directory, cursor, 200).catch(() => null);
+    if (
+      !page || page.generation !== generation || api.currentGeneration?.() !== generation ||
+      (page.status !== 'ready' && page.status !== 'empty')
+    ) return null;
+    const entry = page.entries.find((candidate) => candidate.path === path && candidate.kind === 'file');
+    if (entry) return { size: entry.size, modified: entry.modified, identity: entry.identity ?? null };
+    if (page.nextCursor === null) return null;
+    if (seenCursors.has(page.nextCursor)) return null;
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+  return null;
 }
 
 async function listRegularFilesByMetadata(

@@ -50,6 +50,7 @@ import type {
 import { SaveQueue } from './saveQueue';
 import type { SaveQueueOptions, SaveStatus } from './saveQueue';
 import { SessionHistoryBudget } from './historyBudget';
+import type { VaultCatalogFileVersion } from './vaultBridge';
 
 const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
@@ -2684,6 +2685,24 @@ export class WorkspaceSession {
     } catch {
       return new Set();
     }
+  }
+
+  async renameVaultFile(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+  ): Promise<Result<string>> {
+    if (this.closed || this.mutationFenced) return fail('vault-file-rename-session-closed');
+    if (!this.repository.renameVaultFile) return fail('vault-file-rename-unavailable');
+    if (!(await this.queue.flush())) return fail('vault-file-rename-unsaved');
+    const renamed = await this.repository.renameVaultFile(path, name, generation, expected, this.state);
+    if (!renamed.ok) return fail(renamed.error);
+    if (renamed.value.affectedPages.length > 0) {
+      this.queue.enqueueFileRetargets(renamed.value.affectedPages);
+      if (!(await this.queue.flush())) return fail('vault-file-rename-refs-pending');
+    }
+    return ok(renamed.value.path);
   }
 
   async hasVaultFile(id: FileId): Promise<boolean> {

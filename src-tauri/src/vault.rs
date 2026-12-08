@@ -39,8 +39,9 @@ static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 #[cfg(test)]
 use crate::vault_catalog::VaultFileActionStatus;
 pub use crate::vault_catalog::{
-    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage, VaultImageReadStatus,
-    VaultMediaReadResult, VaultMediaReadStatus, VaultPdfReadStatus,
+    FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage, VaultFileRenameResult,
+    VaultFileRenameStatus, VaultImageReadStatus, VaultMediaReadResult, VaultMediaReadStatus,
+    VaultPdfReadStatus,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -346,6 +347,65 @@ pub fn list_metadata_page(
         page
     } else {
         vault_catalog::file_page(actual_generation, FilePageStatus::Stale, None)
+    }
+}
+
+pub fn rename_catalog_file(
+    generation: u64,
+    relative: &str,
+    new_name: &str,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: Option<&str>,
+) -> VaultFileRenameResult {
+    let actual_generation = session_generation();
+    let stale = |generation| VaultFileRenameResult {
+        generation,
+        status: VaultFileRenameStatus::Stale,
+        path: None,
+    };
+    let failed = |generation| VaultFileRenameResult {
+        generation,
+        status: VaultFileRenameStatus::Failed,
+        path: None,
+    };
+    let _transition = match SESSION_TRANSITION.lock() {
+        Ok(guard) => guard,
+        Err(_) => return failed(actual_generation),
+    };
+    let actual_generation = session_generation();
+    if actual_generation != generation {
+        return stale(actual_generation);
+    }
+    let snapshot = match metadata_snapshot(generation) {
+        Ok(snapshot) => snapshot,
+        Err(FilePageStatus::Stale) => return stale(session_generation()),
+        Err(status) => {
+            let status = match status {
+                FilePageStatus::NotFound => VaultFileRenameStatus::NotFound,
+                FilePageStatus::Blocked => VaultFileRenameStatus::Blocked,
+                FilePageStatus::Unavailable => VaultFileRenameStatus::Unavailable,
+                _ => VaultFileRenameStatus::Failed,
+            };
+            return VaultFileRenameResult {
+                generation: session_generation(),
+                status,
+                path: None,
+            };
+        }
+    };
+    let result = vault_catalog::rename_file(
+        &snapshot,
+        relative,
+        new_name,
+        expected_size,
+        expected_modified,
+        expected_identity,
+    );
+    if session_generation() == generation {
+        result
+    } else {
+        stale(session_generation())
     }
 }
 

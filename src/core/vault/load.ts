@@ -456,20 +456,19 @@ export function resolveFile(
   href: string,
   index: ReadonlyMap<string, string>,
   names: ReadonlyMap<string, string[]>,
+  requireUniqueBasename = false,
 ): { fileId: string; name: string; image: boolean } | null {
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return null;
   const decoded = safeDecode(href.split('#')[0]!.split('?')[0]!);
   if (!decoded) return null;
   const relative = resolveRelative(dir, decoded);
+  const basenameHits = decoded.includes('/') ? [] : names.get(decoded.toLowerCase()) ?? [];
   const hit =
     (relative !== null ? index.get(relative.toLowerCase()) : undefined) ??
     index.get(decoded.replace(/^\/+/, '').toLowerCase()) ??
-    (decoded.includes('/')
+    (decoded.includes('/') || (requireUniqueBasename && basenameHits.length !== 1)
       ? undefined
-      : names
-          .get(decoded.toLowerCase())
-          ?.slice()
-          .sort((a, b) => a.length - b.length)[0]);
+      : basenameHits.slice().sort((a, b) => a.length - b.length)[0]);
   return hit ? { fileId: hit, name: basename(hit), image: isImagePath(hit) } : null;
 }
 

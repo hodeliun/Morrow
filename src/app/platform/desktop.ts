@@ -1,5 +1,6 @@
 import { tauriBridge } from './tauri';
 import type { OpenApplication } from './fileOpening';
+import type { VaultCatalogFileVersion, VaultFileRenameResult } from '../../storage/vaultBridge';
 
 export interface CloudFolder {
   provider: string;
@@ -12,6 +13,7 @@ export interface VaultFileMetadata {
   kind: 'file' | 'folder';
   size: number | null;
   modified: number | null;
+  identity?: string | null;
 }
 
 export type VaultFilePageStatus =
@@ -116,6 +118,13 @@ export interface DesktopVaultApi {
   list(path: string): Promise<Array<{ path: string; size: number; mtime: number }>>;
   // One bounded page of immediate metadata entries in the active vault session.
   listFilesPage(directory: string, cursor?: string | null, limit?: number): Promise<VaultFilePage>;
+  // Renames one file from the exact catalog entry without reading or copying its contents.
+  renameCatalogFile?(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+  ): Promise<VaultFileRenameResult>;
   // Opens a supported vault file or reveals one regular DOCX/PSD file from the active generation.
   actOnFile(
     path: string,
