@@ -236,6 +236,7 @@ export function tauriBridge(): DesktopBridge | null {
       forward: (tabId: string) => invoke('browser_tab_forward', { tabId }),
       reload: (tabId: string) => invoke('browser_tab_reload', { tabId }),
       close: (tabId: string) => invoke('browser_tab_close', { tabId }),
+      clearData: (tabId: string) => invoke('browser_tab_clear_data', { tabId }),
       onEvent: (listener: (event: BrowserTabEvent) => void) => subscribe('browser-tab:update', listener),
     },
     setTheme: (theme, color) => void invoke('set_theme', { theme, color: color ?? null }),
@@ -469,7 +470,7 @@ function setupWindow(platform: string, run: (id: string) => Promise<unknown>): v
       const href = link?.getAttribute('href') ?? '';
       if (!link || link.getAttribute('target') !== '_blank' || !/^(https?:|mailto:|tel:)/i.test(href)) return;
       event.preventDefault();
-      void invoke('open_external', { url: href });
+      void invoke('open_external', { url: href }).catch(() => undefined);
     },
     true,
   );
@@ -477,7 +478,7 @@ function setupWindow(platform: string, run: (id: string) => Promise<unknown>): v
   window.open = (url?: string | URL, ...rest) => {
     const href = String(url ?? '');
     if (/^(https?:|mailto:|tel:)/i.test(href)) {
-      void invoke('open_external', { url: href });
+      void invoke('open_external', { url: href }).catch(() => undefined);
       return null;
     }
     return open(url, ...rest);

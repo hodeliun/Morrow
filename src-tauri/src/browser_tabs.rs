@@ -67,6 +67,20 @@ const BROWSER_OVERLAY_NAME: &str = "morrow-browser-tabs-overlay-v1";
 const BROWSER_POSITIONER_NAME: &str = "morrow-browser-tab-positioner-v1";
 #[cfg(target_os = "linux")]
 const BROWSER_POSITIONER_STATE_KEY: &str = "morrow-browser-positioner-state-v1";
+#[cfg(all(desktop, target_os = "linux"))]
+const BROWSER_SESSION_SCOPE_ID: &str = "__morrow_web_session_scope__";
+
+#[cfg(desktop)]
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum BrowserTabRestriction {
+    PopupBlocked,
+    PermissionDenied,
+    #[cfg(not(target_os = "linux"))]
+    DownloadBlocked,
+    #[cfg(target_os = "linux")]
+    DownloadBlockedSession,
+}
 
 #[cfg(desktop)]
 #[derive(Clone, Debug, Serialize)]
@@ -75,6 +89,7 @@ struct BrowserTabEvent {
     tab_id: String,
     url: Option<String>,
     title: Option<String>,
+    restriction: Option<BrowserTabRestriction>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1202,8 +1217,44 @@ fn emit_update<R: Runtime>(
             tab_id: tab_id.to_string(),
             url,
             title,
+            restriction: None,
         },
     );
+}
+
+#[cfg(desktop)]
+fn emit_restriction<R: Runtime>(
+    app: &AppHandle<R>,
+    tab_id: &str,
+    restriction: BrowserTabRestriction,
+) {
+    use tauri::Emitter;
+    let _ = app.emit_to(
+        "main",
+        "browser-tab:update",
+        BrowserTabEvent {
+            tab_id: tab_id.to_string(),
+            url: None,
+            title: None,
+            restriction: Some(restriction),
+        },
+    );
+}
+
+#[cfg(desktop)]
+fn emit_download_restriction<R: Runtime>(app: &AppHandle<R>, tab_id: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = tab_id;
+        // Wry registers Linux downloads on a shared WebContext, which does not identify the source WebView.
+        emit_restriction(
+            app,
+            BROWSER_SESSION_SCOPE_ID,
+            BrowserTabRestriction::DownloadBlockedSession,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    emit_restriction(app, tab_id, BrowserTabRestriction::DownloadBlocked);
 }
 
 #[tauri::command]
@@ -1254,9 +1305,16 @@ pub async fn browser_tab_open<R: Runtime>(
         let title_id = tab_id.clone();
         let load_app = app.clone();
         let load_id = tab_id.clone();
+        let popup_app = app.clone();
+        let popup_id = tab_id.clone();
+        let permission_app = app.clone();
+        let permission_id = tab_id.clone();
+        let download_app = app.clone();
+        let download_id = tab_id.clone();
         let builder = tauri::webview::WebviewBuilder::new(label, WebviewUrl::External(url.clone()))
             // Tauri injects its internal IPC bootstrap in every webview; this remote child gets no matching
             // capability, and must never receive a Morrow initialization script or privileged bridge.
+            // Wry has no app-level file-chooser callback; uploads use the platform WebView picker.
             .on_navigation(move |target| {
                 if !is_allowed_navigation(target) {
                     return false;
@@ -1269,9 +1327,22 @@ pub async fn browser_tab_open<R: Runtime>(
                 );
                 true
             })
-            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-            .on_permission_request(|_, _| tauri::webview::PermissionResponse::Deny)
-            .on_download(|_, _| false)
+            .on_new_window(move |_, _| {
+                emit_restriction(&popup_app, &popup_id, BrowserTabRestriction::PopupBlocked);
+                tauri::webview::NewWindowResponse::Deny
+            })
+            .on_permission_request(move |_, _| {
+                emit_restriction(
+                    &permission_app,
+                    &permission_id,
+                    BrowserTabRestriction::PermissionDenied,
+                );
+                tauri::webview::PermissionResponse::Deny
+            })
+            .on_download(move |_, _| {
+                emit_download_restriction(&download_app, &download_id);
+                false
+            })
             .on_document_title_changed(move |child, title| {
                 let url = child.url().ok().map(|url| url.to_string());
                 emit_update(
@@ -1520,6 +1591,30 @@ pub async fn browser_tab_close<R: Runtime>(
     }
 }
 
+/// Clears the isolated Morrow Web profile shared by the internal site tabs.
+/// It is deliberately invoked on the child WebView, never on the privileged host renderer.
+#[tauri::command]
+pub fn browser_tab_clear_data<R: Runtime>(
+    app: AppHandle<R>,
+    source: Webview<R>,
+    tab_id: String,
+) -> Res<()> {
+    #[cfg(desktop)]
+    {
+        authorize_host(&source)?;
+        let child = child_for_id(&app, &tab_id)?
+            .ok_or_else(|| "The isolated browser tab has not been opened".to_string())?;
+        child
+            .clear_all_browsing_data()
+            .map_err(|error| format!("Could not request clearing isolated site data: {error}"))
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, source, tab_id);
+        Err("Isolated browser tabs are unavailable on this platform".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,14 +1702,74 @@ mod tests {
 
     #[test]
     fn browser_profile_is_separate_and_macos_mode_is_explicit() {
+        let source = include_str!("browser_tabs.rs");
+        let profile_builder = source
+            .split("fn isolated_profile_builder")
+            .nth(1)
+            .unwrap()
+            .split("#[tauri::command]")
+            .next()
+            .unwrap();
+
         assert!(profile_path(std::path::Path::new("C:/Morrow")).ends_with(WEB_PROFILE_DIR));
         assert_ne!(
             profile_path(std::path::Path::new("C:/Morrow")),
             std::path::Path::new("C:/Morrow")
         );
+        assert!(profile_builder.contains("builder.data_directory(directory)"));
+        assert!(profile_builder.contains("builder.data_store_identifier(MAC_WEB_PROFILE_ID)"));
+        assert!(profile_builder.contains("builder.incognito(true)"));
         assert_eq!(mac_profile_uses_identifier("14.6.1"), Some(true));
         assert_eq!(mac_profile_uses_identifier("13.7.6"), Some(false));
         assert_eq!(mac_profile_uses_identifier("unknown"), None);
+    }
+
+    #[test]
+    fn clearing_data_uses_only_the_isolated_child_profile() {
+        let source = include_str!("browser_tabs.rs");
+        let clear = source
+            .split("pub fn browser_tab_clear_data")
+            .nth(1)
+            .unwrap()
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+
+        assert!(clear.contains("authorize_host(&source)?"));
+        assert!(clear.contains("child_for_id(&app, &tab_id)?"));
+        assert!(clear.contains(".clear_all_browsing_data()"));
+        assert!(!clear.contains("source.clear_all_browsing_data()"));
+    }
+
+    #[test]
+    fn native_restrictions_are_reported_without_changing_the_default_denials() {
+        let source = include_str!("browser_tabs.rs");
+        let open = source
+            .split("pub async fn browser_tab_open")
+            .nth(1)
+            .unwrap()
+            .split("#[tauri::command]")
+            .next()
+            .unwrap();
+
+        assert!(open.contains("BrowserTabRestriction::PopupBlocked"));
+        assert!(open.contains("BrowserTabRestriction::PermissionDenied"));
+        assert!(open.contains("emit_download_restriction(&download_app, &download_id)"));
+        assert!(open.contains("NewWindowResponse::Deny"));
+        assert!(open.contains("PermissionResponse::Deny"));
+        assert!(open.contains("                false\n            })"));
+
+        let download_report = source
+            .split("fn emit_download_restriction")
+            .nth(1)
+            .unwrap()
+            .split("#[tauri::command]")
+            .next()
+            .unwrap();
+        assert!(download_report.contains("#[cfg(target_os = \"linux\")]"));
+        assert!(download_report.contains("BROWSER_SESSION_SCOPE_ID"));
+        assert!(download_report.contains("BrowserTabRestriction::DownloadBlockedSession"));
+        assert!(download_report.contains("BrowserTabRestriction::DownloadBlocked"));
     }
 
     #[test]

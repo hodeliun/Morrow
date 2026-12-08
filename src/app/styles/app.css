@@ -217,6 +217,29 @@ kbd,
   padding: 4px 9px;
 }
 
+.browser-site-policy,
+.browser-restriction {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 14px;
+  color: var(--text-muted);
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+
+.browser-site-policy svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.browser-restriction {
+  color: var(--text);
+  background: var(--hover);
+}
+
 .browser-error {
   flex: none;
   padding: 7px 14px;

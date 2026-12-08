@@ -447,6 +447,12 @@ export interface BrowserTabEvent {
   tabId: string;
   url: string | null;
   title: string | null;
+  restriction?:
+    | 'popupBlocked'
+    | 'permissionDenied'
+    | 'downloadBlocked'
+    | 'downloadBlockedSession'
+    | null;
 }
 
 export interface DesktopBrowserTabsApi {
@@ -458,6 +464,7 @@ export interface DesktopBrowserTabsApi {
   forward(tabId: string): Promise<void>;
   reload(tabId: string): Promise<void>;
   close(tabId: string): Promise<void>;
+  clearData(tabId: string): Promise<void>;
   onEvent(listener: (event: BrowserTabEvent) => void): () => void;
 }
 
@@ -676,6 +683,6 @@ export async function copyText(text: string): Promise<boolean> {
 
 export function openExternal(url: string): void {
   if (!/^(https?:|mailto:|tel:)/i.test(url)) return;
-  if (desktop) void desktop.openExternal(url);
+  if (desktop) void desktop.openExternal(url).catch(() => undefined);
   else window.open(url, '_blank', 'noopener,noreferrer');
 }

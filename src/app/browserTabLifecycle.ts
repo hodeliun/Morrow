@@ -2,6 +2,8 @@ import type { BrowserTabBounds, BrowserTabEvent, DesktopBrowserTabsApi } from '.
 import { browserTabStateIds, updateBrowserTabState } from './browserTabState';
 
 type BrowserAction = 'back' | 'forward' | 'reload';
+// Synthetic event identity shared with the Linux Wry download callback.
+const BROWSER_SESSION_SCOPE_ID = '__morrow_web_session_scope__';
 
 type Intent =
   | { readonly kind: 'visible'; readonly owner: object; readonly bounds: BrowserTabBounds; readonly generation: number }
@@ -97,6 +99,11 @@ export class BrowserTabLifecycle {
   }
 
   private observe(event: BrowserTabEvent): void {
+    if (event.tabId === BROWSER_SESSION_SCOPE_ID && event.restriction === 'downloadBlockedSession') {
+      for (const id of browserTabStateIds())
+        updateBrowserTabState(id, { restriction: 'downloadBlockedSession' });
+      return;
+    }
     const entry = this.entries.get(event.tabId);
     if (!entry || entry.intent.kind === 'closed' || entry.native === 'absent') return;
     if (event.url) {
@@ -106,6 +113,7 @@ export class BrowserTabLifecycle {
         updateBrowserTabState(event.tabId, { address: event.url, error: null });
     }
     if (event.title !== null) updateBrowserTabState(event.tabId, { title: event.title });
+    if (event.restriction) updateBrowserTabState(event.tabId, { restriction: event.restriction });
   }
 
   private enqueue<T>(entry: Entry, operation: () => Promise<T>): Promise<T> {

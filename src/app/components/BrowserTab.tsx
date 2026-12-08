@@ -1,11 +1,11 @@
-import { ArrowLeft, ArrowRight, Globe, RotateCw } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Eraser, ExternalLink, Globe, RotateCw, ShieldAlert } from 'lucide-react';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normalizeBrowserAddress } from '../browserAddress';
 import { browserTabLifecycle } from '../browserTabLifecycle';
 import { getBrowserTabState, updateBrowserTabState, useBrowserTabState } from '../browserTabState';
 import { t } from '../i18n';
 import { desktop } from '../platform/desktop';
-import { useUi } from '../ui';
+import { confirmAction, toast, useUi } from '../ui';
 
 function boundsFor(element: HTMLElement) {
   const rect = element.getBoundingClientRect();
@@ -23,9 +23,18 @@ export function BrowserTab({ id }: { id: string }) {
   const host = useRef<HTMLDivElement>(null);
   const owner = useMemo(() => ({}), []);
   const [addressDraft, setAddressDraft] = useState<string | null>(null);
+  const [clearingData, setClearingData] = useState(false);
   const address = addressDraft ?? session.address;
   const api =
     desktop && ['win32', 'darwin', 'linux'].includes(desktop.platform) ? desktop.browserTabs : undefined;
+  const restrictionMessage = session.restriction
+    ? {
+        popupBlocked: t('browserTab.popupBlocked'),
+        permissionDenied: t('browserTab.permissionDenied'),
+        downloadBlocked: t('browserTab.downloadBlocked'),
+        downloadBlockedSession: t('browserTab.downloadBlockedSession'),
+      }[session.restriction]
+    : null;
 
   useLayoutEffect(() => {
     const element = host.current;
@@ -75,7 +84,16 @@ export function BrowserTab({ id }: { id: string }) {
       return;
     }
     if (!api) {
-      updateBrowserTabState(id, { error: t('browserTab.unavailable') });
+      if (desktop) {
+        updateBrowserTabState(id, {
+          address: result.url,
+          title: null,
+          error: null,
+          restriction: null,
+          suspended: false,
+        });
+        void openExternally(result.url);
+      } else updateBrowserTabState(id, { error: t('browserTab.unavailable') });
       return;
     }
     const element = host.current;
@@ -86,7 +104,13 @@ export function BrowserTab({ id }: { id: string }) {
       return;
     }
     setAddressDraft(result.url);
-    updateBrowserTabState(id, { address: result.url, title: null, error: null, suspended: false });
+    updateBrowserTabState(id, {
+      address: result.url,
+      title: null,
+      error: null,
+      restriction: null,
+      suspended: false,
+    });
     void browserTabLifecycle
       .navigate(api, id, owner, result.url, bounds)
       .then((url) => {
@@ -99,6 +123,39 @@ export function BrowserTab({ id }: { id: string }) {
         if (browserTabLifecycle.isCurrentOwner(id, owner))
           updateBrowserTabState(id, { error: String(error) });
       });
+  };
+
+  const openExternally = async (url = session.address) => {
+    if (!desktop || !url) return;
+    try {
+      await desktop.openExternal(url);
+      updateBrowserTabState(id, { error: null });
+      toast(t('browserTab.externalSent'));
+    } catch {
+      updateBrowserTabState(id, { error: t('browserTab.externalOpenFailed') });
+    }
+  };
+
+  const requestClearData = () => {
+    if (!api || !session.address || session.suspended || clearingData) return;
+    confirmAction({
+      title: t('browserTab.clearDataTitle'),
+      body: t('browserTab.clearDataBody'),
+      details: [t('browserTab.clearDataScope')],
+      confirmLabel: t('browserTab.clearDataConfirm'),
+      danger: true,
+      onConfirm: async () => {
+        setClearingData(true);
+        try {
+          await api.clearData(id);
+          toast(t('browserTab.clearDataRequested'));
+        } catch {
+          toast(t('browserTab.clearDataFailed'), { tone: 'error' });
+        } finally {
+          setClearingData(false);
+        }
+      },
+    });
   };
 
   const run = (action: 'back' | 'forward' | 'reload') => {
@@ -153,11 +210,42 @@ export function BrowserTab({ id }: { id: string }) {
             autoCapitalize="off"
             autoCorrect="off"
           />
-          <button type="submit" className="button browser-go" disabled={!api}>
+          <button type="submit" className="button browser-go" disabled={!api && !desktop}>
             {t(session.suspended ? 'browserTab.resume' : 'browserTab.go')}
           </button>
         </form>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t('browserTab.openExternal')}
+          title={t('browserTab.openExternal')}
+          disabled={!desktop || !session.address}
+          onClick={() => void openExternally()}
+        >
+          <ExternalLink size={15} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t('browserTab.clearData')}
+          title={t('browserTab.clearData')}
+          disabled={!api || !session.address || session.suspended || clearingData}
+          onClick={requestClearData}
+        >
+          <Eraser size={15} />
+        </button>
       </div>
+      {api && (
+        <div className="browser-site-policy" role="note">
+          <ShieldAlert size={14} aria-hidden="true" />
+          <span>{t('browserTab.sitePolicy')}</span>
+        </div>
+      )}
+      {restrictionMessage && (
+        <div className="browser-restriction" role="status" aria-live="polite">
+          {restrictionMessage}
+        </div>
+      )}
       {session.error && (
         <div className="browser-error" role="status">
           {session.error}
@@ -173,6 +261,11 @@ export function BrowserTab({ id }: { id: string }) {
           <div className="browser-empty">
             <Globe size={22} />
             <span>{api ? t('browserTab.prompt') : t('browserTab.unavailable')}</span>
+          </div>
+        ) : !api ? (
+          <div className="browser-empty" role="status">
+            <ExternalLink size={22} />
+            <span>{t('browserTab.externalFallback')}</span>
           </div>
         ) : null}
       </div>

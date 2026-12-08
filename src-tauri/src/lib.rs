@@ -260,10 +260,21 @@ fn set_background_settings<R: Runtime>(app: AppHandle<R>, settings: BackgroundSe
 }
 
 fn is_web_url(url: &str) -> bool {
+    if url.len() > 8_192 || url.chars().any(char::is_control) {
+        return false;
+    }
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
-        return true;
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return url::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        });
+    }
+    if lower.starts_with("mailto:") {
+        return url::Url::parse(url)
+            .is_ok_and(|parsed| parsed.scheme() == "mailto" && !parsed.path().is_empty());
     }
     if let Some(rest) = lower.strip_prefix("tel:") {
         let mut chars = rest.chars();
@@ -383,10 +394,13 @@ fn set_zoom<R: Runtime>(window: WebviewWindow<R>, factor: f64) {
 }
 
 #[tauri::command]
-fn open_external<R: Runtime>(app: AppHandle<R>, url: String) {
-    if is_web_url(&url) {
-        let _ = app.opener().open_url(url, None::<&str>);
+fn open_external<R: Runtime>(app: AppHandle<R>, url: String) -> Res<()> {
+    if !is_web_url(&url) {
+        return Err("This link cannot be opened in the system browser.".into());
     }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|error| format!("Could not open the link in the system browser: {error}"))
 }
 
 #[tauri::command]
@@ -3181,6 +3195,7 @@ pub fn run() {
             browser_tabs::browser_tab_forward,
             browser_tabs::browser_tab_reload,
             browser_tabs::browser_tab_close,
+            browser_tabs::browser_tab_clear_data,
             close_ready,
             set_theme,
             set_zoom,
@@ -3301,6 +3316,16 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn external_http_links_are_bounded_and_have_no_embedded_credentials() {
+        assert!(is_web_url("http://127.0.0.1:58080/fixture.html"));
+        assert!(is_web_url("https://example.test/path"));
+        assert!(!is_web_url("https://user:pass@example.test/path"));
+        assert!(!is_web_url("file:///synthetic/path"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url(&format!("https://{}.test/", "a".repeat(8_200))));
+    }
 
     #[test]
     fn file_protocol_authorizes_main_before_resolving_or_reading() {

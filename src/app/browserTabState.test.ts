@@ -55,6 +55,7 @@ describe('browser tab session state', () => {
       address: 'http://fixture.test/restored',
       title: null,
       error: null,
+      restriction: null,
       suspended: true,
     });
     expect(browserState.getBrowserTabState(otherValidId).address).toBe('');

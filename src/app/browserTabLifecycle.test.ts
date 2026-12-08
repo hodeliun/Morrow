@@ -32,6 +32,7 @@ function fakeApi() {
     forward: vi.fn(async () => undefined),
     reload: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
+    clearData: vi.fn(async () => undefined),
     onEvent: vi.fn((listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -56,6 +57,51 @@ describe('isolated browser tab lifecycle', () => {
     await Promise.all([shown, hidden]);
     expect(api.show).not.toHaveBeenCalled();
     expect(api.close).not.toHaveBeenCalled();
+  });
+
+  it('surfaces passively denied browser actions on the matching tab state', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api, listeners } = fakeApi();
+    const id = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    forgetBrowserTabState(id);
+    updateBrowserTabState(id, { address: 'http://127.0.0.1:58080/fixture.html' });
+    await lifecycle.show(api, id, {}, 'http://127.0.0.1:58080/fixture.html', boundsA);
+
+    for (const listener of listeners)
+      listener({ tabId: id, url: null, title: null, restriction: 'downloadBlocked' });
+
+    expect(getBrowserTabState(id).restriction).toBe('downloadBlocked');
+    await lifecycle.closeAll(api);
+    forgetBrowserTabState(id);
+  });
+
+  it('surfaces Linux download blocks at the internal browser session scope', async () => {
+    const lifecycle = new BrowserTabLifecycle();
+    const { api, listeners } = fakeApi();
+    const firstId = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const secondId = '8cf1110d-c19d-4a53-8bf0-261992588001';
+    const firstAddress = 'http://127.0.0.1:58080/first.html';
+    const secondAddress = 'http://127.0.0.1:58080/second.html';
+    forgetBrowserTabState(firstId);
+    forgetBrowserTabState(secondId);
+    updateBrowserTabState(firstId, { address: firstAddress });
+    updateBrowserTabState(secondId, { address: secondAddress });
+    await lifecycle.show(api, firstId, {}, firstAddress, boundsA);
+    await lifecycle.show(api, secondId, {}, secondAddress, boundsB);
+
+    for (const listener of listeners)
+      listener({
+        tabId: '__morrow_web_session_scope__',
+        url: null,
+        title: null,
+        restriction: 'downloadBlockedSession',
+      });
+
+    expect(getBrowserTabState(firstId).restriction).toBe('downloadBlockedSession');
+    expect(getBrowserTabState(secondId).restriction).toBe('downloadBlockedSession');
+    await lifecycle.closeAll(api);
+    forgetBrowserTabState(firstId);
+    forgetBrowserTabState(secondId);
   });
 
   it('restores a saved address as suspended and opens it only after explicit activation', async () => {

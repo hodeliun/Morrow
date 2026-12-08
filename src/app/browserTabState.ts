@@ -6,6 +6,12 @@ export interface BrowserTabState {
   readonly address: string;
   readonly title: string | null;
   readonly error: string | null;
+  readonly restriction:
+    | 'popupBlocked'
+    | 'permissionDenied'
+    | 'downloadBlocked'
+    | 'downloadBlockedSession'
+    | null;
   /** A restored address is shown in the toolbar but must wait for an explicit Go action. */
   readonly suspended: boolean;
 }
@@ -21,6 +27,7 @@ const emptyState: BrowserTabState = Object.freeze({
   address: '',
   title: null,
   error: null,
+  restriction: null,
   suspended: false,
 });
 const states = new Map<string, BrowserTabState>();
@@ -50,7 +57,7 @@ function restore(): void {
       if (!WEB_TAB_ID.test(id)) continue;
       const address = validStoredAddress(rawAddress);
       if (!address) continue;
-      states.set(id, { address, title: null, error: null, suspended: true });
+      states.set(id, { address, title: null, error: null, restriction: null, suspended: true });
     }
   } catch {
     // A damaged session hint must not keep the workspace from opening.
