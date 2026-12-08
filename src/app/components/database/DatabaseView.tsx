@@ -17,6 +17,7 @@ import {
   Filter,
   GalleryVerticalEnd,
   GanttChart,
+  GripVertical,
   GitFork,
   LayoutDashboard,
   LayoutList,
@@ -108,8 +109,10 @@ import {
   planReorderRows,
   planTrashRows,
   planUndoRowOperation,
+  rowOrderAfterMove,
+  rowOrderMutationIds,
 } from '../../../core/rowOperations';
-import type { RowOperationPlan } from '../../../core/rowOperations';
+import type { RowOperationPlan, RowPlacement } from '../../../core/rowOperations';
 import {
   getSession,
   getState,
@@ -209,6 +212,96 @@ const VIEW_ICONS: Record<ViewType, LucideIcon> = {
 
 const viewKey = (id: PageId) => `morrow.view.${id}`;
 const EMPTY_RENDERED_ROW_IDS: PageId[] = [];
+const EMPTY_PROTECTED_ROW_IDS: ReadonlySet<PageId> = new Set();
+
+interface RowReorderTarget {
+  anchorRowId: PageId;
+  placement: RowPlacement;
+}
+
+interface RowReorderDrag {
+  pointerId: number;
+  captureTarget: HTMLButtonElement;
+  startX: number;
+  startY: number;
+  handleRowId: PageId;
+  sourceIds: PageId[];
+  visibleRowIds: PageId[];
+  viewId: string;
+  viewSnapshot: string;
+  session: ReturnType<typeof getSession>;
+  generation: number;
+  baseState: WorkspaceState;
+  started: boolean;
+  target: RowReorderTarget | null;
+}
+
+interface RowReorderContext {
+  pageId: PageId;
+  viewId: string;
+  view: ViewDef | null;
+  viewSnapshot: string;
+  selectedIds: ReadonlySet<PageId>;
+  enabled: boolean;
+  blockedRowIds: ReadonlySet<PageId>;
+}
+
+interface RowReorderActions {
+  canReorder: (
+    visibleIds: readonly PageId[],
+    displayedView: ViewDef | null,
+    currentState?: WorkspaceState,
+  ) => boolean;
+  prepare: (rowIds: readonly PageId[]) => {
+    session: ReturnType<typeof getSession>;
+    generation: number;
+    state: WorkspaceState;
+  } | null;
+  apply: (
+    plan: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    sourceIds: readonly PageId[],
+    successMessage: string,
+    afterApply?: () => void,
+  ) => boolean;
+  permission: (
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    rowIds: readonly PageId[],
+  ) => string | null;
+  focus: (rowId: PageId) => void;
+}
+
+function rowReorderSourceIds(
+  handleRowId: PageId,
+  visibleRowIds: readonly PageId[],
+  selectedIds: ReadonlySet<PageId>,
+): PageId[] {
+  if (!selectedIds.has(handleRowId)) return [handleRowId];
+  return visibleRowIds.filter((id) => selectedIds.has(id));
+}
+
+function sameRowIds(left: readonly PageId[], right: readonly PageId[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
+function rowIdsFromTableRoot(
+  tableRootRef: { current: HTMLElement | null },
+  context: RowReorderContext,
+): PageId[] {
+  const table = Array.from(tableRootRef.current?.querySelectorAll<HTMLTableElement>('table.db-table') ?? [])
+    .find((candidate) =>
+      candidate.dataset.databaseId === context.pageId && candidate.dataset.viewId === context.viewId,
+    );
+  return Array.from(table?.querySelectorAll<HTMLTableRowElement>('tbody tr[data-row-id]') ?? [])
+    .map((row) => row.dataset.rowId)
+    .filter((id): id is PageId => !!id);
+}
+
+function rowOperationTime(): number {
+  return Date.now();
+}
 
 function protectedRowIds(session: ReturnType<typeof getSession>): Set<PageId> {
   return new Set([...session.unreadable, ...session.protectedReasons.keys()]);
@@ -245,6 +338,245 @@ function rowActionProblem(
       return session.protectedReasons.get(id) ?? t('database.rowProtected');
   }
   return null;
+}
+
+function canReorderRowsWithView(
+  databaseId: PageId,
+  visibleIds: readonly PageId[],
+  displayedView: ViewDef | null,
+  currentState: WorkspaceState,
+): boolean {
+  const siblings = childrenOf(currentState.pages, databaseId).map((row) => row.id);
+  return (
+    displayedView?.type === 'table' &&
+    displayedView.sorts.length === 0 &&
+    displayedView.filters.length === 0 &&
+    displayedView.groupBy === null &&
+    !displayedView.search?.trim() &&
+    visibleIds.length === siblings.length &&
+    visibleIds.every((id, index) => id === siblings[index])
+  );
+}
+
+function releaseRowReorderPointerCapture(drag: RowReorderDrag): void {
+  try {
+    if (drag.captureTarget.hasPointerCapture(drag.pointerId))
+      drag.captureTarget.releasePointerCapture(drag.pointerId);
+  } catch {
+    // Pointer capture is best effort and may already have been released by the browser.
+  }
+}
+function useRowReorderDragEffect({
+  pageId,
+  drag,
+  setDrag,
+  dragRef,
+  contextRef,
+  actionsRef,
+  tableRootRef,
+}: {
+  pageId: PageId;
+  drag: RowReorderDrag | null;
+  setDrag: (next: RowReorderDrag | null) => void;
+  dragRef: { current: RowReorderDrag | null };
+  contextRef: { current: RowReorderContext | null };
+  actionsRef: { current: RowReorderActions | null };
+  tableRootRef: { current: HTMLElement | null };
+}): void {
+  useEffect(() => {
+    if (!drag) return;
+    const initialPointerId = drag.pointerId;
+    const update = (next: RowReorderDrag | null) => {
+      dragRef.current = next;
+      setDrag(next);
+    };
+    const cancel = (message?: string) => {
+      const active = dragRef.current;
+      if (active?.pointerId !== initialPointerId) return;
+      update(null);
+      releaseRowReorderPointerCapture(active);
+      if (message) toast(message, { tone: 'error' });
+    };
+    const current = (active: RowReorderDrag) => {
+      const context = contextRef.current;
+      const actions = actionsRef.current;
+      if (
+        !context || !actions || !context.enabled || !context.view ||
+        context.pageId !== pageId || context.viewId !== active.viewId ||
+        context.viewSnapshot !== active.viewSnapshot ||
+        getWorkspaceSessionGeneration() !== active.generation ||
+        !isCurrentWorkspaceSession(active.session, active.generation) || active.session.isClosed
+      ) return null;
+      let currentState: WorkspaceState;
+      try {
+        currentState = active.session.getState();
+      } catch {
+        return null;
+      }
+      if (!currentState.pages[context.pageId] || currentState !== active.baseState) return null;
+      const visibleIds = rowIdsFromTableRoot(tableRootRef, context);
+      if (
+        !sameRowIds(visibleIds, active.visibleRowIds) ||
+        !actions.canReorder(visibleIds, context.view, currentState) ||
+        !sameRowIds(rowReorderSourceIds(active.handleRowId, visibleIds, context.selectedIds), active.sourceIds) ||
+        active.sourceIds.some((id) => context.blockedRowIds.has(id)) ||
+        actions.permission(active.session, active.generation, active.sourceIds)
+      ) return null;
+      return { context, actions, visibleIds, currentState };
+    };
+    const targetAt = (event: PointerEvent, active: RowReorderDrag): RowReorderTarget | null => {
+      const checked = current(active);
+      if (!checked) return null;
+      const table = Array.from(tableRootRef.current?.querySelectorAll<HTMLTableElement>('table.db-table') ?? [])
+        .find((candidate) =>
+          candidate.dataset.databaseId === checked.context.pageId && candidate.dataset.viewId === checked.context.viewId,
+        );
+      if (!table) return null;
+      const point = typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint(event.clientX, event.clientY)
+        : null;
+      const eventTarget = event.target instanceof Element ? event.target : null;
+      const row = point?.closest<HTMLTableRowElement>('tbody tr[data-row-id]') ??
+        eventTarget?.closest<HTMLTableRowElement>('tbody tr[data-row-id]') ?? null;
+      if (!row || row.closest('table') !== table) return null;
+      const anchorRowId = row.dataset.rowId;
+      if (
+        !anchorRowId || !checked.visibleIds.includes(anchorRowId) ||
+        active.sourceIds.includes(anchorRowId) || checked.context.blockedRowIds.has(anchorRowId)
+      ) return null;
+      const rect = row.getBoundingClientRect();
+      const placement: RowPlacement = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      const desiredIds = rowOrderAfterMove(checked.visibleIds, active.sourceIds, anchorRowId, placement);
+      if (!desiredIds) return null;
+      const changedIds = rowOrderMutationIds(checked.visibleIds, desiredIds, checked.currentState.pages);
+      if (!changedIds.length) return null;
+      const unsafeRow = changedIds.some((id) => {
+        const row = checked.currentState.pages[id];
+        return (
+          checked.context.blockedRowIds.has(id) || !row || row.encrypted ||
+          active.session.unreadable.has(id) || active.session.protectedReasons.has(id) ||
+          row.kind === 'database' || Boolean(row.database)
+        );
+      });
+      return unsafeRow ? null : { anchorRowId, placement };
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      const active = dragRef.current;
+      if (!active || event.pointerId !== active.pointerId) return;
+      if (event.buttons === 0 && event.pointerType !== 'touch') {
+        cancel();
+        return;
+      }
+      if (!active.started && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < 5) return;
+      if (!current(active)) {
+        cancel(t('database.rowActionStale'));
+        return;
+      }
+      const target = targetAt(event, active);
+      if (
+        active.started && active.target?.anchorRowId === target?.anchorRowId &&
+        active.target?.placement === target?.placement
+      ) return;
+      update({ ...active, started: true, target });
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      const active = dragRef.current;
+      if (!active || event.pointerId !== active.pointerId) return;
+      if (!active.started && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < 5) {
+        cancel();
+        return;
+      }
+      const checked = current(active);
+      if (!checked) {
+        cancel(t('database.rowActionStale'));
+        return;
+      }
+      const target = targetAt(event, active);
+      if (!target) {
+        cancel();
+        return;
+      }
+      const prepared = checked.actions.prepare(active.sourceIds);
+      if (!prepared) {
+        cancel();
+        return;
+      }
+      const visibleIds = rowIdsFromTableRoot(tableRootRef, checked.context);
+      const latestContext = contextRef.current;
+      if (
+        !latestContext || !latestContext.view || latestContext.viewId !== active.viewId ||
+        latestContext.viewSnapshot !== active.viewSnapshot ||
+        prepared.session !== active.session || prepared.generation !== active.generation ||
+        prepared.state !== active.baseState || prepared.session.getState() !== active.baseState ||
+        !isCurrentWorkspaceSession(prepared.session, prepared.generation) ||
+        !sameRowIds(visibleIds, active.visibleRowIds) ||
+        !checked.actions.canReorder(visibleIds, latestContext.view, prepared.state) ||
+        !sameRowIds(rowReorderSourceIds(active.handleRowId, visibleIds, latestContext.selectedIds), active.sourceIds)
+      ) {
+        cancel(t('database.rowActionStale'));
+        return;
+      }
+      const plan = planReorderRows(
+        prepared.state,
+        latestContext.pageId,
+        active.sourceIds,
+        target.anchorRowId,
+        target.placement,
+        visibleIds,
+        latestContext.view,
+        protectedRowIds(prepared.session),
+      );
+      if (!plan.ok) {
+        cancel(plan.error);
+        return;
+      }
+      cancel();
+      checked.actions.apply(
+        plan.value,
+        prepared.session,
+        prepared.generation,
+        active.sourceIds,
+        t('database.rowsMoved'),
+        () => checked.actions.focus(active.sourceIds[0]!),
+      );
+    };
+    const onPointerCancel = (event: PointerEvent) => {
+      if (event.pointerId === initialPointerId) cancel();
+    };
+    const onLostPointerCapture = (event: PointerEvent) => {
+      if (event.pointerId === initialPointerId) cancel();
+    };
+    const onPointerDown = () => cancel();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
+    const onBlur = () => cancel();
+    document.addEventListener('pointermove', onPointerMove, true);
+    document.addEventListener('pointerup', onPointerUp, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('pointercancel', onPointerCancel, true);
+    document.addEventListener('lostpointercapture', onLostPointerCapture, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('pointermove', onPointerMove, true);
+      document.removeEventListener('pointerup', onPointerUp, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointercancel', onPointerCancel, true);
+      document.removeEventListener('lostpointercapture', onLostPointerCapture, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [drag, dragRef, setDrag, contextRef, actionsRef, tableRootRef, pageId]);
+  useEffect(() => () => {
+    const active = dragRef.current;
+    if (!active) return;
+    dragRef.current = null;
+    releaseRowReorderPointerCapture(active);
+  }, [dragRef]);
 }
 
 interface PendingTableActionAttempt {
@@ -510,6 +842,14 @@ export function DatabaseView({
       dispatchDatabaseHistory(page.id, historyViewId, direction);
     });
   }, [page.id, historyViewId]);
+  const rowReorderContextRef = useRef<RowReorderContext | null>(null);
+  const rowReorderActionsRef = useRef<RowReorderActions | null>(null);
+  const [rowReorderDrag, setRowReorderDrag] = useState<RowReorderDrag | null>(null);
+  const rowReorderPreviewSourceIds = useMemo(
+    () => new Set(rowReorderDrag?.sourceIds ?? []),
+    [rowReorderDrag?.sourceIds],
+  );
+  const rowReorderDragRef = useRef<RowReorderDrag | null>(null);
   const [reportedRows, setReportedRows] = useState<{ scope: string; ids: PageId[] }>({ scope: '', ids: [] });
   const reportRenderedRows = useCallback((items: PageMeta[]) => {
     const ids = items.map((row) => row.id);
@@ -527,6 +867,10 @@ export function DatabaseView({
     return Array.from(tableRootRef.current?.querySelectorAll<HTMLTableRowElement>(selector) ?? [])
       .map((row) => row.dataset.rowId)
       .filter((id): id is PageId => !!id);
+  };
+  const currentReorderRowIds = () => {
+    const context = rowReorderContextRef.current;
+    return context ? rowIdsFromTableRoot(tableRootRef, context) : [];
   };
   const hasRenderedRows = (ids: readonly PageId[]) => {
     const current = new Set(currentRenderedRowIds());
@@ -580,6 +924,55 @@ export function DatabaseView({
         : [],
     [view?.type, editable, orderedRenderedRowIds, rowsById, selected],
   );
+
+  const visibleRowIds = renderedRowIds;
+  let reorderSession: ReturnType<typeof getSession> | null = null;
+  try {
+    reorderSession = getSession();
+  } catch {
+    // the row margin stays unavailable until a workspace session is ready
+  }
+  const reorderGeneration = getWorkspaceSessionGeneration();
+  const protectedIdsForReorder = reorderSession ? protectedRowIds(reorderSession) : EMPTY_PROTECTED_ROW_IDS;
+  const blockedRowIdsForReorder = new Set<PageId>();
+  for (const id of visibleRowIds) {
+    const row = state.pages[id];
+    if (
+      !row || row.parentId !== page.id || row.encrypted || protectedIdsForReorder.has(id) ||
+      isEffectivelyTrashed(state.pages, id) || row.kind === 'database' || row.database
+    ) blockedRowIdsForReorder.add(id);
+  }
+  const displayedReorderView = searchView ?? view;
+  const reorderProblem = reorderSession
+    ? rowActionProblem(editable, reorderSession, reorderGeneration, page.id, [])
+    : t('database.rowActionUnavailable');
+  const rowReorderEnabled = Boolean(
+    view?.type === 'table' &&
+    visibleRowIds.length > 1 &&
+    reorderProblem === null &&
+    canReorderRowsWithView(page.id, visibleRowIds, displayedReorderView, state),
+  );
+  const rowReorderContext: RowReorderContext = {
+    pageId: page.id,
+    viewId: view?.id ?? '',
+    view: displayedReorderView,
+    viewSnapshot: displayedReorderView ? JSON.stringify(displayedReorderView) : '',
+    selectedIds: selected,
+    enabled: rowReorderEnabled,
+    blockedRowIds: blockedRowIdsForReorder,
+  };
+  useEffect(() => {
+    rowReorderContextRef.current = rowReorderContext;
+  });
+  useRowReorderDragEffect({
+    pageId: page.id,
+    drag: rowReorderDrag,
+    setDrag: setRowReorderDrag,
+    dragRef: rowReorderDragRef,
+    contextRef: rowReorderContextRef,
+    actionsRef: rowReorderActionsRef,
+    tableRootRef,
+  });
 
   if (!view) return null;
   // properties in the order of the view's columns, for cards and lists as well as the table
@@ -638,18 +1031,7 @@ export function DatabaseView({
     visibleIds: readonly PageId[],
     displayedView: ViewDef | null,
     currentState: WorkspaceState = state,
-  ) => {
-    const siblings = childrenOf(currentState.pages, page.id).map((row) => row.id);
-    return (
-      displayedView?.type === 'table' &&
-      displayedView.sorts.length === 0 &&
-      displayedView.filters.length === 0 &&
-      displayedView.groupBy === null &&
-      !displayedView.search?.trim() &&
-      visibleIds.length === siblings.length &&
-      visibleIds.every((id, index) => id === siblings[index])
-    );
-  };
+  ) => canReorderRowsWithView(page.id, visibleIds, displayedView, currentState);
 
   const applyRowPlan = (
     plan: RowOperationPlan,
@@ -714,6 +1096,13 @@ export function DatabaseView({
   };
 
   const selectedRowIds = selectedRows.map((row) => row.id);
+  const rowReorderPreview = rowReorderDrag?.started
+    ? {
+        sourceIds: rowReorderPreviewSourceIds,
+        anchorRowId: rowReorderDrag.target?.anchorRowId ?? null,
+        placement: rowReorderDrag.target?.placement ?? null,
+      }
+    : null;
   const openMovePreview = () => {
     if (!selectedRowIds.length) return;
     const prepared = prepareRowAction(selectedRowIds);
@@ -731,7 +1120,6 @@ export function DatabaseView({
       !movePreview.rowIds.every((id) => renderedRowIds.includes(id))
     ),
   );
-  const visibleRowIds = renderedRowIds;
   const reorderableView =
     canReorderWithView(visibleRowIds, searchView ?? view, state) &&
     selectedRowIds.length === selected.size &&
@@ -819,7 +1207,7 @@ export function DatabaseView({
       page.id,
       selectedRowIds,
       newId,
-      Date.now(),
+      rowOperationTime(),
       t('database.rowCopySuffix'),
       protectedRowIds(prepared.session),
     );
@@ -939,6 +1327,65 @@ export function DatabaseView({
       () => requestRowFocus(selectedRowIds[0]!),
     );
   };
+
+  const updateRowReorderDrag = (next: RowReorderDrag | null) => {
+    rowReorderDragRef.current = next;
+    setRowReorderDrag(next);
+  };
+
+  const beginRowReorder = (handleRowId: PageId, event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 || rowReorderDragRef.current) return;
+    rowReorderActionsRef.current = {
+      canReorder: canReorderWithView,
+      prepare: prepareRowAction,
+      apply: applyRowPlan,
+      permission: (session, generation, rowIds) => rowActionProblem(editable, session, generation, page.id, rowIds),
+      focus: requestRowFocus,
+    };
+    const context = rowReorderContextRef.current;
+    const actions = rowReorderActionsRef.current;
+    if (!context?.enabled || !context.view || !actions) return;
+    const visibleIds = currentReorderRowIds();
+    if (!visibleIds.includes(handleRowId)) return;
+    const sourceIds = rowReorderSourceIds(handleRowId, visibleIds, context.selectedIds);
+    if (!sourceIds.length || sourceIds.some((id) => context.blockedRowIds.has(id))) return;
+    const prepared = actions.prepare(sourceIds);
+    if (!prepared) return;
+    if (
+      prepared.state !== prepared.session.getState() ||
+      !isCurrentWorkspaceSession(prepared.session, prepared.generation) ||
+      !actions.canReorder(visibleIds, context.view, prepared.state)
+    ) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const captureTarget = event.currentTarget;
+    try {
+      captureTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture is unavailable in some hosts; document listeners remain a fallback.
+    }
+    updateRowReorderDrag({
+      pointerId: event.pointerId,
+      captureTarget,
+      startX: event.clientX,
+      startY: event.clientY,
+      handleRowId,
+      sourceIds,
+      visibleRowIds: visibleIds,
+      viewId: context.viewId,
+      viewSnapshot: context.viewSnapshot,
+      session: prepared.session,
+      generation: prepared.generation,
+      baseState: prepared.state,
+      started: false,
+      target: null,
+    });
+  };
+
+
 
   return (
     <section
@@ -1072,6 +1519,14 @@ export function DatabaseView({
                 props={visible}
                 editable={editable}
                 selectedIds={selected}
+                rowReorderEnabled={rowReorderEnabled}
+                rowReorderVisibleRowIds={visibleRowIds}
+                rowReorderBlockedIds={blockedRowIdsForReorder}
+                rowReorderSelectionBlocked={visibleRowIds.some(
+                  (id) => selected.has(id) && blockedRowIdsForReorder.has(id),
+                )}
+                rowReorderPreview={rowReorderPreview}
+                onRowReorderPointerDown={beginRowReorder}
                 focusRequest={focusRequest}
                 onToggleRow={(id, shiftKey) =>
                   toggleRow(
@@ -2644,6 +3099,7 @@ function FocusLast({
 
 const TITLE_WIDTH = 260;
 const COLUMN_WIDTH = 180;
+const ROW_REORDER_WIDTH = 24;
 const SELECT_WIDTH = 34;
 
 function SelectAllCheckbox({
@@ -2915,12 +3371,28 @@ function TableView({
   props,
   editable,
   selectedIds,
+  rowReorderEnabled,
+  rowReorderVisibleRowIds,
+  rowReorderBlockedIds,
+  rowReorderSelectionBlocked,
+  rowReorderPreview,
+  onRowReorderPointerDown,
   focusRequest,
   onToggleRow,
   onToggleAll,
   onRequestFormat,
 }: ViewProps & {
   selectedIds: Set<PageId>;
+  rowReorderEnabled: boolean;
+  rowReorderVisibleRowIds: readonly PageId[];
+  rowReorderBlockedIds: ReadonlySet<PageId>;
+  rowReorderSelectionBlocked: boolean;
+  rowReorderPreview: {
+    sourceIds: ReadonlySet<PageId>;
+    anchorRowId: PageId | null;
+    placement: RowPlacement | null;
+  } | null;
+  onRowReorderPointerDown: (rowId: PageId, event: React.PointerEvent<HTMLButtonElement>) => void;
   focusRequest: { rowId: PageId; token: number } | null;
   onToggleRow: (id: PageId, shiftKey: boolean) => void;
   onToggleAll: (ids: PageId[], checked: boolean) => void;
@@ -2960,6 +3432,7 @@ function TableView({
     setExpandedByView((current) => ({ ...current, [key]: !current[key] }));
   };
   const rowHeight = view.rowHeight ?? 'normal';
+  const showRowReorder = rowReorderEnabled && rows.length > 1 && sameRowIds(rowReorderVisibleRowIds, rows.map((row) => row.id));
   const columns = useMemo(() => viewColumns(view, props), [props, view]);
   const keyOf = (column: (typeof columns)[number]) => (column === TITLE_PROP ? TITLE_PROP : column.id);
   const footerResults = columns.flatMap((column) => {
@@ -3554,6 +4027,7 @@ function TableView({
       />
     );
   const total =
+    (showRowReorder ? ROW_REORDER_WIDTH : 0) +
     (editable ? SELECT_WIDTH : 0) +
     widthOf(TITLE_PROP) +
     props.reduce((sum, prop) => sum + widthOf(prop.id), 0) +
@@ -4174,7 +4648,7 @@ function TableView({
   // the first columns the view keeps in place while the table scrolls sideways, each from where the ones
   // before it end. the row checkboxes stay in place with them
   const frozen = Math.min(viewFrozenColumnCount(view, columns), columns.length);
-  const lead = editable ? SELECT_WIDTH : 0;
+  const lead = (showRowReorder ? ROW_REORDER_WIDTH : 0) + (editable ? SELECT_WIDTH : 0);
   const stuck = (index: number, headerCell = false): React.CSSProperties | undefined => {
     if (index >= frozen) return undefined;
     let left = lead;
@@ -4184,6 +4658,10 @@ function TableView({
   const stuckClass = (index: number) =>
     index < frozen ? ` is-frozen${index === frozen - 1 ? ' is-frozen-last' : ''}` : '';
   const selectStuck = (headerCell = false): React.CSSProperties | undefined =>
+    frozen > 0
+      ? { position: 'sticky', left: showRowReorder ? ROW_REORDER_WIDTH : 0, zIndex: headerCell ? 3 : 2 }
+      : undefined;
+  const reorderStuck = (headerCell = false): React.CSSProperties | undefined =>
     frozen > 0 ? { position: 'sticky', left: 0, zIndex: headerCell ? 3 : 2 } : undefined;
   return (
     <div className="db-table-wrap">
@@ -4460,6 +4938,7 @@ function TableView({
         }}
       >
         <colgroup>
+          {showRowReorder && <col className="db-col-reorder" style={{ width: ROW_REORDER_WIDTH }} />}
           {editable && <col className="db-col-select" style={{ width: SELECT_WIDTH }} />}
           {columns.map((column) => (
             <col key={keyOf(column)} style={{ width: widthOf(keyOf(column)) }} />
@@ -4469,6 +4948,14 @@ function TableView({
         </colgroup>
         <thead>
           <tr>
+            {showRowReorder && (
+              <th
+                scope="col"
+                className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`}
+                style={reorderStuck(true)}
+                aria-label={t('database.reorderRows')}
+              />
+            )}
             {editable && (
               <th
                 scope="col"
@@ -4601,12 +5088,18 @@ function TableView({
             const isExpanded = Boolean(expandedByView[`${view.id}:${row.id}`]);
             const rowClass = `${isSelected ? 'is-selected' : ''}${isExpanded ? ' is-row-expanded' : ''}`.trim();
             const rowStyle = conditionalFormatCssStyle(resolveConditionalFormatForRow(row, view, database, state));
+            const isReorderSource = rowReorderPreview?.sourceIds.has(row.id) ?? false;
+            const reorderPlacement = rowReorderPreview?.anchorRowId === row.id
+              ? rowReorderPreview.placement ?? undefined
+              : undefined;
             return (
               <tr
                 key={row.id}
                 className={rowClass || undefined}
                 data-row-id={row.id}
                 data-expanded={isExpanded ? 'true' : undefined}
+                data-row-reorder-source={isReorderSource ? 'true' : undefined}
+                data-row-reorder-placement={reorderPlacement}
                 style={rowStyle}
                 onKeyDown={(event) => {
                   const target = event.target;
@@ -4628,6 +5121,27 @@ function TableView({
                   }
                 }}
               >
+                {showRowReorder && (
+                  <td
+                    className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`}
+                    style={{ ...rowStyle, ...(reorderStuck(false) ?? {}) }}
+                  >
+                    {!rowReorderBlockedIds.has(row.id) && (
+                      <button
+                        type="button"
+                        className="db-row-reorder-handle"
+                        data-testid="row-reorder-handle"
+                        aria-label={t('database.rowReorderHandle', { title: displayTitle(row) })}
+                        title={t('database.rowReorderHandle', { title: displayTitle(row) })}
+                        disabled={selectedIds.has(row.id) && rowReorderSelectionBlocked}
+                        tabIndex={-1}
+                        onPointerDown={(event) => onRowReorderPointerDown(row.id, event)}
+                      >
+                        <GripVertical size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </td>
+                )}
                 {editable && (
                   <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={{ ...rowStyle, ...(selectStuck(false) ?? {}) }}>
                     <input
@@ -4746,12 +5260,19 @@ function TableView({
           <tfoot>
             {editable && (
               <tr className="db-footer-new-row" data-footer-new-row="true">
+                {showRowReorder && (
+                  <td
+                    className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`}
+                    style={reorderStuck(false)}
+                  />
+                )}
                 <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)} />
                 {columns.map((column, index) => {
                   const columnId = keyOf(column);
                   return (
                     <td
                       key={columnId}
+                      data-col-id={columnId}
                       className={
                         `${column === TITLE_PROP ? 'db-col-title' : ''}${stuckClass(index)}`.trim() || undefined
                       }
@@ -4783,6 +5304,7 @@ function TableView({
             )}
             {footerResults.length > 0 && (
               <tr className="db-footer-calculations" aria-label={t('database.footerResults')}>
+                {showRowReorder && <td className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`} style={reorderStuck(false)} />}
                 {editable && (
                   <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)} />
                 )}
@@ -4801,6 +5323,7 @@ function TableView({
                   return (
                     <td
                       key={columnId}
+                      data-col-id={columnId}
                       className={`${column === TITLE_PROP ? 'db-col-title' : ''}${stuckClass(index)} db-footer-cell`.trim()}
                       style={stuck(index, false)}
                       data-footer-column-id={columnId}

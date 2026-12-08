@@ -473,6 +473,43 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
+function expectFooterColumnsAligned(table: HTMLTableElement, hasReorderMargin: boolean): void {
+  const headers = Array.from(table.querySelectorAll<HTMLTableCellElement>('thead th[data-col-id]'));
+  const headerIds = headers.map((cell) => cell.dataset.colId);
+  const bodyIds = Array.from(table.querySelectorAll<HTMLTableCellElement>('tbody tr:first-child td[data-col-id]'))
+    .map((cell) => cell.dataset.colId);
+  const newRowIds = Array.from(table.querySelectorAll<HTMLTableCellElement>('tr[data-footer-new-row] td[data-col-id]'))
+    .map((cell) => cell.dataset.colId);
+  const summaryIds = Array.from(table.querySelectorAll<HTMLTableCellElement>('tr.db-footer-calculations td[data-footer-column-id]'))
+    .map((cell) => cell.dataset.footerColumnId);
+  const reorderColumn = table.querySelector<HTMLElement>('colgroup col.db-col-reorder');
+  expect(reorderColumn !== null).toBe(hasReorderMargin);
+  expect(bodyIds).toEqual(headerIds);
+  expect(newRowIds).toEqual(headerIds);
+  expect(summaryIds).toEqual(headerIds);
+
+  for (const id of headerIds) {
+    const header = table.querySelector<HTMLElement>(`thead th[data-col-id="${id}"]`)!;
+    const body = table.querySelector<HTMLElement>(`tbody td[data-col-id="${id}"]`)!;
+    const newCell = table.querySelector<HTMLElement>(`tr[data-footer-new-row] td[data-col-id="${id}"]`)!;
+    const summary = table.querySelector<HTMLElement>(`tr.db-footer-calculations td[data-footer-column-id="${id}"]`)!;
+    expect(body.style.left).toBe(header.style.left);
+    expect(newCell.style.left).toBe(header.style.left);
+    expect(summary.style.left).toBe(header.style.left);
+  }
+
+  if (hasReorderMargin) {
+    const selectColumn = table.querySelector<HTMLElement>('colgroup col.db-col-select')!;
+    const allColumns = Array.from(table.querySelectorAll<HTMLElement>('colgroup col'));
+    const dataColumnStart = Number(Boolean(reorderColumn)) + Number(Boolean(selectColumn));
+    const titleIndex = headerIds.indexOf('title');
+    const titleWidth = Number.parseFloat(allColumns[dataColumnStart + titleIndex]!.style.width);
+    const selectWidth = Number.parseFloat(selectColumn.style.width);
+    const reorderWidth = Number.parseFloat(reorderColumn!.style.width);
+    const amountLeft = Number.parseFloat(table.querySelector<HTMLElement>('thead th[data-col-id="amount"]')!.style.left);
+    expect(amountLeft - selectWidth - titleWidth).toBe(reorderWidth);
+  }
+}
 describe('E003-G70 (#392): footer calculations by column and view', () => {
   it('persists independent calculations, orders New before the footer, and reopens frozen summaries without touching rows', async () => {
     setPreferences({ locale: 'en', readingMode: false });
@@ -494,6 +531,7 @@ describe('E003-G70 (#392): footer calculations by column and view', () => {
       done: 'unchecked',
     });
     const firstFooter = await waitForSelector<HTMLTableSectionElement>(host, 'table.db-table tfoot');
+    const firstTable = host.querySelector<HTMLTableElement>('table.db-table')!;
     const newRow = firstFooter.querySelector('tr[data-footer-new-row]')!;
     const summaryRow = firstFooter.querySelector('tr.db-footer-calculations')!;
     expect(newRow.compareDocumentPosition(summaryRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -514,14 +552,20 @@ describe('E003-G70 (#392): footer calculations by column and view', () => {
     ).toBe('3');
     expect(host.querySelector('table.db-table')?.getAttribute('data-frozen-columns')).toBe('2');
     const amountSummaryCell = firstFooter.querySelector<HTMLElement>('[data-footer-column-id="amount"]')!;
-    const amountNewCell = newRow.querySelectorAll<HTMLElement>('td')[2]!;
+    const amountNewCell = newRow.querySelector<HTMLElement>('td[data-col-id="amount"]')!;
+    const amountHeader = firstTable.querySelector<HTMLElement>('thead th[data-col-id="amount"]')!;
+    const amountBodyCell = firstTable.querySelector<HTMLElement>('tbody td[data-col-id="amount"]')!;
     expect(amountSummaryCell.style.position).toBe('sticky');
     expect(amountNewCell.style.position).toBe('sticky');
+    expect(amountSummaryCell.dataset.footerColumnId).toBe(amountHeader.dataset.colId);
+    expect(amountBodyCell.dataset.colId).toBe(amountHeader.dataset.colId);
+    expect(amountNewCell.dataset.colId).toBe(amountHeader.dataset.colId);
     expect(amountSummaryCell.style.left).toBe(amountNewCell.style.left);
-    expect(Number.parseFloat(amountSummaryCell.style.left)).toBeGreaterThan(0);
+    expectFooterColumnsAligned(firstTable, true);
 
     await clickTab(host, 'Positive items');
     await selectFooterCalculation(host, 'amount', 'sum');
+    expectFooterColumnsAligned(host.querySelector<HTMLTableElement>('table.db-table')!, false);
     const positiveFooter = await waitForSelector<HTMLTableRowElement>(host, 'tr.db-footer-calculations');
     expect(
       positiveFooter
@@ -614,7 +658,7 @@ describe('E003-G70 (#392): footer calculations by column and view', () => {
       'tr.db-footer-calculations [data-footer-column-id="done"]',
     )!;
     const firstNewDone = firstTable.querySelector<HTMLElement>(
-      'tr[data-footer-new-row] td:nth-child(3)',
+      'tr[data-footer-new-row] td[data-col-id="done"]',
     )!;
     expect(firstDoneSummary.style.position).toBe('sticky');
     expect(firstDoneSummary.style.left).toBe(firstNewDone.style.left);

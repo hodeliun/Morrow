@@ -17,6 +17,7 @@ import {
   planTrashRows,
   planUndoRowOperation,
   rowInsertionIndex,
+  rowOrderMutationIds,
 } from './rowOperations';
 
 const textProperty: PropDef = { id: 'label', name: 'Label', type: 'text', options: [] };
@@ -593,6 +594,85 @@ describe('row operation planners', () => {
     expect(
       planReorderRows(state, 'db-main', ['row-b'], 'row-c', 'after', visible.slice(1), view),
     ).toMatchObject({ ok: false });
+    expect(
+      planReorderRows(state, 'db-main', ['row-b'], 'row-c', 'after', visible, view, new Set(['row-c'])),
+    ).toMatchObject({ ok: false });
+    expect(
+      planReorderRows(state, 'db-main', ['row-b'], 'row-missing', 'after', visible, view),
+    ).toMatchObject({ ok: false });
+  });
+
+  it('refuses a reorder that would move a protected or nested sibling as collateral', () => {
+    const { state, view } = makeTableState();
+    const visible = rowsOf(state, 'db-main').map((row) => row.id);
+    expect(
+      planReorderRows(state, 'db-main', ['row-a'], 'row-d', 'after', visible, view, new Set(['row-b'])),
+    ).toMatchObject({ ok: false });
+
+    const nestedState: WorkspaceState = {
+      ...state,
+      pages: {
+        ...state.pages,
+        'row-b': {
+          ...state.pages['row-b']!,
+          kind: 'database',
+          database: { properties: [], views: [] },
+        },
+      },
+    };
+    expect(
+      planReorderRows(nestedState, 'db-main', ['row-a'], 'row-d', 'after', visible, view),
+    ).toMatchObject({ ok: false });
+  });
+
+  it('accounts for sparse sibling order metadata while protecting only rows whose metadata changes', () => {
+    const original = makeTableState();
+    const sparse = applyAll(original.state, [{ type: 'page.trash', id: 'row-a', now: 50 }]);
+    const visible = rowsOf(sparse, 'db-main').map((row) => row.id);
+    expect(visible).toEqual(['row-b', 'row-c', 'row-d']);
+    expect(sparse.pages['row-b']?.order).toBe(1);
+    expect(rowOrderMutationIds(visible, ['row-b', 'row-d', 'row-c'], sparse.pages)).toContain('row-b');
+    expect(
+      planReorderRows(sparse, 'db-main', ['row-c'], 'row-d', 'after', visible, original.view, new Set(['row-b'])),
+    ).toMatchObject({ ok: false });
+
+    const sparseWithSafeProtectedRow = applyAll(original.state, [{ type: 'page.trash', id: 'row-b', now: 51 }]);
+    const safeVisible = rowsOf(sparseWithSafeProtectedRow, 'db-main').map((row) => row.id);
+    const permitted = planReorderRows(
+      sparseWithSafeProtectedRow,
+      'db-main',
+      ['row-c'],
+      'row-d',
+      'after',
+      safeVisible,
+      original.view,
+      new Set(['row-a']),
+    );
+    expect(permitted.ok).toBe(true);
+    if (!permitted.ok) return;
+    const after = applyAll(sparseWithSafeProtectedRow, permitted.value.commands);
+    expect(rowsOf(after, 'db-main').map((row) => row.id)).toEqual(['row-a', 'row-d', 'row-c']);
+    expect(after.pages['row-a']?.order).toBe(0);
+    const observed = observeRowOperation(permitted.value, after);
+    const undo = planUndoRowOperation(after, observed, 52, new Set(['row-a']));
+    expect(undo.ok).toBe(true);
+    if (undo.ok) {
+      const restored = applyAll(after, undo.value);
+      expect(rowsOf(restored, 'db-main').map((row) => row.id)).toEqual(safeVisible);
+      expect(restored.pages['row-a']?.order).toBe(0);
+    }
+  });
+
+  it('revalidates protected collateral before applying a reorder Undo', () => {
+    const { state, view } = makeTableState();
+    const visible = rowsOf(state, 'db-main').map((row) => row.id);
+    const planned = planReorderRows(state, 'db-main', ['row-a'], 'row-d', 'after', visible, view);
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+
+    const after = applyAll(state, planned.value.commands);
+    const observed = observeRowOperation(planned.value, after);
+    expect(planUndoRowOperation(after, observed, 60, new Set(['row-b']))).toMatchObject({ ok: false });
   });
 
   it('keeps one-way and reciprocal relation values through soft trash and ordinary restore', () => {

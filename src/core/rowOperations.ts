@@ -37,6 +37,66 @@ export interface RowOperationPlan {
   afterOrder: PageId[];
 }
 
+/** Returns the complete order after moving a selected block around one sibling anchor. */
+export function rowOrderAfterMove(
+  currentIds: readonly PageId[],
+  rowIds: readonly PageId[],
+  anchorRowId: PageId,
+  placement: RowPlacement,
+): PageId[] | null {
+  const currentSet = new Set(currentIds);
+  const selected = new Set(rowIds);
+  if (
+    currentSet.size !== currentIds.length || selected.size !== rowIds.length || rowIds.length === 0 ||
+    rowIds.some((id) => !currentSet.has(id)) || selected.has(anchorRowId) || !currentSet.has(anchorRowId)
+  ) return null;
+  const selectedInOrder = currentIds.filter((id) => selected.has(id));
+  const desired = currentIds.filter((id) => !selected.has(id));
+  const anchorIndex = desired.indexOf(anchorRowId);
+  if (anchorIndex < 0) return null;
+  desired.splice(anchorIndex + (placement === 'after' ? 1 : 0), 0, ...selectedInOrder);
+  return desired;
+}
+
+/** Returns every row whose sibling index differs between two complete orders. */
+export function rowOrderChangedIds(before: readonly PageId[], after: readonly PageId[]): PageId[] {
+  const afterIndex = new Map(after.map((id, index) => [id, index]));
+  if (
+    before.length !== after.length || afterIndex.size !== after.length ||
+    before.some((id) => !afterIndex.has(id))
+  ) return [...new Set([...before, ...after])];
+  return before.filter((id, index) => afterIndex.get(id) !== index);
+}
+
+/** Predicts every row whose order metadata a block reorder will touch, without simulating commands. */
+export function rowOrderMutationIds(
+  before: readonly PageId[],
+  after: readonly PageId[],
+  pages: WorkspaceState['pages'],
+): PageId[] {
+  const touched = new Set(rowOrderChangedIds(before, after));
+  let firstDifference = 0;
+  while (firstDifference < before.length && before[firstDifference] === after[firstDifference])
+    firstDifference += 1;
+  if (firstDifference === before.length) return [...touched];
+
+  // The first page.move normalizes every live sibling to its position, even if its index stays put.
+  const firstMovedId = after[firstDifference];
+  const firstMoveFrom = before.indexOf(firstMovedId!);
+  if (firstMoveFrom < firstDifference) return [...touched];
+  const afterFirstMove = [...before];
+  afterFirstMove.splice(firstMoveFrom, 1);
+  afterFirstMove.splice(firstDifference, 0, firstMovedId!);
+  afterFirstMove.forEach((id, index) => {
+    if (pages[id]?.order !== index) touched.add(id);
+  });
+
+  // Remaining page.move commands advance through the final prefix; every shifted row has a
+  // different index in the final order than it had immediately after the first move.
+  for (const id of rowOrderChangedIds(afterFirstMove, after)) touched.add(id);
+  return [...touched];
+}
+
 function hasStoredValue(value: PropValue | undefined): boolean {
   return value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0);
 }
@@ -216,6 +276,27 @@ export function planTrashRows(
   ]);
 }
 
+function reorderMutationProblem(
+  state: WorkspaceState,
+  changedIds: readonly PageId[],
+  commands: readonly Command[],
+  protectedIds: ReadonlySet<PageId>,
+): string | null {
+  const touchedIds = new Set(changedIds);
+  for (const command of commands) {
+    if (command.type === 'page.move') touchedIds.add(command.id);
+  }
+  for (const id of touchedIds) {
+    const row = state.pages[id];
+    if (!row) return 'A row used by this reorder is no longer available.';
+    if (row.encrypted || protectedIds.has(id))
+      return 'A protected row would be moved as part of this reorder.';
+    if (row.kind === 'database' || row.database)
+      return 'A nested table cannot be moved with its parent rows.';
+  }
+  return null;
+}
+
 /** Reorders selected rows only when the active table view is manual and contains every sibling. */
 export function planReorderRows(
   state: WorkspaceState,
@@ -238,17 +319,34 @@ export function planReorderRows(
     view.groupBy !== null || Boolean(view.search?.trim()) ||
     visibleRowIds.length !== siblingIds.length || visibleRowIds.some((id, index) => id !== siblingIds[index])
   ) return fail('Reordering requires the complete table in an unfiltered, unsorted, ungrouped view.');
-  if (!siblings.some((row) => row.id === anchorRowId)) return fail('The row used for reordering is no longer visible.');
+  const anchor = siblings.find((row) => row.id === anchorRowId);
+  if (!anchor) return fail('The row used for reordering is no longer visible.');
+  if (anchor.encrypted || protectedIds.has(anchorRowId) || anchor.kind === 'database' || anchor.database)
+    return fail('A protected row cannot be used as a reorder anchor.');
 
   const selected = new Set(rowIds);
   if (selected.has(anchorRowId)) return fail('Drop the selected rows before or after a different row.');
   const orderedSelection = siblingIds.filter((id) => selected.has(id));
-  const desired = siblingIds.filter((id) => !selected.has(id));
-  const anchorIndex = desired.indexOf(anchorRowId);
-  desired.splice(anchorIndex + (placement === 'after' ? 1 : 0), 0, ...orderedSelection);
+  const desired = rowOrderAfterMove(siblingIds, orderedSelection, anchorRowId, placement);
+  if (!desired) return fail('The selected rows could not be placed in that order safely.');
   const commands = commandsForOrder(state, databaseId, desired);
   if (!commands) return fail('The selected rows could not be placed in that order safely.');
-  return makePlan(state, 'reorder', databaseId, orderedSelection, commands);
+  const mutationProblem = reorderMutationProblem(
+    state,
+    rowOrderMutationIds(siblingIds, desired, state.pages),
+    commands,
+    protectedIds,
+  );
+  if (mutationProblem) return fail(mutationProblem);
+  const planned = makePlan(state, 'reorder', databaseId, orderedSelection, commands);
+  if (!planned.ok) return planned;
+  const actualMutationProblem = reorderMutationProblem(
+    state,
+    planned.value.records.map((record) => record.id),
+    commands,
+    protectedIds,
+  );
+  return actualMutationProblem ? fail(actualMutationProblem) : planned;
 }
 
 export function planDuplicateRows(
@@ -415,12 +513,28 @@ export function planUndoRowOperation(
     if (!orderCommands) return fail('The original row order could not be restored safely.');
     commands = [...restoreCommands, ...orderCommands];
   } else {
+    const currentOrder = childrenOf(state.pages, plan.databaseId).map((row) => row.id);
     const orderCommands = commandsForOrder(state, plan.databaseId, plan.beforeOrder);
     if (!orderCommands) return fail('The original row order could not be restored safely.');
+    const mutationProblem = reorderMutationProblem(
+      state,
+      rowOrderMutationIds(currentOrder, plan.beforeOrder, state.pages),
+      orderCommands,
+      protectedIds,
+    );
+    if (mutationProblem) return fail(mutationProblem);
     commands = orderCommands;
   }
   const checked = simulate(state, commands);
-  return checked.ok ? ok(commands) : checked;
+  if (!checked.ok) return checked;
+  if (plan.kind === 'reorder') {
+    const changedIds = Object.keys(state.pages).filter(
+      (id) => state.pages[id] !== checked.value.pages[id] || state.docs[id] !== checked.value.docs[id],
+    );
+    const mutationProblem = reorderMutationProblem(state, changedIds, commands, protectedIds);
+    if (mutationProblem) return fail(mutationProblem);
+  }
+  return ok(commands);
 }
 
 function commandsForOrder(state: WorkspaceState, databaseId: PageId, desired: readonly PageId[]): Command[] | null {

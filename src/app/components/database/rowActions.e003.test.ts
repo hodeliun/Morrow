@@ -13,13 +13,14 @@ vi.mock('../../platform/desktop', async (importOriginal) => ({
 
 import { rowsOf } from '../../../core/database';
 import { parseRowClipboardText } from '../../../core/rowClipboard';
-import { rowInsertionIndex } from '../../../core/rowOperations';
+import * as rowOperations from '../../../core/rowOperations';
+import { planReorderRows, rowInsertionIndex } from '../../../core/rowOperations';
 import type { WorkspaceState } from '../../../core/model';
 import type { VaultOp, VaultOpResult } from '../../../core/vault/plan';
 import { readPageText } from '../../../core/vault/pageFile';
 import { MemoryVault } from '../../../storage/memoryVault';
 import { WorkspaceSession } from '../../../storage/session';
-import { VaultRepository } from '../../../storage/vaultRepository';
+import { REGISTRY_PATH, VaultRepository } from '../../../storage/vaultRepository';
 import { setPreferences } from '../../platform/preferences';
 import { closeConfirm, getUi, setUi } from '../../ui';
 import { clearPropertyHistory, setSession, stepProperties, useWorkspace } from '../../workspace';
@@ -95,6 +96,9 @@ async function openDatabase(
     groupBy?: string | null;
     groupOrder?: string[];
     limit?: number;
+    sorted?: boolean;
+    filtered?: boolean;
+    search?: string;
     withDistribution?: boolean;
     distributionCurrency?: string;
     distributionPrecision?: number;
@@ -142,13 +146,16 @@ async function openDatabase(
             id: 'table-actions',
             name: 'Table',
             type: 'table',
-            filters: [],
-            sorts: [],
+            filters: viewOptions.filtered
+              ? [{ id: 'filter-label', prop: 'label', op: 'contains' as const, value: 'A' }]
+              : [],
+            sorts: viewOptions.sorted ? [{ prop: 'label', dir: 'asc' as const }] : [],
             hidden: [],
             groupBy: viewOptions.groupBy ?? null,
             dateProp: null,
             ...(viewOptions.groupOrder ? { groupOrder: viewOptions.groupOrder } : {}),
             ...(viewOptions.limit === undefined ? {} : { limit: viewOptions.limit }),
+            ...(viewOptions.search === undefined ? {} : { search: viewOptions.search }),
           },
         ],
         ...(viewOptions.withDistribution ? {
@@ -350,6 +357,89 @@ function tableActionButton(name: string): HTMLButtonElement {
 
 function liveIds(state: WorkspaceState): string[] {
   return rowsOf(state, 'db-actions').map((row) => row.id);
+}
+
+function pointerEvent(type: string, pointerId: number, clientX: number, clientY: number): PointerEvent {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  for (const [key, value] of Object.entries({ pointerId, clientX, clientY, button: 0 })) {
+    Object.defineProperty(event, key, { value, configurable: true });
+  }
+  return event as PointerEvent;
+}
+
+function installRowPointerGeometry(): void {
+  const rows = () => Array.from(host?.querySelectorAll<HTMLTableRowElement>('table.db-table tbody tr[data-row-id]') ?? []);
+  for (const row of rows()) {
+    vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+      const index = rows().indexOf(row);
+      const top = Math.max(0, index) * 30;
+      return {
+        x: 0,
+        y: top,
+        top,
+        right: 500,
+        bottom: top + 30,
+        left: 0,
+        width: 500,
+        height: 30,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  }
+  vi.spyOn(document, 'elementFromPoint').mockImplementation((_x, y) => {
+    const currentRows = rows();
+    const index = Math.min(currentRows.length - 1, Math.max(0, Math.floor(y / 30)));
+    return currentRows[index] ?? null;
+  });
+}
+
+async function dragRowHandle(
+  handleRowId: string,
+  targetRowId: string,
+  placement: 'before' | 'after',
+  pointerId = 47,
+): Promise<void> {
+  const handle = host?.querySelector<HTMLButtonElement>(
+    `tr[data-row-id="${handleRowId}"] [data-testid="row-reorder-handle"]`,
+  );
+  if (!handle) throw new Error(`Could not find the reorder handle for ${handleRowId}.`);
+  const rowIds = liveIds(activeSession!.getState());
+  const targetIndex = rowIds.indexOf(targetRowId);
+  const sourceIndex = rowIds.indexOf(handleRowId);
+  if (targetIndex < 0 || sourceIndex < 0) throw new Error('The synthetic drag rows are not visible.');
+  const targetY = targetIndex * 30 + (placement === 'before' ? 5 : 25);
+  await act(async () => {
+    handle.dispatchEvent(pointerEvent('pointerdown', pointerId, 10, sourceIndex * 30 + 15));
+  });
+  await act(async () => {
+    document.dispatchEvent(pointerEvent('pointermove', pointerId, 20, targetY));
+  });
+  await act(async () => {
+    document.dispatchEvent(pointerEvent('pointerup', pointerId, 20, targetY));
+  });
+  await flushTicks(1);
+}
+
+async function reopenActiveSession(): Promise<WorkspaceSession> {
+  const vault = activeVault;
+  const current = activeSession;
+  if (!vault || !current) throw new Error('A persisted synthetic vault is required.');
+  if (root) {
+    await act(async () => root?.unmount());
+    root = null;
+  }
+  host?.remove();
+  host = null;
+  await current.close();
+  activeSession = null;
+  const opened = await WorkspaceSession.open(
+    new VaultRepository(vault, () => `row-actions-reopen-${++sequence}`),
+    { delayMs: 0 },
+  );
+  if (!opened.ok) throw new Error(opened.error);
+  activeSession = opened.value;
+  setSession(activeSession);
+  return activeSession;
 }
 
 afterEach(async () => {
@@ -1942,5 +2032,408 @@ describe('currency distribution table action (#400)', () => {
     });
     expect(rowsOf(session.getState(), 'db-actions').filter((row) => row.title.startsWith('Split total ')))
       .toHaveLength(3);
+  });
+});
+
+describe('database row margin reorder (#431)', () => {
+  it('previews a selected block from its own margin, offers one Undo, and persists the reordered ids', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await flushTicks();
+    expect(host?.querySelectorAll('[data-testid="row-reorder-handle"]')).toHaveLength(4);
+    expect(host?.querySelectorAll('thead th.db-col-reorder')).toHaveLength(1);
+    expect(host?.querySelectorAll('tbody td.db-col-reorder')).toHaveLength(4);
+    expect(host?.querySelector('tr[data-row-id="row-alpha"] td.db-col-reorder'))
+      .not.toBe(host?.querySelector('tr[data-row-id="row-alpha"] td.db-col-select'));
+    await act(async () => {
+      selectRow('Gamma');
+      selectRow('Alpha');
+    });
+    installRowPointerGeometry();
+
+    const before = session.getState();
+    const beforeIds = liveIds(before);
+    const alpha = before.pages['row-alpha']!;
+    const alphaDoc = before.docs['row-alpha'];
+    const handle = host?.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    );
+    expect(handle).not.toBeNull();
+    await act(async () => {
+      handle!.dispatchEvent(pointerEvent('pointerdown', 47, 10, 15));
+    });
+    await act(async () => {
+      document.dispatchEvent(pointerEvent('pointermove', 47, 20, 115));
+    });
+
+    expect(session.getState()).toBe(before);
+    expect(host?.querySelector<HTMLTableRowElement>('tr[data-row-id="row-alpha"]')?.dataset.rowReorderSource).toBe('true');
+    expect(host?.querySelector<HTMLTableRowElement>('tr[data-row-id="row-gamma"]')?.dataset.rowReorderSource).toBe('true');
+    expect(host?.querySelector<HTMLTableRowElement>('tr[data-row-id="row-delta"]')?.dataset.rowReorderPlacement).toBe('after');
+
+    await act(async () => {
+      document.dispatchEvent(pointerEvent('pointerup', 47, 20, 115));
+    });
+    await flushTicks(1);
+    expect(liveIds(session.getState())).toEqual(['row-beta', 'row-delta', 'row-alpha', 'row-gamma']);
+    expect(session.getState().pages['row-alpha']?.id).toBe(alpha.id);
+    expect(session.getState().pages['row-alpha']?.extra).toEqual(alpha.extra);
+    expect(session.getState().docs['row-alpha']).toEqual(alphaDoc);
+    expect(getUi().toasts.at(-1)?.message).toBe('Rows reordered.');
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    const undo = getUi().toasts.at(-1)?.action;
+    await act(async () => undo?.run());
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+
+    installRowPointerGeometry();
+    await dragRowHandle('row-beta', 'row-delta', 'after', 48);
+    expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-gamma', 'row-delta', 'row-beta']);
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    await act(async () => expect(await session.flush()).toBe(true));
+
+    const reopened = await reopenActiveSession();
+    expect(liveIds(reopened.getState())).toEqual(['row-alpha', 'row-gamma', 'row-delta', 'row-beta']);
+    expect(reopened.getState().pages['row-alpha']?.extra).toEqual(alpha.extra);
+    expect(reopened.getState().docs['row-alpha']).toEqual(alphaDoc);
+    expect(activeVault?.paths()).toContain('Actions/Alpha.md');
+  });
+
+  it.each([
+    ['partial', { limit: 2 }],
+    ['sorted', { sorted: true }],
+    ['filtered', { filtered: true }],
+    ['searched', { search: 'Alpha' }],
+    ['grouped', { groupBy: 'checked' }],
+  ] as const)('does not offer a margin handle in a %s table view', async (_name, viewOptions) => {
+    const session = await openDatabase(false, viewOptions);
+    await mountDatabase();
+    await flushTicks();
+    expect(host?.querySelector('[data-testid="row-reorder-handle"]')).toBeNull();
+    expect(host?.querySelector('thead th.db-col-reorder')).toBeNull();
+    expect(host?.querySelector('tbody td.db-col-reorder')).toBeNull();
+    expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-beta', 'row-gamma', 'row-delta']);
+  });
+
+  it.each(['escape', 'pointercancel', 'outside', 'blur', 'unmount'] as const)(
+    'cancels a margin preview on %s without changing rows',
+    async (cancelWith) => {
+      const session = await openDatabase();
+      await mountDatabase();
+      await flushTicks();
+      installRowPointerGeometry();
+      const before = session.getState();
+      const handle = host?.querySelector<HTMLButtonElement>(
+        'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+      );
+      expect(handle).not.toBeNull();
+      await act(async () => handle!.dispatchEvent(pointerEvent('pointerdown', 51, 10, 15)));
+      await act(async () => document.dispatchEvent(pointerEvent('pointermove', 51, 20, 55)));
+      expect(host?.querySelector<HTMLTableRowElement>('tr[data-row-id="row-beta"]')?.dataset.rowReorderPlacement).toBe('after');
+
+      if (cancelWith === 'escape') {
+        await act(async () => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        });
+      } else if (cancelWith === 'pointercancel') {
+        await act(async () => document.dispatchEvent(pointerEvent('pointercancel', 51, 20, 55)));
+      } else if (cancelWith === 'outside') {
+        vi.mocked(document.elementFromPoint).mockImplementationOnce(() => null);
+        await act(async () => document.dispatchEvent(pointerEvent('pointerup', 51, 900, 900)));
+      } else if (cancelWith === 'blur') {
+        await act(async () => window.dispatchEvent(new Event('blur')));
+      } else {
+        await act(async () => root?.unmount());
+        root = null;
+        host?.remove();
+        host = null;
+      }
+      await act(async () => document.dispatchEvent(pointerEvent('pointerup', 51, 20, 55)));
+
+      expect(session.getState()).toBe(before);
+      expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-beta', 'row-gamma', 'row-delta']);
+      expect(host?.querySelector('[data-row-reorder-source="true"]') ?? null).toBeNull();
+      expect(getUi().toasts.some((item) => item.message === 'Rows reordered.')).toBe(false);
+    },
+  );
+
+  it('revalidates the session snapshot and refuses protected rows at drop', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    const beforeIds = liveIds(session.getState());
+    const handle = host?.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    );
+    expect(handle).not.toBeNull();
+    await act(async () => handle!.dispatchEvent(pointerEvent('pointerdown', 55, 10, 15)));
+    await act(async () => document.dispatchEvent(pointerEvent('pointermove', 55, 20, 115)));
+    session.protectedReasons.set('row-delta', 'Synthetic anchor protection.');
+    await act(async () => root?.render(createElement(LiveDatabase, { dbId: 'db-actions' })));
+    await flushTicks(1);
+    expect(host?.querySelector('tr[data-row-id="row-delta"] [data-testid="row-reorder-handle"]')).toBeNull();
+    await act(async () => document.dispatchEvent(pointerEvent('pointerup', 55, 20, 115)));
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+
+    session.protectedReasons.delete('row-delta');
+    const nextHandle = host?.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    );
+    expect(nextHandle).not.toBeNull();
+    await act(async () => nextHandle!.dispatchEvent(pointerEvent('pointerdown', 56, 10, 15)));
+    await act(async () => document.dispatchEvent(pointerEvent('pointermove', 56, 20, 115)));
+    expect(session.execute({ type: 'page.rename', id: 'row-delta', title: 'Changed anchor', now: 70 }).ok).toBe(true);
+    await act(async () => root?.render(createElement(LiveDatabase, { dbId: 'db-actions' })));
+    await flushTicks(1);
+    await act(async () => document.dispatchEvent(pointerEvent('pointerup', 56, 20, 115)));
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+    expect(session.getState().pages['row-delta']?.title).toBe('Changed anchor');
+  });
+});
+
+describe('reviewer #431 independent edge replay', () => {
+  it('blocks a sparse-order collateral change before preview, drop, persistence, and reopen', async () => {
+    const session = await openDatabase();
+    expect(session.execute({ type: 'page.trash', id: 'row-alpha', now: 90 }).ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    expect((await session.protectPage('row-beta', 'synthetic sparse protection')).ok).toBe(true);
+    const before = session.getState();
+    const beforeIds = liveIds(before);
+    expect(beforeIds).toEqual(['row-beta', 'row-gamma', 'row-delta']);
+    expect(before.pages['row-beta']?.order).toBe(1);
+    const betaPath = 'Actions/Beta.md';
+    const betaCiphertext = await activeVault?.readText(betaPath);
+    const registryBefore = await activeVault?.readText(REGISTRY_PATH);
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    const planner = vi.spyOn(rowOperations, 'planReorderRows');
+    const handle = host!.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-gamma"] [data-testid="row-reorder-handle"]',
+    );
+    expect(handle).not.toBeNull();
+    await act(async () => handle!.dispatchEvent(pointerEvent('pointerdown', 81, 10, 45)));
+    await act(async () => document.dispatchEvent(pointerEvent('pointermove', 81, 20, 85)));
+    expect(session.getState()).toBe(before);
+    expect(host!.querySelector<HTMLTableRowElement>('tr[data-row-id="row-delta"]')?.dataset.rowReorderPlacement)
+      .toBeUndefined();
+    expect(planner).not.toHaveBeenCalled();
+    await act(async () => document.dispatchEvent(pointerEvent('pointerup', 81, 20, 85)));
+    expect(await session.flush()).toBe(true);
+    expect(planner).not.toHaveBeenCalled();
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+    expect(session.getState().pages['row-beta']?.order).toBe(1);
+    expect(await activeVault?.readText(betaPath)).toBe(betaCiphertext);
+    expect(await activeVault?.readText(REGISTRY_PATH)).toBe(registryBefore);
+
+    const reopened = await reopenActiveSession();
+    expect(liveIds(reopened.getState())).toEqual(beforeIds);
+    expect(reopened.getState().pages['row-beta']?.order).toBe(1);
+    expect(await activeVault?.readText(betaPath)).toBe(betaCiphertext);
+  });
+
+  it('allows a sparse reorder and Undo when the protected sibling metadata stays unchanged', async () => {
+    const session = await openDatabase();
+    expect(session.execute({ type: 'page.trash', id: 'row-beta', now: 91 }).ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    expect((await session.protectPage('row-alpha', 'synthetic stable protection')).ok).toBe(true);
+    const alphaPath = 'Actions/Alpha.md';
+    const alphaPageBefore = session.getState().pages['row-alpha'];
+    const alphaCiphertext = await activeVault?.readText(alphaPath);
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    await dragRowHandle('row-gamma', 'row-delta', 'after', 82);
+    expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-delta', 'row-gamma']);
+    expect(session.getState().pages['row-alpha']?.order).toBe(0);
+    expect(await activeVault?.readText(alphaPath)).toBe(alphaCiphertext);
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+    await act(async () => undo?.run());
+    expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-gamma', 'row-delta']);
+    expect(session.getState().pages['row-alpha']?.order).toBe(0);
+    expect(session.getState().pages['row-alpha']).toBe(alphaPageBefore);
+    expect(await activeVault?.readText(alphaPath)).toBe(alphaCiphertext);
+    expect(await session.flush()).toBe(true);
+    const reopened = await reopenActiveSession();
+    expect(liveIds(reopened.getState())).toEqual(['row-alpha', 'row-gamma', 'row-delta']);
+    expect(reopened.getState().pages['row-alpha']?.order).toBe(0);
+    expect(reopened.getState().pages['row-alpha']?.encrypted).toBe(true);
+    expect(await activeVault?.readText(alphaPath)).toBe(alphaCiphertext);
+  });
+
+  it('refuses a protected sibling in the changed order set before preview or persistence', async () => {
+    const session = await openDatabase();
+    expect((await session.protectPage('row-beta', 'synthetic only')).ok).toBe(true);
+    expect(session.getState().pages['row-beta']?.encrypted).toBe(true);
+    expect(session.unreadable.has('row-beta')).toBe(false);
+    const before = session.getState();
+    const beforeIds = liveIds(before);
+    const betaOrder = before.pages['row-beta']?.order;
+    const rowPath = 'Actions/Beta.md';
+    const originalText = await activeVault?.readText(rowPath);
+    const registryBefore = await activeVault?.readText(REGISTRY_PATH);
+    const view = before.pages['db-actions']!.database!.views[0]!;
+    expect(
+      planReorderRows(
+        before,
+        'db-actions',
+        ['row-alpha'],
+        'row-delta',
+        'after',
+        beforeIds,
+        view,
+        new Set([...session.unreadable, ...session.protectedReasons.keys()]),
+      ),
+    ).toMatchObject({ ok: false });
+    expect(originalText).toBeTruthy();
+
+    await mountDatabase();
+    await flushTicks();
+    expect(host?.querySelector('tr[data-row-id="row-beta"] [data-testid="row-reorder-handle"]')).toBeNull();
+    installRowPointerGeometry();
+    const handle = host!.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    );
+    expect(handle).not.toBeNull();
+    await act(async () => handle!.dispatchEvent(pointerEvent('pointerdown', 67, 10, 15)));
+    await act(async () => document.dispatchEvent(pointerEvent('pointermove', 67, 20, 115)));
+    expect(session.getState()).toBe(before);
+    expect(host!.querySelector<HTMLTableRowElement>('tr[data-row-id="row-delta"]')?.dataset.rowReorderPlacement).toBeUndefined();
+    await act(async () => document.dispatchEvent(pointerEvent('pointerup', 67, 20, 115)));
+    expect(await session.flush()).toBe(true);
+    expect(liveIds(session.getState())).toEqual(beforeIds);
+    expect(session.getState().pages['row-beta']?.order).toBe(betaOrder);
+    expect(await activeVault?.readText(rowPath)).toBe(originalText);
+    const registryAfter = await activeVault?.readText(REGISTRY_PATH);
+    expect(registryAfter).toBe(registryBefore);
+
+    const reopened = await reopenActiveSession();
+    expect(liveIds(reopened.getState())).toEqual(beforeIds);
+    expect(reopened.getState().pages['row-beta']?.order).toBe(betaOrder);
+    expect(await activeVault?.readText(rowPath)).toBe(originalText);
+  });
+
+  it('does not undo collateral rows after one becomes protected', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    await dragRowHandle('row-alpha', 'row-delta', 'after', 68);
+    const reorderedIds = liveIds(session.getState());
+    const betaOrder = session.getState().pages['row-beta']?.order;
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+    expect((await session.protectPage('row-beta', 'Synthetic protection after reorder.')).ok).toBe(true);
+    const protectedState = session.getState();
+    const betaCiphertext = await activeVault?.readText('Actions/Beta.md');
+    const protectedRegistry = await activeVault?.readText(REGISTRY_PATH);
+    await act(async () => undo?.run());
+    expect(session.getState()).toBe(protectedState);
+    expect(liveIds(session.getState())).toEqual(reorderedIds);
+    expect(session.getState().pages['row-beta']?.order).toBe(betaOrder);
+    expect(await activeVault?.readText('Actions/Beta.md')).toBe(betaCiphertext);
+    expect(await activeVault?.readText(REGISTRY_PATH)).toBe(protectedRegistry);
+    expect(getUi().toasts.at(-1)?.tone).toBe('error');
+  });
+
+  it('cancels capture loss and ignores the later pointerup', async () => {
+    const session = await openDatabase();
+    const before = session.getState();
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    const handle = host!.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    )!;
+    let capturedId: number | null = null;
+    Object.defineProperty(handle, 'setPointerCapture', {
+      configurable: true,
+      value: vi.fn((pointerId: number) => { capturedId = pointerId; }),
+    });
+    Object.defineProperty(handle, 'hasPointerCapture', {
+      configurable: true,
+      value: (pointerId: number) => capturedId === pointerId,
+    });
+    Object.defineProperty(handle, 'releasePointerCapture', {
+      configurable: true,
+      value: vi.fn((pointerId: number) => {
+        capturedId = null;
+        handle.dispatchEvent(pointerEvent('lostpointercapture', pointerId, 20, 115));
+      }),
+    });
+
+    await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', 71, 10, 15)));
+    await act(async () => document.dispatchEvent(pointerEvent('pointermove', 71, 20, 115)));
+    expect(host?.querySelector('[data-row-reorder-placement="after"]')).not.toBeNull();
+    await act(async () => handle.dispatchEvent(pointerEvent('lostpointercapture', 71, 20, 115)));
+    expect(host?.querySelector('[data-row-reorder-placement="after"]')).toBeNull();
+    await act(async () => document.dispatchEvent(pointerEvent('pointerup', 71, 20, 115)));
+    expect(session.getState()).toBe(before);
+    expect(liveIds(session.getState())).toEqual(liveIds(before));
+    expect(getUi().toasts.some((item) => item.message === 'Rows reordered.')).toBe(false);
+  });
+
+  it('cancels a released mouse gesture and a new down cannot commit the old pointer', async () => {
+    const session = await openDatabase();
+    const before = session.getState();
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    const handle = host!.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    )!;
+    const anchor = host!.querySelector<HTMLTableRowElement>('tr[data-row-id="row-delta"]')!;
+    await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', 1, 10, 15)));
+    await act(async () => document.dispatchEvent(pointerEvent('pointermove', 1, 20, 115)));
+    expect(host?.querySelector('[data-row-reorder-placement="after"]')).not.toBeNull();
+    const returnedWithoutButton = pointerEvent('pointermove', 1, 20, 115);
+    Object.defineProperty(returnedWithoutButton, 'buttons', { value: 0 });
+    Object.defineProperty(returnedWithoutButton, 'pointerType', { value: 'mouse' });
+    await act(async () => anchor.dispatchEvent(returnedWithoutButton));
+    expect(host?.querySelector('[data-row-reorder-placement="after"]')).toBeNull();
+    await act(async () => anchor.dispatchEvent(pointerEvent('pointerdown', 1, 20, 115)));
+    await act(async () => anchor.dispatchEvent(pointerEvent('pointerup', 1, 20, 115)));
+    expect(session.getState()).toBe(before);
+    expect(liveIds(session.getState())).toEqual(liveIds(before));
+  });
+
+  it('runs no full reorder plan during pointer previews and only once on drop', async () => {
+    const session = await openDatabase();
+    const before = session.getState();
+    await mountDatabase();
+    await flushTicks();
+    installRowPointerGeometry();
+    const handle = host!.querySelector<HTMLButtonElement>(
+      'tr[data-row-id="row-alpha"] [data-testid="row-reorder-handle"]',
+    )!;
+    let capturedId: number | null = null;
+    Object.defineProperty(handle, 'setPointerCapture', {
+      configurable: true,
+      value: vi.fn((pointerId: number) => { capturedId = pointerId; }),
+    });
+    Object.defineProperty(handle, 'hasPointerCapture', {
+      configurable: true,
+      value: (pointerId: number) => capturedId === pointerId,
+    });
+    Object.defineProperty(handle, 'releasePointerCapture', {
+      configurable: true,
+      value: vi.fn((pointerId: number) => {
+        capturedId = null;
+        handle.dispatchEvent(pointerEvent('lostpointercapture', pointerId, 20, 115));
+      }),
+    });
+    const planner = vi.spyOn(rowOperations, 'planReorderRows');
+
+    await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', 72, 10, 15)));
+    for (const y of [45, 75, 105, 115]) {
+      await act(async () => document.dispatchEvent(pointerEvent('pointermove', 72, 20, y)));
+    }
+    expect(planner).not.toHaveBeenCalled();
+    expect(session.getState()).toBe(before);
+    await act(async () => document.dispatchEvent(pointerEvent('pointerup', 72, 20, 115)));
+    expect(planner).toHaveBeenCalledTimes(1);
+    expect(liveIds(session.getState())).toEqual(['row-beta', 'row-gamma', 'row-delta', 'row-alpha']);
+    expect(getUi().toasts.filter((item) => item.message === 'Rows reordered.')).toHaveLength(1);
   });
 });

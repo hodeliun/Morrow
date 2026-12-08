@@ -2826,6 +2826,8 @@ export const en = {
     rowTrashedOne: '1 row moved to trash.',
     rowsTrashed: '{count} rows moved to trash.',
     rowsMoved: 'Rows reordered.',
+    reorderRows: 'Reorder rows',
+    rowReorderHandle: 'Drag to reorder row: {title}',
     rowTrashConfirmTitle: 'Move selected rows to trash?',
     rowTrashConfirmBody: 'The selected rows and their content will be moved to trash.',
     rowActionUnavailable: 'The table or selected rows are no longer writable.',

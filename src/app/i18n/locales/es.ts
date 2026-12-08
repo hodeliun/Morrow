@@ -2860,6 +2860,8 @@ export const es: TranslationSchema = {
     rowTrashedOne: '1 fila movida a la papelera.',
     rowsTrashed: '{count} filas movidas a la papelera.',
     rowsMoved: 'Filas reordenadas.',
+    reorderRows: 'Reordenar filas',
+    rowReorderHandle: 'Arrastra para reordenar la fila: {title}',
     rowTrashConfirmTitle: '¿Mover las filas seleccionadas a la papelera?',
     rowTrashConfirmBody: 'Las filas seleccionadas y su contenido se moverán a la papelera.',
     rowActionUnavailable: 'La tabla o las filas seleccionadas ya no se pueden modificar.',

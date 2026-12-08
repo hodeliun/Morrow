@@ -2853,6 +2853,8 @@ export const pt: TranslationSchema = {
     rowTrashedOne: '1 linha movida para a lixeira.',
     rowsTrashed: '{count} linhas movidas para a lixeira.',
     rowsMoved: 'Linhas reordenadas.',
+    reorderRows: 'Reordenar linhas',
+    rowReorderHandle: 'Arraste para reordenar a linha: {title}',
     rowTrashConfirmTitle: 'Mover as linhas selecionadas para a lixeira?',
     rowTrashConfirmBody: 'As linhas selecionadas e seu conteúdo serão movidos para a lixeira.',
     rowActionUnavailable: 'A tabela ou as linhas selecionadas não podem mais ser alteradas.',
