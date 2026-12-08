@@ -1619,9 +1619,89 @@ export function databaseFromTable(header: string[], rows: string[][], newId: () 
 export function viewColumns(view: ViewDef, props: PropDef[]): Array<typeof TITLE_PROP | PropDef> {
   const all: Array<typeof TITLE_PROP | PropDef> = [TITLE_PROP, ...props];
   const keyOf = (column: typeof TITLE_PROP | PropDef) => (column === TITLE_PROP ? TITLE_PROP : column.id);
-  const order = view.columns ?? [];
+  const order = view.order ?? view.columns ?? [];
   const placed = order.flatMap((key) => all.filter((column) => keyOf(column) === key));
   return [...placed, ...all.filter((column) => !order.includes(keyOf(column)))];
+}
+
+/** The number of currently visible columns kept sticky by either published wire format. */
+export function viewFrozenColumnCount(
+  view: ViewDef,
+  columns: Array<typeof TITLE_PROP | PropDef>,
+): number {
+  if (view.frozenThrough !== undefined) {
+    const index = columns.findIndex((column) => (column === TITLE_PROP ? TITLE_PROP : column.id) === view.frozenThrough);
+    return index < 0 ? 0 : index + 1;
+  }
+  return view.frozen ?? 0;
+}
+
+/** Change column order while retaining whichever persisted wire keys the view already uses. */
+export function withViewColumnOrder(view: ViewDef, order: string[]): ViewDef {
+  const savedOrder = view.order ?? view.columns ?? [];
+  const requested = new Set(order);
+  let knownBefore = 0;
+  const futureColumns: Array<{ key: string; knownBefore: number }> = [];
+  for (const key of savedOrder) {
+    if (requested.has(key)) knownBefore += 1;
+    else futureColumns.push({ key, knownBefore });
+  }
+  const nextOrder = [...order];
+  let insertedFutureColumns = 0;
+  for (const { key, knownBefore: index } of futureColumns) {
+    nextOrder.splice(Math.min(index + insertedFutureColumns, nextOrder.length), 0, key);
+    insertedFutureColumns += 1;
+  }
+  const visibleOrder = order.filter((key) => key === TITLE_PROP || !view.hidden.includes(key));
+  const updated = {
+    ...view,
+    ...(view.order !== undefined ? { order: [...nextOrder] } : {}),
+    ...(view.columns !== undefined || view.order === undefined ? { columns: [...nextOrder] } : {}),
+  };
+  return withEquivalentFrozenFields(updated, visibleOrder);
+}
+
+/** Change hidden columns and keep a coexisting count equivalent to its published anchor. */
+export function withViewHiddenColumns(view: ViewDef, hidden: string[], props: PropDef[]): ViewDef {
+  const updated = { ...view, hidden: [...hidden] };
+  const visibleColumns = viewColumns(updated, props).filter(
+    (column) => column === TITLE_PROP || !updated.hidden.includes(column.id),
+  );
+  return withEquivalentFrozenFields(
+    updated,
+    visibleColumns.map((column) => (column === TITLE_PROP ? TITLE_PROP : column.id)),
+  );
+}
+
+function withEquivalentFrozenFields(view: ViewDef, visibleColumnIds: string[]): ViewDef {
+  if (view.frozenThrough === undefined || view.frozen === undefined) return view;
+  const anchorIndex = visibleColumnIds.indexOf(view.frozenThrough);
+  if (anchorIndex < 0) {
+    const { frozen: _frozen, ...rest } = view;
+    return rest;
+  }
+  return { ...view, frozen: anchorIndex + 1 };
+}
+
+/** Change the frozen prefix while retaining the view's published wire spelling. */
+export function withViewFrozenColumnCount(
+  view: ViewDef,
+  count: number,
+  columns: Array<typeof TITLE_PROP | PropDef>,
+): ViewDef {
+  const hadLegacy = view.frozenThrough !== undefined;
+  const hadModern = view.frozen !== undefined;
+  const { frozen: _frozen, frozenThrough: _frozenThrough, ...rest } = view;
+  if (count <= 0) return rest;
+  const effectiveCount = hadLegacy ? Math.min(count, columns.length) : count;
+  const column = columns[Math.min(effectiveCount, columns.length) - 1];
+  if (!column) return rest;
+  const frozenThrough = column === TITLE_PROP ? TITLE_PROP : column.id;
+  return {
+    ...rest,
+    ...(hadLegacy ? { frozenThrough } : {}),
+    ...(hadModern || !hadLegacy ? { frozen: effectiveCount } : {}),
+  };
 }
 
 // moves one key before another in a list of keys, for dragging columns and views
@@ -1680,7 +1760,7 @@ function insertColumnOrder(
   newPropertyId: string,
   forceOrder: boolean,
 ): ViewDef {
-  if (!view.columns && !forceOrder) return view;
+  if (!view.columns && !view.order && !forceOrder) return view;
   const baseOrder = viewColumns(view, beforeProps).map((column) =>
     column === TITLE_PROP ? TITLE_PROP : column.id,
   );
@@ -1688,7 +1768,7 @@ function insertColumnOrder(
   if (anchorIndex < 0) return view;
   const nextOrder = [...baseOrder];
   nextOrder.splice(position === 'before' ? anchorIndex : anchorIndex + 1, 0, newPropertyId);
-  return { ...view, columns: nextOrder };
+  return withViewColumnOrder(view, nextOrder);
 }
 
 /** Insert a new property left or right of an existing column in the database and matching views. */

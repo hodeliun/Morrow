@@ -2,7 +2,7 @@ import { computePosition, flip, offset, shift } from '@floating-ui/dom';
 import { ArrowDownAZ, ArrowUpAZ, Copy, Eye, EyeOff, Filter, Info, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { filterOpsFor, rowsOf } from '../../../core/database';
+import { filterOpsFor, rowsOf, withViewHiddenColumns } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
 import {
   formatDateTimeForInput,
@@ -75,6 +75,7 @@ import {
 } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
 import { DraftInput, VaultFilePicker } from './PropertyValue';
+import { FooterCalculationSettings } from './FooterCalculationSettings';
 import { FormulaEditor, MAX_FORMULA_LENGTH } from './FormulaEditor';
 import { bindFormulaReferences } from '../../../core/formulaBindings';
 import { adjustFormulaBindings } from './formulaEditorModel';
@@ -1040,6 +1041,17 @@ export function PropertySettings({
           options={prop.options}
         />
       )}
+      {view?.type === 'table' && (
+        <FooterCalculationSettings
+          dbId={dbId}
+          view={view}
+          columnId={prop.id}
+          columnName={prop.name}
+          columnType={prop.type}
+          formulaResultType={prop.formulaResultType}
+          calculated={prop.fillMode === 'calculated'}
+        />
+      )}
       <div className="popover-actions">
         {database.displayPropertyId === prop.id ? (
           <button
@@ -1129,10 +1141,9 @@ export function PropertySettings({
               className="button small"
               data-action="col-hide"
               onClick={() => {
-                updateView(dbId, view!.id, (current) => ({
-                  ...current,
-                  hidden: [...current.hidden, prop.id],
-                }));
+                updateView(dbId, view!.id, (current) =>
+                  withViewHiddenColumns(current, [...current.hidden, prop.id], database.properties),
+                );
                 onClose();
               }}
             >

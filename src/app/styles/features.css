@@ -1729,6 +1729,31 @@ textarea.text-input.small {
 .db-table tbody td.is-frozen {
   z-index: 2;
 }
+.db-table tfoot td.is-frozen {
+  z-index: 2;
+}
+.db-table tfoot td {
+  height: 34px;
+  padding: 0 8px;
+  border-top: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.db-table tfoot .db-footer-new-row td {
+  border-top: 0;
+}
+.db-table tfoot .db-new-row {
+  width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+  margin: 0;
+  padding: 6px 0;
+}
+.db-table tfoot .db-footer-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .db-table .is-frozen-last {
   box-shadow: inset -1px 0 0 var(--border-strong);
 }

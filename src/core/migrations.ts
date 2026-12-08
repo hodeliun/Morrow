@@ -9,6 +9,7 @@ import { validPageIcon } from './icons';
 import {
   COLORS,
   DURATION_UNITS,
+  FOOTER_CALCULATIONS,
   FORMULA_RESULT_TYPES,
   isValidCurrencyCode,
   isValidLocaleTag,
@@ -21,6 +22,7 @@ import {
   normalizeCoverPosition,
   PAGE_KINDS,
   PROP_TYPES,
+  SUMMARY_OPERATIONS,
   SCHEMA_VERSION,
   validCover,
   VIEW_TYPES,
@@ -706,6 +708,13 @@ function normalizeView(raw: Record<string, unknown>): ViewDef | null {
     ...(propRef(raw.endProp) ? { endProp: propRef(raw.endProp) } : {}),
     hidden: Array.isArray(raw.hidden) ? raw.hidden.filter((id): id is string => propRef(id) !== null) : [],
     ...(isRecord(raw.widths) ? { widths: normalizeWidths(raw.widths) } : {}),
+    ...(Array.isArray(raw.order)
+      ? {
+          order: raw.order
+            .filter((key): key is string => typeof key === 'string' && key.length > 0 && key.length <= 64)
+            .slice(0, 200),
+        }
+      : {}),
     ...groupSettings(raw),
     ...(Array.isArray(raw.widgets) ? { widgets: normalizeWidgets(raw.widgets) } : {}),
     ...normalizeConditionalFormats(raw),
@@ -715,9 +724,40 @@ function normalizeView(raw: Record<string, unknown>): ViewDef | null {
     ...(typeof raw.frozen === 'number' && Number.isInteger(raw.frozen) && raw.frozen > 0 && raw.frozen <= 20
       ? { frozen: raw.frozen }
       : {}),
+    ...(typeof raw.frozenThrough === 'string' && raw.frozenThrough.length > 0 && raw.frozenThrough.length <= 64
+      ? { frozenThrough: raw.frozenThrough }
+      : {}),
     ...(raw.rowHeight === 'compact' || raw.rowHeight === 'tall' ? { rowHeight: raw.rowHeight } : {}),
     ...(typeof raw.search === 'string' && raw.search.trim().length > 0
       ? { search: raw.search.slice(0, 500) }
+      : {}),
+    ...(isRecord(raw.footerCalculations)
+      ? {
+          footerCalculations: Object.entries(raw.footerCalculations)
+            .slice(0, 200)
+            .filter(
+              (entry): entry is [string, (typeof FOOTER_CALCULATIONS)[number]] =>
+                validId(entry[0]) && FOOTER_CALCULATIONS.includes(entry[1] as (typeof FOOTER_CALCULATIONS)[number]),
+            )
+            .reduce<Record<string, (typeof FOOTER_CALCULATIONS)[number]>>((out, [id, calculation]) => {
+              out[id] = calculation;
+              return out;
+            }, {}),
+        }
+      : {}),
+    ...(isRecord(raw.summaries)
+      ? {
+          summaries: Object.entries(raw.summaries)
+            .slice(0, 200)
+            .filter(
+              (entry): entry is [string, (typeof SUMMARY_OPERATIONS)[number]] =>
+                validId(entry[0]) && SUMMARY_OPERATIONS.includes(entry[1] as (typeof SUMMARY_OPERATIONS)[number]),
+            )
+            .reduce<Record<string, (typeof SUMMARY_OPERATIONS)[number]>>((out, [id, operation]) => {
+              out[id] = operation;
+              return out;
+            }, {}),
+        }
       : {}),
     ...(Array.isArray(raw.columns)
       ? {

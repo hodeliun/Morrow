@@ -390,6 +390,47 @@ export const WIDGET_KINDS: readonly WidgetKind[] = [
 
 export type RowHeight = 'compact' | 'normal' | 'tall';
 
+export const FOOTER_CALCULATIONS = [
+  'countAll',
+  'countValues',
+  'countUnique',
+  'countEmpty',
+  'countNonEmpty',
+  'percentEmpty',
+  'percentNonEmpty',
+  'sum',
+  'average',
+  'median',
+  'min',
+  'max',
+  'range',
+  'checked',
+  'unchecked',
+  'percentChecked',
+  'percentUnchecked',
+] as const;
+export type FooterCalculation = (typeof FOOTER_CALCULATIONS)[number];
+
+export const SUMMARY_OPERATIONS = [
+  'sum',
+  'average',
+  'median',
+  'min',
+  'max',
+  'range',
+  'count',
+  'countValues',
+  'countUnique',
+  'countEmpty',
+  'countNotEmpty',
+  'percentEmpty',
+  'percentNotEmpty',
+  'checked',
+  'unchecked',
+  'percentChecked',
+] as const;
+export type SummaryOperation = (typeof SUMMARY_OPERATIONS)[number];
+
 export interface ViewDef {
   id: string;
   name: string;
@@ -405,6 +446,8 @@ export interface ViewDef {
   widths?: Record<string, number>;
   // the order of the table's columns by property id, title among them, missing keeps the database's order
   columns?: string[];
+  // the published fork's view-local column order wire key; kept separately for lossless roundtrips
+  order?: string[];
   // the groups rows are split into by groupBy: their order, the ones left out and the ones folded, by key,
   // and whether groups with no rows show
   groupOrder?: string[];
@@ -415,10 +458,16 @@ export interface ViewDef {
   limit?: number;
   // how many of a table's first columns stay in place while it scrolls sideways
   frozen?: number;
+  // the published fork's frozen-column anchor wire key; kept separately for lossless roundtrips
+  frozenThrough?: string;
   // row height density for table views, missing means 'normal'
   rowHeight?: RowHeight;
   // quick search query active for this view, missing when empty
   search?: string;
+  // one footer calculation per visible column, scoped to this view
+  footerCalculations?: Record<string, FooterCalculation>;
+  // summary operations from the published fork wire format; kept separately for lossless roundtrips
+  summaries?: Record<string, SummaryOperation>;
   // the tiles of a dashboard view, in order
   widgets?: Widget[];
   conditionalFormats?: ConditionalFormatRule[];

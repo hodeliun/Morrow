@@ -1,5 +1,5 @@
 import type { Command } from './commands';
-import { insertPropertyInDatabase, rowsOf, titleLabelMatchesProperty } from './database';
+import { insertPropertyInDatabase, rowsOf, titleLabelMatchesProperty, withViewHiddenColumns } from './database';
 import { displayTitle, isCalculatedProperty } from './model';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue, RelationLimit, WorkspaceState } from './model';
 import { linkTargetMatches, resolveLinkTarget } from './search';
@@ -846,22 +846,29 @@ export function planDeletePropertyWithCleanup(input: {
 
   const removePropFromDb = (database: DatabaseDef, extraPropUnlinkId?: string): DatabaseDef => {
     const { displayPropertyId: currentDisplay, ...rest } = database;
-    return {
-      ...rest,
-      ...(currentDisplay && currentDisplay !== propId ? { displayPropertyId: currentDisplay } : {}),
-      properties: database.properties
-        .filter((item) => item.id !== propId)
-        .map((item) => (extraPropUnlinkId && item.id === extraPropUnlinkId ? stripInverseOnProp(item) : item)),
-      views: database.views.map((item) => ({
+    const properties = database.properties
+      .filter((item) => item.id !== propId)
+      .map((item) => (extraPropUnlinkId && item.id === extraPropUnlinkId ? stripInverseOnProp(item) : item));
+    const views = database.views.map((item) => {
+      const view = {
         ...item,
         filters: item.filters.filter((rule) => rule.prop !== propId),
         sorts: item.sorts.filter((sort) => sort.prop !== propId),
         hidden: item.hidden.filter((id) => id !== propId),
         columns: item.columns?.filter((id) => id !== propId),
+        order: item.order?.filter((id) => id !== propId),
+        ...(item.frozenThrough === propId ? { frozenThrough: undefined, frozen: undefined } : {}),
         groupBy: item.groupBy === propId ? null : item.groupBy,
         dateProp: item.dateProp === propId ? null : item.dateProp,
         endProp: item.endProp === propId ? null : item.endProp,
-      })),
+      };
+      return withViewHiddenColumns(view, view.hidden, properties);
+    });
+    return {
+      ...rest,
+      ...(currentDisplay && currentDisplay !== propId ? { displayPropertyId: currentDisplay } : {}),
+      properties,
+      views,
     };
   };
 

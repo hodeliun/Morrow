@@ -91,6 +91,7 @@ describe('vault representability guard for Morrow 2.3.0', () => {
           type: 'table',
           frozen: 2,
           rowHeight: 'tall',
+          footerCalculations: { name: 'countUnique', price: 'median', alert: 'countEmpty' },
           widths: { name: 240 },
           columns: ['name', 'status', 'start'],
           filters: [{ id: 'f1', prop: 'status', op: 'isNot', value: 'done' }],
@@ -184,6 +185,141 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         hasUnrepresentableDatabaseSchema(databaseNote({ ...supported, actions })),
       ).toBe(true);
     }
+  });
+
+  it('accepts persisted footer calculations and rejects malformed footer configuration', () => {
+    const database = {
+      properties: [{ id: 'amount', name: 'Amount', type: 'number' }],
+      views: [
+        {
+          id: 'table',
+          name: 'Table',
+          type: 'table',
+          footerCalculations: { amount: 'median', title: 'countUnique' },
+        },
+      ],
+    };
+    expect(hasUnrepresentableDatabaseSchema(databaseNote(database))).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          ...database,
+          views: [{ ...database.views[0]!, footerCalculations: { amount: 'median', invalid: 'unknown' } }],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          ...database,
+          views: [{ ...database.views[0]!, footerCalculations: ['median'] }],
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it('accepts only the published summary wire operations and preserves aliases for footer configuration', () => {
+    const database = {
+      properties: [{ id: 'amount', name: 'Amount', type: 'number' }],
+      views: [
+        {
+          id: 'table',
+          name: 'Table',
+          type: 'table',
+          summaries: {
+            amount: 'count',
+            title: 'countNotEmpty',
+          },
+        },
+      ],
+    };
+    expect(hasUnrepresentableDatabaseSchema(databaseNote(database))).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          ...database,
+          views: [
+            {
+              ...database.views[0]!,
+              footerCalculations: { amount: 'sum', checked: 'percentUnchecked' },
+            },
+          ],
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          ...database,
+          views: [{ ...database.views[0]!, summaries: { amount: 'percentNotEmpty', title: 'percentUnchecked' } }],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({ ...database, views: [{ ...database.views[0]!, futureSummaryMode: 'median' }] }),
+      ),
+    ).toBe(true);
+  });
+
+  it('accepts published view order and frozen anchors with a strict guard for conflicting 2.3 fields', () => {
+    const properties = [
+      { id: 'amount', name: 'Amount', type: 'number' },
+      { id: 'done', name: 'Done', type: 'checkbox' },
+    ];
+    const legacyViews = [
+      {
+        id: 'first',
+        name: 'First',
+        type: 'table',
+        order: ['title', 'done', 'amount'],
+        frozenThrough: 'done',
+        summaries: { amount: 'median' },
+      },
+      {
+        id: 'second',
+        name: 'Second',
+        type: 'table',
+        order: ['amount', 'title', 'done'],
+        frozenThrough: 'amount',
+        summaries: { done: 'checked' },
+      },
+    ];
+    expect(hasUnrepresentableDatabaseSchema(databaseNote({ properties, views: legacyViews }))).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(databaseNote({
+        properties,
+        views: [{
+          ...legacyViews[0]!,
+          columns: [...legacyViews[0]!.order],
+          frozen: 2,
+        }],
+      })),
+    ).toBe(false);
+    expect(
+      hasUnrepresentableDatabaseSchema(databaseNote({
+        properties,
+        views: [{ ...legacyViews[0]!, columns: ['title', 'amount', 'done'] }],
+      })),
+    ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(databaseNote({
+        properties,
+        views: [{ ...legacyViews[0]!, frozen: 1 }],
+      })),
+    ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(databaseNote({
+        properties,
+        views: [{ ...legacyViews[0]!, frozenThrough: { id: 'done' } }],
+      })),
+    ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(databaseNote({
+        properties,
+        views: [{ ...legacyViews[0]!, futureOrderMode: 'hidden-first' }],
+      })),
+    ).toBe(true);
   });
 
   it('round-trips a configured exact-cent distribution action and rejects invalid column links', () => {

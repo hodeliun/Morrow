@@ -676,14 +676,20 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
       ...(view.hidden.length ? { hidden: [...view.hidden] } : {}),
       ...(view.widths && Object.keys(view.widths).length ? { widths: { ...view.widths } } : {}),
       ...(view.columns?.length ? { columns: [...view.columns] } : {}),
+      ...(view.order !== undefined ? { order: [...view.order] } : {}),
       ...(view.groupOrder?.length ? { groupOrder: [...view.groupOrder] } : {}),
       ...(view.hiddenGroups?.length ? { hiddenGroups: [...view.hiddenGroups] } : {}),
       ...(view.collapsedGroups?.length ? { collapsedGroups: [...view.collapsedGroups] } : {}),
       ...(view.hideEmptyGroups ? { hideEmptyGroups: true } : {}),
       ...(view.limit !== undefined ? { limit: view.limit } : {}),
       ...(view.frozen ? { frozen: view.frozen } : {}),
+      ...(view.frozenThrough !== undefined ? { frozenThrough: view.frozenThrough } : {}),
       ...(view.rowHeight === 'compact' || view.rowHeight === 'tall' ? { rowHeight: view.rowHeight } : {}),
       ...(view.search?.trim() ? { search: view.search } : {}),
+      ...(view.footerCalculations && Object.keys(view.footerCalculations).length
+        ? { footerCalculations: { ...view.footerCalculations } }
+        : {}),
+      ...(view.summaries !== undefined ? { summaries: { ...view.summaries } } : {}),
       ...(view.widgets ? { widgets: view.widgets.map((widget) => ({ ...widget })) } : {}),
       ...(view.conditionalFormats?.length || view.unsupportedConditionalFormats?.length
         ? {

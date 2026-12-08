@@ -65,7 +65,16 @@ import {
   newView,
   valueOf,
   matchesFilter,
+  viewFrozenColumnCount,
+  withViewColumnOrder,
+  withViewFrozenColumnCount,
+  withViewHiddenColumns,
 } from '../../../core/database';
+import {
+  footerCalculationForView,
+  summarizeFooterCalculation,
+} from '../../../core/footerCalculations';
+import type { FooterCalculationResult } from '../../../core/footerCalculations';
 import {
   cellRangeSize,
   copyPlainTextToClipboard,
@@ -121,6 +130,7 @@ import type {
   DocNode,
   DatabaseActionDef,
   DatabaseDef,
+  FooterCalculation,
   FilterOp,
   PageId,
   PageMeta,
@@ -180,6 +190,7 @@ import {
   PropertyInput,
 } from './PropertyValue';
 import { ColumnDescription, ColumnFilterControl, PropertySettings } from './PropertySettings';
+import { FooterCalculationSettings, footerCalculationLabel } from './FooterCalculationSettings';
 import { dateLocale, t, tp, useTranslation } from '../../i18n';
 import { filterLabel, propLabel, viewLabel, viewName } from '../../i18n/labels';
 
@@ -2231,12 +2242,20 @@ function Toolbar({
                   className="text-input small"
                   data-action="db-frozen-columns"
                   disabled={!editable}
-                  value={String(view.frozen ?? 0)}
+                  value={String(
+                    viewFrozenColumnCount(
+                      view,
+                      viewColumns(view, database.properties).filter(
+                        (column) => column === TITLE_PROP || !view.hidden.includes(column.id),
+                      ),
+                    ),
+                  )}
                   onChange={(event) =>
                     updateView(dbId, view.id, (current) => {
-                      const { frozen: _old, ...rest } = current;
-                      const frozen = Number(event.target.value);
-                      return frozen > 0 ? { ...rest, frozen } : rest;
+                      const columns = viewColumns(current, database.properties).filter(
+                        (column) => column === TITLE_PROP || !current.hidden.includes(column.id),
+                      );
+                      return withViewFrozenColumnCount(current, Number(event.target.value), columns);
                     })
                   }
                 >
@@ -2330,12 +2349,15 @@ function Toolbar({
                     }
                     disabled={!editable}
                     onClick={() =>
-                      updateView(dbId, view.id, (current) => ({
-                        ...current,
-                        hidden: hidden
-                          ? current.hidden.filter((id) => id !== prop.id)
-                          : [...current.hidden, prop.id],
-                      }))
+                      updateView(dbId, view.id, (current) =>
+                        withViewHiddenColumns(
+                          current,
+                          hidden
+                            ? current.hidden.filter((id) => id !== prop.id)
+                            : [...current.hidden, prop.id],
+                          database.properties,
+                        ),
+                      )
                     }
                   >
                     {hidden ? <EyeOff size={13} /> : <Eye size={13} />}
@@ -2670,6 +2692,74 @@ function hasOriginTextSelection(target: EventTarget | null): boolean {
   return false;
 }
 
+function formatFooterCalculationResult(
+  result: FooterCalculationResult,
+  calculation: FooterCalculation,
+  column: typeof TITLE_PROP | PropDef,
+  locale: string,
+  legacySummary = false,
+): string {
+  if (result.error) return '!';
+  const { value } = result;
+  if (value === null) return '—';
+  if (
+    calculation === 'percentEmpty' ||
+    calculation === 'percentNonEmpty' ||
+    calculation === 'percentChecked' ||
+    calculation === 'percentUnchecked'
+  ) {
+    if (typeof value !== 'number') return String(value);
+    return legacySummary
+      ? `${Math.round(value * 100)}%`
+      : new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }).format(value);
+  }
+  if (column !== TITLE_PROP) {
+    if (
+      calculation === 'range' &&
+      (column.type === 'date' ||
+        column.type === 'datetime' ||
+        column.type === 'createdTime' ||
+        column.type === 'updatedTime' ||
+        (column.type === 'formula' && column.formulaResultType === 'date')) &&
+      typeof value === 'number'
+    ) {
+      return t(value === 1 ? 'database.footerRangeDay' : 'database.footerRangeDays', { count: value });
+    }
+    if (column.type === 'date' && typeof value === 'string') return formatCivilDate(value, locale);
+    if (column.type === 'datetime' && typeof value === 'string')
+      return formatTimestampDisplay(value, locale, column.timezone);
+    if ((column.type === 'createdTime' || column.type === 'updatedTime') && typeof value === 'number')
+      return formatTimestampDisplay(value, locale, column.timezone);
+    if (column.type === 'formula' && column.formulaResultType === 'date' && typeof value === 'string')
+      return formatFormulaResultValue(column, value, locale);
+    if (
+      column.type === 'duration' &&
+      ['sum', 'average', 'median', 'min', 'max', 'range'].includes(calculation) &&
+      typeof value === 'number'
+    ) {
+      return formatDuration(value, column.durationUnit);
+    }
+  }
+  if (
+    calculation === 'sum' ||
+    calculation === 'average' ||
+    calculation === 'median' ||
+    calculation === 'min' ||
+    calculation === 'max' ||
+    calculation === 'range'
+  ) {
+    if (typeof value === 'number' && column !== TITLE_PROP) {
+      return (
+        (column.type === 'formula' ? formatFormulaPropNumber(value, column, locale) : undefined) ??
+        formatPropNumber(value, column, locale)
+      );
+    }
+  }
+  return typeof value === 'number'
+    ? new Intl.NumberFormat(locale, { maximumFractionDigits: 10 }).format(value)
+    : String(value);
+}
+
 function formatOriginCellText(
   row: PageMeta,
   column: typeof TITLE_PROP | PropDef,
@@ -2821,8 +2911,34 @@ function TableView({
     setExpandedByView((current) => ({ ...current, [key]: !current[key] }));
   };
   const rowHeight = view.rowHeight ?? 'normal';
-  const columns = viewColumns(view, props);
+  const columns = useMemo(() => viewColumns(view, props), [props, view]);
   const keyOf = (column: (typeof columns)[number]) => (column === TITLE_PROP ? TITLE_PROP : column.id);
+  const footerResults = columns.flatMap((column) => {
+    const columnId = keyOf(column);
+    const calculation = footerCalculationForView(view, columnId);
+    if (!calculation) return [];
+    let formulaError: string | null = null;
+    const values = rows.map((row) => {
+      if (column !== TITLE_PROP && isCalculatedProperty(column)) {
+        const formula = formulaResult(row, column, database);
+        if (formula.error) formulaError = formula.error;
+        return (Array.isArray(formula.value) ? formula.value.map(String) : formula.value) as PropValue;
+      }
+      return valueOf(row, columnId, database);
+    });
+    const summary = formulaError
+      ? { value: null, error: formulaError }
+      : summarizeFooterCalculation(values, calculation, column, view.summaries !== undefined);
+    return [
+      {
+        column,
+        columnId,
+        calculation,
+        ...summary,
+      },
+    ];
+  });
+  const footerResultByColumn = new Map(footerResults.map((item) => [item.columnId, item]));
   const rowIds = useMemo(() => rows.map((row) => row.id), [rows]);
   const rowIdsRef = useRef(rowIds);
   const selectedIdsRef = useRef(selectedIds);
@@ -3360,10 +3476,12 @@ function TableView({
     return true;
   };
   const moveColumn = (key: string, before: string) =>
-    updateView(dbId, view.id, (current) => ({
-      ...current,
-      columns: moveKey(viewColumns(current, database.properties).map(keyOf), key, before),
-    }));
+    updateView(dbId, view.id, (current) =>
+      withViewColumnOrder(
+        current,
+        moveKey(viewColumns(current, database.properties).map(keyOf), key, before),
+      ),
+    );
   const widthOf = (key: string) =>
     dragging?.key === key
       ? dragging.width
@@ -4006,7 +4124,7 @@ function TableView({
   };
   // the first columns the view keeps in place while the table scrolls sideways, each from where the ones
   // before it end. the row checkboxes stay in place with them
-  const frozen = Math.min(view.frozen ?? 0, columns.length);
+  const frozen = Math.min(viewFrozenColumnCount(view, columns), columns.length);
   const lead = editable ? SELECT_WIDTH : 0;
   const stuck = (index: number, headerCell = false): React.CSSProperties | undefined => {
     if (index >= frozen) return undefined;
@@ -4114,6 +4232,7 @@ function TableView({
           setCellRange({ anchor: { rowId, colId }, focus: { rowId, colId } });
         }}
         onCopy={(event) => {
+          if ((event.target as HTMLElement).closest('tfoot')) return;
           if (!resolvedRange) return;
           if (!isMultiCellSelected && hasOriginTextSelection(event.target)) return;
           copySelectedCells(event.nativeEvent);
@@ -4121,6 +4240,7 @@ function TableView({
         onKeyDownCapture={(event) => {
           if (isImeComposingEvent(event.nativeEvent)) return;
           const target = event.target as HTMLElement;
+          if (target.closest('tfoot')) return;
           if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
           if (
             isMultiCellSelected &&
@@ -4138,6 +4258,7 @@ function TableView({
         onKeyDown={(event) => {
           if (event.defaultPrevented) return;
           const target = event.target as HTMLElement;
+          if (target.closest('tfoot')) return;
           if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
           const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
           if (!cell || cell.closest('table') !== tableRef.current) return;
@@ -4572,6 +4693,91 @@ function TableView({
             );
           })}
         </tbody>
+        {(editable || footerResults.length > 0) && (
+          <tfoot>
+            {editable && (
+              <tr className="db-footer-new-row" data-footer-new-row="true">
+                <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)} />
+                {columns.map((column, index) => {
+                  const columnId = keyOf(column);
+                  return (
+                    <td
+                      key={columnId}
+                      className={
+                        `${column === TITLE_PROP ? 'db-col-title' : ''}${stuckClass(index)}`.trim() || undefined
+                      }
+                      style={stuck(index, false)}
+                    >
+                      {column === TITLE_PROP && (
+                        <button
+                          type="button"
+                          className="db-new-row"
+                          onClick={() => {
+                            const capturedSession = getSession();
+                            const generation = getWorkspaceSessionGeneration();
+                            void createRowAsync(dbId).then((id) => {
+                              if (!id || !isCurrentWorkspaceSession(capturedSession, generation)) return;
+                              const action = rowCreationUndoAction(dbId, id);
+                              toast(t('database.rowCreated'), action ? { action } : {});
+                              setFocusNew(id);
+                            });
+                          }}
+                        >
+                          <Plus size={14} /> {t('database.new')}
+                        </button>
+                      )}
+                    </td>
+                  );
+                })}
+                <td />
+              </tr>
+            )}
+            {footerResults.length > 0 && (
+              <tr className="db-footer-calculations" aria-label={t('database.footerResults')}>
+                {editable && (
+                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)} />
+                )}
+                {columns.map((column, index) => {
+                  const columnId = keyOf(column);
+                  const result = footerResultByColumn.get(columnId);
+                  const display = result
+                    ? formatFooterCalculationResult(
+                        result,
+                        result.calculation,
+                        result.column,
+                        dateLocale(),
+                        view.summaries !== undefined,
+                      )
+                    : '';
+                  return (
+                    <td
+                      key={columnId}
+                      className={`${column === TITLE_PROP ? 'db-col-title' : ''}${stuckClass(index)} db-footer-cell`.trim()}
+                      style={stuck(index, false)}
+                      data-footer-column-id={columnId}
+                      data-footer-calculation={result?.calculation}
+                    >
+                      {result && (
+                        <output
+                          className="db-footer-value"
+                          data-footer-value={String(result.value)}
+                          aria-label={t('database.footerResult', {
+                            calculation: footerCalculationLabel(result.calculation),
+                            value: display,
+                          })}
+                          title={result.error ?? footerCalculationLabel(result.calculation)}
+                        >
+                          {display}
+                        </output>
+                      )}
+                    </td>
+                  );
+                })}
+                {editable && <td />}
+              </tr>
+            )}
+          </tfoot>
+        )}
       </table>
       {gridFill && !gridFill.dragging && (
         <div className="db-fill-controls" data-testid="grid-fill-preview" role="group" aria-label={t('database.fillHandle')}>
@@ -4646,24 +4852,6 @@ function TableView({
             );
           })}
         </div>
-      )}
-      {editable && (
-        <button
-          type="button"
-          className="db-new-row"
-          onClick={() => {
-            const capturedSession = getSession();
-            const generation = getWorkspaceSessionGeneration();
-            void createRowAsync(dbId).then((id) => {
-              if (!id || !isCurrentWorkspaceSession(capturedSession, generation)) return;
-              const action = rowCreationUndoAction(dbId, id);
-              toast(t('database.rowCreated'), action ? { action } : {});
-              setFocusNew(id);
-            });
-          }}
-        >
-          <Plus size={14} /> {t('database.new')}
-        </button>
       )}
       {titleMenuAnchor && (
         <TitleColumnSettings
@@ -5348,6 +5536,15 @@ function TitleColumnSettings({
         </div>
       </form>
       <ColumnFilterControl dbId={dbId} view={view} propId={TITLE_PROP} propType="title" />
+      {view.type === 'table' && (
+        <FooterCalculationSettings
+          dbId={dbId}
+          view={view}
+          columnId={TITLE_PROP}
+          columnName={titleColumnLabel(database, t('database.name'))}
+          columnType="title"
+        />
+      )}
       <div className="popover-actions">
         {database.displayPropertyId ? (
           <button

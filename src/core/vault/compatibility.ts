@@ -10,6 +10,7 @@ import { toggleLevel } from '../markdown/serialize';
 import {
   COLORS,
   DURATION_UNITS,
+  FOOTER_CALCULATIONS,
   FORMULA_RESULT_TYPES,
   isValidCurrencyCode,
   isValidLocaleTag,
@@ -19,6 +20,7 @@ import {
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
   PROP_TYPES,
+  SUMMARY_OPERATIONS,
   canStoreFormulaForProperty,
   validCover,
   VIEW_TYPES,
@@ -255,14 +257,18 @@ const VIEW_KEYS = new Set([
   'hidden',
   'widths',
   'columns',
+  'order',
   'groupOrder',
   'hiddenGroups',
   'collapsedGroups',
   'hideEmptyGroups',
   'limit',
   'frozen',
+  'frozenThrough',
   'rowHeight',
   'search',
+  'footerCalculations',
+  'summaries',
   'widgets',
   'conditionalFormats',
 ]);
@@ -775,7 +781,7 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   for (const view of raw.views ?? []) {
-    const reason = viewIssue(view);
+    const reason = viewIssue(view, raw.properties ?? []);
     if (reason) return reason;
   }
   if (raw.automations !== undefined) {
@@ -1276,7 +1282,7 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   return null;
 }
 
-function viewIssue(raw: unknown): string | null {
+function viewIssue(raw: unknown, properties: readonly unknown[] = []): string | null {
   if (!isRecord(raw)) return 'A database view is not a supported object.';
   if (unknownKey(raw, VIEW_KEYS)) return 'A database view has fields this version cannot preserve.';
   if (
@@ -1350,6 +1356,28 @@ function viewIssue(raw: unknown): string | null {
       seen.add(id);
     }
   }
+  if (Object.hasOwn(raw, 'order')) {
+    if (!Array.isArray(raw.order) || raw.order.length > 200) {
+      return 'A published database view column order is not supported.';
+    }
+    const seen = new Set<string>();
+    for (const id of raw.order) {
+      if (typeof id !== 'string' || id.length === 0 || id.length > 64 || seen.has(id)) {
+        return 'A published database view column order contains values this version cannot preserve.';
+      }
+      seen.add(id);
+    }
+  }
+  if (Object.hasOwn(raw, 'order') && Object.hasOwn(raw, 'columns')) {
+    const publishedOrder = raw.order;
+    const currentOrder = raw.columns;
+    const sameOrder = Array.isArray(publishedOrder) && Array.isArray(currentOrder) &&
+      publishedOrder.length === currentOrder.length &&
+      publishedOrder.every((id, index) => id === currentOrder[index]);
+    if (!sameOrder) {
+      return 'A database view has conflicting published and current column orders.';
+    }
+  }
   if (Object.hasOwn(raw, 'widths')) {
     if (!isRecord(raw.widths) || Object.keys(raw.widths).length > 200) {
       return 'A database view width map is not supported.';
@@ -1395,6 +1423,34 @@ function viewIssue(raw: unknown): string | null {
     return 'A database view frozen-column count is not supported.';
   }
   if (
+    Object.hasOwn(raw, 'frozenThrough') &&
+    (typeof raw.frozenThrough !== 'string' || !ID.test(raw.frozenThrough))
+  ) {
+    return 'A published database view frozen-column anchor is not supported.';
+  }
+  if (Object.hasOwn(raw, 'frozenThrough') && Object.hasOwn(raw, 'frozen')) {
+    const propertyIds = properties.flatMap((property) =>
+      isRecord(property) && typeof property.id === 'string' ? [property.id] : [],
+    );
+    const allColumnIds = ['title', ...propertyIds];
+    const order = Array.isArray(raw.order)
+      ? raw.order as string[]
+      : Array.isArray(raw.columns)
+        ? raw.columns as string[]
+        : [];
+    const explicitlyOrdered = order.filter((id) => allColumnIds.includes(id));
+    const fullOrder = [
+      ...explicitlyOrdered,
+      ...allColumnIds.filter((id) => !explicitlyOrdered.includes(id)),
+    ];
+    const hidden = new Set(Array.isArray(raw.hidden) ? raw.hidden.filter((id): id is string => typeof id === 'string') : []);
+    const visibleOrder = fullOrder.filter((id) => id === 'title' || !hidden.has(id));
+    const anchorIndex = visibleOrder.indexOf(String(raw.frozenThrough));
+    if (anchorIndex < 0 || anchorIndex + 1 !== raw.frozen) {
+      return 'A database view has conflicting published and current frozen-column settings.';
+    }
+  }
+  if (
     Object.hasOwn(raw, 'rowHeight') &&
     raw.rowHeight !== 'compact' &&
     raw.rowHeight !== 'normal' &&
@@ -1404,6 +1460,26 @@ function viewIssue(raw: unknown): string | null {
   }
   if (Object.hasOwn(raw, 'search') && (typeof raw.search !== 'string' || raw.search.length > 500)) {
     return 'A database view quick-search value is not supported.';
+  }
+  if (Object.hasOwn(raw, 'footerCalculations')) {
+    if (!isRecord(raw.footerCalculations) || Object.keys(raw.footerCalculations).length > 200) {
+      return 'A database view footer calculation map is not supported.';
+    }
+    for (const [propId, calculation] of Object.entries(raw.footerCalculations)) {
+      if (!ID.test(propId) || !FOOTER_CALCULATIONS.includes(calculation as (typeof FOOTER_CALCULATIONS)[number])) {
+        return 'A database view footer calculation uses values this version cannot preserve.';
+      }
+    }
+  }
+  if (Object.hasOwn(raw, 'summaries')) {
+    if (!isRecord(raw.summaries) || Object.keys(raw.summaries).length > 200) {
+      return 'A database view summary map is not supported.';
+    }
+    for (const [propId, operation] of Object.entries(raw.summaries)) {
+      if (!ID.test(propId) || !SUMMARY_OPERATIONS.includes(operation as (typeof SUMMARY_OPERATIONS)[number])) {
+        return 'A database view summary uses values this version cannot preserve.';
+      }
+    }
   }
   if (Object.hasOwn(raw, 'widgets')) {
     if (!Array.isArray(raw.widgets) || raw.widgets.length > 40) {
