@@ -111,6 +111,19 @@ export const COLORS = [
 ] as const;
 export type ColorName = (typeof COLORS)[number];
 
+/** A six-digit HEX color accepted by the editor's inline and block color controls. */
+export type HexColor = `#${string}`;
+export type EditorColorValue = ColorName | HexColor;
+
+export function validHexColor(value: unknown): HexColor | null {
+  return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? (value.toLowerCase() as HexColor) : null;
+}
+
+export function validEditorColor(value: unknown): EditorColorValue | null {
+  if (COLORS.includes(value as ColorName)) return value as ColorName;
+  return validHexColor(value);
+}
+
 /** A palette colour or an opaque six-digit colour used by conditional formatting. */
 export type ColorValue = ColorName | string;
 

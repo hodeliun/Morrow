@@ -76,11 +76,12 @@ import { createParagraphInsertionTransaction, paragraphInsertionTargetAt } from 
 import type { ParagraphInsertionTarget } from './paragraphInsertion';
 import { closeColumnWidthResizeHistory } from './columnResize';
 import type { LucideIcon } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { pageIdFromHref } from '../../core/links';
-import { COLORS } from '../../core/model';
-import type { ColorName, DocNode } from '../../core/model';
+import { BACKGROUND_HEX, COLORS, TEXT_HEX, validEditorColor, validHexColor } from '../../core/model';
+import type { ColorName, DocNode, EditorColorValue, HexColor } from '../../core/model';
 import { isToggleBoundary } from '../../core/markdown/toggleBoundary';
+import { hasUnsupportedEmptyParagraphShape } from '../../core/markdown/emptyParagraphRepresentability';
 import type { ToggleBoundary } from '../../core/markdown/toggleBoundary';
 import { createToggleBoundary, matchesToggleBoundaryBlocks } from './toggleBoundary';
 import { isImagePath } from '../../core/vault/paths';
@@ -108,7 +109,9 @@ import { getSession, getWorkspaceSessionGeneration, isCurrentWorkspaceSession } 
 import { colorLabel } from '../i18n/labels';
 import { canSerializeImageCaption } from './imageActionSafety';
 import type { WorkspaceSession } from '../../storage/session';
+import { isPageEditorInsertionContextCurrent } from './pageEditorCoordination';
 import type { PageEditorInsertionPeer } from './pageEditorCoordination';
+import { tabIdForPane, targetPane } from '../tabs';
 
 export interface BlockMenuOwner {
   readonly editor: Editor;
@@ -323,14 +326,107 @@ function escapeTo(event: React.KeyboardEvent, back: () => void): void {
   back();
 }
 
+function CustomColorPicker({
+  value,
+  palette,
+  fallback,
+  label,
+  disabled = false,
+  onChange,
+}: {
+  value: EditorColorValue | null;
+  palette: Record<ColorName, string>;
+  fallback: string;
+  label: string;
+  disabled?: boolean;
+  onChange: (color: HexColor) => void;
+}) {
+  const currentHex = value ? (validHexColor(value) ?? palette[value as ColorName]) : fallback;
+  const [draft, setDraft] = useState(currentHex);
+  const errorId = useId();
+  const validDraft = validHexColor(draft);
+  const selectedCustom = validHexColor(value) !== null;
+
+  const apply = (raw: string) => {
+    setDraft(raw);
+    const color = validHexColor(raw);
+    if (color) onChange(color);
+  };
+
+  return (
+    <span
+      className={`color-custom-control${selectedCustom ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`}
+    >
+      <label className="color-custom-picker" title={label}>
+        <Palette size={14} aria-hidden="true" />
+        <input
+          type="color"
+          aria-label={label}
+          disabled={disabled}
+          value={validDraft ?? currentHex}
+          onChange={(event) => apply(event.target.value)}
+        />
+      </label>
+      <input
+        className="color-hex-input"
+        type="text"
+        aria-label={t('editor.hexColorFor', { target: label })}
+        aria-invalid={validDraft === null}
+        aria-describedby={validDraft === null ? errorId : undefined}
+        disabled={disabled}
+        value={draft}
+        placeholder="#RRGGBB"
+        maxLength={7}
+        spellCheck={false}
+        onChange={(event) => apply(event.target.value)}
+      />
+      <span className="visually-hidden" id={errorId}>
+        {t('editor.invalidHexColor')}
+      </span>
+    </span>
+  );
+}
+
+function supportsCustomBlockBackground(doc: Editor['state']['doc'], pos: number): boolean {
+  const node = doc.nodeAt(pos);
+  if (!node || !Object.hasOwn(node.attrs, 'backgroundColor')) return false;
+  if (hasUnsupportedEmptyParagraphShape(node)) return false;
+  const $inside = doc.resolve(pos + 1);
+  let targetDepth = $inside.depth;
+  while (targetDepth > 0 && $inside.before(targetDepth) !== pos) targetDepth--;
+  if (targetDepth === 0) return false;
+  const ancestors = Array.from({ length: targetDepth - 1 }, (_, index) => $inside.node(index + 1).type.name);
+  if (
+    ancestors.some(
+      (name) => name === 'tableCell' || name === 'tableHeader' || name === 'listItem' || name === 'taskItem',
+    )
+  )
+    return false;
+  return [
+    'paragraph',
+    'heading',
+    'blockquote',
+    'bulletList',
+    'orderedList',
+    'taskList',
+    'listItem',
+    'taskItem',
+  ].includes(node.type.name);
+}
+
 function ColorPanel({ editor, onDone }: { editor: Editor; onDone: () => void }) {
   const current = useEditorState({
     editor,
     selector: ({ editor: e }) => ({
-      text: (e.getAttributes('textColor').color as ColorName | undefined) ?? null,
-      bg: e.isActive('highlight')
-        ? ((e.getAttributes('highlight').color as ColorName | undefined) ?? 'yellow')
-        : null,
+      text: validEditorColor(e.getAttributes('textColor').color),
+      bg: e.isActive('highlight') ? (validEditorColor(e.getAttributes('highlight').color) ?? 'yellow') : null,
+      blockBackground: validEditorColor(e.state.selection.$from.parent.attrs.backgroundColor),
+      canSetBlockBackground:
+        e.state.selection.$from.sameParent(e.state.selection.$to) &&
+        supportsCustomBlockBackground(
+          e.state.doc,
+          e.state.selection.$from.before(e.state.selection.$from.depth),
+        ),
     }),
   });
   // a colour is picked, then the menu goes back to bold, italic and the rest for the same words
@@ -340,49 +436,90 @@ function ColorPanel({ editor, onDone }: { editor: Editor; onDone: () => void }) 
     else editor.chain().focus().setHighlightColor(color).run();
     onDone();
   };
-  const row = (kind: 'text' | 'bg') => (
-    <div
-      className="color-row"
-      role="group"
-      aria-label={kind === 'text' ? t('editor.textColour') : t('editor.highlight')}
-    >
-      <button
-        type="button"
-        className={`color-dot default${(kind === 'text' ? current.text : current.bg) === null ? ' is-active' : ''}`}
-        title={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
-        aria-label={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
-        onMouseDown={(event) => event.preventDefault()}
-        onClick={() => pick(kind, null)}
+  const setCurrentBlockBackground = (color: HexColor) => {
+    const { $from, $to } = editor.state.selection;
+    if (!$from.sameParent($to) || !supportsCustomBlockBackground(editor.state.doc, $from.before($from.depth)))
+      return;
+    editor.view.dispatch(
+      editor.state.tr.setNodeMarkup($from.before($from.depth), undefined, {
+        ...$from.parent.attrs,
+        backgroundColor: color,
+      }),
+    );
+  };
+  const row = (kind: 'text' | 'bg') => {
+    const value = kind === 'text' ? current.text : current.bg;
+    const customLabel = t(kind === 'text' ? 'editor.customTextColor' : 'editor.customHighlightColor');
+    return (
+      <div
+        className="color-row"
+        role="group"
+        aria-label={kind === 'text' ? t('editor.textColour') : t('editor.highlight')}
       >
-        {kind === 'text' ? 'A' : ''}
-      </button>
-      {COLORS.map((color) => (
         <button
-          key={color}
           type="button"
-          className={`color-dot ${kind}-${color}${(kind === 'text' ? current.text : current.bg) === color ? ' is-active' : ''}`}
-          title={
-            kind === 'bg' ? t('editor.colourHighlight', { colour: colorLabel(color) }) : colorLabel(color)
-          }
-          aria-label={
-            kind === 'bg'
-              ? t('editor.colourHighlight', { colour: colorLabel(color) })
-              : t('editor.colourText', { colour: colorLabel(color) })
-          }
+          className={`color-dot default${value === null ? ' is-active' : ''}`}
+          title={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
+          aria-label={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
+          aria-pressed={value === null}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => pick(kind, color)}
+          onClick={() => pick(kind, null)}
         >
           {kind === 'text' ? 'A' : ''}
         </button>
-      ))}
-    </div>
-  );
+        {COLORS.map((color) => (
+          <button
+            key={color}
+            type="button"
+            className={`color-dot ${kind}-${color}${value === color ? ' is-active' : ''}`}
+            title={
+              kind === 'bg' ? t('editor.colourHighlight', { colour: colorLabel(color) }) : colorLabel(color)
+            }
+            aria-label={
+              kind === 'bg'
+                ? t('editor.colourHighlight', { colour: colorLabel(color) })
+                : t('editor.colourText', { colour: colorLabel(color) })
+            }
+            aria-pressed={value === color}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => pick(kind, color)}
+          >
+            {kind === 'text' ? 'A' : ''}
+          </button>
+        ))}
+        <CustomColorPicker
+          key={`${kind}-${value ?? 'default'}`}
+          value={value}
+          palette={kind === 'text' ? TEXT_HEX : BACKGROUND_HEX}
+          fallback={kind === 'text' ? TEXT_HEX.gray : BACKGROUND_HEX.yellow}
+          label={customLabel}
+          onChange={(hex) =>
+            kind === 'text'
+              ? editor.chain().focus().setTextColor(hex).run()
+              : editor.chain().focus().setHighlightColor(hex).run()
+          }
+        />
+      </div>
+    );
+  };
   return (
     <div className="color-panel" onKeyDown={(event) => escapeTo(event, onDone)}>
       <span className="color-panel-label">{t('slash.items.text.title')}</span>
       {row('text')}
       <span className="color-panel-label">{t('editor.highlight')}</span>
       {row('bg')}
+      <span className="color-panel-label">{t('editor.colour')}</span>
+      <div className="color-row" role="group" aria-label={t('editor.colour')}>
+        <CustomColorPicker
+          key={`block-${current.blockBackground ?? 'default'}`}
+          value={current.blockBackground}
+          palette={BACKGROUND_HEX}
+          fallback={BACKGROUND_HEX.yellow}
+          label={t('editor.customBlockBackgroundColor')}
+          disabled={!current.canSetBlockBackground}
+          onChange={setCurrentBlockBackground}
+        />
+      </div>
     </div>
   );
 }
@@ -1292,20 +1429,30 @@ function AlignPanel({ editor, onDone }: { editor: Editor; onDone: () => void }) 
   );
 }
 
-export function setBlockBackground(editor: Editor, positions: number[], color: ColorName | null): void {
+export function setBlockBackground(
+  editor: Editor,
+  positions: number[],
+  color: EditorColorValue | null,
+): void {
+  const validatedColor = color === null ? null : validEditorColor(color);
+  if (color !== null && !validatedColor) return;
   const { tr, doc } = editor.state;
+  if (
+    positions.some((pos) => {
+      const node = doc.nodeAt(pos);
+      return node !== null && 'backgroundColor' in node.attrs && hasUnsupportedEmptyParagraphShape(node);
+    })
+  ) {
+    return;
+  }
   const done = new Set<number>();
   for (const pos of positions) {
     const node = doc.nodeAt(pos);
     if (!node || node.type.name === 'detailsSummary' || done.has(pos) || !('backgroundColor' in node.attrs))
       continue;
+    if (validatedColor?.startsWith('#') && node.type.name === 'details') continue;
     done.add(pos);
-    tr.setNodeMarkup(pos, undefined, { ...node.attrs, backgroundColor: color });
-    if (['bulletList', 'orderedList', 'taskList'].includes(node.type.name))
-      node.forEach((item, offset) => {
-        if (item.attrs.backgroundColor)
-          tr.setNodeMarkup(pos + 1 + offset, undefined, { ...item.attrs, backgroundColor: null });
-      });
+    tr.setNodeMarkup(pos, undefined, { ...node.attrs, backgroundColor: validatedColor });
   }
   if (tr.docChanged) editor.view.dispatch(tr);
   clearBlockSelection(editor);
@@ -1809,9 +1956,39 @@ export function BlockMenu({
     }
     return positions;
   };
+  const canSetCustomBlockBackground = blockPositions().every((pos) =>
+    supportsCustomBlockBackground(editor.state.doc, pos),
+  );
   const background = range
     ? null
-    : ((editor.state.doc.nodeAt(request.pos)?.attrs.backgroundColor as ColorName | null | undefined) ?? null);
+    : validEditorColor(editor.state.doc.nodeAt(request.pos)?.attrs.backgroundColor);
+  const colorTargetIsCurrent = () => {
+    if (
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      !editor.view.dom.isConnected ||
+      editor.state.doc !== expectedDoc ||
+      !editor.state.selection.eq(expectedSelection)
+    )
+      return false;
+    if (!isOriginCurrent()) return false;
+    if (!owner) return isOwner();
+    const route = activeRoute();
+    return Boolean(
+      owner.editor === editor &&
+      owner.doc === expectedDoc &&
+      owner.selection.eq(expectedSelection) &&
+      !owner.session.isClosed &&
+      !owner.session.isMutationFenced &&
+      getWorkspaceSessionGeneration() === owner.generation &&
+      isCurrentWorkspaceSession(owner.session, owner.generation) &&
+      isPageEditorInsertionContextCurrent(editor, owner.peer) &&
+      targetPane() === owner.paneId &&
+      tabIdForPane(owner.paneId) === owner.tabId &&
+      route.name === 'page' &&
+      route.id === owner.pageId,
+    );
+  };
   const columnRemoval = range ? null : columnRemovalTargetAt(editor.state, request.pos);
   const canRemoveColumn = Boolean(
     editor.isEditable &&
@@ -1969,6 +2146,38 @@ export function BlockMenu({
                 checked: background === color,
                 onSelect: () => setBlockBackground(editor, blockPositions(), color),
               })),
+              ...(canSetCustomBlockBackground
+                ? [
+                    {
+                      label: t('editor.customBlockBackgroundColor'),
+                      icon: Palette,
+                      checked: Boolean(background?.startsWith('#')),
+                      onSelect: () => {
+                        const positions = blockPositions();
+                        const initialColor = background
+                          ? background.startsWith('#')
+                            ? background
+                            : BACKGROUND_HEX[background as ColorName]
+                          : BACKGROUND_HEX.yellow;
+                        openDialog({
+                          kind: 'hexColor',
+                          title: t('editor.customBlockBackgroundColor'),
+                          value: initialColor,
+                          onSave: (color) => {
+                            if (!colorTargetIsCurrent()) return;
+                            setBlockBackground(editor, positions, color);
+                          },
+                          onCancel: () => {
+                            requestAnimationFrame(() => {
+                              if (!colorTargetIsCurrent() || document.querySelector('[role="dialog"]')) return;
+                              editor.view.focus();
+                            });
+                          },
+                        });
+                      },
+                    },
+                  ]
+                : []),
             ],
           },
           { separator: true as const },

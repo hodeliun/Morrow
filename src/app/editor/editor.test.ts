@@ -310,6 +310,116 @@ describe('turn into', () => {
     expect(json(target).content![0]!.attrs?.backgroundColor ?? null).toBeNull();
   });
 
+  it('applies, serializes, reopens, and undoes a custom paragraph HEX background', () => {
+    const target = make({ type: 'doc', content: [p('Custom paragraph')] });
+    setBlockBackground(target, [0], '#124abc');
+    expect(json(target).content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+
+    const saved = docToMarkdown(json(target));
+    expect(saved).toBe('<!-- morrow:block-background:#124abc -->\nCustom paragraph\n');
+    const reopened = markdownToDoc(saved);
+    expect(reopened.content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+    expect(reopened.content?.[0]?.content).toEqual(json(target).content?.[0]?.content);
+
+    expect(target.commands.undo()).toBe(true);
+    expect(json(target).content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+  });
+
+  it('does not apply an unrepresentable custom HEX background to a details container', () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'details',
+          attrs: { open: true },
+          content: [
+            { type: 'detailsSummary', content: [{ type: 'text', text: 'Toggle' }] },
+            { type: 'detailsContent', content: [p('Body')] },
+          ],
+        },
+      ],
+    });
+    const before = json(target);
+
+    setBlockBackground(target, [0], '#124abc');
+
+    expect(json(target)).toEqual(before);
+    expect(docToMarkdown(json(target))).not.toContain('morrow:block-background:#124abc');
+  });
+
+  it('applies custom HEX text and highlight marks and undoes both in one step', () => {
+    const target = make({ type: 'doc', content: [p('Custom')] });
+    target
+      .chain()
+      .setTextSelection({ from: 1, to: 7 })
+      .setTextColor('#124abc')
+      .setHighlightColor('#f0a5d2')
+      .run();
+
+    expect(json(target).content?.[0]?.content?.[0]?.marks).toEqual(
+      expect.arrayContaining([
+        { type: 'textColor', attrs: { color: '#124abc' } },
+        { type: 'highlight', attrs: { color: '#f0a5d2' } },
+      ]),
+    );
+    const saved = docToMarkdown(json(target));
+    expect(saved).toContain(
+      '<mark style="background: #f0a5d2"><span style="color: #124abc">Custom</span></mark>',
+    );
+    expect(docToMarkdown(markdownToDoc(saved))).toBe(saved);
+
+    expect(target.commands.undo()).toBe(true);
+    expect(json(target).content?.[0]?.content?.[0]?.marks).toBeUndefined();
+  });
+
+  it('keeps a custom heading background in its column and undoes without affecting its neighbor', () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            {
+              type: 'column',
+              content: [
+                {
+                  type: 'heading',
+                  attrs: { level: 2, align: 'center' },
+                  content: [{ type: 'text', text: 'Target' }],
+                },
+              ],
+            },
+            { type: 'column', content: [p('Neighbor')] },
+          ],
+        },
+      ],
+    });
+    let headingPos = -1;
+    target.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'heading') headingPos = pos;
+    });
+    expect(headingPos).toBeGreaterThanOrEqual(0);
+
+    setBlockBackground(target, [headingPos], '#124abc');
+
+    const heading = json(target).content?.[0]?.content?.[0]?.content?.[0];
+    expect(heading?.attrs).toMatchObject({ level: 2, align: 'center', backgroundColor: '#124abc' });
+    const headingDom = target.view.dom.querySelector('h2') as HTMLElement;
+    expect(headingDom.classList.contains('block-bg-custom')).toBe(true);
+    expect(headingDom.style.getPropertyValue('--block-bg')).toBe('#124abc');
+    expect(json(target).content?.[0]?.content?.[1]?.content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+    const saved = docToMarkdown(json(target));
+    expect(saved).toContain('<!-- morrow:block-background:#124abc -->\n<!-- align: center -->\n## Target');
+    expect(docToMarkdown(markdownToDoc(saved))).toBe(saved);
+    expect(markdownToDoc(saved).content?.[0]?.content?.[0]?.content?.[0]?.attrs?.backgroundColor).toBe(
+      '#124abc',
+    );
+
+    expect(target.commands.undo()).toBe(true);
+    expect(json(target).content?.[0]?.content?.[0]?.content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+    expect(json(target).content?.[0]?.content?.[1]?.content?.[0]?.content?.[0]?.text).toBe('Neighbor');
+  });
+
   it('colours one item of a list on its own', () => {
     const item = (text: string) => ({ type: 'listItem', content: [p(text)] });
     const target = make({
@@ -321,6 +431,137 @@ describe('turn into', () => {
     expect(list.attrs?.backgroundColor ?? null).toBeNull();
     expect(list.content![0]!.attrs?.backgroundColor).toBe('red');
     expect(list.content![1]!.attrs?.backgroundColor ?? null).toBeNull();
+  });
+
+  it('serializes backgrounds applied to empty bullet, ordered, and task items', () => {
+    const emptyItem = (type: 'listItem' | 'taskItem', content: DocNode[] = []) => ({
+      type,
+      ...(type === 'taskItem' ? { attrs: { checked: false } } : {}),
+      content: [{ type: 'paragraph', content }],
+    });
+    const target = make({
+      type: 'doc',
+      content: [
+        { type: 'bulletList', content: [emptyItem('listItem')] },
+        { type: 'orderedList', content: [emptyItem('listItem', [{ type: 'hardBreak' }])] },
+        { type: 'taskList', content: [emptyItem('taskItem')] },
+      ],
+    });
+    const positions: number[] = [];
+    target.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'listItem' || node.type.name === 'taskItem') positions.push(pos);
+    });
+    expect(positions).toHaveLength(3);
+    for (const pos of positions) setBlockBackground(target, [pos], '#123456');
+
+    const saved = docToMarkdown(json(target));
+    expect(saved.match(/<br> <!-- background: #123456 -->/g)).toHaveLength(3);
+    const reopened = markdownToDoc(saved);
+    const items: DocNode[] = [];
+    const visit = (node: DocNode) => {
+      if (node.type === 'listItem' || node.type === 'taskItem') items.push(node);
+      node.content?.forEach(visit);
+    };
+    visit(reopened);
+    expect(items.map((item) => item.attrs?.backgroundColor)).toEqual([
+      '#123456',
+      '#123456',
+      '#123456',
+    ]);
+    expect(docToMarkdown(reopened)).toBe(saved);
+  });
+
+  it('refuses backgrounds on noncanonical empty list paragraphs without changing document or selection', () => {
+    const shapes: Array<{ name: string; content: unknown[] }> = [
+      { name: 'two hard breaks', content: [{ type: 'hardBreak' }, { type: 'hardBreak' }] },
+      {
+        name: 'three hard breaks',
+        content: [{ type: 'hardBreak' }, { type: 'hardBreak' }, { type: 'hardBreak' }],
+      },
+      {
+        name: 'whitespace around hard breaks',
+        content: [
+          { type: 'text', text: ' ' },
+          { type: 'hardBreak' },
+          { type: 'text', text: '  ' },
+          { type: 'hardBreak' },
+        ],
+      },
+      { name: 'whitespace only', content: [{ type: 'text', text: ' ' }] },
+    ];
+    const lists = [
+      { listType: 'bulletList', itemType: 'listItem' },
+      { listType: 'orderedList', itemType: 'listItem' },
+      { listType: 'taskList', itemType: 'taskItem' },
+    ] as const;
+
+    for (const shape of shapes) {
+      for (const { listType, itemType } of lists) {
+        const target = make({
+          type: 'doc',
+          content: [
+            {
+              type: listType,
+              content: [
+                {
+                  type: itemType,
+                  ...(itemType === 'taskItem' ? { attrs: { checked: false } } : {}),
+                  content: [{ type: 'paragraph', content: shape.content }],
+                },
+              ],
+            },
+          ],
+        });
+        const before = json(target);
+        const selection = target.state.selection.toJSON();
+        const beforeMarkdown = docToMarkdown(before);
+        const positions: number[] = [];
+        target.state.doc.descendants((node, pos) => {
+          if (
+            node.type.name === listType ||
+            node.type.name === itemType ||
+            node.type.name === 'paragraph'
+          ) {
+            positions.push(pos);
+          }
+        });
+        expect(positions).toHaveLength(3);
+        for (const pos of positions) {
+          setBlockBackground(target, [pos], '#124abc');
+          expect(json(target), `${listType}, ${shape.name}, node at ${pos}`).toEqual(before);
+          expect(target.state.selection.toJSON()).toEqual(selection);
+          expect(docToMarkdown(json(target))).toBe(beforeMarkdown);
+        }
+        target.destroy();
+        editor = null;
+      }
+    }
+  });
+
+  it('keeps explicit list item colours when setting or clearing the container background', () => {
+    const item = (text: string, backgroundColor?: string) => ({
+      type: 'listItem',
+      ...(backgroundColor ? { attrs: { backgroundColor } } : {}),
+      content: [p(text)],
+    });
+    const target = make({
+      type: 'doc',
+      content: [{ type: 'bulletList', content: [item('One', '#124abc'), item('Two', 'green')] }],
+    });
+
+    setBlockBackground(target, [0], '#f0a5d2');
+    expect(json(target).content?.[0]?.attrs?.backgroundColor).toBe('#f0a5d2');
+    expect(json(target).content?.[0]?.content?.map((node) => node.attrs?.backgroundColor)).toEqual([
+      '#124abc',
+      'green',
+    ]);
+
+    setBlockBackground(target, [0], null);
+    expect(json(target).content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+    expect(json(target).content?.[0]?.content?.map((node) => node.attrs?.backgroundColor)).toEqual([
+      '#124abc',
+      'green',
+    ]);
   });
 
   it('starts a lettered list from a. and a space', () => {

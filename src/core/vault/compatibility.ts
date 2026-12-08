@@ -1,12 +1,13 @@
 // Detect Markdown data the 2.3.0 model cannot represent before pageFile normalizes it.
-import MarkdownIt from 'markdown-it';
+import MarkdownIt, { type Token } from 'markdown-it';
 import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
 import { validPageIcon } from '../icons';
 import { markdownHrefPath, markdownToDoc, parseToggleSummaryInline } from '../markdown/parse';
 import { imageMarkerFromMetadata, isRepresentableLegacyImageMarker } from '../markdown/imageMarker';
-import { parseHexHeadingBackgroundMarker } from '../markdown/blockBackground';
+import { parseBlockBackgroundMarker } from '../markdown/blockBackground';
+import { inspectEmptyPlaceholderShape, parseEmptyPlaceholderInline } from '../markdown/emptyParagraphMarkers';
 import {
   formatToggleBoundaryMarker,
   parseToggleBoundaryMarker,
@@ -35,6 +36,7 @@ import {
   PROP_TYPES,
   SUMMARY_OPERATIONS,
   canStoreFormulaForProperty,
+  validEditorColor,
   validCover,
   VIEW_TYPES,
   WIDGET_KINDS,
@@ -1552,11 +1554,15 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
   const viewIds = new Set<string>();
   const allowedViewMarkers = new Map<string, number>();
   const allowedImageMarkers = new Map<string, number>();
-  const allowedHeadingBackgroundMarkers = new Map<string, number>();
-  const expectedHeadingBackgrounds = new Map<string, number>();
+  const allowedBlockBackgroundMarkers = new Map<string, number>();
+  const expectedBlockBackgrounds = new Map<string, number>();
+  const seenBlockBackgroundOwners = new Set<string>();
   const allowedToggleBoundaryMarkers = new Map<string, number>();
   const expectedToggleBoundaries = new Map<string, number>();
   for (const token of markerTokens(body)) {
+    if (token.unrepresentableEmptyPlaceholder) {
+      return 'The page contains an empty paragraph placeholder with multiple line breaks this version cannot safely edit.';
+    }
     const standaloneComments = token.type === 'html_block' ? standaloneHtmlComments(token.content) : null;
     const markers = /<!--[ \t\r\n]*morrow:([a-z][\w-]*)/gi;
     let match: RegExpExecArray | null;
@@ -1568,42 +1574,80 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       const comment = token.content.slice(commentStart, commentEnd + 3).trim();
-      if (
-        token.type !== 'html_block' ||
-        !standaloneComments ||
-        standaloneComments.some((candidate) => !/<!--[ \t\r\n]*morrow:/i.test(candidate)) ||
-        !standaloneComments.includes(comment) ||
-        token.invalidListPosition
-      ) {
-        return 'The page contains a Morrow block marker this version cannot safely edit.';
-      }
+      const standaloneMorrowMarker =
+        token.type === 'html_block' &&
+        standaloneComments !== null &&
+        standaloneComments.includes(comment) &&
+        !token.invalidListPosition;
       if (markerName === 'image') {
-        if (!token.standaloneImage || !isRepresentableLegacyImageMarker(comment)) {
+        if (
+          !standaloneMorrowMarker ||
+          standaloneComments!.some((candidate) => !/<!--[ \t\r\n]*morrow:/i.test(candidate)) ||
+          !token.standaloneImage ||
+          !isRepresentableLegacyImageMarker(comment)
+        ) {
           return 'The page contains a Morrow block marker this version cannot safely edit.';
         }
         allowedImageMarkers.set(comment, (allowedImageMarkers.get(comment) ?? 0) + 1);
         continue;
       }
       if (markerName === 'block-background') {
-        const color = parseHexHeadingBackgroundMarker(comment);
+        const color = parseBlockBackgroundMarker(comment);
+        const standaloneStackAllowed =
+          standaloneMorrowMarker &&
+          standaloneComments!.every(
+            (candidate) =>
+              /<!--[ \t\r\n]*morrow:(?:block-background|toggle-boundary)\b/i.test(candidate) ||
+              /^<!--[ \t\r\n]*align:\s*(?:left|right|center|justify)\s*-->$/.test(candidate),
+          );
+        const owner =
+          token.type === 'html_inline'
+            ? (token.inlineListParagraph || token.inlineEmptyPlaceholder) && !token.invalidListPosition
+              ? 'paragraph'
+              : null
+            : standaloneStackAllowed
+              ? token.followingOwner
+              : null;
+        const ownerKey =
+          token.type === 'html_inline'
+            ? (token.inlineListParagraph || token.inlineEmptyPlaceholder) && !token.invalidListPosition
+              ? token.followingOwnerKey
+              : null
+            : standaloneStackAllowed
+              ? token.followingOwnerKey
+              : null;
         if (
           !color ||
-          token.type !== 'html_block' ||
-          token.invalidListPosition ||
-          !token.followingHeading
+          !owner ||
+          !ownerKey ||
+          seenBlockBackgroundOwners.has(ownerKey) ||
+          !['heading', 'paragraph', 'blockquote', 'list'].includes(owner)
         ) {
           return 'The page contains a Morrow block marker this version cannot safely edit.';
         }
-        allowedHeadingBackgroundMarkers.set(
+        seenBlockBackgroundOwners.add(ownerKey);
+        allowedBlockBackgroundMarkers.set(
           comment,
-          (allowedHeadingBackgroundMarkers.get(comment) ?? 0) + 1,
+          (allowedBlockBackgroundMarkers.get(comment) ?? 0) + 1,
         );
-        expectedHeadingBackgrounds.set(color, (expectedHeadingBackgrounds.get(color) ?? 0) + 1);
+        const key = `${owner}\u0000${color}`;
+        expectedBlockBackgrounds.set(key, (expectedBlockBackgrounds.get(key) ?? 0) + 1);
         continue;
+      }
+      if (
+        !standaloneMorrowMarker ||
+        standaloneComments!.some((candidate) => !/<!--[ \t\r\n]*morrow:/i.test(candidate))
+      ) {
+        return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       if (markerName === 'toggle-boundary') {
         const boundary = parseToggleBoundaryMarker(comment);
-        if (!boundary || token.invalidListPosition || !token.followingHeading) {
+        const stackAllowed = standaloneComments!.every(
+          (candidate) =>
+            /<!--[ \t\r\n]*morrow:(?:block-background|toggle-boundary)\b/i.test(candidate) ||
+            /^<!--[ \t\r\n]*align:\s*(?:left|right|center|justify)\s*-->$/.test(candidate),
+        );
+        if (!boundary || !stackAllowed || token.followingOwner !== 'heading') {
           return 'The page contains a Morrow block marker this version cannot safely edit.';
         }
         allowedToggleBoundaryMarkers.set(comment, (allowedToggleBoundaryMarkers.get(comment) ?? 0) + 1);
@@ -1630,7 +1674,7 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
       marker.name === 'image'
         ? allowedImageMarkers
         : marker.name === 'block-background'
-          ? allowedHeadingBackgroundMarkers
+          ? allowedBlockBackgroundMarkers
           : marker.name === 'toggle-boundary'
             ? allowedToggleBoundaryMarkers
           : allowedViewMarkers;
@@ -1649,7 +1693,7 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
   if (
     viewIds.size > 0 ||
     allowedImageMarkers.size > 0 ||
-    allowedHeadingBackgroundMarkers.size > 0 ||
+    allowedBlockBackgroundMarkers.size > 0 ||
     allowedToggleBoundaryMarkers.size > 0
   ) {
     let parsed: DocNode;
@@ -1663,20 +1707,31 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
     }
     const parsedViewIds: string[] = [];
     const remainingImageMarkers = new Map(expectedImageMarkers);
-    const parsedHeadingBackgrounds = new Map<string, number>();
+    const parsedBlockBackgrounds = new Map<string, number>();
     const parsedToggleBoundaries = new Map<string, number>();
     let invalidImageMarker = false;
     walk(parsed, (node) => {
       if (node.type === 'polarisDadosView' && typeof node.attrs?.viewId === 'string') {
         parsedViewIds.push(node.attrs.viewId);
       }
+      const backgroundOwner =
+        node.type === 'heading'
+          ? 'heading'
+          : node.type === 'paragraph'
+            ? 'paragraph'
+            : node.type === 'blockquote'
+              ? 'blockquote'
+              : ['bulletList', 'orderedList', 'taskList'].includes(node.type)
+                ? 'list'
+                : null;
+      const blockColor = validEditorColor(node.attrs?.backgroundColor);
       if (
-        node.type === 'heading' &&
-        typeof node.attrs?.backgroundColor === 'string' &&
-        /^#[\da-f]{6}$/i.test(node.attrs.backgroundColor)
+        backgroundOwner &&
+        blockColor &&
+        (blockColor.startsWith('#') || expectedBlockBackgrounds.has(`${backgroundOwner}\u0000${blockColor}`))
       ) {
-        const color = node.attrs.backgroundColor.toLowerCase();
-        parsedHeadingBackgrounds.set(color, (parsedHeadingBackgrounds.get(color) ?? 0) + 1);
+        const key = `${backgroundOwner}\u0000${blockColor}`;
+        parsedBlockBackgrounds.set(key, (parsedBlockBackgrounds.get(key) ?? 0) + 1);
       }
       if (node.type === 'heading' && node.attrs?.toggleBoundary !== undefined && node.attrs.toggleBoundary !== null) {
         const marker = formatToggleBoundaryMarker(node.attrs.toggleBoundary);
@@ -1715,12 +1770,22 @@ function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions,
       parsedViewIds.some((viewId) => !viewIds.has(viewId)) ||
       invalidImageMarker ||
       [...remainingImageMarkers.values()].some((count) => count !== 0) ||
-      [...expectedHeadingBackgrounds].some(
-        ([color, count]) => parsedHeadingBackgrounds.get(color) !== count,
-      ) ||
-      [...parsedHeadingBackgrounds].some(
-        ([color, count]) => expectedHeadingBackgrounds.get(color) !== count,
-      ) ||
+      [...expectedBlockBackgrounds].some(([ownerColor, count]) => {
+        const parsedCount = parsedBlockBackgrounds.get(ownerColor) ?? 0;
+        const color = ownerColor.slice(ownerColor.indexOf('\u0000') + 1);
+        const paletteColor = (COLORS as readonly string[]).includes(color);
+        return ownerColor.startsWith('list\u0000') || paletteColor
+          ? parsedCount < count
+          : parsedCount !== count;
+      }) ||
+      [...parsedBlockBackgrounds].some(([ownerColor, parsedCount]) => {
+        const expectedCount = expectedBlockBackgrounds.get(ownerColor) ?? 0;
+        const color = ownerColor.slice(ownerColor.indexOf('\u0000') + 1);
+        const paletteColor = (COLORS as readonly string[]).includes(color);
+        return ownerColor.startsWith('list\u0000') || paletteColor
+          ? expectedCount === 0
+          : expectedCount !== parsedCount;
+      }) ||
       [...expectedToggleBoundaries].some(([marker, count]) => parsedToggleBoundaries.get(marker) !== count) ||
       [...parsedToggleBoundaries].some(([marker, count]) => expectedToggleBoundaries.get(marker) !== count)
     ) {
@@ -2318,12 +2383,17 @@ interface MarkerToken {
   content: string;
   invalidListPosition: boolean;
   standaloneImage: boolean;
-  followingHeading: boolean;
+  followingOwner: 'heading' | 'paragraph' | 'blockquote' | 'list' | null;
+  followingOwnerKey: string | null;
+  inlineListParagraph: boolean;
+  inlineEmptyPlaceholder: boolean;
+  unrepresentableEmptyPlaceholder?: boolean;
 }
 
 function markerTokens(body: string, depth = 0, invalidListAncestor = false): MarkerToken[] {
   const found: MarkerToken[] = [];
   const listItems: Array<{ level: number; hasBlock: boolean; leadingParagraph: boolean }> = [];
+  let tableDepth = 0;
   const tokens = markerMarkdown.parse(body, {});
   const blockTokens = new Set([
     'blockquote_open',
@@ -2338,6 +2408,8 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
   ]);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
+    if (token.type === 'table_open') tableDepth++;
+    if (token.type === 'table_close') tableDepth = Math.max(0, tableDepth - 1);
     if (token.type === 'list_item_open') {
       listItems.push({ level: token.level, hasBlock: false, leadingParagraph: false });
       continue;
@@ -2373,18 +2445,25 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
             content: token.content,
             invalidListPosition,
             standaloneImage: false,
-            followingHeading: false,
+            followingOwner: null,
+            followingOwnerKey: null,
+            inlineListParagraph: false,
+            inlineEmptyPlaceholder: false,
           });
         } else {
           found.push(...markerTokens(nested.body, depth + 1, invalidListPosition));
         }
       } else {
+        const following = followingTokenOwner(tokens, index + 1, token.level);
         found.push({
           type: token.type,
           content: token.content,
           invalidListPosition,
           standaloneImage,
-          followingHeading: followingTokenIsHeading(tokens, index + 1),
+          followingOwner: following?.owner ?? null,
+          followingOwnerKey: following?.key ?? null,
+          inlineListParagraph: false,
+          inlineEmptyPlaceholder: false,
         });
       }
     }
@@ -2397,14 +2476,53 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
       listItem!.hasBlock = true;
     }
     if (token.type === 'inline') {
-      for (const child of token.children ?? []) {
+      const children = token.children ?? [];
+      const emptyShape = inspectEmptyPlaceholderShape(children, { allowTaskPrefix: listItem !== undefined });
+      if (emptyShape && emptyShape.breakCount > 1) {
+        found.push({
+          type: 'html_inline',
+          content: '',
+          invalidListPosition: false,
+          standaloneImage: false,
+          followingOwner: null,
+          followingOwnerKey: null,
+          inlineListParagraph: false,
+          inlineEmptyPlaceholder: false,
+          unrepresentableEmptyPlaceholder: true,
+        });
+      }
+      for (const child of children) {
         if (child.type === 'html_inline') {
+          const emptyPlaceholderMarkerSupported =
+            emptyShape === null ||
+            (emptyShape.breakCount === 1 &&
+              (emptyShape.taskPrefix
+                ? taskEmptyPlaceholderBackgroundMarker(children, child)
+                : emptyPlaceholderBackgroundMarker(children, child, true)));
+          const inlineListParagraph =
+            tableDepth === 0 &&
+            listItem !== undefined &&
+            listItem.leadingParagraph &&
+            token.level === listItem.level + 2 &&
+            trailingInlineBackgroundMarker(token.children ?? [], child) &&
+            emptyPlaceholderMarkerSupported;
+          const inlineEmptyPlaceholder =
+            tableDepth === 0 &&
+            emptyPlaceholderBackgroundMarker(
+              token.children ?? [],
+              child,
+              listItem !== undefined && listItem.leadingParagraph && token.level === listItem.level + 2,
+            );
+          const inlineOwner = inlineListParagraph || inlineEmptyPlaceholder;
           found.push({
             type: child.type,
             content: child.content,
             invalidListPosition: invalidListAncestor || listItems.some((item) => !item.leadingParagraph),
             standaloneImage: false,
-            followingHeading: false,
+            followingOwnerKey: inlineOwner ? `inline:${index}` : null,
+            followingOwner: inlineEmptyPlaceholder ? 'paragraph' : null,
+            inlineListParagraph,
+            inlineEmptyPlaceholder,
           });
         }
       }
@@ -2413,19 +2531,113 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
   return found;
 }
 
-function followingTokenIsHeading(tokens: Array<{ type: string; content: string }>, start: number): boolean {
-  for (let index = start; index < tokens.length; index++) {
-    const token = tokens[index]!;
-    if (token.type === 'heading_open') return true;
-    if (
-      token.type === 'html_block' &&
-      standaloneHtmlComments(token.content)?.every((comment) => /<!--[ \t\r\n]*morrow:/i.test(comment))
-    ) {
+function emptyPlaceholderBackgroundMarker(children: Token[], marker: Token, allowItemBackground: boolean): boolean {
+  const metadata = parseEmptyPlaceholderInline(children, { allowOfficialBackground: allowItemBackground });
+  return Boolean(
+    metadata &&
+      metadata.paragraphBackgroundIndex === children.indexOf(marker) &&
+      metadata.paragraphBackground === parseBlockBackgroundMarker(marker.content),
+  );
+}
+
+function taskEmptyPlaceholderBackgroundMarker(children: Token[], marker: Token): boolean {
+  const shape = inspectEmptyPlaceholderShape(children, { allowTaskPrefix: true });
+  if (!parseBlockBackgroundMarker(marker.content) || shape?.taskPrefix !== true || shape.breakCount !== 1) return false;
+  let taskPrefix = false;
+  let markerIndex = -1;
+  let officialBackgroundIndex = -1;
+  for (const [index, child] of children.entries()) {
+    if (child.type === 'text') {
+      if (!child.content.trim()) continue;
+      if (!taskPrefix && /^\[([ \u00a0xX]?)\](?:\s+|$)$/.test(child.content)) {
+        taskPrefix = true;
+        continue;
+      }
+      return false;
+    }
+    if (child.type !== 'html_inline') return false;
+    const comment = child.content.trim();
+    if (/^<br\s*\/?>$/i.test(comment)) continue;
+    if (child === marker) {
+      if (markerIndex !== -1) return false;
+      markerIndex = index;
+      continue;
+    }
+    if (parseBlockBackgroundMarker(comment)) return false;
+    if (isSupportedTrailingItemBackground(comment)) {
+      if (officialBackgroundIndex !== -1) return false;
+      officialBackgroundIndex = index;
       continue;
     }
     return false;
   }
-  return false;
+  return markerIndex >= 0 && (officialBackgroundIndex === -1 || markerIndex < officialBackgroundIndex);
+}
+
+function followingTokenOwner(
+  tokens: Array<{ type: string; content: string; level?: number; map?: [number, number] | null }>,
+  start: number,
+  ownerLevel: number,
+): { owner: NonNullable<MarkerToken['followingOwner']>; key: string } | null {
+  for (let index = start; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.level !== ownerLevel) return null;
+    const owner =
+      token.type === 'heading_open'
+        ? 'heading'
+        : token.type === 'paragraph_open'
+          ? 'paragraph'
+          : token.type === 'blockquote_open'
+            ? 'blockquote'
+            : token.type === 'bullet_list_open' || token.type === 'ordered_list_open'
+              ? 'list'
+              : null;
+    if (owner) {
+      return {
+        owner,
+        key: `${token.type}:${token.level ?? 0}:${token.map?.join(':') ?? index}`,
+      };
+    }
+    if (
+      token.type === 'html_block' &&
+      standaloneHtmlComments(token.content)?.every(
+        (comment) =>
+          /<!--[ \t\r\n]*morrow:(?:block-background|toggle-boundary)\b/i.test(comment) ||
+          /^<!--[ \t\r\n]*align:\s*(?:left|right|center|justify)\s*-->$/.test(comment),
+      )
+    ) {
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function trailingInlineBackgroundMarker(children: Token[], marker: Token): boolean {
+  const index = children.indexOf(marker);
+  if (index < 0 || !parseBlockBackgroundMarker(marker.content)) return false;
+  let itemBackgroundMarker = false;
+  const trailingHardBreakIndex = children.at(-1)?.type === 'hardbreak' ? children.length - 1 : -1;
+  return children.slice(index + 1).every((child, offset) => {
+    if (child.type === 'text' && !child.content.trim()) return true;
+    if (child.type === 'hardbreak') return index + 1 + offset === trailingHardBreakIndex;
+    if (
+      !itemBackgroundMarker &&
+      child.type === 'html_inline' &&
+      isSupportedTrailingItemBackground(child.content)
+    ) {
+      itemBackgroundMarker = true;
+      return true;
+    }
+    return false;
+  });
+}
+
+function isSupportedTrailingItemBackground(source: string): boolean {
+  const comment = source.trim();
+  if (/^<!--[ \t\r\n]*background:\s*#[\da-f]{6}\s*-->$/i.test(comment)) return true;
+  const palette = /^<!--[ \t\r\n]*background:\s*([a-z]+)\s*-->$/i.exec(comment)?.[1];
+  return Boolean(palette && (COLORS as readonly string[]).includes(palette));
 }
 
 function nestedHtmlMarkdown(source: string): { body: string; outside: string } | null {

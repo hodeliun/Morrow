@@ -38,6 +38,7 @@ import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Fragment, Slice } from '@tiptap/pm/model';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { Column, Columns, DateMention, RepeatingTasks, TableOfContents } from './Structure';
+import { introducesUnrepresentableEmptyParagraph } from '../../core/markdown/emptyParagraphRepresentability';
 
 export interface ExtensionOptions extends PageLinkOptions {
   hostPageId?: PageId;
@@ -396,10 +397,26 @@ const ToggleShortcut = Extension.create({
 // in markdown. tiptap's own code shuts every other mark out
 const InlineCode = Code.extend({ excludes: '' });
 
+// a failed Markdown round trip is stopped before it enters document history or reaches the save queue.
+// Existing unrepresentable source can still be repaired because only new issues reject a transaction.
+const BlockBackgroundRepresentability = Extension.create({
+  name: 'blockBackgroundRepresentability',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: new PluginKey('blockBackgroundRepresentability'),
+        filterTransaction: (transaction, state) =>
+          !transaction.docChanged || !introducesUnrepresentableEmptyParagraph(state.doc, transaction.doc),
+      }),
+    ];
+  },
+});
+
 export function createExtensions(options: ExtensionOptions): AnyExtension[] {
   return [
     BlockIds,
     BlockBackground,
+    BlockBackgroundRepresentability,
     ToggleBoundaryHeading,
     TextAlignment,
     TextDirection,

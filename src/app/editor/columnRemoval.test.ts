@@ -8,6 +8,7 @@ import type { DocNode } from '../../core/model';
 import { EditorState, NodeSelection, TextSelection } from '@tiptap/pm/state';
 import { docToMarkdown } from '../../core/markdown/serialize';
 import { markdownToDoc } from '../../core/markdown/parse';
+import { findUnrepresentablePageContent } from '../../core/vault/compatibility';
 import { closeConfirm, confirmAction, getUi, setUi } from '../ui';
 import { t } from '../i18n';
 import { BlockMenu } from './EditorMenus';
@@ -167,7 +168,11 @@ function buttonWithin(container: ParentNode, label: string): HTMLButtonElement |
 async function mountBlockMenu(
   target: Editor,
   position: number,
-  options: { range?: { from: number; to: number }; isOwner?: () => boolean } = {},
+  options: {
+    range?: { from: number; to: number };
+    isOwner?: () => boolean;
+    isOriginCurrent?: () => boolean;
+  } = {},
 ): Promise<void> {
   menuHost = document.createElement('div');
   document.body.append(menuHost);
@@ -186,6 +191,7 @@ async function mountBlockMenu(
         },
         pageTitle: 'Column removal test',
         isOwner: options.isOwner,
+        isOriginCurrent: options.isOriginCurrent,
         onClose: () => menuRoot?.render(null),
       }),
     );
@@ -204,7 +210,11 @@ async function clickParagraphInsertion(side: 'before' | 'after'): Promise<void> 
 async function renderBlockMenuAgain(
   target: Editor,
   position: number,
-  options: { range?: { from: number; to: number }; isOwner?: () => boolean } = {},
+  options: {
+    range?: { from: number; to: number };
+    isOwner?: () => boolean;
+    isOriginCurrent?: () => boolean;
+  } = {},
 ): Promise<void> {
   await act(async () => {
     menuRoot?.render(
@@ -217,6 +227,7 @@ async function renderBlockMenuAgain(
         },
         pageTitle: 'Column removal test',
         isOwner: options.isOwner,
+        isOriginCurrent: options.isOriginCurrent,
         onClose: () => menuRoot?.render(null),
       }),
     );
@@ -244,6 +255,22 @@ async function clickCancel(): Promise<void> {
   await act(async () => cancel.click());
 }
 
+async function openCustomBlockBackgroundDialog(): Promise<HTMLElement> {
+  const blockMenu = menu(t('editor.blockOptions'));
+  const colour = blockMenu && buttonWithin(blockMenu, t('editor.colour'));
+  if (!colour) throw new Error('The block colour submenu was not rendered.');
+  await act(async () => colour.click());
+
+  const colourMenu = menu(t('editor.colour'));
+  const custom = colourMenu && buttonWithin(colourMenu, t('editor.customBlockBackgroundColor'));
+  if (!custom) throw new Error('The custom block background action was not rendered.');
+  await act(async () => custom.click());
+
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+  if (!dialog) throw new Error('The custom block background dialog was not opened.');
+  return dialog;
+}
+
 afterEach(async () => {
   await act(async () => setUi({ confirm: null, dialog: null }));
   if (menuRoot) await act(async () => menuRoot?.unmount());
@@ -261,6 +288,57 @@ afterEach(async () => {
 });
 
 describe('preserve-only column removal', () => {
+  it('does not offer custom HEX backgrounds for a details container', async () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'details',
+          attrs: { open: true },
+          content: [
+            { type: 'detailsSummary', content: [{ type: 'text', text: 'Toggle' }] },
+            { type: 'detailsContent', content: [paragraph('Body')] },
+          ],
+        },
+      ],
+    });
+    await mountBlockMenu(target, 0);
+
+    const blockMenu = menu(t('editor.blockOptions'))!;
+    const colour = buttonWithin(blockMenu, t('editor.colour'))!;
+    await act(async () => colour.click());
+    const colourMenu = menu(t('editor.colour'))!;
+    expect(buttonWithin(colourMenu, t('editor.customBlockBackgroundColor'))).toBeNull();
+  });
+
+  it.each([true, false])(
+    'cancels the real block color dialog and gates post-close focus with the current origin (%s)',
+    async (originCurrent) => {
+      const target = make({ type: 'doc', content: [paragraph('Colored paragraph')] });
+      target.commands.setTextSelection({ from: 2, to: 7 });
+      const original = target.getJSON();
+      const originalSelection = target.state.selection;
+      const isOriginCurrent = vi.fn(() => originCurrent);
+      await mountBlockMenu(target, paragraphPosition(target, 'Colored'), { isOriginCurrent });
+
+      const dialog = await openCustomBlockBackgroundDialog();
+      expect(menu(t('editor.blockOptions'))).toBeNull();
+      expect(document.activeElement).toBe(dialog.querySelector('input[type="text"]'));
+      const callsBeforeCancel = isOriginCurrent.mock.calls.length;
+      const cancel = buttonWithin(dialog, t('common.cancel'))!;
+      await act(async () => {
+        cancel.click();
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+
+      expect(isOriginCurrent.mock.calls.length).toBeGreaterThan(callsBeforeCancel);
+      expect(target.getJSON()).toEqual(original);
+      expect(target.state.selection.eq(originalSelection)).toBe(true);
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement === target.view.dom).toBe(originCurrent);
+    },
+  );
+
   it('previews moved content, preserves metadata and weights, round-trips, and is one undo event', async () => {
     const target = make({
       type: 'doc',
@@ -584,7 +662,7 @@ describe('preserve-only column removal', () => {
     expect(transaction === null).toBe(true);
   });
 
-  it('vetoes an attributed empty paragraph that would be trimmed at the document end', async () => {
+  it('preserves representable styled empty paragraph attributes when removing the final column', () => {
     const target = make({
       type: 'doc',
       content: [
@@ -599,25 +677,55 @@ describe('preserve-only column removal', () => {
       ],
     });
     const targetInfo = columnRemovalTargetAt(target.state, emptyParagraphPosition(target))!;
-    expect(createPreservingColumnRemovalTransaction(target.state, targetInfo)).toBeNull();
-    await mountBlockMenu(target, emptyParagraphPosition(target));
-    const blockMenu = menu(t('editor.blockOptions'))!;
-    expect(buttonWithin(blockMenu, t('editor.removeColumn'))).toBeNull();
-    expect(getUi().confirm).toBeNull();
+    const transaction = createPreservingColumnRemovalTransaction(target.state, targetInfo);
+    expect(transaction).not.toBeNull();
+    target.view.dispatch(transaction!);
 
-    const projection: DocNode = {
-      type: 'doc',
-      content: [
-        {
-          type: 'columns',
-          content: [column(paragraph('Left')), column(paragraph('Right'))],
-        },
-        paragraph('', { align: 'center', backgroundColor: 'yellow' }),
-      ],
-    };
-    const reopened = markdownToDoc(docToMarkdown(projection));
-    expect(reopened.content).toHaveLength(1);
-    expect(reopened.content?.[0]?.type).toBe('columns');
+    const changed = target.getJSON() as DocNode;
+    expect(changed.content?.map((node) => node.type)).toEqual(['columns', 'paragraph']);
+    expect(changed.content?.[0]?.content?.map((node) => node.content?.[0]?.content?.[0]?.text)).toEqual([
+      'Left',
+      'Right',
+    ]);
+    expect(changed.content?.[1]?.attrs).toMatchObject({ align: 'center', backgroundColor: 'yellow' });
+    const saved = docToMarkdown(changed);
+    expect(findUnrepresentablePageContent(saved)).toBeNull();
+    expect(saved).toContain('<br> <!-- align: center --> <!-- morrow:block-background:yellow -->');
+
+    const reopened = markdownToDoc(saved);
+    expect(reopened.content?.map((node) => node.type)).toEqual(['columns', 'paragraph']);
+    expect(reopened.content?.[0]?.content?.map((node) => node.content?.[0]?.content?.[0]?.text)).toEqual([
+      'Left',
+      'Right',
+    ]);
+    expect(reopened.content?.[1]?.attrs).toMatchObject({ align: 'center', backgroundColor: 'yellow' });
+    expect(docToMarkdown(reopened)).toBe(saved);
+  });
+
+  it('still vetoes empty paragraphs whose HEX, embed-title, anchor, or invalid color cannot be proven safe', () => {
+    for (const attrs of [
+      { backgroundColor: '#124abc', embedTitle: false, blockId: 'unproven-empty-anchor' },
+      { backgroundColor: 'beige' },
+    ]) {
+      const target = make({
+        type: 'doc',
+        content: [
+          {
+            type: 'columns',
+            content: [
+              column(paragraph('Left')),
+              column(paragraph('', attrs)),
+              column(paragraph('Right')),
+            ],
+          },
+        ],
+      });
+      const targetInfo = columnRemovalTargetAt(target.state, emptyParagraphPosition(target))!;
+      expect(hasUnrepresentableParagraphContent(targetInfo.column)).toBe(true);
+      expect(createPreservingColumnRemovalTransaction(target.state, targetInfo)).toBeNull();
+      target.destroy();
+      editor = null;
+    }
   });
 
   it('revokes callbacks when a confirmation is closed or replaced programmatically', async () => {

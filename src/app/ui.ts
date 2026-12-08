@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type { PageId } from '../core/model';
+import type { HexColor, PageId } from '../core/model';
 import type { StoredFile } from '../storage/repository';
 import type { WorkspaceSession } from '../storage/session';
 import type { InternalFileViewer } from './platform/fileOpening';
@@ -17,6 +17,13 @@ export type Dialog =
   | { kind: 'noteStyle'; pageId: PageId }
   | { kind: 'defaultNoteStyle' }
   | { kind: 'noteStyleBatch' }
+  | {
+      kind: 'hexColor';
+      title: string;
+      value: string;
+      onSave: (color: HexColor) => void;
+      onCancel?: () => void;
+    }
   // an emoji for something other than a page, such as a callout
   | { kind: 'emoji'; title: string; current: string | null; onPick: (icon: string | null) => void }
   // edit a formula or markdown kept as written, with a live preview for formulas

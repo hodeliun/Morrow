@@ -1,7 +1,17 @@
 import { formatRepeat, parseRepeat, REPEAT_MARK } from '../repeat';
 import MarkdownIt from 'markdown-it';
 import type { StateBlock, StateInline, Token } from 'markdown-it';
-import { BACKGROUND_HEX, calloutTone, COLORS, emptyDoc, nearestColor, TEXT_HEX } from '../model';
+import {
+  BACKGROUND_HEX,
+  calloutTone,
+  COLORS,
+  emptyDoc,
+  nearestColor,
+  TEXT_HEX,
+  validEditorColor,
+  validHexColor,
+} from '../model';
+import type { ColorName, EditorColorValue } from '../model';
 import type { DocMark, DocNode, PageId } from '../model';
 import { inlineText } from '../doc';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
@@ -14,6 +24,7 @@ import {
   BOOKMARK_PATTERN,
   MENTION_TITLE,
   BACKGROUND_PATTERN,
+  BACKGROUND_HEX_PATTERN,
   EMBED_TITLE_COMMENT,
   PREVIEW_COMMENT,
   parseCalloutIconMetadata,
@@ -24,7 +35,8 @@ import {
 import { COLUMN_WIDTHS_PATTERN } from './serialize';
 import { parseColumnLayoutTag } from '../columnWidths';
 import { inlineFormulaMarkerFromHtml } from '../inlineFormula';
-import { parseHexHeadingBackgroundMarker } from './blockBackground';
+import { parseBlockBackgroundMarker, parseHexHeadingBackgroundMarker } from './blockBackground';
+import { parseEmptyPlaceholderInline } from './emptyParagraphMarkers';
 import {
   classifyDetailsHtmlBlock,
   inspectToggleMarkup,
@@ -150,6 +162,13 @@ const TASK_PREFIX = /^\[([ \u00a0xX]?)\](?:\s+|$)/;
 // obsidian callouts and github alerts: > [!type]+ optional title
 const CALLOUT = /^\[!([A-Za-z][\w-]{0,30})(?:\|([^\]\n]{0,80}))?\]([+-]?)[ \t]*/;
 const WIKI = /^(!?)\[\[([^[\]\n]{0,400}?)\]\]/;
+
+function markdownColor(hex: string, palette: Record<ColorName, string>): EditorColorValue | null {
+  const custom = validHexColor(hex);
+  if (!custom) return nearestColor(hex, palette);
+  const preset = Object.entries(palette).find(([, value]) => value.toLowerCase() === custom)?.[0];
+  return preset ? (preset as ColorName) : custom;
+}
 
 interface TableCellSourceMap {
   normalizedStart: number;
@@ -420,6 +439,34 @@ function emptyLine(paragraph: DocNode): void {
   if (paragraph.content?.length === 1 && paragraph.content[0]!.type === 'hardBreak') paragraph.content = [];
 }
 
+function takeTrailingInlineComment(
+  children: Token[],
+  matches: (value: string) => string | null,
+): string | null {
+  const trailingHardBreak = children.at(-1)?.type === 'hardbreak' ? children.at(-1)! : null;
+  let end = children.length - (trailingHardBreak ? 1 : 0);
+  while (end > 0 && children[end - 1]?.type === 'text' && !children[end - 1]!.content.trim()) end--;
+  const commentIndex = end - 1;
+  const comment = children[commentIndex];
+  if (comment?.type !== 'html_inline') return null;
+  const value = matches(comment.content.trim());
+  if (!value) return null;
+  if (trailingHardBreak) children.pop();
+  children.splice(commentIndex);
+  if (trailingHardBreak) children.push(trailingHardBreak);
+  const before = children[commentIndex - 1];
+  if (before?.type === 'text') before.content = before.content.replace(/\s+$/, '');
+  return value;
+}
+
+function removeEmptyPlaceholderComments(children: Token[], commentIndexes: number[]): void {
+  const comments = new Set(commentIndexes);
+  const kept = children.filter(
+    (child, index) => !comments.has(index) && (child.type !== 'text' || child.content.trim().length > 0),
+  );
+  children.splice(0, children.length, ...kept);
+}
+
 function takeBlockId(paragraph: DocNode): void {
   const last = paragraph.content?.[paragraph.content.length - 1];
   if (paragraph.type !== 'paragraph' || last?.type !== 'text' || !last.text) return;
@@ -521,8 +568,8 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         close();
         break;
       case 'paragraph_close':
-        emptyLine(top());
         takeBlockId(top());
+        emptyLine(top());
         close();
         break;
       case 'heading_close':
@@ -536,22 +583,55 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         break;
       case 'inline': {
         const cell = stack[stack.length - 2];
-        // a list item with a background of its own ends its first line with the comment for it
-        if (cell?.type === 'listItem' && (cell.content ?? []).length === 1) {
-          const children = token.children ?? [];
-          const last = children[children.length - 1];
-          const color =
-            last?.type === 'html_inline' ? BACKGROUND_PATTERN.exec(last.content.trim())?.[1] : null;
-          if (color && (COLORS as readonly string[]).includes(color)) {
-            cell.attrs = { ...cell.attrs, backgroundColor: color };
-            children.pop();
-            const before = children[children.length - 1];
-            if (before?.type === 'text') before.content = before.content.replace(/\s+$/, '');
+        const children = token.children ?? [];
+        const listParagraph = cell?.type === 'listItem' && top().type === 'paragraph';
+        const listParagraphIsFirst = listParagraph && cell.content?.[0] === top();
+        const emptyPlaceholder = parseEmptyPlaceholderInline(children, {
+          allowOfficialBackground: !listParagraph || listParagraphIsFirst,
+        });
+        // List item and paragraph backgrounds have different marker owners. The item marker is
+        // confined to its first direct paragraph; a morrow marker always belongs to that paragraph.
+        if (listParagraph) {
+          const paragraph = top();
+          if (emptyPlaceholder) {
+            if (listParagraphIsFirst && emptyPlaceholder.officialBackground) {
+              cell.attrs = { ...cell.attrs, backgroundColor: emptyPlaceholder.officialBackground };
+            }
+            if (emptyPlaceholder.paragraphBackground) {
+              paragraph.attrs = { ...paragraph.attrs, backgroundColor: emptyPlaceholder.paragraphBackground };
+            }
+            if (emptyPlaceholder.align) paragraph.attrs = { ...paragraph.attrs, align: emptyPlaceholder.align };
+            if (emptyPlaceholder.embedTitle === false) paragraph.attrs = { ...paragraph.attrs, embedTitle: false };
+            removeEmptyPlaceholderComments(children, emptyPlaceholder.commentIndexes);
+          } else {
+            if (listParagraphIsFirst) {
+              const itemColor = takeTrailingInlineComment(children, (comment) => {
+                const named = BACKGROUND_PATTERN.exec(comment)?.[1];
+                if (named && (COLORS as readonly string[]).includes(named)) return named;
+                const hex = BACKGROUND_HEX_PATTERN.exec(comment)?.[1];
+                return validEditorColor(hex);
+              });
+              if (itemColor) cell.attrs = { ...cell.attrs, backgroundColor: itemColor };
+            }
+
+            const paragraphColor = takeTrailingInlineComment(children, parseBlockBackgroundMarker);
+            if (paragraphColor) paragraph.attrs = { ...paragraph.attrs, backgroundColor: paragraphColor };
           }
+        } else if (top().type === 'paragraph' && emptyPlaceholder) {
+          const paragraph = top();
+          if (emptyPlaceholder.officialBackground) {
+            paragraph.attrs = { ...paragraph.attrs, backgroundColor: emptyPlaceholder.officialBackground };
+          }
+          if (emptyPlaceholder.paragraphBackground) {
+            paragraph.attrs = { ...paragraph.attrs, backgroundColor: emptyPlaceholder.paragraphBackground };
+          }
+          if (emptyPlaceholder.align) paragraph.attrs = { ...paragraph.attrs, align: emptyPlaceholder.align };
+          if (emptyPlaceholder.embedTitle === false) paragraph.attrs = { ...paragraph.attrs, embedTitle: false };
+          removeEmptyPlaceholderComments(children, emptyPlaceholder.commentIndexes);
         }
         if (cell && (cell.type === 'tableCell' || cell.type === 'tableHeader'))
-          cellInline(token.children ?? [], options, cell, top());
-        else (top().content ??= []).push(...inlineNodes(token.children ?? [], options));
+          cellInline(children, options, cell, top());
+        else (top().content ??= []).push(...inlineNodes(children, options));
         break;
       }
       case 'fence':
@@ -597,7 +677,7 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
             break;
           }
           {
-            const color = parseHexHeadingBackgroundMarker(token.content.trim());
+            const color = parseBlockBackgroundMarker(token.content.trim());
             if (color) {
               note({ backgroundColor: color });
               break;
@@ -1563,11 +1643,11 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
       case 'html_inline': {
         const tag = token.content.trim().toLowerCase();
         const styled =
-          /^<(span|mark)\s+style\s*=\s*["']\s*(color|background(?:-color)?)\s*:\s*(#[0-9a-f]{3,6})\s*;?\s*["']\s*>$/.exec(
+          /^<(span|mark)\s+style\s*=\s*["']\s*(color|background(?:-color)?)\s*:\s*(#[0-9a-f]{3}(?:[0-9a-f]{3})?)\s*;?\s*["']\s*>$/.exec(
             tag,
           );
         const color = styled
-          ? nearestColor(styled[3]!, styled[2] === 'color' ? TEXT_HEX : BACKGROUND_HEX)
+          ? markdownColor(styled[3]!, styled[2] === 'color' ? TEXT_HEX : BACKGROUND_HEX)
           : null;
         if (styled && color && styled[1] === 'span' && styled[2] === 'color')
           marks.push({ type: 'textColor', attrs: { color } });
@@ -1906,7 +1986,7 @@ function splitTaskLists(node: DocNode): DocNode[] {
     const type = task ? 'taskList' : 'bulletList';
     const last = groups[groups.length - 1];
     if (last?.type === type) last.content!.push(task ?? item);
-    else groups.push({ type, content: [task ?? item] });
+    else groups.push({ type, ...(node.attrs ? { attrs: { ...node.attrs } } : {}), content: [task ?? item] });
   }
   return groups;
 }
@@ -1922,8 +2002,8 @@ function toTaskItem(item: DocNode): DocNode | null {
   return {
     type: 'taskItem',
     attrs: {
+      ...item.attrs,
       checked: /x/i.test(match[1]!),
-      ...(item.attrs?.backgroundColor ? { backgroundColor: item.attrs.backgroundColor } : {}),
     },
     content: [{ ...first, content: inline }, ...(item.content ?? []).slice(1)],
   };

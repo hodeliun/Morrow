@@ -13,6 +13,7 @@ import { FilePreviewDialog } from './FilePreviewDialog';
 import { EmojiPicker } from './EmojiPicker';
 import { EncryptDialog } from './EncryptDialog';
 import { HistoryDialog } from './HistoryDialog';
+import { HexColorDialog } from './HexColorDialog';
 import { MathDialog } from './MathDialog';
 import { NoteStyleDialog } from './NoteStyleDialog';
 import { NoteStyleBatchDialog } from './NoteStyleBatchDialog';
@@ -113,6 +114,15 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <NoteStyleDialog />;
     case 'noteStyleBatch':
       return <NoteStyleBatchDialog />;
+    case 'hexColor':
+      return (
+        <HexColorDialog
+          title={dialog.title}
+          value={dialog.value}
+          onSave={dialog.onSave}
+          onCancel={dialog.onCancel}
+        />
+      );
     case 'emoji':
       return <EmojiPicker title={dialog.title} current={dialog.current} onPick={dialog.onPick} />;
     case 'source':

@@ -835,11 +835,159 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     ).toMatch(/inline HTML/i);
   });
 
-  it('allows only reversible HEX heading markers owned by a heading', () => {
-    expect(findUnrepresentablePageContent('<!-- morrow:block-background:#112233 -->\n\n## Colored heading\n')).toBeNull();
-    expect(
-      findUnrepresentablePageContent('<!-- morrow:block-background:#112233 -->\n\nColored paragraph\n'),
-    ).toMatch(/block marker/i);
+  it('allows reversible HEX background markers on representable block owners', () => {
+    const customColumn = columnLayout(2).replace(
+      'Column 1 ^column-1',
+      '<!-- morrow:block-background:#124abc -->\n<!-- align: center -->\n## Colored column heading',
+    );
+    const representable = [
+      '<!-- morrow:block-background:#112233 -->\n\nColored paragraph\n',
+      '<!-- morrow:block-background:#124abc -->\n<!-- align: center -->\n## Colored heading\n',
+      '<!-- morrow:block-background:#f0a5d2 -->\n- Colored list\n',
+      '<!-- morrow:block-background:#c8eaf4 -->\n> Colored quote\n',
+      '> <!-- morrow:block-background:#1a2b3c -->\n> Colored quote paragraph\n',
+      '- Item text <!-- morrow:block-background:#124abc -->\n',
+      '<br> <!-- morrow:block-background:#112233 -->\n',
+      '<br/> <!-- morrow:block-background:blue -->\n\nFollowing paragraph.\n',
+      '- <br> <!-- morrow:block-background:blue --> <!-- background: green -->\n- Keep\n',
+      '3. <br> <!-- morrow:block-background:#124abc --> <!-- background: yellow -->\n4. Keep\n',
+      '- [ ] <br> <!-- morrow:block-background:purple --> <!-- background: orange -->\n- [x] Keep\n',
+      '<!-- morrow:block-background:#c8eaf4 -->\n- <br> <!-- morrow:block-background:blue --> <!-- background: green -->\n- Keep\n',
+      '- Parent\n\n  - <br> <!-- morrow:block-background:#f0a5d2 --> <!-- background: red -->\n  - Keep\n',
+      customColumn,
+    ];
+
+    for (const source of representable) {
+      expect(findUnrepresentablePageContent(source), source).toBeNull();
+      const parsed = markdownToDoc(source);
+      const serialized = docToMarkdown(parsed);
+      expect(findUnrepresentablePageContent(serialized), serialized).toBeNull();
+      expect(markdownToDoc(serialized)).toEqual(parsed);
+    }
+  });
+
+  it('accepts exact legacy palette markers and separate paragraph/list item colours', () => {
+    const legacy = '<!-- morrow:block-background:blue -->\nBlue paragraph\n';
+    const legacyBesideOfficialPalette =
+      '<!-- background: blue -->\nOfficial blue paragraph\n\n<!-- morrow:block-background:blue -->\nLegacy blue paragraph\n';
+    const legacyHeading = '<!-- morrow:block-background:green -->\n## Green heading\n';
+    const legacyQuote = '<!-- morrow:block-background:red -->\n> Red quote\n';
+    const separateListOwners =
+      '- Target <!-- morrow:block-background:#124abc --> <!-- background: green -->\n' +
+      '- Neighbor\n' +
+      '- Named target <!-- morrow:block-background:blue --> <!-- background: green -->\n' +
+      '- Named neighbor\n';
+
+    for (const source of [
+      legacy,
+      legacyBesideOfficialPalette,
+      legacyHeading,
+      legacyQuote,
+      separateListOwners,
+    ]) {
+      expect(findUnrepresentablePageContent(source), source).toBeNull();
+      const parsed = markdownToDoc(source);
+      const saved = docToMarkdown(parsed);
+      expect(findUnrepresentablePageContent(saved), saved).toBeNull();
+      expect(markdownToDoc(saved)).toEqual(parsed);
+    }
+
+    expect(markdownToDoc(legacy).content?.[0]?.attrs?.backgroundColor).toBe('blue');
+    expect(markdownToDoc(legacyHeading).content?.[0]?.attrs?.backgroundColor).toBe('green');
+    expect(markdownToDoc(legacyQuote).content?.[0]?.attrs?.backgroundColor).toBe('red');
+    const target = markdownToDoc(separateListOwners).content?.[0]?.content?.[0];
+    expect(target?.attrs?.backgroundColor).toBe('green');
+    expect(target?.content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+    const namedTarget = markdownToDoc(separateListOwners).content?.[0]?.content?.[2];
+    expect(namedTarget?.attrs?.backgroundColor).toBe('green');
+    expect(namedTarget?.content?.[0]?.attrs?.backgroundColor).toBe('blue');
+  });
+
+  it('round trips empty paragraph metadata when comments arrive in a different supported order', () => {
+    const source = '<br> ^standalone-empty <!-- align: center --> <!-- embed: no title --> <!-- morrow:block-background:#124abc -->\n';
+    expect(findUnrepresentablePageContent(source)).toBeNull();
+    const parsed = markdownToDoc(source);
+    expect(parsed.content?.[0]?.attrs).toMatchObject({
+      blockId: 'standalone-empty',
+      align: 'center',
+      embedTitle: false,
+      backgroundColor: '#124abc',
+    });
+    const saved = docToMarkdown(parsed);
+    expect(saved).toContain(
+      '<br> ^standalone-empty <!-- embed: no title --> <!-- align: center --> <!-- morrow:block-background:#124abc -->',
+    );
+    expect(findUnrepresentablePageContent(saved)).toBeNull();
+    expect(docToMarkdown(markdownToDoc(saved))).toBe(saved);
+  });
+
+  it('protects malformed, stacked, opaque, table-cell, and unsupported HEX background markers', () => {
+    const protectedSources = [
+      '<!-- morrow:block-background:#123 -->\n## Short HEX\n',
+      '<!-- morrow:block-background:#12GG33 -->\n## Invalid HEX\n',
+      '<!-- morrow:block-background:#112233 -->\n<!-- morrow:block-background:#112233 -->\n## Stacked\n',
+      '<!-- morrow:block-background:#112233 -->\n<!-- morrow:block-background:#445566 -->\nBody\n',
+      '<!-- morrow:block-background:blue -->\n<!-- morrow:block-background:green -->\nParagraph\n',
+      '<!-- morrow:block-background:beige -->\nUnsupported palette\n',
+      '<!-- morrow:block-background:Blue -->\nCase-changed palette\n',
+      'Inline <!-- morrow:block-background:#112233 --> marker\n',
+      '- Item <!-- morrow:block-background:#112233 --> <!-- background: #124abc --> <!-- background: #f0a5d2 -->\n',
+      '<!-- morrow:block-background:#112233 -->\n<!-- align: CENTER -->\n## Invalid alignment stack\n',
+      '<div>\n<!-- morrow:block-background:#112233 -->\n\nOpaque body\n</div>\n',
+      '<div>\n<!-- morrow:block-background:blue -->\n\nOpaque body\n</div>\n',
+      '<!-- morrow:block-background:#112233 -->\n```text\nCode\n```\n',
+      '<!-- morrow:block-background:#112233 -->\n<details open>\n<summary>Toggle</summary>\n\nBody\n</details>\n',
+      '<br> <!-- morrow:block-background:#12GG33 -->\n',
+      '<br> <!-- morrow:block-background:beige -->\n',
+      '<br> <!-- morrow:block-background:blue --> <!-- morrow:block-background:green -->\n',
+      '<br> <!-- morrow:block-background:blue --> opaque\n',
+      '| Column | Neighbor |\n| --- | --- |\n| <br> <!-- morrow:block-background:#124abc --> | Keep |\n',
+      '| <br> <!-- morrow:block-background:#124abc --> | H2 |\n| --- | --- |\n| Data | Keep |\n',
+      '- <br> <!-- morrow:block-background:blue --> <!-- background: green --> <!-- background: red -->\n',
+      '- <br> <!-- morrow:block-background:blue --> <!-- background: beige -->\n',
+      '- [ ] <br> <!-- align: center --> <!-- embed: no title --> <!-- morrow:block-background:#124abc --> <!-- background: green -->\n- [x] Keep\n',
+      '- [ ] <br> ^task-empty <!-- morrow:block-background:#124abc --> <!-- background: green -->\n- [x] Keep\n',
+      '<div>\n<br> <!-- morrow:block-background:blue -->\n</div>\n',
+    ];
+
+    for (const source of protectedSources) {
+      const reason = findUnrepresentablePageContent(source);
+      expect(reason, source).toMatch(/block marker/i);
+    }
+
+    expect(findUnrepresentablePageContent('| `<!-- morrow:block-background:#124abc -->` | Keep |\n| --- | --- |\n')).toBeNull();
+    expect(findUnrepresentablePageContent('```html\n<!-- morrow:block-background:#124abc -->\n```\n')).toBeNull();
+
+    const taskWithHardBreak = '- [ ] First<br>Continuation <!-- morrow:block-background:#124abc -->\n';
+    expect(findUnrepresentablePageContent(taskWithHardBreak)).toBeNull();
+    const parsedTask = markdownToDoc(taskWithHardBreak);
+    const savedTask = docToMarkdown(parsedTask);
+    expect(savedTask).toContain('Continuation <!-- morrow:block-background:#124abc -->');
+    expect(markdownToDoc(savedTask)).toEqual(parsedTask);
+  });
+
+  it('protects empty list placeholders outside the single-break wire shape', () => {
+    const cases = [
+      { name: 'bullet', first: '- ', next: '- Neighbor' },
+      { name: 'ordered', first: '1. ', next: '2. Neighbor' },
+      { name: 'task', first: '- [ ] ', next: '- [x] Neighbor' },
+    ];
+    for (const item of cases) {
+      for (const breakCount of [0, 1, 2, 3]) {
+        const breaks = Array.from({ length: breakCount }, () => '<br>').join(' ');
+        const source = `${item.first}${breaks} <!-- morrow:block-background:#124abc --> <!-- background: green -->\n${item.next}\n`;
+        const reason = findUnrepresentablePageContent(source);
+        if (breakCount !== 1) {
+          expect(reason, `${item.name} with ${breakCount} breaks`).not.toBeNull();
+          continue;
+        }
+        expect(reason, `${item.name} with ${breakCount} breaks`).toBeNull();
+        const saved = docToMarkdown(markdownToDoc(source));
+        expect(findUnrepresentablePageContent(saved), saved).toBeNull();
+        expect(docToMarkdown(markdownToDoc(saved))).toBe(saved);
+      }
+    }
+    expect(findUnrepresentablePageContent('- <br><br>\n- Keep\n')).toMatch(/empty paragraph/i);
   });
 
   it('accepts the published styled Markdown toggle wire and rejects indirect or unknown markup', () => {

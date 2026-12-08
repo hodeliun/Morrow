@@ -593,14 +593,107 @@
   align-items: center;
   gap: 6px 10px;
   padding: 6px 8px;
+  min-width: 0;
+  max-width: min(90vw, 420px);
 }
 .color-panel-label {
   font-size: var(--text-xs);
   color: var(--text-faint);
 }
+.hex-color-dialog {
+  display: grid;
+  gap: 8px;
+}
+.hex-color-field {
+  display: grid;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.hex-color-inputs {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.hex-color-inputs input[type='color'] {
+  box-sizing: border-box;
+  width: 36px;
+  height: 36px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.hex-color-inputs .text-input {
+  width: 100%;
+  font-family: var(--font-mono);
+}
 .color-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
+}
+.color-custom-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.color-custom-control.is-disabled {
+  opacity: 0.5;
+}
+.color-custom-picker {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: white;
+  background: conic-gradient(#f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  cursor: pointer;
+}
+.color-custom-picker svg {
+  filter: drop-shadow(0 1px 1px rgb(0 0 0 / 65%));
+  pointer-events: none;
+}
+.color-custom-picker input[type='color'] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.color-custom-picker:focus-within,
+.color-custom-control.is-active .color-custom-picker {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.color-hex-input {
+  box-sizing: border-box;
+  width: 82px;
+  height: 24px;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font: 10px var(--font-mono);
+}
+.color-hex-input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.color-hex-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.color-custom-control.is-disabled .color-hex-input {
+  cursor: not-allowed;
 }
 .color-dot {
   width: 24px;

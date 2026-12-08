@@ -1,6 +1,6 @@
 import { REPEAT_MARK } from '../repeat';
-import { BACKGROUND_HEX, COLORS, TEXT_HEX } from '../model';
-import type { ColorName, DocMark, DocNode, PageId } from '../model';
+import { BACKGROUND_HEX, TEXT_HEX, validEditorColor } from '../model';
+import type { ColorName, DocMark, DocNode, EditorColorValue, PageId } from '../model';
 import { encodePolarisDadosViewMarker, polarisDadosViewDocIssue } from '../polarisDadosView';
 import { scanMarkdownDestination } from './markdownLinkDestination';
 import { parseLegacyColumnWidths } from '../columnWidths';
@@ -8,8 +8,9 @@ import { imageWidthPercent } from '../imageSizing';
 import { imageMarkerComment, imageMarkerFromMetadata, legacyImageMarkerHasWidth } from './imageMarker';
 import { encodeInlineFormulaAttrs } from '../inlineFormula';
 import { validPageIcon } from '../icons';
-import { formatHexHeadingBackgroundMarker } from './blockBackground';
+import { formatBlockBackgroundMarker, formatHexHeadingBackgroundMarker } from './blockBackground';
 import { formatToggleBoundaryMarker } from './toggleBoundary';
+import { hasUnrepresentableEmptyParagraph } from './emptyParagraphRepresentability';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
@@ -22,9 +23,18 @@ export interface SerializeOptions {
   filePath?: (fileId: string) => string | null;
 }
 
+export class UnrepresentableMarkdownError extends TypeError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnrepresentableMarkdownError';
+  }
+}
+
 const MARK_ORDER = ['link', 'bold', 'italic', 'strike', 'underline', 'highlight', 'textColor'];
-const hexOf = (palette: Record<ColorName, string>, mark: DocMark) =>
-  typeof mark.attrs?.color === 'string' ? (palette[mark.attrs.color as ColorName] ?? null) : null;
+const hexOf = (palette: Record<ColorName, string>, mark: DocMark): string | null => {
+  const color = validEditorColor(mark.attrs?.color);
+  return color ? (color.startsWith('#') ? color : palette[color as ColorName]) : null;
+};
 const MARK_OPEN: Record<string, (mark: DocMark) => string> = {
   link: () => '[',
   bold: () => '**',
@@ -62,7 +72,58 @@ export function pageToMarkdown(title: string, doc: DocNode, options: SerializeOp
 }
 
 const isEmptyParagraph = (node: DocNode | undefined) =>
-  node?.type === 'paragraph' && !(node.content ?? []).length;
+  node?.type === 'paragraph' &&
+  ((node.content ?? []).length === 0 ||
+    ((node.content ?? []).length === 1 &&
+      (node.content![0]!.type === 'hardBreak' ||
+        (node.content![0]!.type === 'text' && !(node.content![0]!.text ?? '')))));
+
+function isBareEmptyParagraph(node: DocNode | undefined): boolean {
+  if (!isEmptyParagraph(node)) return false;
+  return !Object.entries(node?.attrs ?? {}).some(([key, value]) => {
+    if (value === undefined || value === null) return false;
+    if (key === 'align' && value === 'left') return false;
+    if (key === 'embedTitle' && value === true) return false;
+    return true;
+  });
+}
+
+function emptyParagraphComments(node: DocNode): string[] {
+  if (!isEmptyParagraph(node)) return [];
+  const attrs = node.attrs ?? {};
+  const background = attrs.backgroundColor == null ? null : blockBackground(node);
+  if (attrs.backgroundColor != null && !background) {
+    throw new TypeError('Paragraph backgrounds require a palette color or six-digit HEX value.');
+  }
+  if (attrs.align != null && !['left', 'center', 'right', 'justify'].includes(String(attrs.align))) {
+    throw new TypeError('Paragraph alignment is invalid.');
+  }
+  if (attrs.embedTitle != null && typeof attrs.embedTitle !== 'boolean') {
+    throw new TypeError('Paragraph embed title state is invalid.');
+  }
+  if (
+    attrs.blockId != null &&
+    (typeof attrs.blockId !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(attrs.blockId))
+  ) {
+    throw new TypeError('Paragraph anchors require a valid block id.');
+  }
+  for (const [key, value] of Object.entries(attrs)) {
+    if (
+      !['backgroundColor', 'align', 'blockId', 'embedTitle'].includes(key) &&
+      value !== undefined &&
+      value !== null
+    ) {
+      throw new TypeError(`Empty paragraphs cannot preserve the ${key} attribute.`);
+    }
+  }
+  return [
+    ...(attrs.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
+    ...(attrs.align === 'center' || attrs.align === 'right' || attrs.align === 'justify'
+      ? [ALIGN_COMMENT(String(attrs.align))]
+      : []),
+    ...(background ? [formatBlockBackgroundMarker(background)!] : []),
+  ];
+}
 
 const isEmptyListParagraph = (node: DocNode | undefined) =>
   node?.type === 'paragraph' &&
@@ -74,14 +135,22 @@ const isEmptyListParagraph = (node: DocNode | undefined) =>
 // blank lines would all fold into one. empty lines at the very end are left out
 function blocks(nodes: DocNode[], options: SerializeOptions): string {
   let last = nodes.length - 1;
-  while (last >= 0 && isEmptyParagraph(nodes[last])) last--;
+  while (last >= 0 && isBareEmptyParagraph(nodes[last])) last--;
   const parts: string[] = [];
   for (const node of nodes.slice(0, last + 1)) {
-    const text = isEmptyParagraph(node) ? '<br>' : block(node, options);
+    const text = block(node, options);
     if (text === null) continue;
+    if (node.type === 'paragraph' && isEmptyParagraph(node)) {
+      parts.push(appendTrailingInlineComments(text, emptyParagraphComments(node)));
+      continue;
+    }
     const background = blockBackground(node);
     const headingBackgroundMarker =
       node.type === 'heading' ? formatHexHeadingBackgroundMarker(node.attrs?.backgroundColor) : null;
+    const blockBackgroundMarker =
+      node.type !== 'heading' && background?.startsWith('#')
+        ? formatHexHeadingBackgroundMarker(background)
+        : null;
     const toggleBoundaryMarker =
       node.type === 'heading' ? formatToggleBoundaryMarker(node.attrs?.toggleBoundary) : null;
     if (node.type === 'heading' && node.attrs?.backgroundColor != null && !background && !headingBackgroundMarker) {
@@ -96,8 +165,9 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
         : undefined;
     const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption.trim() : '';
     const notes = [
-      ...(background ? [BACKGROUND_COMMENT(background)] : []),
+      ...(background && !background.startsWith('#') ? [BACKGROUND_COMMENT(background as ColorName)] : []),
       ...(headingBackgroundMarker ? [headingBackgroundMarker] : []),
+      ...(blockBackgroundMarker ? [blockBackgroundMarker] : []),
       ...(toggleBoundaryMarker ? [toggleBoundaryMarker] : []),
       ...(node.type === 'orderedList' && node.attrs?.type === 'a' ? [LETTERS_COMMENT] : []),
       ...(node.type === 'paragraph' && node.attrs?.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
@@ -130,7 +200,13 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
 function block(node: DocNode, options: SerializeOptions): string | null {
   switch (node.type) {
     case 'paragraph': {
-      const text = escapeLineStart(inline(node.content ?? [], options));
+      if (hasUnrepresentableEmptyParagraph(node)) {
+        throw new UnrepresentableMarkdownError(
+          'Empty paragraphs with multiple line breaks or whitespace cannot be safely serialized.',
+        );
+      }
+      if (isEmptyParagraph(node)) emptyParagraphComments(node);
+      const text = isEmptyParagraph(node) ? '<br>' : escapeLineStart(inline(node.content ?? [], options));
       const id = node.attrs?.blockId;
       return typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id) && text ? `${text} ^${id}` : text;
     }
@@ -285,33 +361,76 @@ function listItems(
   marker: (index: number, item: DocNode) => string,
   options: SerializeOptions,
 ): string {
+  const listHasBackground = list.attrs?.backgroundColor != null;
   return (list.content ?? [])
     .map((item, index) => {
       const bullet = marker(index, item);
       let children = item.content ?? [];
       const parts: string[] = [];
+      const background = blockBackground(item);
+      if (hasUnrepresentableEmptyParagraph(item, listHasBackground)) {
+        throw new UnrepresentableMarkdownError(
+          'List backgrounds cannot be saved with empty paragraphs containing multiple line breaks or whitespace.',
+        );
+      }
+      let firstItemBackgroundOwned = false;
+      const itemBackgroundMarker = background
+        ? background.startsWith('#')
+          ? BACKGROUND_HEX_COMMENT(background)
+          : BACKGROUND_COMMENT(background as ColorName)
+        : null;
       if (children[0]?.type === 'polarisDadosView') {
         throw new TypeError('A Polaris Dados view cannot be the first block in a list item.');
       }
-      if (isEmptyListParagraph(children[0]) && children[1]?.type === 'polarisDadosView') {
-        parts.push('<br>');
+      if (
+        isEmptyListParagraph(children[0]) &&
+        isBareEmptyParagraph(children[0]) &&
+        children[1]?.type === 'polarisDadosView'
+      ) {
+        parts.push(appendTrailingInlineComments('<br>', itemBackgroundMarker ? [itemBackgroundMarker] : []));
+        firstItemBackgroundOwned = true;
         children = children.slice(1);
       }
       // an item that starts empty never leaves a bare - on its line, under text that reads as a heading
       // underline. a picture moves up onto the line, anything else waits under a <br>
-      if (isEmptyParagraph(children[0]) && bullet.trim() === '-') {
+      if (isBareEmptyParagraph(children[0]) && bullet.trim() === '-') {
         if (children[1]?.type === 'image') children = children.slice(1);
         else {
-          parts.push('<br>');
+          parts.push(appendTrailingInlineComments('<br>', itemBackgroundMarker ? [itemBackgroundMarker] : []));
+          firstItemBackgroundOwned = true;
           children = children.slice(1);
         }
       }
-      // an item's own background is a comment at the end of its first line, other apps hide it
-      const background = blockBackground(item);
+      // an item's own background comment follows its first paragraph, separate from paragraph color
+      if (children.length === 0 && parts.length === 0) {
+        parts.push(appendTrailingInlineComments('<br>', itemBackgroundMarker ? [itemBackgroundMarker] : []));
+        firstItemBackgroundOwned = true;
+      }
       children.forEach((child, childIndex) => {
         let text = block(child, options) ?? '';
-        if (childIndex === 0 && background && !text.includes('\n'))
-          text = `${text} ${BACKGROUND_COMMENT(background)}`;
+        const childBackground = child.type === 'paragraph' ? blockBackground(child) : null;
+        const childBackgroundMarker = childBackground ? formatBlockBackgroundMarker(childBackground) : null;
+        const paragraphComments =
+          child.type === 'paragraph'
+            ? isEmptyParagraph(child)
+              ? emptyParagraphComments(child)
+              : childBackgroundMarker
+                ? [childBackgroundMarker]
+                : []
+            : [];
+        const childItemBackgroundMarker = childIndex === 0 && !firstItemBackgroundOwned ? itemBackgroundMarker : null;
+        if (child.type === 'paragraph') {
+          if (childBackgroundMarker && !isEmptyParagraph(child) && childIndex > 0 && text.includes('\n')) {
+            text = `${childBackgroundMarker}\n\n${text}`;
+          } else {
+            const markers = [...paragraphComments, childItemBackgroundMarker].filter(
+              (value): value is string => value !== null,
+            );
+            text = appendTrailingInlineComments(text, markers);
+          }
+        } else if (childItemBackgroundMarker && !text.includes('\n')) {
+          text = appendTrailingInlineComments(text, [childItemBackgroundMarker]);
+        }
         if (childIndex === 0 && parts.length === 0) parts.push(text);
         else parts.push((isList(child) ? '\n' : '\n\n') + text);
       });
@@ -326,6 +445,14 @@ function listItems(
       );
     })
     .join('\n');
+}
+
+function appendTrailingInlineComments(text: string, comments: string[]): string {
+  if (comments.length === 0) return text;
+  const hardBreak = text.endsWith('\\\n');
+  const content = hardBreak ? text.slice(0, -2) : text;
+  const separator = content && !/\s$/.test(content) ? ' ' : '';
+  return `${content}${separator}${comments.join(' ')}${hardBreak ? '\\\n' : ''}`;
 }
 
 function isList(node: DocNode): boolean {
@@ -398,6 +525,8 @@ export const COLUMN_WIDTHS_PATTERN = /^<!--\s*column-widths:\s*([\d ]+?)\s*-->$/
 // a block's background colour is a comment on the line above it, other apps hide it and show the block as is
 export const BACKGROUND_COMMENT = (color: ColorName) => `<!-- background: ${color} -->`;
 export const BACKGROUND_PATTERN = /^<!--\s*background:\s*([a-z]+)\s*-->$/;
+export const BACKGROUND_HEX_COMMENT = (color: string) => `<!-- background: ${color.toLowerCase()} -->`;
+export const BACKGROUND_HEX_PATTERN = /^<!--\s*background:\s*(#[\da-f]{6})\s*-->$/i;
 // a picture set to one side of the page, a comment above it like the background
 export const ALIGN_COMMENT = (side: string) => `<!-- align: ${side} -->`;
 export const ALIGN_PATTERN = /^<!--\s*align:\s*(left|right|center|justify)\s*-->$/;
@@ -417,11 +546,8 @@ export const PREVIEW_COMMENT = '<!-- preview -->';
 // a numbered list counted a, b, c. markdown only has numbers, so other apps show it numbered
 export const LETTERS_COMMENT = '<!-- letters -->';
 
-export function blockBackground(node: DocNode): ColorName | null {
-  const color = node.attrs?.backgroundColor;
-  return typeof color === 'string' && (COLORS as readonly string[]).includes(color)
-    ? (color as ColorName)
-    : null;
+export function blockBackground(node: DocNode): EditorColorValue | null {
+  return validEditorColor(node.attrs?.backgroundColor);
 }
 
 // a table row is one line of markdown, so what sits in a cell is written on that line: text, pictures as

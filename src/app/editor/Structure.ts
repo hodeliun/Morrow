@@ -73,6 +73,15 @@ function roundTripsBlockAnchor(block: PMNode, id: string): boolean {
   }
 }
 
+function hasMeaningfulAnchorContent(block: PMNode): boolean {
+  let meaningful = false;
+  block.forEach((child) => {
+    if (child.isText) meaningful ||= Boolean(child.text?.trim());
+    else if (child.type.name !== 'hardBreak' && (child.isAtom || child.textContent.trim())) meaningful = true;
+  });
+  return meaningful;
+}
+
 export function columnAnchorPlacement(
   block: PMNode,
   fromOffset: number,
@@ -93,8 +102,15 @@ export function columnAnchorPlacement(
 
   const prefix = block.copy(block.content.cut(0, fromOffset));
   const suffix = block.copy(block.content.cut(toOffset));
-  if (roundTripsBlockAnchor(prefix, id)) return 'prefix';
-  if (roundTripsBlockAnchor(suffix, id)) return 'suffix';
+  const prefixHasContent = hasMeaningfulAnchorContent(prefix);
+  const suffixHasContent = hasMeaningfulAnchorContent(suffix);
+  if (prefixHasContent && suffixHasContent) {
+    if (roundTripsBlockAnchor(prefix, id)) return 'prefix';
+    if (roundTripsBlockAnchor(suffix, id)) return 'suffix';
+    return 'reject';
+  }
+  if (suffixHasContent && roundTripsBlockAnchor(suffix, id)) return 'suffix';
+  if (prefixHasContent && roundTripsBlockAnchor(prefix, id)) return 'prefix';
   return 'reject';
 }
 

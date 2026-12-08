@@ -10,7 +10,7 @@ import {
   markdownToDoc,
   parseWikiLink,
 } from '../core/markdown/parse';
-import { docToMarkdown, retargetMarkdownHref } from '../core/markdown/serialize';
+import { docToMarkdown, retargetMarkdownHref, UnrepresentableMarkdownError } from '../core/markdown/serialize';
 import { displayTitle, emptyDoc, isCalculatedProperty, newPageMeta } from '../core/model';
 import type {
   DatabaseDef,
@@ -2173,20 +2173,27 @@ export class VaultRepository implements WorkspaceRepository {
         source = { ...source, body };
       }
     } else {
-      body = docToMarkdown(doc, {
-        linkTarget: (pageId) => targets.get(pageId) ?? null,
-        markdownLinkTarget: (pageId, href) => {
-          const targetPath = markdownPageTargetPath(pageId, href, dir, layout, resolveCurrent);
-          const hrefPath = markdownHrefPath(href)?.path;
-          const pendingTargetId = hrefPath ? pendingTargets.markdown.get(hrefPath) : undefined;
-          if (targetPath && (movedPages.has(id) || movedPages.has(pageId) || pendingTargetId === pageId))
-            rememberLinkRetarget(pageId, 'markdown', href);
-          return targetPath;
-        },
-        titleOf: (pageId) => (state.pages[pageId] ? displayTitle(state.pages[pageId]) : null),
-        filePath: (fileId) =>
-          fileId.includes('/') || fileId.includes('.') ? relativePath(dir, fileAt(fileId)) : null,
-      });
+      try {
+        body = docToMarkdown(doc, {
+          linkTarget: (pageId) => targets.get(pageId) ?? null,
+          markdownLinkTarget: (pageId, href) => {
+            const targetPath = markdownPageTargetPath(pageId, href, dir, layout, resolveCurrent);
+            const hrefPath = markdownHrefPath(href)?.path;
+            const pendingTargetId = hrefPath ? pendingTargets.markdown.get(hrefPath) : undefined;
+            if (targetPath && (movedPages.has(id) || movedPages.has(pageId) || pendingTargetId === pageId))
+              rememberLinkRetarget(pageId, 'markdown', href);
+            return targetPath;
+          },
+          titleOf: (pageId) => (state.pages[pageId] ? displayTitle(state.pages[pageId]) : null),
+          filePath: (fileId) =>
+            fileId.includes('/') || fileId.includes('.') ? relativePath(dir, fileAt(fileId)) : null,
+        });
+      } catch (error) {
+        if (error instanceof UnrepresentableMarkdownError) {
+          throw new WorkspaceWriteError('unrepresentable-markdown', error.message, false);
+        }
+        throw error;
+      }
     }
     if (sourceBody !== null) body = preserveInlineFormulaSource(sourceBody, body);
     const parent = page.parentId ? state.pages[page.parentId] : undefined;

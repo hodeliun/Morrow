@@ -11,6 +11,7 @@ import {
   hasUnrepresentableDatabaseSchema,
 } from '../core/vault/compatibility';
 import { encodeFileIcon } from '../core/icons';
+import type { DocNode } from '../core/model';
 import { splitFrontmatter } from '../core/vault/frontmatter';
 import { readPageText } from '../core/vault/pageFile';
 import type { VaultOp, VaultOpResult } from '../core/vault/plan';
@@ -599,6 +600,511 @@ Outside the section.
       }
     } finally {
       if (!session.isClosed) await session.close();
+    }
+  });
+
+  it('saves and reopens an edited paragraph HEX background without losing anchors, links, or palette colors', async () => {
+    const path = 'Custom Paragraph.md';
+    const source = [
+      'Before the edit.',
+      '',
+      'Editable target paragraph ^colored-paragraph',
+      '',
+      'A neighbor link to [[Other#^other-anchor|other]].',
+      '',
+      '<!-- background: blue -->',
+      'Official palette block.',
+      '',
+      '<!-- morrow:block-background:#1a2b3c -->',
+      '- [ ] Pending task <!-- background: #f0a5d2 -->',
+      '- Simple item <!-- background: green -->',
+      '- [x] Completed task <!-- background: #c8eaf4 -->',
+      '',
+      '<!-- morrow:block-background:#c8eaf4 -->',
+      '3. Ordered first <!-- background: #124abc -->',
+      '4. Ordered second',
+      '',
+      'Keep this neighbor ^after-color-anchor',
+      '',
+    ].join('\n');
+    const { vault, session, pageIds } = await openObservedVault({
+      [path]: source,
+      'Other.md': 'Target anchor ^other-anchor\n',
+    });
+    const originalId = pageIds[path]!;
+    const initialSnapshot = snapshotAllFiles(vault);
+    try {
+      expect(await session.flush()).toBe(true);
+      const id = pageIdAt(session, path);
+      const otherId = pageIdAt(session, 'Other.md');
+      expect(id).toBe(originalId);
+      expect(session.unreadable.has(id)).toBe(false);
+      expect(session.protectedReasons.has(id)).toBe(false);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(initialSnapshot);
+
+      const original = session.getState().docs[id]!;
+      const target = original.content?.find(
+        (node) => node.type === 'paragraph' && node.attrs?.blockId === 'colored-paragraph',
+      );
+      expect(target?.content?.[0]?.text).toBe('Editable target paragraph');
+      const edited = {
+        ...original,
+        content: (original.content ?? []).map((node) =>
+          node === target
+            ? { ...node, attrs: { ...node.attrs, backgroundColor: '#124abc' } }
+            : node,
+        ),
+      };
+      expect(session.execute({ type: 'page.setDoc', id, doc: edited, now: 100 }).ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      const saved = vault.text(path)!;
+      expect(saved).toContain('<!-- morrow:block-background:#124abc -->\nEditable target paragraph ^colored-paragraph');
+      expect(saved).toContain('A neighbor link to [[Other#^other-anchor|other]].');
+      expect(saved).toContain('<!-- background: blue -->\nOfficial palette block.');
+      expect(saved).toContain('<!-- morrow:block-background:#1a2b3c -->\n- [ ] Pending task');
+      expect(saved).toContain('<!-- background: #f0a5d2 -->');
+      expect(saved).toContain('<!-- background: green -->');
+      expect(saved).toContain('<!-- morrow:block-background:#c8eaf4 -->\n3. Ordered first');
+      expect(saved).toContain('Keep this neighbor ^after-color-anchor');
+      expect(findUnrepresentablePageContent(saved)).toBeNull();
+
+      await session.close();
+      const reopenedResult = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+      if (!reopenedResult.ok) throw new Error(reopenedResult.error);
+      const reopened = reopenedResult.value;
+      try {
+        const reopenedId = pageIdAt(reopened, path);
+        expect(reopenedId).toBe(originalId);
+        expect(reopened.unreadable.has(reopenedId)).toBe(false);
+        expect(reopened.protectedReasons.has(reopenedId)).toBe(false);
+        const reopenedDoc = reopened.getState().docs[reopenedId]!;
+        const reopenedTarget = reopenedDoc.content?.find(
+          (node) => node.type === 'paragraph' && node.attrs?.blockId === 'colored-paragraph',
+        );
+        expect(reopenedTarget?.attrs?.backgroundColor).toBe('#124abc');
+        const reopenedLink = reopenedDoc.content?.[2]?.content?.find((node) => node.type === 'pageLink');
+        expect(reopenedLink?.attrs).toMatchObject({
+          id: otherId,
+          anchor: '^other-anchor',
+          alias: 'other',
+        });
+        expect(reopenedDoc.content?.[3]?.attrs?.backgroundColor).toBe('blue');
+        expect(reopenedDoc.content?.slice(4, 7).map((node) => node.type)).toEqual([
+          'taskList',
+          'bulletList',
+          'taskList',
+        ]);
+        expect(reopenedDoc.content?.slice(4, 7).map((node) => node.attrs?.backgroundColor)).toEqual([
+          '#1a2b3c',
+          '#1a2b3c',
+          '#1a2b3c',
+        ]);
+        expect(reopenedDoc.content?.[4]?.content?.[0]?.attrs).toMatchObject({
+          checked: false,
+          backgroundColor: '#f0a5d2',
+        });
+        expect(reopenedDoc.content?.[5]?.content?.[0]?.attrs?.backgroundColor).toBe('green');
+        expect(reopenedDoc.content?.[6]?.content?.[0]?.attrs).toMatchObject({
+          checked: true,
+          backgroundColor: '#c8eaf4',
+        });
+        const reopenedOrdered = reopenedDoc.content?.[7];
+        expect(reopenedOrdered?.type).toBe('orderedList');
+        expect(reopenedOrdered?.attrs).toMatchObject({ start: 3, backgroundColor: '#c8eaf4' });
+        expect(reopenedOrdered?.content).toHaveLength(2);
+        expect(reopenedOrdered?.content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+        expect(reopenedDoc.content?.[8]?.attrs?.blockId).toBe('after-color-anchor');
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      if (!session.isClosed) await session.close();
+    }
+  });
+
+  it('saves and reopens legacy palette markers with separate paragraph and list item backgrounds', async () => {
+    const path = 'Legacy Palette Backgrounds.md';
+    const source = [
+      'Before.',
+      '',
+      '<!-- morrow:block-background:blue -->',
+      'Legacy named paragraph ^blue-background',
+      '',
+      '- Target <!-- morrow:block-background:#124abc --> <!-- background: green -->',
+      '- Neighbor',
+      '- Named target <!-- morrow:block-background:blue --> <!-- background: green -->',
+      '- Named neighbor',
+      '',
+      '- [ ] Task <!-- background: red -->',
+      '',
+      '  <!-- morrow:block-background:#124abc -->',
+      '',
+      '  Later text  ',
+      '  Another line',
+      '',
+      'Keep this neighbor ^after-color-anchor',
+      '',
+    ].join('\n');
+    const { vault, session, pageIds } = await openObservedVault({ [path]: source });
+    const originalId = pageIds[path]!;
+    const initialSnapshot = snapshotAllFiles(vault);
+    try {
+      expect(await session.flush()).toBe(true);
+      const id = pageIdAt(session, path);
+      expect(id).toBe(originalId);
+      expect(session.unreadable.has(id)).toBe(false);
+      expect(session.protectedReasons.has(id)).toBe(false);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(initialSnapshot);
+
+      const original = session.getState().docs[id]!;
+      const legacy = original.content?.[1];
+      const list = original.content?.[2];
+      expect(legacy?.attrs).toMatchObject({ blockId: 'blue-background', backgroundColor: 'blue' });
+      expect(list?.type).toBe('bulletList');
+      expect(list?.content?.[0]?.attrs?.backgroundColor).toBe('green');
+      expect(list?.content?.[0]?.content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+      expect(list?.content?.[1]?.attrs?.backgroundColor).toBeUndefined();
+      expect(list?.content?.[2]?.attrs?.backgroundColor).toBe('green');
+      expect(list?.content?.[2]?.content?.[0]?.attrs?.backgroundColor).toBe('blue');
+      expect(list?.content?.[3]?.attrs?.backgroundColor).toBeUndefined();
+      const taskList = original.content?.[3];
+      expect(taskList?.type).toBe('taskList');
+      expect(taskList?.content?.[0]?.attrs?.backgroundColor).toBe('red');
+      expect(taskList?.content?.[0]?.content?.[1]?.attrs?.backgroundColor).toBe('#124abc');
+      expect(taskList?.content?.[0]?.content?.[1]?.content?.map((node) => node.type)).toEqual([
+        'text',
+        'hardBreak',
+        'text',
+      ]);
+
+      const edited = {
+        ...original,
+        content: (original.content ?? []).map((node) =>
+          node.attrs?.blockId === 'after-color-anchor'
+            ? { ...node, content: [{ type: 'text' as const, text: 'Keep this edited neighbor' }] }
+            : node,
+        ),
+      };
+      expect(session.execute({ type: 'page.setDoc', id, doc: edited, now: 110 }).ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      const saved = vault.text(path)!;
+      expect(saved).toContain('<!-- background: blue -->\nLegacy named paragraph ^blue-background');
+      expect(saved).toContain(
+        '- Target <!-- morrow:block-background:#124abc --> <!-- background: green -->\n- Neighbor',
+      );
+      expect(saved).toContain(
+        '- Named target <!-- morrow:block-background:blue --> <!-- background: green -->\n- Named neighbor',
+      );
+      expect(saved).toContain(
+        '- [ ] Task <!-- background: red -->\n\n  <!-- morrow:block-background:#124abc -->\n\n  Later text\\\n  Another line',
+      );
+      expect(saved).toContain('Keep this edited neighbor ^after-color-anchor');
+      expect(findUnrepresentablePageContent(saved)).toBeNull();
+
+      await session.close();
+      const reopenedResult = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+      if (!reopenedResult.ok) throw new Error(reopenedResult.error);
+      const reopened = reopenedResult.value;
+      try {
+        const reopenedId = pageIdAt(reopened, path);
+        expect(reopenedId).toBe(originalId);
+        expect(reopened.unreadable.has(reopenedId)).toBe(false);
+        expect(reopened.protectedReasons.has(reopenedId)).toBe(false);
+        const reopenedDoc = reopened.getState().docs[reopenedId]!;
+        expect(reopenedDoc.content?.[1]?.attrs).toMatchObject({
+          blockId: 'blue-background',
+          backgroundColor: 'blue',
+        });
+        expect(reopenedDoc.content?.[2]?.content?.[0]?.attrs?.backgroundColor).toBe('green');
+        expect(reopenedDoc.content?.[2]?.content?.[0]?.content?.[0]?.attrs?.backgroundColor).toBe(
+          '#124abc',
+        );
+        expect(reopenedDoc.content?.[2]?.content?.[1]?.attrs?.backgroundColor).toBeUndefined();
+        expect(reopenedDoc.content?.[2]?.content?.[2]?.attrs?.backgroundColor).toBe('green');
+        expect(reopenedDoc.content?.[2]?.content?.[2]?.content?.[0]?.attrs?.backgroundColor).toBe('blue');
+        expect(reopenedDoc.content?.[2]?.content?.[3]?.attrs?.backgroundColor).toBeUndefined();
+        expect(reopenedDoc.content?.[3]?.content?.[0]?.attrs?.backgroundColor).toBe('red');
+        expect(reopenedDoc.content?.[3]?.content?.[0]?.content?.[1]?.attrs?.backgroundColor).toBe(
+          '#124abc',
+        );
+        expect(reopenedDoc.content?.[4]?.attrs?.blockId).toBe('after-color-anchor');
+        expect(reopenedDoc.content?.[4]?.content?.[0]?.text).toBe('Keep this edited neighbor');
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      if (!session.isClosed) await session.close();
+    }
+  });
+
+  it('keeps colored empty list paragraphs when neighboring items are edited and reopened twice', async () => {
+    const path = 'Colored Empty List Items.md';
+    const source = [
+      'Before the lists.',
+      '',
+      '<br> ^standalone-empty <!-- align: center --> <!-- embed: no title --> <!-- morrow:block-background:#c8eaf4 -->',
+      '',
+      '- <br> ^bullet-empty <!-- embed: no title --> <!-- align: center --> <!-- morrow:block-background:#124abc --> <!-- background: green -->',
+      '- Keep bullet ^bullet-neighbor',
+      '',
+      '1. <br> ^ordered-empty <!-- embed: no title --> <!-- align: right --> <!-- morrow:block-background:#f0a5d2 --> <!-- background: yellow -->',
+      '2. Keep ordered ^ordered-neighbor',
+      '',
+      '- [ ] <br> <!-- morrow:block-background:red --> <!-- background: orange -->',
+      '- [x] Keep task ^task-neighbor',
+      '',
+    ].join('\n');
+    const { vault, session: initial, pageIds } = await openObservedVault({ [path]: source });
+    const originalId = pageIds[path]!;
+    let active = initial;
+    try {
+      const before = snapshotAllFiles(vault);
+      expect(await active.flush()).toBe(true);
+      const id = pageIdAt(active, path);
+      expect(id).toBe(originalId);
+      expect(active.unreadable.has(id)).toBe(false);
+      expect(active.protectedReasons.has(id)).toBe(false);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(before);
+
+      const expectedParagraphColors = ['#c8eaf4', '#124abc', '#f0a5d2', 'red'];
+      const expectedItemColors = ['green', 'yellow', 'orange'];
+      const readColors = () => {
+        const doc = active.getState().docs[id]!;
+        const all: DocNode[] = [];
+        const visit = (node: DocNode) => {
+          all.push(node);
+          node.content?.forEach(visit);
+        };
+        visit(doc);
+        return {
+          paragraphs: all
+            .filter((node) => node.type === 'paragraph' && node.attrs?.backgroundColor != null)
+            .map((node) => node.attrs?.backgroundColor),
+          items: all
+            .filter((node) => (node.type === 'listItem' || node.type === 'taskItem') && node.attrs?.backgroundColor != null)
+            .map((node) => node.attrs?.backgroundColor),
+        };
+      };
+      const readEmptyAttributes = () => {
+        const doc = active.getState().docs[id]!;
+        const all: DocNode[] = [];
+        const visit = (node: DocNode) => {
+          all.push(node);
+          node.content?.forEach(visit);
+        };
+        visit(doc);
+        return ['standalone-empty', 'bullet-empty', 'ordered-empty'].map((blockId) => {
+          const paragraph = all.find((node) => node.type === 'paragraph' && node.attrs?.blockId === blockId);
+          return {
+            blockId: paragraph?.attrs?.blockId,
+            backgroundColor: paragraph?.attrs?.backgroundColor,
+            align: paragraph?.attrs?.align,
+            embedTitle: paragraph?.attrs?.embedTitle,
+          };
+        });
+      };
+      const rewrite = (node: DocNode, replacements: Map<string, string>): DocNode => {
+        if (node.type === 'text' && typeof node.text === 'string' && replacements.has(node.text)) {
+          return { ...node, text: replacements.get(node.text)! };
+        }
+        return node.content
+          ? { ...node, content: node.content.map((child) => rewrite(child, replacements)) }
+          : node;
+      };
+
+      expect(readColors()).toEqual({ paragraphs: expectedParagraphColors, items: expectedItemColors });
+      expect(readEmptyAttributes()).toEqual([
+        { blockId: 'standalone-empty', backgroundColor: '#c8eaf4', align: 'center', embedTitle: false },
+        { blockId: 'bullet-empty', backgroundColor: '#124abc', align: 'center', embedTitle: false },
+        { blockId: 'ordered-empty', backgroundColor: '#f0a5d2', align: 'right', embedTitle: false },
+      ]);
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        const suffix = cycle === 1 ? ' edited' : ' edited again';
+        const replacements = new Map([
+          [`Keep bullet${cycle === 1 ? '' : ' edited'}`, `Keep bullet${suffix}`],
+          [`Keep ordered${cycle === 1 ? '' : ' edited'}`, `Keep ordered${suffix}`],
+          [`Keep task${cycle === 1 ? '' : ' edited'}`, `Keep task${suffix}`],
+        ]);
+        const doc = active.getState().docs[id]!;
+        expect(active.execute({ type: 'page.setDoc', id, doc: rewrite(doc, replacements), now: 200 + cycle }).ok).toBe(true);
+        expect(await active.flush()).toBe(true);
+        const saved = vault.text(path)!;
+        expect(saved).toContain(
+          '<br> ^standalone-empty <!-- embed: no title --> <!-- align: center --> <!-- morrow:block-background:#c8eaf4 -->',
+        );
+        expect(saved).toContain(
+          '- <br> ^bullet-empty <!-- embed: no title --> <!-- align: center --> <!-- morrow:block-background:#124abc --> <!-- background: green -->',
+        );
+        expect(saved).toContain(
+          '1. <br> ^ordered-empty <!-- embed: no title --> <!-- align: right --> <!-- morrow:block-background:#f0a5d2 --> <!-- background: yellow -->',
+        );
+        expect(saved).toContain('- [ ] <br> <!-- morrow:block-background:red --> <!-- background: orange -->');
+        expect(saved).toContain(`Keep bullet${suffix} ^bullet-neighbor`);
+        expect(saved).toContain(`Keep ordered${suffix} ^ordered-neighbor`);
+        expect(saved).toContain(`Keep task${suffix} ^task-neighbor`);
+        expect(findUnrepresentablePageContent(saved)).toBeNull();
+
+        await active.close();
+        const reopenedResult = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+        if (!reopenedResult.ok) throw new Error(reopenedResult.error);
+        active = reopenedResult.value;
+        const reopenedId = pageIdAt(active, path);
+        expect(reopenedId).toBe(originalId);
+        expect(active.unreadable.has(reopenedId)).toBe(false);
+        expect(active.protectedReasons.has(reopenedId)).toBe(false);
+        expect(readColors()).toEqual({ paragraphs: expectedParagraphColors, items: expectedItemColors });
+        expect(readEmptyAttributes()).toEqual([
+          { blockId: 'standalone-empty', backgroundColor: '#c8eaf4', align: 'center', embedTitle: false },
+          { blockId: 'bullet-empty', backgroundColor: '#124abc', align: 'center', embedTitle: false },
+          { blockId: 'ordered-empty', backgroundColor: '#f0a5d2', align: 'right', embedTitle: false },
+        ]);
+      }
+    } finally {
+      if (!active.isClosed) await active.close();
+    }
+  });
+
+  it('protects empty list placeholders with multiple breaks while neighboring notes remain writable', async () => {
+    const path = 'Multiple break placeholders.md';
+    const source = [
+      'Before the lists.',
+      '',
+      '- <br> <br> <!-- morrow:block-background:#124abc --> <!-- background: green -->',
+      '- Keep bullet ^bullet-neighbor',
+      '',
+      '1. <br> <br> <br> <!-- morrow:block-background:#f0a5d2 --> <!-- background: yellow -->',
+      '2. Keep ordered ^ordered-neighbor',
+      '',
+      '- [ ] <br><br> <!-- morrow:block-background:#c8eaf4 --> <!-- background: orange -->',
+      '- [x] Keep task ^task-neighbor',
+      '',
+    ].join('\n');
+    const { vault, session } = await openObservedVault({ [path]: source, 'Neighbor.md': 'Before.\n' });
+    const originalSnapshot = snapshotAllFiles(vault);
+    let active = session;
+    try {
+      const protectedId = pageIdAt(active, path);
+      const neighborId = pageIdAt(active, 'Neighbor.md');
+      expect(active.unreadable.has(protectedId)).toBe(true);
+      expect(active.protectedReasons.get(protectedId)).toMatch(/empty paragraph|block marker/i);
+      expect(await active.flush()).toBe(true);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(originalSnapshot);
+
+      const neighbor = active.getState().docs[neighborId]!;
+      expect(
+        active.execute({
+          type: 'page.setDoc',
+          id: neighborId,
+          doc: { ...neighbor, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'After.' }] }] },
+          now: 93,
+        }).ok,
+      ).toBe(true);
+      expect(await active.flush()).toBe(true);
+      expect(vault.text(path)).toBe(source);
+      expect(vault.text('Neighbor.md')).toContain('After.');
+
+      await active.close();
+      const reopened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
+      if (!reopened.ok) throw new Error(reopened.error);
+      active = reopened.value;
+      const reopenedId = pageIdAt(active, path);
+      expect(active.unreadable.has(reopenedId)).toBe(true);
+      expect(active.protectedReasons.get(reopenedId)).toMatch(/empty paragraph|block marker/i);
+      expect(vault.text(path)).toBe(source);
+    } finally {
+      if (!active.isClosed) await active.close();
+    }
+  });
+
+  it('protects invalid, stacked, and opaque custom background markers in the MemoryVault', async () => {
+    const samples = [
+      ['Invalid HEX.md', '<!-- morrow:block-background:#12GG33 -->\nParagraph\n'],
+      ['Invalid palette.md', '<!-- morrow:block-background:beige -->\nParagraph\n'],
+      ['Case-changed palette.md', '<!-- morrow:block-background:Blue -->\nParagraph\n'],
+      ['Invalid empty HEX.md', '<br> <!-- morrow:block-background:#12GG33 -->\n'],
+      ['Stacked empty palette.md', '<br> <!-- morrow:block-background:blue --> <!-- morrow:block-background:green -->\n'],
+      [
+        'Task empty metadata.md',
+        '- [ ] <br> <!-- align: center --> <!-- embed: no title --> <!-- morrow:block-background:#124abc --> <!-- background: green -->\n- [x] Keep\n',
+      ],
+      [
+        'Task empty anchor.md',
+        '- [ ] <br> ^task-empty <!-- morrow:block-background:#124abc --> <!-- background: green -->\n- [x] Keep\n',
+      ],
+      [
+        'Stacked HEX.md',
+        '<!-- morrow:block-background:#112233 -->\n<!-- morrow:block-background:#445566 -->\n## Title\n',
+      ],
+      [
+        'Stacked palette.md',
+        '<!-- morrow:block-background:blue -->\n<!-- morrow:block-background:green -->\nParagraph\n',
+      ],
+      ['Inline HEX.md', 'Inline <!-- morrow:block-background:#112233 --> marker\n'],
+      [
+        'Opaque HEX.md',
+        '<div>\n<!-- morrow:block-background:#112233 -->\n\nOpaque content\n</div>\n',
+      ],
+      [
+        'Opaque palette.md',
+        '<div>\n<!-- morrow:block-background:blue -->\n\nOpaque content\n</div>\n',
+      ],
+      [
+        'Opaque empty placeholder.md',
+        '<div>\n<br> <!-- morrow:block-background:blue -->\n</div>\n',
+      ],
+    ] as const;
+
+    for (const [path, source] of samples) {
+      await expectProtectedSample({
+        files: { [path]: source },
+        protectedPath: path,
+        reason: /Morrow block marker/i,
+      });
+    }
+  });
+
+  it('keeps table-cell background markers protected when a neighboring page is edited', async () => {
+    const path = 'Table cell backgrounds.md';
+    const source = [
+      '| Column | Neighbor |',
+      '| --- | --- |',
+      '| <br> <!-- morrow:block-background:#124abc --> | Keep |',
+      '',
+      '| <br> <!-- morrow:block-background:#124abc --> | H2 |',
+      '| --- | --- |',
+      '| Data | Keep |',
+      '',
+    ].join('\n');
+    const { vault, session } = await openObservedVault({ [path]: source, 'Neighbor.md': 'Before.\n' });
+    const originalSnapshot = snapshotAllFiles(vault);
+    try {
+      const protectedId = pageIdAt(session, path);
+      const neighborId = pageIdAt(session, 'Neighbor.md');
+      expect(session.unreadable.has(protectedId)).toBe(true);
+      expect(session.protectedReasons.get(protectedId)).toMatch(/Morrow block marker/i);
+      expect(await session.flush()).toBe(true);
+      expect(vault.applyCalls).toHaveLength(0);
+      expect(snapshotAllFiles(vault)).toEqual(originalSnapshot);
+
+      expect(
+        session.execute({
+          type: 'page.setDoc',
+          id: neighborId,
+          doc: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'After.' }] }] },
+          now: 92,
+        }).ok,
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect(vault.text(path)).toBe(source);
+      expect(vault.text('Neighbor.md')).toContain('After.');
+    } finally {
+      await session.close();
     }
   });
 
