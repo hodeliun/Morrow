@@ -1175,7 +1175,12 @@ export function DatabaseView({
     if (!selectedRowIds.length) return;
     const prepared = prepareRowAction(selectedRowIds);
     if (!prepared) return;
-    const payload = createRowClipboardPayload(prepared.state, page.id, selectedRowIds);
+    const payload = createRowClipboardPayload(
+      prepared.state,
+      page.id,
+      selectedRowIds,
+      protectedRowIds(prepared.session),
+    );
     if (!payload.ok) {
       toast(payload.error, { tone: 'error' });
       return;

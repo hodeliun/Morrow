@@ -399,13 +399,20 @@ describe('row clipboard v1', () => {
     expect(parseRowClipboardText(`morrow-row-clipboard:v1\n${JSON.stringify(extraControlPayload)}`)).toMatchObject(markerError);
   });
 
-  it('refuses integrated relation schemas in the historical v1 clipboard format', () => {
+  it('continues refusing relation schemas in the historical v1 clipboard format', () => {
     const state = relationState('multiple');
     const payload = createRowClipboardPayload(state, 'db-main', ['row-source']);
     expect(payload.ok).toBe(true);
     if (!payload.ok) return;
 
-    const serialized = serializeRowClipboard(payload.value);
+    const historicalV1 = {
+      version: 1 as const,
+      kind: payload.value.kind,
+      sourceDatabaseId: payload.value.sourceDatabaseId,
+      sourceProperties: payload.value.sourceProperties,
+      rows: payload.value.rows,
+    };
+    const serialized = serializeRowClipboard(historicalV1);
     expect(serialized).toMatchObject({
       ok: false,
       error: expect.stringContaining('relation configuration and stable row ids'),

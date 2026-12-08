@@ -583,7 +583,7 @@ describe('database row actions (#378)', () => {
     expect(after.indexOf(insertedId!)).toBe(after.indexOf('row-alpha') + 1);
   });
 
-  it('refuses v1 relation copy before the bridge while keeping safe internal duplication available', async () => {
+  it('copies relation identities through v2 while keeping existing internal duplication available', async () => {
     const session = await openDatabase();
     const sourceDatabase = session.getState().pages['db-actions']!.database!;
     const targetDatabase = {
@@ -616,15 +616,65 @@ describe('database row actions (#378)', () => {
 
     let menu = await openActionsMenu();
     await chooseMenuItem(menu, 'Copy rows');
-    expect(copyMock).not.toHaveBeenCalled();
-    expect(getUi().toasts.at(-1)).toMatchObject({ tone: 'error' });
-    expect(getUi().toasts.at(-1)?.message).toContain('stable row ids');
+    expect(copyMock).toHaveBeenCalledTimes(1);
+    const copiedText = copyMock.mock.calls[0]?.[0];
+    expect(copiedText).toContain('morrow-row-clipboard:v2\n');
+    const copied = parseRowClipboardText(copiedText!);
+    expect(copied.ok).toBe(true);
+    if (copied.ok && copied.value.version === 2) {
+      expect(copied.value.relationReferences).toEqual([{
+        sourceDatabaseId: 'db-actions',
+        sourceRowId: 'row-alpha',
+        sourcePropertyId: 'related',
+        targetDatabaseId: 'db-target',
+        targets: [{ rowId: 'target-row', title: 'Target' }],
+      }]);
+    }
 
     menu = await openActionsMenu();
     await chooseMenuItem(menu, 'Duplicate rows');
     const copy = rowsOf(session.getState(), 'db-actions').find((row) => row.title === 'Alpha copy');
     expect(copy?.properties.related).toEqual(['Target']);
+    expect(copyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an ambiguous relation target before the clipboard bridge', async () => {
+    const session = await openDatabase();
+    const sourceDatabase = session.getState().pages['db-actions']!.database!;
+    const targetDatabase = {
+      properties: sourceDatabase.properties.filter((property) => property.id === 'label'),
+      views: [{ ...sourceDatabase.views[0]!, id: 'table-target' }],
+    };
+    const seeded = session.executeAll([
+      {
+        type: 'page.create', id: 'db-target', parentId: null, title: 'Targets', kind: 'database', now: 100,
+        database: targetDatabase,
+      },
+      { type: 'page.create', id: 'target-row-a', parentId: 'db-target', title: 'Task A', now: 101 },
+      { type: 'page.create', id: 'target-row-b', parentId: 'db-target', title: 'Task A', now: 102 },
+      {
+        type: 'database.set', id: 'db-actions', now: 103,
+        database: {
+          ...sourceDatabase,
+          properties: [...sourceDatabase.properties, {
+            id: 'related', name: 'Related', type: 'relation', options: [], relation: 'db-target',
+          }],
+        },
+      },
+      { type: 'page.setProperties', id: 'row-alpha', values: { related: ['Task A'] }, now: 104 },
+    ]);
+    expect(seeded.ok).toBe(true);
+    await mountDatabase();
+    await act(async () => selectRow('Alpha'));
+    const before = session.getState();
+
+    const menu = await openActionsMenu();
+    await chooseMenuItem(menu, 'Copy rows');
+
     expect(copyMock).not.toHaveBeenCalled();
+    expect(getUi().toasts.at(-1)).toMatchObject({ tone: 'error' });
+    expect(getUi().toasts.at(-1)?.message).toContain('multiple live rows');
+    expect(session.getState()).toEqual(before);
   });
 
   it('duplicates selected rows as one batch, focuses/selects the copies, and provides one contextual Undo', async () => {
