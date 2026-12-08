@@ -7,7 +7,7 @@ import {
 } from './dateTimeDuration';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
-import { literalizeNamedControls, validateDoc } from './doc';
+import { isRecord, literalizeNamedControls, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { normalizeDatabase } from './migrations';
 import { bindFormulaReferences } from './formulaBindings';
@@ -467,6 +467,9 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (page.value.kind !== 'database') return fail('That page is not a database.');
       if (hasInvalidSequenceDefinition(command.database)) return fail('Invalid numeric sequence configuration.');
       if (hasInvalidRelationDefaultDefinition(command.database)) return fail('Invalid relation row default configuration.');
+      if (hasInvalidTableActionCondition(command.database)) {
+        return fail('Remove or reconfigure table actions that use this checkbox before deleting it or changing its type.');
+      }
       const database = normalizeDatabase(command.database);
       if (!database) return fail('Invalid database.');
       return updatePage(state, {
@@ -563,6 +566,22 @@ function hasInvalidRelationDefaultDefinition(database: unknown): boolean {
       property.defaultValue !== undefined ||
       property.defaultFormula !== undefined
     );
+  });
+}
+
+function hasInvalidTableActionCondition(database: unknown): boolean {
+  if (!isRecord(database) || !Array.isArray(database.actions)) return false;
+  const properties = Array.isArray(database.properties) ? database.properties.filter(isRecord) : [];
+  return database.actions.some((rawAction) => {
+    if (!isRecord(rawAction) || !Object.hasOwn(rawAction, 'disabledWhen')) return false;
+    const condition = rawAction.disabledWhen;
+    if (
+      !isRecord(condition) ||
+      typeof condition.prop !== 'string' ||
+      (condition.op !== 'checked' && condition.op !== 'unchecked') ||
+      condition.value !== null
+    ) return true;
+    return properties.find((property) => property.id === condition.prop)?.type !== 'checkbox';
   });
 }
 

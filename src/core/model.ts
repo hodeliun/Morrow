@@ -295,6 +295,15 @@ export interface FilterRule {
   value: PropValue;
 }
 
+/** A table button for a named, guarded row operation. */
+export interface DatabaseActionDef {
+  id: string;
+  name: string;
+  type: 'createRow';
+  /** The button is disabled when this declarative row filter matches the selected source row. */
+  disabledWhen?: { prop: string; op: 'checked' | 'unchecked'; value: null };
+}
+
 export interface SortRule {
   // a property id, or title, created or updated
   prop: string;
@@ -375,6 +384,8 @@ export interface ViewDef {
 export interface DatabaseDef {
   properties: PropDef[];
   views: ViewDef[];
+  /** Explicit buttons that can run guarded table operations. */
+  actions?: DatabaseActionDef[];
   // Inferred from the top-level Polaris Dados v1 opt-in marker; never emitted inside database YAML.
   legacyFormulaDialect?: 'polaris-dados-v1';
   // optional custom header label for the virtual title column, omitted when default

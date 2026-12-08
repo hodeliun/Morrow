@@ -59,7 +59,7 @@ function ConfirmDialog({ confirm }: { confirm: Confirm }) {
     if (confirm.onAccept && !confirm.onAccept()) return;
     if (getUi().confirm !== confirm) return;
     closeConfirm();
-    confirm.onConfirm();
+    void confirm.onConfirm();
   };
   return (
     <Dialog

@@ -118,6 +118,41 @@ describe('vault representability guard for Morrow 2.3.0', () => {
     expect(hasUnrepresentableDatabaseSchema(note)).toBe(false);
   });
 
+  it('preserves bounded named row actions and rejects action shapes this version cannot round-trip', () => {
+    const supported = {
+      properties: [
+        { id: 'checked', name: 'Checked', type: 'checkbox' },
+        { id: 'label', name: 'Label', type: 'text' },
+      ],
+      views: [],
+      actions: [
+        { id: 'create-follow-up', name: 'Create follow-up', type: 'createRow' },
+        {
+          id: 'create-unchecked',
+          name: 'Create unchecked',
+          type: 'createRow',
+          disabledWhen: { prop: 'checked', op: 'checked', value: null },
+        },
+      ],
+    };
+    expect(hasUnrepresentableDatabaseSchema(databaseNote(supported))).toBe(false);
+
+    const unsupportedActions = [
+      [{ ...supported.actions[0]!, onClick: 'arbitrary code' }],
+      [{ ...supported.actions[0]!, type: 'runAutomation' }],
+      [{ ...supported.actions[0]!, disabledWhen: { prop: 'missing', op: 'checked', value: null } }],
+      [{ ...supported.actions[0]!, disabledWhen: { prop: 'label', op: 'checked', value: null } }],
+      [{ ...supported.actions[0]!, disabledWhen: { prop: 'checked', op: 'checked', value: false } }],
+      [{ ...supported.actions[0]!, disabledWhen: { prop: 'checked', op: ['checked'], value: null } }],
+      [supported.actions[0]!, { ...supported.actions[0]!, id: 'another-id', name: 'create FOLLOW-UP' }],
+    ];
+    for (const actions of unsupportedActions) {
+      expect(
+        hasUnrepresentableDatabaseSchema(databaseNote({ ...supported, actions })),
+      ).toBe(true);
+    }
+  });
+
   it('accepts historical numeric sequence fields and rejects ambiguous sequence definitions', () => {
     expect(
       hasUnrepresentableDatabaseSchema(

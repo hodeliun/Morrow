@@ -186,6 +186,8 @@ export async function createRowAsync(
     anchorRowId: PageId | null;
     placement: 'before' | 'after';
     isAnchorVisible?: () => boolean;
+    canCreate?: () => boolean;
+    onStaged?: (rowId: PageId) => void;
   },
 ): Promise<PageId | null> {
   const capturedSession = getSession();
@@ -248,6 +250,7 @@ export async function createRowAsync(
     return null;
   }
   if (position?.isAnchorVisible && !position.isAnchorVisible()) return null;
+  if (position?.canCreate && !position.canCreate()) return null;
   const command: Extract<Command, { type: 'page.create' }> = {
     type: 'page.create',
     id,
@@ -274,6 +277,7 @@ export async function createRowAsync(
             isEffectivelyTrashed(state.pages, dbId)
           ) return null;
           if (position.isAnchorVisible && !position.isAnchorVisible()) return null;
+          if (position.canCreate && !position.canCreate()) return null;
           const anchor = position.anchorRowId ? state.pages[position.anchorRowId] : undefined;
           if (
             position.anchorRowId &&
@@ -283,7 +287,7 @@ export async function createRowAsync(
           return rowInsertionIndex(state, dbId, position.anchorRowId, position.placement);
         }
       : undefined;
-    const result = await createSequencedDatabaseRow(command, resolveIndex);
+    const result = await createSequencedDatabaseRow(command, resolveIndex, position?.onStaged);
     if (!requiresDurableDefaultSave && !result.ok) return null;
     if (!result.ok && !capturedSession.getState().pages[id]) {
       if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
@@ -296,7 +300,7 @@ export async function createRowAsync(
     if (requiresDurableDefaultSave) capturedSession.finishDefaultRowCreation(id);
   } else {
     if (requiresDurableDefaultSave) {
-      const result = await capturedSession.applyDefaultRelationBatch(id, [command], currentState);
+      const result = await capturedSession.applyDefaultRelationBatch(id, [command], currentState, [], position?.onStaged);
       if (!result.ok) {
         if (result.staged) {
           const pageSignature = createdRowSignature(capturedSession, id);
@@ -309,6 +313,7 @@ export async function createRowAsync(
     }
     const result = run(command);
     if (!result.ok) return null;
+    position?.onStaged?.(id);
   }
 
   if (!requiresDurableDefaultSave) return id;

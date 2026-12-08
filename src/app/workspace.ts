@@ -464,6 +464,7 @@ export async function confirmSimpleRowMove(input: {
 export async function createSequencedDatabaseRow(
   command: Extract<Command, { type: 'page.create' }>,
   resolveIndex?: (state: WorkspaceState) => number | null,
+  onStaged?: (rowId: PageId) => void,
 ): Promise<Result<PageId>> {
   const capturedSession = getSession();
   const generation = sessionGeneration;
@@ -471,12 +472,16 @@ export async function createSequencedDatabaseRow(
   const guardedResolveIndex = resolveIndex
     ? (state: WorkspaceState) => (isCurrent() ? resolveIndex(state) : null)
     : undefined;
+  const guardedOnStaged = onStaged
+    ? (rowId: PageId) => { if (isCurrent()) onStaged(rowId); }
+    : undefined;
   const result = await capturedSession.createSequencedDatabaseRow(
     command,
     (before, after) => {
       if (isCurrent()) runAutomations(before, after, [command]);
     },
     guardedResolveIndex,
+    guardedOnStaged,
   );
   if (!isCurrent()) return { ok: false, error: 'The workspace changed while creating the row. Reopen it and retry.' };
   if (!result.ok) toast(result.error, { tone: 'error' });

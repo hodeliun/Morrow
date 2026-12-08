@@ -54,7 +54,7 @@ const FILTER_OPS = new Set([
   'unchecked',
 ]);
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
-const DATABASE_KEYS = new Set(['properties', 'views', 'automations', 'titleLabel', 'displayPropertyId']);
+const DATABASE_KEYS = new Set(['properties', 'views', 'automations', 'actions', 'titleLabel', 'displayPropertyId']);
 const PROPERTY_KEYS = new Set([
   'id',
   'name',
@@ -468,6 +468,9 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
     return 'The database automations are not in a supported format.';
   }
+  if (raw.actions !== undefined && !Array.isArray(raw.actions)) {
+    return 'The database actions are not in a supported format.';
+  }
 
   for (const property of raw.properties ?? []) {
     const reason = propertyIssue(property, polarisDadosFormulaMetadata);
@@ -529,6 +532,35 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     for (const automation of raw.automations) {
       const reason = automationIssue(automation);
       if (reason) return reason;
+    }
+  }
+  if (raw.actions !== undefined) {
+    if (raw.actions.length > 20) return 'The database has more table actions than this version can preserve.';
+    const ids = new Set<string>();
+    const names = new Set<string>();
+    const propertyTypes = new Map<string, unknown>();
+    for (const property of raw.properties ?? []) {
+      if (isRecord(property) && typeof property.id === 'string') propertyTypes.set(property.id, property.type);
+    }
+    for (const action of raw.actions) {
+      if (!isRecord(action) || unknownKey(action, new Set(['id', 'name', 'type', 'disabledWhen']))) {
+        return 'A table action has fields this version cannot preserve.';
+      }
+      if (
+        typeof action.id !== 'string' || !ID.test(action.id) ||
+        typeof action.name !== 'string' || !action.name.trim() || /[\r\n\t]/.test(action.name) || action.name.length > 80 ||
+        action.type !== 'createRow' || ids.has(action.id) || names.has(action.name.trim().toLowerCase())
+      ) return 'A table action uses a shape this version cannot preserve.';
+      ids.add(action.id);
+      names.add(action.name.trim().toLowerCase());
+      if (action.disabledWhen !== undefined) {
+        const condition = action.disabledWhen;
+        if (
+          !isRecord(condition) || unknownKey(condition, new Set(['prop', 'op', 'value'])) ||
+          typeof condition.prop !== 'string' || propertyTypes.get(condition.prop) !== 'checkbox' ||
+          (condition.op !== 'checked' && condition.op !== 'unchecked') || condition.value !== null
+        ) return 'A table action condition uses a format this version cannot preserve.';
+      }
     }
   }
   return null;

@@ -2454,6 +2454,54 @@ td:hover .prop-empty,
   background: var(--hover);
   color: var(--text-muted);
 }
+.db-table-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.db-table-action-button[data-disabled-reason='condition'] {
+  opacity: 0.55;
+}
+.db-table-actions-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 560px;
+}
+.db-table-action-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.db-table-action-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.db-table-action-new {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.db-table-action-new label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.db-table-action-new input,
+.db-table-action-new select {
+  width: auto;
+  max-width: 220px;
+}
 .db-board {
   display: flex;
   gap: 12px;

@@ -15,6 +15,8 @@ import { rowsOf } from '../../../core/database';
 import { parseRowClipboardText } from '../../../core/rowClipboard';
 import { rowInsertionIndex } from '../../../core/rowOperations';
 import type { WorkspaceState } from '../../../core/model';
+import type { VaultOp, VaultOpResult } from '../../../core/vault/plan';
+import { readPageText } from '../../../core/vault/pageFile';
 import { MemoryVault } from '../../../storage/memoryVault';
 import { WorkspaceSession } from '../../../storage/session';
 import { VaultRepository } from '../../../storage/vaultRepository';
@@ -27,8 +29,50 @@ import { createRowAsync } from './data';
 let sequence = 0;
 let activeSession: WorkspaceSession | null = null;
 let replacementSession: WorkspaceSession | null = null;
+let activeVault: MemoryVault | null = null;
 let host: HTMLDivElement | null = null;
 let root: ReturnType<typeof createRoot> | null = null;
+
+class FailingRowWriteMemoryVault extends MemoryVault {
+  failNextRowWrite = false;
+  failPageId: string | null = null;
+
+  override async apply(operations: VaultOp[]): Promise<VaultOpResult[]> {
+    const failedIndex = this.failPageId
+      ? operations.findIndex((operation) => operation.op === 'write' && operation.id === this.failPageId)
+      : this.failNextRowWrite
+        ? operations.findIndex((operation) => operation.op === 'write' && operation.path.startsWith('Actions/'))
+        : -1;
+    if (failedIndex < 0) return super.apply(operations);
+    this.failNextRowWrite = false;
+    this.failPageId = null;
+    const completed = failedIndex > 0 ? await super.apply(operations.slice(0, failedIndex)) : [];
+    return [...completed, { ok: false, code: 'error', message: 'injected row write failure' }];
+  }
+}
+
+class PausedActionRowWriteMemoryVault extends MemoryVault {
+  pauseActionRowWrite = false;
+  failPausedActionRowWrite = false;
+  onActionRowWriteStarted: (() => void) | null = null;
+  waitForActionRowWrite: Promise<void> | null = null;
+
+  override async apply(operations: VaultOp[]): Promise<VaultOpResult[]> {
+    const rowIndex = this.pauseActionRowWrite
+      ? operations.findIndex((operation) => operation.op === 'write' && operation.path.startsWith('Actions/'))
+      : -1;
+    if (rowIndex < 0) return super.apply(operations);
+    this.pauseActionRowWrite = false;
+    const completed = rowIndex > 0 ? await super.apply(operations.slice(0, rowIndex)) : [];
+    this.onActionRowWriteStarted?.();
+    await this.waitForActionRowWrite;
+    if (this.failPausedActionRowWrite) {
+      this.failPausedActionRowWrite = false;
+      return [...completed, { ok: false, code: 'error', message: 'injected paused row write failure' }];
+    }
+    return [...completed, ...(await super.apply(operations.slice(rowIndex)))];
+  }
+}
 
 function LiveDatabase({ dbId }: { dbId: string }) {
   const state = useWorkspace();
@@ -39,9 +83,11 @@ function LiveDatabase({ dbId }: { dbId: string }) {
 async function openDatabase(
   withSequence = false,
   viewOptions: { groupBy?: string | null; groupOrder?: string[]; limit?: number } = {},
+  vault: MemoryVault = new MemoryVault(),
 ): Promise<WorkspaceSession> {
+  activeVault = vault;
   const opened = await WorkspaceSession.open(
-    new VaultRepository(new MemoryVault(), () => `row-actions-${++sequence}`),
+    new VaultRepository(activeVault, () => `row-actions-${++sequence}`),
     { delayMs: 0 },
   );
   if (!opened.ok) throw new Error(opened.error);
@@ -136,6 +182,7 @@ async function openDatabase(
     if (!configured.ok) throw new Error(configured.error);
     if (!(await activeSession.flush())) throw new Error(activeSession.saveStatus.error ?? 'Sequence schema did not save.');
   }
+  if (!(await activeSession.flush())) throw new Error(activeSession.saveStatus.error ?? 'Synthetic database did not save.');
   return activeSession;
 }
 
@@ -185,6 +232,44 @@ async function chooseMenuItem(menu: HTMLElement, label: string): Promise<void> {
   await flushTicks();
 }
 
+async function addTableAction(name: string, disableWhenChecked = false): Promise<void> {
+  const optionsButton = host?.querySelector<HTMLButtonElement>('button.db-options-button');
+  if (!optionsButton) throw new Error('Could not find the table options button.');
+  await act(async () => optionsButton.click());
+  await flushTicks(1);
+  const actionsItem = document.body.querySelector<HTMLButtonElement>('[data-action="db-table-actions"]');
+  if (!actionsItem) throw new Error('Could not find the table actions settings.');
+  await act(async () => actionsItem.click());
+  await flushTicks(1);
+  const panel = document.body.querySelector<HTMLElement>('.db-table-actions-settings');
+  const nameInput = panel?.querySelector<HTMLInputElement>('input[placeholder="e.g. Create follow-up"]');
+  if (!panel || !nameInput) throw new Error('The table actions settings did not open.');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(nameInput, name);
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (disableWhenChecked) {
+      const condition = panel.querySelector<HTMLSelectElement>('.db-table-action-new select');
+      if (!condition) throw new Error('Could not find the disabled condition selector.');
+      condition.value = 'checked';
+      condition.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
+  const addButton = [...panel.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(
+    (button) => button.textContent?.includes('Add button'),
+  );
+  if (!addButton) throw new Error('Could not find the add table action button.');
+  await act(async () => addButton.click());
+  await flushTicks(2);
+}
+
+function tableActionButton(name: string): HTMLButtonElement {
+  const button = [...(host?.querySelectorAll<HTMLButtonElement>('.db-table-action-button') ?? [])].find(
+    (candidate) => candidate.getAttribute('aria-label') === name,
+  );
+  if (!button) throw new Error(`Could not find table action button ${name}.`);
+  return button;
+}
+
 function liveIds(state: WorkspaceState): string[] {
   return rowsOf(state, 'db-actions').map((row) => row.id);
 }
@@ -209,6 +294,7 @@ afterEach(async () => {
   clearPropertyHistory();
   closeConfirm();
   setUi({ toasts: [] });
+  activeVault = null;
   copyMock.mockReset();
   copyMock.mockResolvedValue(true);
   setPreferences({ locale: 'en', readingMode: false });
@@ -770,4 +856,580 @@ describe('database row actions (#378)', () => {
     expect(session.getState().pages['row-beta']?.trashedAt).toBeNull();
     expect(getUi().toasts.at(-1)).toMatchObject({ tone: 'error', message: 'The table changed while this action was waiting. Try again.' });
   });
+});
+
+describe('named table row actions (#396)', () => {
+  it('confirms one named row action, uses sequenced row creation, persists, and offers one Undo', async () => {
+    const session = await openDatabase(true);
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+
+    const before = rowsOf(session.getState(), 'db-actions').map((row) => row.id);
+    const button = tableActionButton('Create follow-up');
+    expect(button.disabled).toBe(false);
+    let firstConfirmation = null as ReturnType<typeof getUi>['confirm'];
+    await act(async () => {
+      button.click();
+      firstConfirmation = getUi().confirm;
+      button.click();
+      expect(getUi().confirm).toBe(firstConfirmation);
+    });
+    expect(firstConfirmation?.title).toBe('Run Create follow-up?');
+    await flushTicks(1);
+    const pending = tableActionButton('Create follow-up');
+    expect(pending.disabled).toBe(true);
+    expect(pending.dataset.disabledReason).toBe('pending');
+    expect(rowsOf(session.getState(), 'db-actions').map((row) => row.id)).toEqual(before);
+
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+
+    const created = rowsOf(session.getState(), 'db-actions').find((row) => !before.includes(row.id));
+    expect(created).toBeDefined();
+    expect(created?.properties.serial).toBe(101);
+    expect(rowsOf(session.getState(), 'db-actions').findIndex((row) => row.id === created?.id)).toBe(
+      rowsOf(session.getState(), 'db-actions').findIndex((row) => row.id === 'row-alpha') + 1,
+    );
+    expect(getUi().toasts.at(-1)?.message).toBe('Row created.');
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    expect(activeVault?.paths().length).toBeGreaterThan(0);
+    const persisted = readPageText(activeVault?.text('Actions.md') ?? '');
+    const configuredAction = session.getState().pages['db-actions']?.database?.actions?.[0];
+    expect(persisted.database?.actions).toEqual([configuredAction]);
+    expect(persisted.error).toBeNull();
+    const undo = getUi().toasts.at(-1)?.action;
+    await act(async () => undo?.run());
+    expect(session.getState().pages[created!.id]?.trashedAt).not.toBeNull();
+  });
+
+  it('uses the declarative disabled condition independently from the temporary confirmation lock', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await addTableAction('Create follow-up', true);
+    await act(async () => expect(await session.flush()).toBe(true));
+    let markedOk = false;
+    await act(async () => {
+      markedOk = session.execute({
+        type: 'page.setProperties',
+        id: 'row-alpha',
+        values: { checked: true },
+        now: 30,
+      }).ok;
+    });
+    expect(markedOk).toBe(true);
+    await flushTicks(4);
+    await act(async () => selectRow('Alpha'));
+
+    const button = tableActionButton('Create follow-up');
+    expect(button.disabled).toBe(true);
+    expect(button.dataset.disabledReason).toBe('condition');
+    expect(getUi().confirm).toBeNull();
+
+    let clearedOk = false;
+    await act(async () => {
+      clearedOk = session.execute({
+        type: 'page.setProperties',
+        id: 'row-alpha',
+        values: { checked: false },
+        now: 31,
+      }).ok;
+    });
+    expect(clearedOk).toBe(true);
+    await flushTicks(4);
+    const enabled = tableActionButton('Create follow-up');
+    expect(enabled.disabled).toBe(false);
+    await act(async () => enabled.click());
+    expect(getUi().confirm?.title).toBe('Run Create follow-up?');
+    expect(tableActionButton('Create follow-up').dataset.disabledReason).toBe('pending');
+  });
+
+  it('requires exactly one selected visible origin row', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => {
+      selectRow('Alpha');
+      selectRow('Beta');
+    });
+    expect(tableActionButton('Create follow-up').dataset.disabledReason).toBe('selection');
+
+    const database = session.getState().pages['db-actions']!;
+    let limitedOk = false;
+    await act(async () => {
+      limitedOk = session.execute({
+        type: 'database.set',
+        id: 'db-actions',
+        now: 30,
+        database: {
+          ...database.database!,
+          views: database.database!.views.map((view) => ({ ...view, limit: 1 })),
+        },
+      }).ok;
+    });
+    expect(limitedOk).toBe(true);
+    await flushTicks(2);
+    expect(tableActionButton('Create follow-up').disabled).toBe(true);
+    expect(tableActionButton('Create follow-up').dataset.disabledReason).toBe('selection');
+    expect(getUi().confirm).toBeNull();
+  });
+
+  it('refuses protected database or origin rows, including a protection added while confirmation is open', async () => {
+    const session = await openDatabase();
+    const database = session.getState().pages['db-actions']!;
+    const seededAction = session.execute({
+      type: 'database.set',
+      id: 'db-actions',
+      now: 30,
+      database: {
+        ...database.database!,
+        actions: [{ id: 'protected-create', name: 'Create follow-up', type: 'createRow' }],
+      },
+    });
+    expect(seededAction.ok).toBe(true);
+    session.protectedReasons.set('db-actions', 'Synthetic database protection.');
+    await mountDatabase();
+    await act(async () => selectRow('Alpha'));
+    expect(tableActionButton('Create follow-up').disabled).toBe(true);
+    expect(tableActionButton('Create follow-up').dataset.disabledReason).toBe('unavailable');
+    expect(getUi().confirm).toBeNull();
+
+    session.protectedReasons.delete('db-actions');
+    await act(async () => root?.render(createElement(LiveDatabase, { dbId: 'db-actions' })));
+    await flushTicks(2);
+    const button = tableActionButton('Create follow-up');
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    const confirmation = getUi().confirm;
+    expect(confirmation).not.toBeNull();
+    session.protectedReasons.set('row-alpha', 'Synthetic origin protection.');
+    await act(async () => root?.render(createElement(LiveDatabase, { dbId: 'db-actions' })));
+    await flushTicks(2);
+    await act(async () => {
+      closeConfirm();
+      await confirmation?.onConfirm();
+    });
+
+    expect(rowsOf(session.getState(), 'db-actions')).toHaveLength(4);
+    expect(getUi().toasts.at(-1)).toMatchObject({ tone: 'error', message: 'Synthetic origin protection.' });
+  });
+
+  it('reports a staged row as unsaved and offers an Undo after a partial save failure', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const before = rowsOf(session.getState(), 'db-actions').map((row) => row.id);
+    let enterFlush!: () => void;
+    let releaseFlush!: (saved: boolean) => void;
+    const flushEntered = new Promise<void>((resolve) => (enterFlush = resolve));
+    const flushGate = new Promise<boolean>((resolve) => (releaseFlush = resolve));
+    vi.spyOn(session.queue, 'flush').mockImplementation(async () => {
+      enterFlush();
+      return flushGate;
+    });
+
+    const button = tableActionButton('Create follow-up');
+    await act(async () => button.click());
+    const confirmation = getUi().confirm;
+    expect(confirmation).not.toBeNull();
+    let actionRun: void | Promise<void>;
+    await act(async () => {
+      closeConfirm();
+      actionRun = confirmation?.onConfirm();
+      await flushEntered;
+    });
+    expect(tableActionButton('Create follow-up').dataset.disabledReason).toBe('pending');
+    expect(rowsOf(session.getState(), 'db-actions').map((row) => row.id)).toHaveLength(before.length + 1);
+    expect(getUi().toasts.some((toast) => toast.message === 'Row created.')).toBe(false);
+
+    releaseFlush(false);
+    await act(async () => {
+      await actionRun;
+    });
+    const staged = rowsOf(session.getState(), 'db-actions').find((row) => !before.includes(row.id));
+    expect(staged).toBeDefined();
+    expect(getUi().toasts.at(-1)).toMatchObject({ tone: 'error' });
+    expect(getUi().toasts.at(-1)?.message).toContain('save was not confirmed');
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+
+    const undo = getUi().toasts.at(-1)?.action;
+    await act(async () => undo?.run());
+    expect(session.getState().pages[staged!.id]?.trashedAt).not.toBeNull();
+  });
+
+  it('retries a partially saved sequenced action by persisting its same staged row and Undo target', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(true, {}, vault);
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const before = rowsOf(session.getState(), 'db-actions').map((row) => row.id);
+    vault.failNextRowWrite = true;
+
+    const button = tableActionButton('Create follow-up');
+    await act(async () => button.click());
+    const firstConfirmation = getUi().confirm;
+    expect(firstConfirmation).not.toBeNull();
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+
+    const staged = rowsOf(session.getState(), 'db-actions').find((row) => !before.includes(row.id));
+    expect(staged).toBeDefined();
+    expect(staged?.properties.serial).toBe(101);
+    expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+      .toBe(102);
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+
+    const retryButton = tableActionButton('Create follow-up');
+    await act(async () => retryButton.click());
+    const retryConfirmation = getUi().confirm;
+    expect(retryConfirmation).not.toBeNull();
+    await act(async () => {
+      closeConfirm();
+      await retryConfirmation?.onConfirm();
+    });
+
+    const afterRetry = rowsOf(session.getState(), 'db-actions').filter((row) => !before.includes(row.id));
+    expect(afterRetry).toHaveLength(1);
+    expect(afterRetry[0]?.id).toBe(staged?.id);
+    expect(afterRetry[0]?.properties.serial).toBe(101);
+    expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+      .toBe(102);
+    const rowFile = vault.paths().filter((path) => path.startsWith('Actions/'));
+    expect(rowFile).toHaveLength(5);
+    expect(getUi().toasts.at(-1)?.message).toBe('Row created.');
+
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+    await act(async () => undo?.run());
+    expect(session.getState().pages[staged!.id]?.trashedAt).not.toBeNull();
+    expect(rowsOf(session.getState(), 'db-actions').filter((row) => !before.includes(row.id))).toHaveLength(0);
+  });
+
+  it.each(['saved', 'failed'] as const)(
+    'preserves a sequenced row edited while its first %s write is paused',
+    async (outcome) => {
+      const vault = new PausedActionRowWriteMemoryVault();
+      const session = await openDatabase(true, {}, vault);
+      await mountDatabase();
+      await addTableAction('Create follow-up');
+      await act(async () => expect(await session.flush()).toBe(true));
+      await act(async () => selectRow('Alpha'));
+      const beforeIds = liveIds(session.getState());
+
+      let enterRowWrite!: () => void;
+      let releaseRowWrite!: () => void;
+      const rowWriteStarted = new Promise<void>((resolve) => (enterRowWrite = resolve));
+      const rowWriteGate = new Promise<void>((resolve) => (releaseRowWrite = resolve));
+      vault.pauseActionRowWrite = true;
+      vault.failPausedActionRowWrite = outcome === 'failed';
+      vault.onActionRowWriteStarted = enterRowWrite;
+      vault.waitForActionRowWrite = rowWriteGate;
+
+      await act(async () => tableActionButton('Create follow-up').click());
+      const confirmation = getUi().confirm;
+      let actionRun: void | Promise<void>;
+      await act(async () => {
+        closeConfirm();
+        actionRun = confirmation?.onConfirm();
+        await rowWriteStarted;
+      });
+
+      const staged = rowsOf(session.getState(), 'db-actions').find((row) => !beforeIds.includes(row.id));
+      expect(staged).toBeDefined();
+      expect(host?.querySelector(`[data-row-id="${staged!.id}"]`)).not.toBeNull();
+      await act(async () => {
+        expect(session.execute({
+          type: 'page.rename', id: staged!.id, title: 'Edited during first write', now: 60,
+        }).ok).toBe(true);
+        expect(session.execute({
+          type: 'page.setProperties', id: staged!.id, values: { label: 'Edited first-write cell' }, now: 61,
+        }).ok).toBe(true);
+        releaseRowWrite();
+        await actionRun;
+      });
+
+      expect(liveIds(session.getState()).filter((id) => !beforeIds.includes(id))).toEqual([staged!.id]);
+      expect(staged?.properties.serial).toBe(101);
+      expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+        .toBe(102);
+      const toast = getUi().toasts.at(-1);
+      expect(toast?.tone).toBe('error');
+      expect(toast?.action?.label).toBe('Undo');
+      await act(async () => toast?.action?.run());
+      expect(session.getState().pages[staged!.id]).toMatchObject({
+        title: 'Edited during first write',
+        trashedAt: null,
+        properties: { label: 'Edited first-write cell' },
+      });
+    },
+  );
+
+  it('keeps the original Undo after a staged row is edited before retry', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(true, {}, vault);
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(session.getState());
+    vault.failNextRowWrite = true;
+
+    await act(async () => tableActionButton('Create follow-up').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+
+    const staged = rowsOf(session.getState(), 'db-actions').find((row) => !beforeIds.includes(row.id));
+    expect(staged).toBeDefined();
+    const originalUndo = getUi().toasts.at(-1)?.action;
+    expect(originalUndo?.label).toBe('Undo');
+
+    await act(async () => {
+      expect(session.execute({
+        type: 'page.rename', id: staged!.id, title: 'Edited staged title', now: 40,
+      }).ok).toBe(true);
+      expect(session.execute({
+        type: 'page.setProperties', id: staged!.id, values: { label: 'Edited staged cell' }, now: 41,
+      }).ok).toBe(true);
+    });
+    const sequenceBeforeRetry = session.getState().pages['db-actions']?.database?.properties
+      .find((property) => property.id === 'serial')?.sequenceNext;
+
+    await act(async () => tableActionButton('Create follow-up').click());
+    const retryConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await retryConfirmation?.onConfirm();
+    });
+
+    expect(liveIds(session.getState()).filter((id) => !beforeIds.includes(id))).toEqual([staged!.id]);
+    expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+      .toBe(sequenceBeforeRetry);
+    expect(getUi().toasts.at(-1)?.message).toContain('pending row changed');
+    expect(getUi().toasts.at(-1)?.action).toBe(originalUndo);
+    await act(async () => originalUndo?.run());
+    expect(session.getState().pages[staged!.id]).toMatchObject({
+      title: 'Edited staged title',
+      trashedAt: null,
+      properties: { label: 'Edited staged cell' },
+    });
+  });
+
+  it('keeps the original Undo when a retry rejects after the staged row changes during its wait', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(true, {}, vault);
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(session.getState());
+    vault.failNextRowWrite = true;
+
+    await act(async () => tableActionButton('Create follow-up').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+    const staged = rowsOf(session.getState(), 'db-actions').find((row) => !beforeIds.includes(row.id));
+    expect(staged).toBeDefined();
+    const originalUndo = getUi().toasts.at(-1)?.action;
+    expect(originalUndo?.label).toBe('Undo');
+
+    let enterFlush!: () => void;
+    let releaseFlush!: () => void;
+    const flushEntered = new Promise<void>((resolve) => (enterFlush = resolve));
+    const flushGate = new Promise<void>((resolve) => (releaseFlush = resolve));
+    vi.spyOn(session.queue, 'flush').mockImplementation(async () => {
+      enterFlush();
+      await flushGate;
+      throw new Error('retry save failed after staged edit');
+    });
+
+    await act(async () => tableActionButton('Create follow-up').click());
+    const retryConfirmation = getUi().confirm;
+    let actionRun: void | Promise<void>;
+    await act(async () => {
+      closeConfirm();
+      actionRun = retryConfirmation?.onConfirm();
+      await flushEntered;
+    });
+    await act(async () => {
+      expect(session.execute({
+        type: 'page.rename', id: staged!.id, title: 'Edited during retry', now: 50,
+      }).ok).toBe(true);
+      expect(session.execute({
+        type: 'page.setProperties', id: staged!.id, values: { label: 'Edited cell during retry' }, now: 51,
+      }).ok).toBe(true);
+      releaseFlush();
+      await actionRun;
+    });
+
+    expect(getUi().toasts.at(-1)).toMatchObject({ tone: 'error' });
+    expect(getUi().toasts.at(-1)?.action).toBe(originalUndo);
+    await act(async () => originalUndo?.run());
+    expect(session.getState().pages[staged!.id]).toMatchObject({
+      title: 'Edited during retry',
+      trashedAt: null,
+      properties: { label: 'Edited cell during retry' },
+    });
+  });
+
+  it('withholds relation-default Undo until retry finishes the durable row and backlink save', async () => {
+    const vault = new FailingRowWriteMemoryVault();
+    const session = await openDatabase(false, {}, vault);
+    const targetSetup = session.executeAll([
+      {
+        type: 'page.create', id: 'db-targets', parentId: null, title: 'Targets', kind: 'database', now: 10,
+        database: {
+          properties: [{
+            id: 'back', name: 'Sources', type: 'relation', options: [], relation: 'db-actions', inversePropertyId: 'linked',
+          }],
+          views: [],
+        },
+      },
+      {
+        type: 'page.create', id: 'target-row', parentId: 'db-targets', title: 'Target row', now: 11,
+        properties: { back: ['Alpha'] },
+      },
+    ]);
+    expect(targetSetup.ok).toBe(true);
+    const actionsDatabase = session.getState().pages['db-actions']!;
+    expect(session.execute({
+      type: 'database.set', id: 'db-actions', now: 12,
+      database: {
+        ...actionsDatabase.database!,
+        properties: [
+          ...actionsDatabase.database!.properties,
+          {
+            id: 'linked', name: 'Target', type: 'relation', options: [], relation: 'db-targets',
+            inversePropertyId: 'back', fillMode: 'default', defaultRelationRowIds: ['target-row'],
+          },
+        ],
+      },
+    }).ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    const previousBacklinks = session.getState().pages['target-row']?.properties.back;
+    await mountDatabase();
+    await addTableAction('Create follow-up');
+    await act(async () => expect(await session.flush()).toBe(true));
+    await act(async () => selectRow('Alpha'));
+    const beforeIds = liveIds(session.getState());
+    vault.failPageId = 'target-row';
+
+    await act(async () => tableActionButton('Create follow-up').click());
+    const firstConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await firstConfirmation?.onConfirm();
+    });
+
+    const staged = rowsOf(session.getState(), 'db-actions').find((row) => !beforeIds.includes(row.id));
+    expect(staged).toBeDefined();
+    expect(session.pendingDefaultRowCreationIds).toContain(staged!.id);
+    expect(getUi().toasts.at(-1)?.action).toBeUndefined();
+    expect(getUi().toasts.at(-1)?.message).toContain('Retry the same button');
+
+    await act(async () => tableActionButton('Create follow-up').click());
+    const retryConfirmation = getUi().confirm;
+    await act(async () => {
+      closeConfirm();
+      await retryConfirmation?.onConfirm();
+    });
+
+    expect(liveIds(session.getState()).filter((id) => !beforeIds.includes(id))).toEqual([staged!.id]);
+    expect(staged?.properties.linked).toEqual(['Target row']);
+    expect(session.pendingDefaultRowCreationIds).toEqual([]);
+    expect(session.getState().pages['target-row']?.properties.back).toHaveLength((previousBacklinks as string[]).length + 1);
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+    await act(async () => undo?.run());
+    expect(session.getState().pages[staged!.id]?.trashedAt).not.toBeNull();
+    expect(session.getState().pages['target-row']?.properties.back).toEqual(previousBacklinks);
+    expect(session.getState().pages['target-row']?.trashedAt).toBeNull();
+    expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'linked'))
+      .toMatchObject({ fillMode: 'default', defaultRelationRowIds: ['target-row'] });
+  });
+
+  it.each(['checkbox condition', 'selection'] as const)(
+    'revalidates the %s after the durable sequence reservation and before row creation',
+    async (change) => {
+      const vault = new MemoryVault();
+      const session = await openDatabase(true, {}, vault);
+      await mountDatabase();
+      await addTableAction('Create follow-up', change === 'checkbox condition');
+      await act(async () => expect(await session.flush()).toBe(true));
+      await act(async () => selectRow('Alpha'));
+      const beforeIds = rowsOf(session.getState(), 'db-actions').map((row) => row.id);
+
+      let resumeReservation!: () => void;
+      let reservationEntered!: () => void;
+      const reservationGate = new Promise<void>((resolve) => (resumeReservation = resolve));
+      const reservationStarted = new Promise<void>((resolve) => (reservationEntered = resolve));
+      const originalFlush = session.queue.flush.bind(session.queue);
+      let flushCount = 0;
+      vi.spyOn(session.queue, 'flush').mockImplementation(async () => {
+        const saved = await originalFlush();
+        flushCount++;
+        if (flushCount === 2) {
+          reservationEntered();
+          await reservationGate;
+        }
+        return saved;
+      });
+
+      const button = tableActionButton('Create follow-up');
+      await act(async () => button.click());
+      const confirmation = getUi().confirm;
+      expect(confirmation).not.toBeNull();
+      let actionRun: void | Promise<void>;
+      await act(async () => {
+        closeConfirm();
+        actionRun = confirmation?.onConfirm();
+        await reservationStarted;
+      });
+      expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+        .toBe(102);
+
+      if (change === 'checkbox condition') {
+        let updated = false;
+        await act(async () => {
+          updated = session.execute({
+            type: 'page.setProperties',
+            id: 'row-alpha',
+            values: { checked: true },
+            now: 90,
+          }).ok;
+        });
+        expect(updated).toBe(true);
+      } else {
+        await act(async () => {
+          selectRow('Alpha');
+          selectRow('Gamma');
+        });
+      }
+
+      resumeReservation();
+      await act(async () => {
+        await actionRun;
+      });
+      expect(rowsOf(session.getState(), 'db-actions').map((row) => row.id)).toEqual(beforeIds);
+      expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+        .toBe(102);
+      expect(vault.paths().filter((path) => path.startsWith('Actions/'))).toHaveLength(4);
+      expect(getUi().toasts.at(-1)?.tone).toBe('error');
+    },
+  );
 });

@@ -647,6 +647,16 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
       ...(view.search?.trim() ? { search: view.search } : {}),
       ...(view.widgets ? { widgets: view.widgets.map((widget) => ({ ...widget })) } : {}),
     })),
+    ...(database.actions?.length
+      ? {
+          actions: database.actions.map((action) => ({
+            id: action.id,
+            name: action.name,
+            type: action.type,
+            ...(action.disabledWhen ? { disabledWhen: { ...action.disabledWhen } } : {}),
+          })),
+        }
+      : {}),
     ...(database.automations?.length
       ? {
           automations: database.automations.map((automation) => ({

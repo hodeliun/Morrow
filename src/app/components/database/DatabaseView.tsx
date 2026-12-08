@@ -22,6 +22,7 @@ import {
   LayoutList,
   Maximize2,
   Plus,
+  Play,
   Search,
   Settings2,
   SlidersHorizontal,
@@ -62,6 +63,7 @@ import {
   visibleRows,
   newView,
   valueOf,
+  matchesFilter,
 } from '../../../core/database';
 import {
   cellRangeSize,
@@ -109,6 +111,7 @@ import { resolveLinkTarget } from '../../../core/search';
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from '../../../core/migrations';
 import type {
   DocNode,
+  DatabaseActionDef,
   DatabaseDef,
   FilterOp,
   PageId,
@@ -220,6 +223,47 @@ function rowActionProblem(
       return session.protectedReasons.get(id) ?? t('database.rowProtected');
   }
   return null;
+}
+
+interface PendingTableActionAttempt {
+  rowId: PageId;
+  actionSnapshot: string;
+  rowSnapshot: string;
+  undo: ReturnType<typeof rowCreationUndoAction>;
+}
+
+// Retry identity lives only in this session. A process crash between writes is not an atomic transaction.
+const pendingTableActionAttempts = new WeakMap<ReturnType<typeof getSession>, Map<string, PendingTableActionAttempt>>();
+const activeTableActionRuns = new WeakMap<ReturnType<typeof getSession>, Set<string>>();
+
+function tableActionAttemptKey(databaseId: PageId, actionId: string, sourceRowId: PageId): string {
+  return `${databaseId}\0${actionId}\0${sourceRowId}`;
+}
+
+function tableActionAttemptsFor(session: ReturnType<typeof getSession>): Map<string, PendingTableActionAttempt> {
+  let attempts = pendingTableActionAttempts.get(session);
+  if (!attempts) {
+    attempts = new Map();
+    pendingTableActionAttempts.set(session, attempts);
+  }
+  return attempts;
+}
+
+function activeTableActionKeysFor(session: ReturnType<typeof getSession>): Set<string> {
+  let active = activeTableActionRuns.get(session);
+  if (!active) {
+    active = new Set();
+    activeTableActionRuns.set(session, active);
+  }
+  return active;
+}
+
+function tableActionPageSnapshot(session: ReturnType<typeof getSession>, id: PageId): string | null {
+  const state = session.getState();
+  const page = state.pages[id];
+  if (!page) return null;
+  const { lastOpenedAt: _lastOpenedAt, ...stablePage } = page;
+  return JSON.stringify({ page: stablePage, doc: state.docs[id] }) ?? null;
 }
 
 function rowUndoProblem(
@@ -1202,7 +1246,148 @@ function ViewSettings({
   );
 }
 
-type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations' | 'dependencies';
+type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations' | 'actions' | 'dependencies';
+
+function TableActionsPanel({
+  dbId,
+  database,
+  editable,
+}: {
+  dbId: PageId;
+  database: DatabaseDef;
+  editable: boolean;
+}) {
+  const [name, setName] = useState('');
+  const [disabledWhen, setDisabledWhen] = useState('');
+  const checkboxProperties = database.properties.filter((property) => property.type === 'checkbox');
+  const canAdd = Boolean(name.trim()) && (database.actions?.length ?? 0) < 20;
+  const add = () => {
+    const clean = name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
+    if (!clean) {
+      toast(t('database.tableActionNameRequired'), { tone: 'error' });
+      return;
+    }
+    if (database.actions?.some((action) => action.name.trim().toLowerCase() === clean.toLowerCase())) {
+      toast(t('database.tableActionDuplicateName'), { tone: 'error' });
+      return;
+    }
+    if ((database.actions?.length ?? 0) >= 20) {
+      toast(t('database.tableActionLimit'), { tone: 'error' });
+      return;
+    }
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const problem = rowActionProblem(editable, session, getWorkspaceSessionGeneration(), dbId, []);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return;
+    }
+    const property = checkboxProperties.find((candidate) => candidate.id === disabledWhen);
+    const action: DatabaseActionDef = {
+      id: newId(),
+      name: clean,
+      type: 'createRow',
+      ...(property ? { disabledWhen: { prop: property.id, op: 'checked', value: null } } : {}),
+    };
+    if (!updateDatabase(dbId, (current) => ({ ...current, actions: [...(current.actions ?? []), action] }))) {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    setName('');
+    setDisabledWhen('');
+  };
+  const remove = (actionId: string) => {
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const problem = rowActionProblem(editable, session, getWorkspaceSessionGeneration(), dbId, []);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return;
+    }
+    updateDatabase(dbId, (current) => ({
+      ...current,
+      actions: (current.actions ?? []).filter((action) => action.id !== actionId),
+    }));
+  };
+
+  return (
+    <div className="db-table-actions-settings">
+      <p className="muted small">{t('database.tableActionsDescription')}</p>
+      {(database.actions?.length ?? 0) > 0 && (
+        <ul className="db-table-action-list">
+          {database.actions!.map((action) => (
+            <li key={action.id}>
+              <span>{action.name}</span>
+              <button
+                type="button"
+                className="icon-button tiny"
+                aria-label={t('database.tableActionRemove', { name: action.name })}
+                title={t('database.tableActionRemove', { name: action.name })}
+                disabled={!editable}
+                onClick={() => remove(action.id)}
+              >
+                <Trash2 size={13} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        className="db-table-action-new"
+        onSubmit={(event) => {
+          event.preventDefault();
+          add();
+        }}
+      >
+        <label>
+          <span>{t('database.tableActionName')}</span>
+          <input
+            className="text-input small"
+            value={name}
+            maxLength={80}
+            placeholder={t('database.tableActionNamePlaceholder')}
+            disabled={!editable}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </label>
+        {checkboxProperties.length > 0 && (
+          <label>
+            <span>{t('database.tableActionDisabledWhen')}</span>
+            <select
+              className="text-input small"
+              value={disabledWhen}
+              disabled={!editable}
+              onChange={(event) => setDisabledWhen(event.target.value)}
+            >
+              <option value="">{t('database.tableActionAlwaysEnabled')}</option>
+              {checkboxProperties.map((property) => (
+                <option key={property.id} value={property.id}>
+                  {t('database.tableActionChecked', { name: property.name })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button type="submit" className="button small primary" disabled={!editable || !canAdd}>
+          <Plus size={13} /> {t('database.tableActionAdd')}
+        </button>
+      </form>
+      {checkboxProperties.length === 0 && (
+        <p className="muted small">{t('database.tableActionNoCondition')}</p>
+      )}
+    </div>
+  );
+}
 
 // the frontmatter keys rows already have but no column shows yet, such as the properties of notes that
 // came from obsidian, offered once until they are added or dismissed
@@ -1472,6 +1657,20 @@ function Toolbar({
                 )}
               </button>
             )}
+            {editable && (
+              <button
+                type="button"
+                className="db-options-item"
+                data-action="db-table-actions"
+                onClick={() => setPanel({ kind: 'actions', anchor: optionsAnchorRef.current ?? panel.anchor })}
+              >
+                <Play size={14} />
+                <span>{t('database.tableActions')}</span>
+                {!!database.actions?.length && (
+                  <span className="db-options-item-badge">{database.actions.length}</span>
+                )}
+              </button>
+            )}
             {activeCount > 0 && (
               <>
                 <div className="db-options-separator" />
@@ -1500,6 +1699,16 @@ function Toolbar({
           className="db-panel is-wide"
         >
           <AutomationsPanel dbId={dbId} database={database} />
+        </Popover>
+      )}
+      {panel?.kind === 'actions' && (
+        <Popover
+          anchor={panel.anchor}
+          onClose={() => setPanel(null)}
+          label={t('database.tableActions')}
+          className="db-panel is-wide"
+        >
+          <TableActionsPanel dbId={dbId} database={database} editable={editable} />
         </Popover>
       )}
       {panel?.kind === 'dependencies' && (
@@ -2377,6 +2586,9 @@ function TableView({
   } | null>(null);
   const [adding, setAdding] = useState<HTMLElement | null>(null);
   const [focusNew, setFocusNew] = useState<string | null>(null);
+  const [pendingTableActionId, setPendingTableActionId] = useState<string | null>(null);
+  const pendingTableActionRef = useRef<string | null>(null);
+  const runningTableActionRef = useRef<string | null>(null);
   const [expandedByView, setExpandedByView] = useState<Record<string, boolean>>({});
   const titleLabel = titleColumnLabel(database, t('database.name'));
   const shiftKeyRef = useRef(false);
@@ -2392,6 +2604,14 @@ function TableView({
   const columns = viewColumns(view, props);
   const keyOf = (column: (typeof columns)[number]) => (column === TITLE_PROP ? TITLE_PROP : column.id);
   const rowIds = useMemo(() => rows.map((row) => row.id), [rows]);
+  const rowIdsRef = useRef(rowIds);
+  const selectedIdsRef = useRef(selectedIds);
+  const editableRef = useRef(editable);
+  useLayoutEffect(() => {
+    rowIdsRef.current = rowIds;
+    selectedIdsRef.current = selectedIds;
+    editableRef.current = editable;
+  }, [editable, rowIds, selectedIds]);
   const colIds = useMemo(
     () => columns.map((column) => (column === TITLE_PROP ? TITLE_PROP : column.id)),
     [columns],
@@ -2954,6 +3174,272 @@ function TableView({
   const selectedCount = rows.filter((row) => selectedIds.has(row.id)).length;
   const allChecked = rows.length > 0 && selectedCount === rows.length;
   const someChecked = selectedCount > 0 && selectedCount < rows.length;
+  const selectedActionRows = rows.filter((row) => selectedIds.has(row.id));
+  const selectedActionRow = selectedActionRows.length === 1 ? selectedActionRows[0] : null;
+  const tableActionDisabledReason = (action: DatabaseActionDef): string | null => {
+    if (pendingTableActionId !== null) return 'pending';
+    if (!editable) return 'unavailable';
+    if (selectedIds.size !== 1 || !selectedActionRow) return 'selection';
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      return 'unavailable';
+    }
+    if (rowActionProblem(editable, session, getWorkspaceSessionGeneration(), dbId, [selectedActionRow.id]))
+      return 'unavailable';
+    if (action.disabledWhen) {
+      const conditionProperty = database.properties.find(
+        (property) => property.id === action.disabledWhen!.prop && property.type === 'checkbox',
+      );
+      if (!conditionProperty) return 'condition';
+      try {
+        if (matchesFilter(selectedActionRow, { id: action.id, ...action.disabledWhen }, database))
+          return 'condition';
+      } catch {
+        return 'condition';
+      }
+    }
+    return null;
+  };
+  const setTableActionPending = (actionId: string | null) => {
+    pendingTableActionRef.current = actionId;
+    setPendingTableActionId(actionId);
+  };
+  const runTableAction = (action: DatabaseActionDef) => {
+    if (pendingTableActionRef.current !== null || runningTableActionRef.current !== null) return;
+    const disabledReason = tableActionDisabledReason(action);
+    if (disabledReason) {
+      if (disabledReason === 'unavailable' && selectedActionRow) {
+        try {
+          const session = getSession();
+          const problem = rowActionProblem(
+            editableRef.current,
+            session,
+            getWorkspaceSessionGeneration(),
+            dbId,
+            [selectedActionRow.id],
+          );
+          if (problem) toast(problem, { tone: 'error' });
+        } catch {
+          toast(t('database.rowActionUnavailable'), { tone: 'error' });
+        }
+      }
+      return;
+    }
+    const sourceRow = selectedActionRow;
+    if (!sourceRow) return;
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const generation = getWorkspaceSessionGeneration();
+    const initialState = session.getState();
+    const initialDatabase = initialState.pages[dbId];
+    const initialSource = initialState.pages[sourceRow.id];
+    if (!initialDatabase || !initialSource) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+
+    const actionKey = tableActionAttemptKey(dbId, action.id, sourceRow.id);
+    const activeKeys = activeTableActionKeysFor(session);
+    if (activeKeys.has(actionKey)) return;
+    activeKeys.add(actionKey);
+    const releaseActionLock = () => {
+      if (pendingTableActionRef.current === action.id) setTableActionPending(null);
+      activeKeys.delete(actionKey);
+    };
+    setTableActionPending(action.id);
+    confirmAction({
+      title: t('database.tableActionConfirmTitle', { name: action.name }),
+      body: t('database.tableActionConfirmBody', {
+        name: action.name,
+        row: displayTitle(sourceRow),
+        database: state.pages[dbId] ? displayTitle(state.pages[dbId]!) : t('database.tableActions'),
+      }),
+      confirmLabel: t('database.tableActionConfirm'),
+      onCancel: releaseActionLock,
+      onConfirm: () => {
+        if (runningTableActionRef.current !== null) {
+          releaseActionLock();
+          return;
+        }
+        runningTableActionRef.current = action.id;
+        return (async () => {
+          let createdId: PageId | null = null;
+          let requestedId: PageId | null = null;
+          const actionSnapshot = JSON.stringify(action);
+          const attempts = tableActionAttemptsFor(session);
+          const finishWithError = (message: string, stagedId?: PageId) => {
+            const stagedPage = stagedId ? session.getState().pages[stagedId] : undefined;
+            const attempt = stagedId ? attempts.get(actionKey) : undefined;
+            const relationDefaultPending = stagedId !== undefined &&
+              session.pendingDefaultRowCreationIds.includes(stagedId);
+            const undo = !relationDefaultPending && stagedPage?.parentId === dbId && stagedPage.trashedAt === null
+              ? attempt && attempt.rowId === stagedId ? attempt.undo : undefined
+              : undefined;
+            const safeMessage = relationDefaultPending
+              ? t('database.tableActionRetryBeforeUndo', {
+                  error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+                })
+              : message;
+            toast(safeMessage, { tone: 'error', ...(undo ? { action: undo } : {}) });
+          };
+          const rememberAttempt = (rowId: PageId): boolean => {
+            const existing = attempts.get(actionKey);
+            if (existing) return existing.rowId === rowId;
+            const row = session.getState().pages[rowId];
+            const rowSnapshot = tableActionPageSnapshot(session, rowId);
+            if (!row || row.parentId !== dbId || row.trashedAt !== null || !rowSnapshot) return false;
+            attempts.set(actionKey, {
+              rowId,
+              actionSnapshot,
+              rowSnapshot,
+              undo: rowCreationUndoAction(dbId, rowId),
+            });
+            return true;
+          };
+          const currentActionProblem = (requireUnchangedDatabase: boolean): string | null => {
+            if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
+              return t('database.rowActionUnavailable');
+            if (
+              !rowIdsRef.current.includes(sourceRow.id) ||
+              selectedIdsRef.current.size !== 1 ||
+              !selectedIdsRef.current.has(sourceRow.id)
+            ) return t('database.rowActionStale');
+            const currentState = session.getState();
+            const currentDatabase = currentState.pages[dbId];
+            const currentSource = currentState.pages[sourceRow.id];
+            const problem = rowActionProblem(
+              editableRef.current,
+              session,
+              generation,
+              dbId,
+              [sourceRow.id],
+            );
+            if (problem) return problem;
+            const currentDatabaseDef = currentDatabase?.database;
+            const currentAction = currentDatabaseDef?.actions?.find((candidate) => candidate.id === action.id);
+            if (!currentSource || !currentDatabaseDef || !currentAction || JSON.stringify(currentAction) !== actionSnapshot)
+              return t('database.rowActionStale');
+            if (action.disabledWhen) {
+              const conditionProperty = currentDatabaseDef.properties.find(
+                (property) => property.id === action.disabledWhen!.prop && property.type === 'checkbox',
+              );
+              if (!conditionProperty) return t('database.tableActionConditionChanged');
+              try {
+                if (matchesFilter(currentSource, { id: action.id, ...action.disabledWhen }, currentDatabaseDef))
+                  return t('database.tableActionConditionChanged');
+              } catch {
+                return t('database.tableActionConditionChanged');
+              }
+            }
+            if (requireUnchangedDatabase && currentDatabase !== initialDatabase) return t('database.rowActionStale');
+            if (currentSource !== initialSource) return t('database.rowActionStale');
+            return null;
+          };
+          try {
+            const problem = currentActionProblem(true);
+            if (problem) {
+              toast(problem, { tone: 'error' });
+              return;
+            }
+
+            let attempt = attempts.get(actionKey);
+            if (attempt) {
+              const pendingPage = session.getState().pages[attempt.rowId];
+              if (!pendingPage || pendingPage.parentId !== dbId || pendingPage.trashedAt !== null) {
+                attempts.delete(actionKey);
+                attempt = undefined;
+              } else if (
+                attempt.actionSnapshot !== actionSnapshot ||
+                tableActionPageSnapshot(session, attempt.rowId) !== attempt.rowSnapshot
+              ) {
+                finishWithError(t('database.tableActionPendingChanged'), attempt.rowId);
+                return;
+              }
+            }
+            if (attempt) {
+              createdId = attempt.rowId;
+            } else {
+              requestedId = newId();
+              createdId = await createRowAsync(dbId, {}, '', requestedId, {
+                anchorRowId: sourceRow.id,
+                placement: 'after',
+                isAnchorVisible: () => rowIdsRef.current.includes(sourceRow.id),
+                canCreate: () => currentActionProblem(false) === null,
+                onStaged: rememberAttempt,
+              });
+              if (!isCurrentWorkspaceSession(session, generation)) return;
+              const stagedRowExists = attempts.get(actionKey)?.rowId === requestedId;
+              if (!createdId) {
+                const pendingAttempt = attempts.get(actionKey);
+                if (stagedRowExists) {
+                  finishWithError(
+                    t('database.tableActionNotSaved', {
+                      error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+                    }),
+                    requestedId,
+                  );
+                } else if (pendingAttempt) {
+                  finishWithError(t('database.tableActionPendingChanged'), pendingAttempt.rowId);
+                } else {
+                  const actionProblem = currentActionProblem(false) ?? t('database.rowActionStale');
+                  toast(t('database.tableActionFailed', { error: actionProblem }), { tone: 'error' });
+                }
+                return;
+              }
+            }
+
+            const saved = await session.flush();
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            const createdPage = session.getState().pages[createdId];
+            if (!saved) {
+              finishWithError(
+                t('database.tableActionNotSaved', {
+                  error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+                }),
+                createdId,
+              );
+              return;
+            }
+            if (!createdPage || createdPage.parentId !== dbId || createdPage.trashedAt !== null) {
+              attempts.delete(actionKey);
+              toast(t('database.tableActionFailed', { error: t('database.rowActionStale') }), { tone: 'error' });
+              return;
+            }
+            if (attempts.get(actionKey)?.rowId === createdId && tableActionPageSnapshot(session, createdId) !== attempts.get(actionKey)?.rowSnapshot) {
+              finishWithError(t('database.tableActionPendingChanged'), createdId);
+              return;
+            }
+            const successfulAttempt = attempts.get(actionKey);
+            attempts.delete(actionKey);
+            session.clearDefaultRowCreationPending(createdId);
+            const undo = successfulAttempt?.rowId === createdId
+              ? successfulAttempt.undo
+              : undefined;
+            toast(t('database.rowCreated'), undo ? { action: undo } : {});
+            setFocusNew(createdId);
+          } catch (error) {
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            const message = error instanceof Error ? error.message : String(error);
+            const stagedId = createdId ?? requestedId;
+            finishWithError(
+              t('database.tableActionNotSaved', { error: message }),
+              stagedId ?? undefined,
+            );
+          } finally {
+            runningTableActionRef.current = null;
+            releaseActionLock();
+          }
+        })();
+      },
+    });
+  };
   // the first columns the view keeps in place while the table scrolls sideways, each from where the ones
   // before it end. the row checkboxes stay in place with them
   const frozen = Math.min(view.frozen ?? 0, columns.length);
@@ -3559,6 +4045,40 @@ function TableView({
           <button type="button" data-testid="grid-fill-cancel" onClick={cancelOriginGridFill}>
             {t('database.fillCancel')}
           </button>
+        </div>
+      )}
+      {!!database.actions?.length && (
+        <div className="db-table-action-buttons" role="group" aria-label={t('database.tableActions')}>
+          {database.actions.map((action) => {
+            const disabledReason = tableActionDisabledReason(action);
+            const disabledTitle = disabledReason === 'condition'
+              ? t('database.tableActionDisabledByCondition')
+              : disabledReason === 'selection'
+                ? t('database.tableActionSelectOne')
+                : disabledReason === 'pending'
+                  ? t('database.tableActionWaiting')
+                  : disabledReason === 'unavailable'
+                    ? t('database.rowActionUnavailable')
+                    : undefined;
+            return (
+              <button
+                key={action.id}
+                type="button"
+                className="button small db-table-action-button"
+                aria-label={action.name}
+                aria-description={disabledTitle}
+                aria-busy={disabledReason === 'pending'}
+                title={disabledTitle ?? action.name}
+                data-action={`table-action-${action.id}`}
+                data-disabled-reason={disabledReason ?? undefined}
+                disabled={disabledReason !== null}
+                onClick={() => runTableAction(action)}
+              >
+                {disabledReason === 'pending' ? <Zap size={13} /> : <Play size={13} />}
+                {action.name}
+              </button>
+            );
+          })}
         </div>
       )}
       {editable && (

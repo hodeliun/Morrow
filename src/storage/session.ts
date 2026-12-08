@@ -1373,6 +1373,7 @@ export class WorkspaceSession {
     command: Extract<Command, { type: 'page.create' }>,
     afterCreate?: (before: WorkspaceState, after: WorkspaceState) => void,
     resolveIndex?: (state: WorkspaceState) => number | null,
+    onStaged?: (rowId: PageId) => void,
   ): Promise<Result<PageId>> {
     const previous = this.sequenceCreationTail;
     let release!: () => void;
@@ -1541,6 +1542,12 @@ export class WorkspaceSession {
         );
         if (!created.ok) return fail(created.error);
         afterCreate?.(before, created.value);
+        // Keep action Undo tied to this post-automation baseline before the first row write yields.
+        try {
+          onStaged?.(command.id);
+        } catch {
+          // A failed observer must not undo or interrupt the staged row creation.
+        }
         if (!(await this.queue.flush())) {
           const saveError = this.queue.status.error ??
             'The sequence was reserved, but the row could not be saved. Retry the same row id to finish saving it.';
@@ -1704,6 +1711,7 @@ export class WorkspaceSession {
     commands: Command[],
     expectedState: WorkspaceState = this.state,
     checkPages: PageId[] = [],
+    onStaged?: (rowId: PageId) => void,
   ): Promise<DefaultRelationBatchResult> {
     if (this.closed) return { ok: false, error: 'The workspace session is closed.', staged: false };
     if (this.isMutationFenced) return { ok: false, error: MUTATION_FENCE_MESSAGE, staged: false };
@@ -1748,6 +1756,11 @@ export class WorkspaceSession {
       if (!staged) {
         this.pendingDefaultRowCreations.delete(rowId);
         return { ok: true, value: result.value, staged: true };
+      }
+      try {
+        onStaged?.(rowId);
+      } catch {
+        // A failed observer must not undo or interrupt the staged relation batch.
       }
       if (await this.queue.flush()) {
         this.pendingDefaultRowCreations.delete(rowId);

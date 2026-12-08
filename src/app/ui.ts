@@ -58,7 +58,7 @@ export interface Confirm {
   danger?: boolean;
   /** Return false to keep this confirmation open and skip its action. */
   onAccept?: () => boolean;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   onCancel?: () => void;
 }
 
