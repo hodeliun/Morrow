@@ -39,6 +39,16 @@ describe('catalog route', () => {
     });
   });
 
+  it('round-trips scoped audio and video resource routes and rejects unsafe or non-media paths', () => {
+    for (const path of ['Media/Voice recording.WAV', 'Clips/Review.webm']) {
+      const route = { name: 'media', path, vaultId: 'media-vault-1', originTabId: 'catalog-tab' } as const;
+      expect(parseRoute(routeHash(route))).toEqual(route);
+    }
+    expect(parseRoute('#/media?path=..%2Foutside.mp4&vault=media-vault-1')).toEqual({ name: 'home' });
+    expect(parseRoute('#/media?path=Media%2FGuide.pdf&vault=media-vault-1')).toEqual({ name: 'home' });
+    expect(parseRoute('#/media?path=Media%2FClip.mp4&vault=media-vault-1&extra=1')).toEqual({ name: 'home' });
+  });
+
   it('preserves exact catalog names and accepts paths up to the native UTF-8 byte limit', () => {
     for (const path of [' Photo.png', `${'x'.repeat(600)}.png`, `${'界'.repeat(1364)}.png`]) {
       const route = { name: 'image', path, vaultId: 'vault-test-1', originTabId: 'catalog-tab' } as const;

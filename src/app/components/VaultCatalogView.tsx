@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { validateVaultCatalogImagePath, validateVaultCatalogPdfPath } from '../../core/vaultFiles';
+import {
+  validateVaultCatalogImagePath,
+  validateVaultCatalogMediaPath,
+  validateVaultCatalogPdfPath,
+} from '../../core/vaultFiles';
 import { t } from '../i18n';
 import { desktop } from '../platform/desktop';
 import type {
@@ -12,7 +16,7 @@ import { getPreferences } from '../platform/preferences';
 import { internalViewerForExtension, resolveFileOpenRoute } from '../platform/fileOpening';
 import { createVaultCatalogModel } from '../platform/vaultCatalogModel';
 import { routeHash } from '../router';
-import { openImageResourceTab, openPdfResourceTab, usePane } from '../tabs';
+import { openImageResourceTab, openMediaResourceTab, openPdfResourceTab, usePane } from '../tabs';
 import { TopBar } from './TopBar';
 
 // The catalog acts on listed files only through the generation-bound host capability.
@@ -38,6 +42,7 @@ type FileActionState = {
   status: VaultFileActionStatus | 'running';
   applicationUnavailable?: boolean;
   invalidImagePath?: boolean;
+  invalidMediaPath?: boolean;
   identity: string;
   generation: number;
 };
@@ -62,14 +67,17 @@ function supportsFileActions(entry: VaultFileMetadata): boolean {
 }
 
 function supportsOpenAction(entry: VaultFileMetadata): boolean {
-  return supportsFileActions(entry) ||
-    (entry.kind === 'file' && ['image', 'pdf'].includes(internalViewerForExtension(entry.path) ?? ''));
+  return (
+    supportsFileActions(entry) ||
+    (entry.kind === 'file' && ['image', 'pdf', 'audio', 'video'].includes(internalViewerForExtension(entry.path) ?? ''))
+  );
 }
 
 function actionStatusText(
   status: FileActionState['status'],
   applicationUnavailable = false,
   invalidImagePath = false,
+  invalidMediaPath = false,
 ): string {
   switch (status) {
     case 'running':
@@ -79,7 +87,11 @@ function actionStatusText(
     case 'blocked':
       return t('vaultCatalog.actionBlocked');
     case 'invalidResource':
-      return invalidImagePath ? t('vaultCatalog.invalidImagePath') : t('vaultCatalog.invalidResource');
+      return invalidImagePath
+        ? t('vaultCatalog.invalidImagePath')
+        : invalidMediaPath
+          ? t('vaultCatalog.invalidMediaPath')
+          : t('vaultCatalog.invalidResource');
     case 'stale':
       return t('vaultCatalog.actionStale');
     case 'noAssociation':
@@ -246,13 +258,15 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
       : null;
     const opensInternalImage = route?.preference.mode === 'internal' && route.internalViewer === 'image';
     const opensInternalPdf = route?.preference.mode === 'internal' && route.internalViewer === 'pdf';
+    const opensInternalMedia =
+      route?.preference.mode === 'internal' && (route.internalViewer === 'audio' || route.internalViewer === 'video');
     if (
       !identityId ||
       generation === null ||
       generation === undefined ||
       !entry ||
       (action === 'open' ? !supportsOpenAction(entry) : !supportsFileActions(entry)) ||
-      (!act && !opensInternalImage && !opensInternalPdf)
+      (!act && !opensInternalImage && !opensInternalPdf && !opensInternalMedia)
     ) {
       setFileAction({
         path,
@@ -313,6 +327,36 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
           path,
           action,
           status: result === 'invalid' ? 'invalidResource' : 'unavailable',
+          identity: identityId,
+          generation,
+        });
+        return;
+      }
+      setFileAction(null);
+      return;
+    }
+
+    if (opensInternalMedia) {
+      const checkedPath = validateVaultCatalogMediaPath(path);
+      if (!checkedPath.ok) {
+        setFileAction({
+          path,
+          action,
+          status: 'invalidResource',
+          invalidMediaPath: true,
+          identity: identityId,
+          generation,
+        });
+        return;
+      }
+      const hash = routeHash({ name: 'media', path: checkedPath.value, vaultId: identityId });
+      const result = openMediaResourceTab(hash, pane);
+      if (result !== 'opened') {
+        setFileAction({
+          path,
+          action,
+          status: result === 'invalid' ? 'invalidResource' : 'unavailable',
+          ...(result === 'invalid' ? { invalidMediaPath: true } : {}),
           identity: identityId,
           generation,
         });
@@ -495,7 +539,12 @@ export function VaultCatalogView({ vault }: VaultCatalogViewProps) {
                 >
                   <p>
                     {currentFileAction.path.slice(currentFileAction.path.lastIndexOf('/') + 1)}:{' '}
-                    {actionStatusText(currentFileAction.status, currentFileAction.applicationUnavailable, currentFileAction.invalidImagePath)}
+                    {actionStatusText(
+                      currentFileAction.status,
+                      currentFileAction.applicationUnavailable,
+                      currentFileAction.invalidImagePath,
+                      currentFileAction.invalidMediaPath,
+                    )}
                   </p>
                   {(currentFileAction.status === 'notFound' ||
                     (currentFileAction.status === 'invalidResource' && !currentFileAction.invalidImagePath) ||

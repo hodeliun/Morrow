@@ -7,6 +7,7 @@ export const MAX_VAULT_FILE_PATH_LENGTH = 500;
 export const MAX_VAULT_CATALOG_RESOURCE_PATH_BYTES = 4096;
 export const MAX_VAULT_CATALOG_IMAGE_PATH_BYTES = MAX_VAULT_CATALOG_RESOURCE_PATH_BYTES;
 export const MAX_VAULT_CATALOG_PDF_PATH_BYTES = MAX_VAULT_CATALOG_RESOURCE_PATH_BYTES;
+export const MAX_VAULT_CATALOG_MEDIA_PATH_BYTES = MAX_VAULT_CATALOG_RESOURCE_PATH_BYTES;
 
 const SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:/i;
 const WINDOWS_DRIVE_PREFIX = /^[a-z]:/i;
@@ -85,6 +86,15 @@ export function validateVaultCatalogPdfPath(raw: string): VaultFilePathCheck {
   return validateRelativeVaultFilePath(raw, {
     trim: false,
     maxLength: MAX_VAULT_CATALOG_PDF_PATH_BYTES,
+    measureBytes: true,
+  });
+}
+
+/** Validate an exact catalog audio/video path against the native bridge's UTF-8 byte limit. */
+export function validateVaultCatalogMediaPath(raw: string): VaultFilePathCheck {
+  return validateRelativeVaultFilePath(raw, {
+    trim: false,
+    maxLength: MAX_VAULT_CATALOG_MEDIA_PATH_BYTES,
     measureBytes: true,
   });
 }

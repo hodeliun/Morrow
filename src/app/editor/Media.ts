@@ -529,13 +529,27 @@ export const Image = Node.create({
         dom.classList.remove('is-loading');
         const kind = mediaKind(src!);
         if (kind === 'audio' || kind === 'video') {
-          const player = document.createElement(kind);
-          player.controls = true;
-          player.preload = 'metadata';
-          player.src = local;
-          player.addEventListener('error', () => dom.classList.add('is-missing'));
-          frame.replaceWith(player);
-          return { dom, stopEvent: (event) => event.target === player, ignoreMutation: () => true };
+          let player: HTMLMediaElement | null = null;
+          const shell = document.createElement('div');
+          shell.className = `media-block media-${kind}`;
+          shell.contentEditable = 'false';
+          const control = lazyMediaPlayButton(kind, async () => local, (created) => {
+            player = created;
+            const onError = () => shell.classList.add('is-missing');
+            created.addEventListener('error', onError);
+            return () => created.removeEventListener('error', onError);
+          });
+          shell.append(control.button);
+          frame.replaceWith(shell);
+          return {
+            dom,
+            stopEvent: (event) => event.target === player || event.target === control.button,
+            ignoreMutation: () => true,
+            destroy: () => {
+              control.destroy();
+              destroy();
+            },
+          };
         }
         img.src = local;
         img.addEventListener('error', () => {
@@ -641,19 +655,20 @@ export const FileAttachment = Node.create({
       const shell = document.createElement('div');
       shell.className = `media-block media-${kind}`;
       shell.contentEditable = 'false';
-      const player = document.createElement(kind === 'audio' ? 'audio' : 'video');
-      player.controls = true;
-      player.preload = 'metadata';
-      dom.classList.add('is-compact');
-      shell.append(player, dom);
-      void fileUrl(String(node.attrs.fileId ?? '')).then((url) => {
-        if (url) player.src = url;
-        else shell.classList.add('is-missing');
+      let player: HTMLMediaElement | null = null;
+      const control = lazyMediaPlayButton(kind, () => fileUrl(String(node.attrs.fileId ?? '')), (created) => {
+        player = created;
+        const onError = () => shell.classList.add('is-missing');
+        created.addEventListener('error', onError);
+        return () => created.removeEventListener('error', onError);
       });
+      dom.classList.add('is-compact');
+      shell.append(control.button, dom);
       return {
         dom: shell,
-        stopEvent: (event) => event.target === player,
+        stopEvent: (event) => event.target === player || event.target === control.button,
         ignoreMutation: () => true,
+        destroy: () => control.destroy(),
       };
     };
   },
@@ -862,9 +877,81 @@ function localMediaUrl(src: string): string | null {
 export function mediaKind(name: string): 'audio' | 'video' | 'pdf' | null {
   const extension = /\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase() ?? '';
   if (['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'weba'].includes(extension)) return 'audio';
-  if (['mp4', 'webm', 'mov', 'm4v', 'ogv'].includes(extension)) return 'video';
+  if (['mp4', 'webm', 'mov', 'm4v', 'ogv', 'mkv'].includes(extension)) return 'video';
   if (extension === 'pdf') return 'pdf';
   return null;
+}
+
+function lazyMediaPlayButton(
+  kind: 'audio' | 'video',
+  source: () => Promise<string | null>,
+  onPlayer: (player: HTMLMediaElement) => (() => void) | void,
+): { button: HTMLButtonElement; destroy(): void } {
+  let destroyed = false;
+  let player: HTMLMediaElement | null = null;
+  let removePlayerListeners: (() => void) | null = null;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'button small media-play';
+  button.textContent = t(kind === 'audio' ? 'editor.playAudio' : 'editor.playVideo');
+  const onClick = (event: MouseEvent) => {
+    event.preventDefault();
+    if (destroyed) return;
+    button.disabled = true;
+    let pendingSource: Promise<string | null>;
+    try {
+      pendingSource = source();
+    } catch {
+      pendingSource = Promise.reject(new Error('Media source lookup failed.'));
+    }
+    void pendingSource
+      .then((url) => {
+        if (destroyed) return;
+        if (!url) {
+          button.textContent = t('editor.mediaMissing');
+          button.disabled = false;
+          return;
+        }
+        const created = document.createElement(kind);
+        created.controls = true;
+        created.preload = 'metadata';
+        if (kind === 'video') (created as HTMLVideoElement).playsInline = true;
+        player = created;
+        removePlayerListeners = onPlayer(created) ?? null;
+        button.replaceWith(created);
+        created.src = url;
+        void created.play().catch(() => undefined);
+      })
+      .catch(() => {
+        if (destroyed) return;
+        button.textContent = t('editor.mediaMissing');
+        button.disabled = false;
+      });
+  };
+  button.addEventListener('click', onClick);
+  return {
+    button,
+    destroy: () => {
+      if (destroyed) return;
+      destroyed = true;
+      button.removeEventListener('click', onClick);
+      removePlayerListeners?.();
+      removePlayerListeners = null;
+      stopMediaPlayer(player);
+      player = null;
+    },
+  };
+}
+
+function stopMediaPlayer(player: HTMLMediaElement | null): void {
+  if (!player) return;
+  try {
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+  } catch {
+    // A web view can reject load() while the editor is removing the node view.
+  }
 }
 
 function safeHost(src: string): string {

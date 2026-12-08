@@ -630,6 +630,39 @@ describe('saved two-pane session restore', () => {
     expect(state.closed.at(-1)).toBe(pdf.hash);
   });
 
+  it('opens and closes a media tab in its selected v2 pane while restoring that pane source', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const beforeLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }));
+    const { parseRoute, routeHash } = await import('./router');
+    const result = tabs.openMediaResourceTab(
+      routeHash({ name: 'media', path: 'Media/Review.webm', vaultId: 'media-vault' }),
+      'second',
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const media = state.tabs.find((tab) => tab.hash.startsWith('#/media?'))!;
+    expect(leaves.find(({ id }) => id === 'first')?.tabId).toBe('legacy-one');
+    expect(tabs.routeHashForPane('second')).toBe(media.hash);
+    expect(parseRoute(media.hash)).toMatchObject({
+      name: 'media',
+      path: 'Media/Review.webm',
+      vaultId: 'media-vault',
+      originTabId: 'legacy-two',
+    });
+
+    tabs.closeTab(media.id);
+    state = tabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(leaves.map(({ id, tabId }) => ({ id, tabId }))).toEqual(beforeLeaves);
+    expect(state.tabs.some((tab) => tab.id === media.id)).toBe(false);
+    expect(state.closed.at(-1)).toBe(media.hash);
+  });
+
   it('restores a V1 PDF origin when closing even if another tab is to its right', async () => {
     storage.values.set(KEY, JSON.stringify(legacyFixture()));
     const tabs = await loadTabs();
@@ -688,6 +721,22 @@ describe('saved two-pane session restore', () => {
     expect(state.closed).not.toContain(pdf.hash);
     expect(JSON.stringify(state)).not.toContain('Same Name.pdf');
     expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.pdf');
+  });
+
+  it('discards a stale media route without keeping its path in closed tabs', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openMediaResourceTab(routeHash({ name: 'media', path: 'Media/Same Name.webm', vaultId: 'old-vault' }));
+    const media = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/media?'))!;
+
+    expect(tabs.discardMediaResourceTabForPane('main')).toBe(true);
+    const state = tabs.getTabs();
+    expect(state.tabs.some((tab) => tab.id === media.id)).toBe(false);
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.hash).toBe('#/page/pane-test-alpha');
+    expect(state.closed).not.toContain(media.hash);
+    expect(JSON.stringify(state)).not.toContain('Same Name.webm');
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.webm');
   });
 
   it('hides a pinned stale V1 PDF path while keeping the pinned tab shell', async () => {

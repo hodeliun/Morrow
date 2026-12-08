@@ -90,8 +90,8 @@ export function internalViewerForExtension(pathOrExtension: string): InternalFil
   const extension = normalizeFileExtension(pathOrExtension);
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg', 'ico', 'tif', 'tiff', 'heic'].includes(extension))
     return 'image';
-  if (['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'aac', 'opus'].includes(extension)) return 'audio';
-  if (['mp4', 'm4v', 'webm', 'mov', 'mkv'].includes(extension)) return 'video';
+  if (['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'aac', 'opus', 'weba'].includes(extension)) return 'audio';
+  if (['mp4', 'm4v', 'webm', 'mov', 'ogv', 'mkv'].includes(extension)) return 'video';
   if (extension === 'pdf') return 'pdf';
   if (['txt', 'md', 'markdown', 'csv', 'json', 'xml'].includes(extension)) return 'text';
   return null;

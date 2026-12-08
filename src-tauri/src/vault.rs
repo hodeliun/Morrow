@@ -40,7 +40,7 @@ static HASHES: Mutex<Option<HashCache>> = Mutex::new(None);
 use crate::vault_catalog::VaultFileActionStatus;
 pub use crate::vault_catalog::{
     FilePageStatus, VaultFileAction, VaultFileActionResult, VaultFilePage, VaultImageReadStatus,
-    VaultPdfReadStatus,
+    VaultMediaReadResult, VaultMediaReadStatus, VaultPdfReadStatus,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -399,6 +399,201 @@ pub fn read_catalog_pdf(
         return Err(VaultPdfReadStatus::Stale);
     }
     Ok(bytes)
+}
+
+pub fn catalog_media_info(generation: u64, relative: &str) -> VaultMediaReadResult {
+    let result = |generation, status, size| VaultMediaReadResult {
+        generation,
+        status,
+        size,
+    };
+    let _transition = match SESSION_TRANSITION.lock() {
+        Ok(guard) => guard,
+        Err(_) => return result(session_generation(), VaultMediaReadStatus::Failed, None),
+    };
+    let actual_generation = session_generation();
+    if actual_generation != generation {
+        return result(actual_generation, VaultMediaReadStatus::Stale, None);
+    }
+    let snapshot = match metadata_snapshot(generation) {
+        Ok(snapshot) => snapshot,
+        Err(status) => return result(session_generation(), media_status_for_page(status), None),
+    };
+    let info = vault_catalog::media_info(&snapshot, relative);
+    let actual_generation = session_generation();
+    if actual_generation != generation {
+        return result(actual_generation, VaultMediaReadStatus::Stale, None);
+    }
+    match info {
+        Ok(size) => result(generation, VaultMediaReadStatus::Ready, Some(size)),
+        Err(status) => result(generation, status, None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogMediaTestIo {
+    Metadata,
+    Range,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn catalog_media_snapshot(
+    generation: u64,
+) -> std::result::Result<CatalogSnapshot, VaultMediaReadStatus> {
+    let _transition = SESSION_TRANSITION
+        .lock()
+        .map_err(|_| VaultMediaReadStatus::Failed)?;
+    if session_generation() != generation {
+        return Err(VaultMediaReadStatus::Stale);
+    }
+    metadata_snapshot(generation).map_err(media_status_for_page)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn catalog_media_info_from_snapshot(
+    snapshot: &CatalogSnapshot,
+    generation: u64,
+    relative: &str,
+) -> VaultMediaReadResult {
+    let result = |generation, status, size| VaultMediaReadResult {
+        generation,
+        status,
+        size,
+    };
+    if snapshot.generation != generation || session_generation() != generation {
+        return result(session_generation(), VaultMediaReadStatus::Stale, None);
+    }
+    let _test_io = wait_for_catalog_media_test_io(generation, CatalogMediaTestIo::Metadata);
+    if session_generation() != generation {
+        return result(session_generation(), VaultMediaReadStatus::Stale, None);
+    }
+    let info = vault_catalog::media_info(snapshot, relative);
+    let actual_generation = session_generation();
+    if actual_generation != generation {
+        return result(actual_generation, VaultMediaReadStatus::Stale, None);
+    }
+    match info {
+        Ok(size) => result(generation, VaultMediaReadStatus::Ready, Some(size)),
+        Err(status) => result(generation, status, None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_catalog_media_range_from_snapshot(
+    snapshot: &CatalogSnapshot,
+    generation: u64,
+    relative: &str,
+    start: u64,
+    end: u64,
+) -> std::result::Result<(u64, Vec<u8>), VaultMediaReadStatus> {
+    if snapshot.generation != generation || session_generation() != generation {
+        return Err(VaultMediaReadStatus::Stale);
+    }
+    let _test_io = wait_for_catalog_media_test_io(generation, CatalogMediaTestIo::Range);
+    if session_generation() != generation {
+        return Err(VaultMediaReadStatus::Stale);
+    }
+    let result = vault_catalog::read_media_range(snapshot, relative, start, end);
+    if session_generation() != generation {
+        return Err(VaultMediaReadStatus::Stale);
+    }
+    result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct CatalogMediaTestGate {
+    pub(crate) generation: u64,
+    pub(crate) io: CatalogMediaTestIo,
+    pub(crate) entered: mpsc::Sender<()>,
+    pub(crate) release: Mutex<mpsc::Receiver<()>>,
+    pub(crate) finished: mpsc::Sender<()>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+struct CatalogMediaTestIoGuard(Option<std::sync::Arc<CatalogMediaTestGate>>);
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for CatalogMediaTestIoGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.as_ref() {
+            let _ = gate.finished.send(());
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+type CatalogMediaTestIoGuard = ();
+
+#[cfg(all(test, target_os = "linux"))]
+static CATALOG_MEDIA_TEST_GATE: Mutex<Option<std::sync::Arc<CatalogMediaTestGate>>> =
+    Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn install_catalog_media_test_gate(gate: Option<std::sync::Arc<CatalogMediaTestGate>>) {
+    *CATALOG_MEDIA_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = gate;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn wait_for_catalog_media_test_io(
+    generation: u64,
+    io: CatalogMediaTestIo,
+) -> CatalogMediaTestIoGuard {
+    let gate = CATALOG_MEDIA_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(gate) = gate.filter(|gate| gate.generation == generation && gate.io == io) else {
+        return CatalogMediaTestIoGuard(None);
+    };
+    let _ = gate.entered.send(());
+    let _ = gate
+        .release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .recv();
+    CatalogMediaTestIoGuard(Some(gate))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn wait_for_catalog_media_test_io(
+    _generation: u64,
+    _io: CatalogMediaTestIo,
+) -> CatalogMediaTestIoGuard {
+}
+
+pub fn read_catalog_media_range(
+    generation: u64,
+    relative: &str,
+    start: u64,
+    end: u64,
+) -> std::result::Result<(u64, Vec<u8>), VaultMediaReadStatus> {
+    let _transition = SESSION_TRANSITION
+        .lock()
+        .map_err(|_| VaultMediaReadStatus::Failed)?;
+    if session_generation() != generation {
+        return Err(VaultMediaReadStatus::Stale);
+    }
+    let snapshot = metadata_snapshot(generation).map_err(media_status_for_page)?;
+    let response = vault_catalog::read_media_range(&snapshot, relative, start, end)?;
+    if session_generation() != generation {
+        return Err(VaultMediaReadStatus::Stale);
+    }
+    Ok(response)
+}
+
+fn media_status_for_page(status: FilePageStatus) -> VaultMediaReadStatus {
+    match status {
+        FilePageStatus::NotFound => VaultMediaReadStatus::NotFound,
+        FilePageStatus::Blocked => VaultMediaReadStatus::Blocked,
+        FilePageStatus::Unavailable => VaultMediaReadStatus::Unavailable,
+        FilePageStatus::Stale => VaultMediaReadStatus::Stale,
+        FilePageStatus::IoError | FilePageStatus::Ready | FilePageStatus::Empty => {
+            VaultMediaReadStatus::Failed
+        }
+    }
 }
 
 pub fn act_on_catalog_file(
@@ -1676,6 +1871,777 @@ mod tests {
 
         close();
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn media_protocol_is_generation_scoped_and_ranges_past_the_first_chunk() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let _session = session_guard();
+        struct CloseSession;
+        impl Drop for CloseSession {
+            fn drop(&mut self) {
+                close();
+            }
+        }
+        let _close = CloseSession;
+        close();
+
+        let root =
+            std::env::temp_dir().join(format!("morrow-media-range-{}", uuid::Uuid::new_v4()));
+        let media = root.join("Media/Long.wav");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        let size = vault_catalog::MAX_MEDIA_RANGE_BYTES + 4096;
+        let marker = b"after-first-media-chunk";
+        let marker_start = vault_catalog::MAX_MEDIA_RANGE_BYTES + 128;
+        let mut file = fs::File::create(&media).unwrap();
+        file.set_len(size).unwrap();
+        file.seek(SeekFrom::Start(marker_start)).unwrap();
+        file.write_all(marker).unwrap();
+        drop(file);
+
+        let generation = open(&root.to_string_lossy(), |_| {}).unwrap();
+        let path = "Media/Long.wav";
+        let request = |method: tauri::http::Method,
+                       requested_generation: u64,
+                       range: Option<String>| {
+            let uri =
+                format!("morrow-file://localhost/vault/{path}?generation={requested_generation}");
+            let mut builder = tauri::http::Request::builder().method(method).uri(uri);
+            if let Some(range) = range {
+                builder = builder.header("range", range);
+            }
+            crate::serve_file(&builder.body(Vec::new()).unwrap())
+        };
+
+        let head = request(tauri::http::Method::HEAD, generation, None);
+        assert_eq!(head.status(), 200);
+        assert!(head.body().is_empty());
+        assert_eq!(head.headers()["content-length"], size.to_string());
+
+        let first_chunk = request(
+            tauri::http::Method::GET,
+            generation,
+            Some("bytes=0-".to_string()),
+        );
+        assert_eq!(first_chunk.status(), 206);
+        assert_eq!(
+            first_chunk.body().len() as u64,
+            vault_catalog::MAX_MEDIA_RANGE_BYTES
+        );
+        assert_eq!(
+            first_chunk.headers()["content-range"],
+            format!(
+                "bytes 0-{}/{size}",
+                vault_catalog::MAX_MEDIA_RANGE_BYTES - 1
+            )
+        );
+
+        let marker_end = marker_start + marker.len() as u64 - 1;
+        let resumed = request(
+            tauri::http::Method::GET,
+            generation,
+            Some(format!("bytes={marker_start}-{marker_end}")),
+        );
+        assert_eq!(resumed.status(), 206);
+        assert_eq!(
+            resumed.headers()["content-range"],
+            format!("bytes {marker_start}-{marker_end}/{size}")
+        );
+        assert_eq!(resumed.body(), marker);
+
+        let stale = request(
+            tauri::http::Method::GET,
+            generation.wrapping_add(1),
+            Some(format!("bytes={marker_start}-{marker_end}")),
+        );
+        assert_eq!(stale.status(), 404);
+
+        close();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_media_transport_uses_revocable_loopback_capabilities_and_bounded_ranges() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let _session = session_guard();
+        close();
+        let root =
+            std::env::temp_dir().join(format!("morrow-linux-media-{}", uuid::Uuid::new_v4()));
+        let media = root.join("Media/Long.webm");
+        let stalled_media = root.join("Media/Stalled.webm");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        let size = vault_catalog::MAX_MEDIA_RANGE_BYTES + 4096;
+        let marker = b"seek-after-first-chunk";
+        let marker_start = vault_catalog::MAX_MEDIA_RANGE_BYTES + 128;
+        let mut file = fs::File::create(&media).unwrap();
+        file.set_len(size).unwrap();
+        file.seek(SeekFrom::Start(marker_start)).unwrap();
+        file.write_all(marker).unwrap();
+        drop(file);
+        let stalled_size = 64 * 1024 * 1024;
+        fs::File::create(&stalled_media)
+            .unwrap()
+            .set_len(stalled_size)
+            .unwrap();
+
+        let generation = open(&root.to_string_lossy(), |_| {}).unwrap();
+        let transport = crate::LinuxMediaTransport::start().unwrap();
+        let issued = transport.issue(generation, "Media/Long.webm").unwrap();
+        let parsed = url::Url::parse(&issued.url).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.port(), Some(transport.port));
+        assert_eq!(parsed.path().trim_matches('/').len(), 43);
+        assert!(!issued.url.contains("Long.webm"));
+
+        let http_request = |method: &str, path: &str, range: Option<&str>| {
+            let mut stream = TcpStream::connect(("127.0.0.1", transport.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+                transport.port
+            )
+            .unwrap();
+            if let Some(range) = range {
+                write!(stream, "Range: {range}\r\n").unwrap();
+            }
+            write!(stream, "\r\n").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let header_end = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "HTTP response was missing headers: {:?}",
+                        String::from_utf8_lossy(&response)
+                    )
+                });
+            let headers = String::from_utf8(response[..header_end].to_vec()).unwrap();
+            let status = headers
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            (status, headers, response[header_end + 4..].to_vec())
+        };
+        let issued_path = parsed.path();
+        let (generic_status, generic_headers, generic_body) =
+            http_request("GET", "/vault/Media/Long.webm", None);
+        assert_eq!(generic_status, 404);
+        assert!(generic_body.is_empty());
+        assert!(generic_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+        let (head_status, head_headers, head_body) = http_request("HEAD", issued_path, None);
+        assert_eq!(head_status, 200);
+        assert!(head_body.is_empty());
+        let head_headers = head_headers.to_ascii_lowercase();
+        assert!(
+            head_headers.contains(&format!("content-length: {size}")),
+            "HEAD headers: {head_headers}"
+        );
+        assert!(head_headers.contains("cache-control: no-store"));
+        assert!(!head_headers.contains("access-control-allow-origin"));
+
+        let (whole_status, whole_headers, whole_body) = http_request("GET", issued_path, None);
+        assert_eq!(whole_status, 200);
+        assert_eq!(whole_body.len() as u64, size);
+        let whole_headers = whole_headers.to_ascii_lowercase();
+        assert!(whole_headers.contains(&format!("content-length: {size}")));
+        assert!(whole_headers.contains("cache-control: no-store"));
+        assert!(!whole_headers.contains("transfer-encoding: chunked"));
+        assert!(!whole_headers.contains("access-control-allow-origin"));
+        assert_eq!(
+            &whole_body[marker_start as usize..marker_start as usize + marker.len()],
+            marker
+        );
+
+        let (first_status, first_headers, first_body) =
+            http_request("GET", issued_path, Some("bytes=0-"));
+        assert_eq!(first_status, 206);
+        assert_eq!(first_body.len() as u64, size);
+        assert!(first_headers
+            .to_ascii_lowercase()
+            .contains(&format!("content-range: bytes 0-{}/{size}", size - 1)));
+        let (open_seek_status, open_seek_headers, open_seek_body) =
+            http_request("GET", issued_path, Some(&format!("bytes={marker_start}-")));
+        assert_eq!(open_seek_status, 206);
+        assert_eq!(open_seek_body.len() as u64, size - marker_start);
+        assert!(open_seek_headers.to_ascii_lowercase().contains(&format!(
+            "content-range: bytes {marker_start}-{}/{size}",
+            size - 1
+        )));
+        assert_eq!(&open_seek_body[..marker.len()], marker);
+
+        let marker_end = marker_start + marker.len() as u64 - 1;
+        let (seek_status, seek_headers, seek_body) = http_request(
+            "GET",
+            issued_path,
+            Some(&format!("bytes={marker_start}-{marker_end}")),
+        );
+        assert_eq!(seek_status, 206);
+        assert!(seek_headers.to_ascii_lowercase().contains(&format!(
+            "content-range: bytes {marker_start}-{marker_end}/{size}"
+        )));
+        assert_eq!(seek_body, marker);
+
+        let invalid_range = transport.issue(generation, "Media/Long.webm").unwrap();
+        let invalid_path = url::Url::parse(&invalid_range.url)
+            .unwrap()
+            .path()
+            .to_string();
+        let (invalid_status, invalid_headers, invalid_body) =
+            http_request("GET", &invalid_path, Some(&format!("bytes={size}-")));
+        assert_eq!(invalid_status, 416);
+        assert!(invalid_body.is_empty());
+        assert!(invalid_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+
+        let (after_probe_status, _, after_probe_body) =
+            http_request("GET", &invalid_path, Some("bytes=0-1"));
+        assert_eq!(after_probe_status, 206);
+        assert_eq!(after_probe_body, [0, 0]);
+
+        let stalled_stream = transport.issue(generation, "Media/Stalled.webm").unwrap();
+        let stalled_path = url::Url::parse(&stalled_stream.url)
+            .unwrap()
+            .path()
+            .to_string();
+        let mut paused = TcpStream::connect(("127.0.0.1", transport.port)).unwrap();
+        socket2::SockRef::from(&paused)
+            .set_recv_buffer_size(1024 * 1024)
+            .unwrap();
+        paused
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            paused,
+            "GET {stalled_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            transport.port
+        )
+        .unwrap();
+        let mut paused_headers = Vec::new();
+        loop {
+            let mut byte = [0];
+            paused.read_exact(&mut byte).unwrap();
+            paused_headers.push(byte[0]);
+            assert!(paused_headers.len() <= crate::MAX_LINUX_MEDIA_HEADER_BYTES);
+            if paused_headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let paused_headers = String::from_utf8(paused_headers)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(paused_headers.starts_with("http/1.1 200"));
+        assert!(paused_headers.contains(&format!("content-length: {stalled_size}")));
+        assert!(paused_headers.contains("cache-control: no-store"));
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (parallel_head_status, parallel_head_headers, parallel_head_body) =
+            http_request("HEAD", issued_path, None);
+        assert_eq!(parallel_head_status, 200);
+        assert!(parallel_head_body.is_empty());
+        assert!(parallel_head_headers
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {size}")));
+        let (parallel_seek_status, parallel_seek_headers, parallel_seek_body) =
+            http_request("GET", issued_path, Some(&format!("bytes={marker_start}-")));
+        assert_eq!(parallel_seek_status, 206);
+        assert!(parallel_seek_headers
+            .to_ascii_lowercase()
+            .contains(&format!(
+                "content-range: bytes {marker_start}-{}/{size}",
+                size - 1
+            )));
+        assert_eq!(&parallel_seek_body[..marker.len()], marker);
+
+        transport.revoke(&stalled_stream.capability);
+        let mut received_after_revoke = 0u64;
+        let mut chunk = [0; 8192];
+        let revoke_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(
+                std::time::Instant::now() < revoke_deadline,
+                "revoked media connection remained open after {received_after_revoke} bytes"
+            );
+            match paused.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => received_after_revoke += read as u64,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    panic!("revoked media connection remained open: {error}");
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(received_after_revoke < stalled_size);
+
+        let short_timeout_transport =
+            crate::LinuxMediaTransport::start_with_write_idle_timeout(Duration::from_secs(1))
+                .unwrap();
+        let timeout_stream = short_timeout_transport
+            .issue(generation, "Media/Stalled.webm")
+            .unwrap();
+        let timeout_path = url::Url::parse(&timeout_stream.url)
+            .unwrap()
+            .path()
+            .to_string();
+        let mut paused_writer =
+            TcpStream::connect(("127.0.0.1", short_timeout_transport.port)).unwrap();
+        socket2::SockRef::from(&paused_writer)
+            .set_recv_buffer_size(1024 * 1024)
+            .unwrap();
+        paused_writer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            paused_writer,
+            "GET {timeout_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            short_timeout_transport.port
+        )
+        .unwrap();
+        let mut timeout_headers = Vec::new();
+        loop {
+            let mut byte = [0];
+            paused_writer.read_exact(&mut byte).unwrap();
+            timeout_headers.push(byte[0]);
+            assert!(timeout_headers.len() <= crate::MAX_LINUX_MEDIA_HEADER_BYTES);
+            if timeout_headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8(timeout_headers)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {stalled_size}")));
+        let mut body_byte = [0];
+        paused_writer.read_exact(&mut body_byte).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut written_before_timeout = 0u64;
+        let writer_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(
+                std::time::Instant::now() < writer_deadline,
+                "idle media writer did not close the stalled connection"
+            );
+            match paused_writer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => written_before_timeout += read as u64,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    panic!("idle media writer did not time out: {error}");
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(written_before_timeout < stalled_size);
+        short_timeout_transport.shutdown();
+
+        let mut slow_headers = TcpStream::connect(("127.0.0.1", transport.port)).unwrap();
+        slow_headers
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        write!(
+            slow_headers,
+            "GET {issued_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Incomplete: ",
+            transport.port
+        )
+        .unwrap();
+        let header_started = std::time::Instant::now();
+        let mut timed_response = Vec::new();
+        let timed_result = slow_headers.read_to_end(&mut timed_response);
+        assert!(header_started.elapsed() < Duration::from_secs(7));
+        assert!(!matches!(
+            timed_result,
+            Err(ref error)
+                if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+        ));
+
+        let missing_capability = transport.issue(generation, "Media/Missing.webm").unwrap();
+        let missing_path = url::Url::parse(&missing_capability.url)
+            .unwrap()
+            .path()
+            .to_string();
+        let (missing_capability_status, missing_capability_headers, missing_capability_body) =
+            http_request("GET", &missing_path, None);
+        assert_eq!(missing_capability_status, 404);
+        assert!(missing_capability_body.is_empty());
+        assert!(missing_capability_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+        fs::remove_file(&media).unwrap();
+        let (missing_status, missing_headers, _) =
+            http_request("GET", issued_path, Some("bytes=0-1"));
+        assert_eq!(missing_status, 404);
+        assert!(missing_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+        fs::write(&media, b"restored synthetic media").unwrap();
+        let (revoked_status, _, _) = http_request("GET", issued_path, Some("bytes=0-1"));
+        assert_eq!(revoked_status, 404);
+
+        let switched = transport.issue(generation, "Media/Long.webm").unwrap();
+        let other_root = root.join("other-vault");
+        fs::create_dir_all(&other_root).unwrap();
+        let other_generation = open(&other_root.to_string_lossy(), |_| {}).unwrap();
+        assert_ne!(generation, other_generation);
+        let switched_path = url::Url::parse(&switched.url).unwrap().path().to_string();
+        let (switched_status, switched_headers, _) =
+            http_request("GET", &switched_path, Some("bytes=0-1"));
+        assert_eq!(switched_status, 404);
+        assert!(switched_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+
+        let port = transport.port;
+        transport.shutdown();
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        close();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_media_shutdown_does_not_wait_for_blocked_catalog_read() {
+        use std::io::{Read, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::Duration;
+
+        let _session = session_guard();
+        close();
+        let root = std::env::temp_dir().join(format!(
+            "morrow-linux-media-shutdown-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let media = root.join("Media/Blocked.webm");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        fs::File::create(&media)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        let generation = open(&root.to_string_lossy(), |_| {}).unwrap();
+        let transport = std::sync::Arc::new(crate::LinuxMediaTransport::start().unwrap());
+        let issued = transport.issue(generation, "Media/Blocked.webm").unwrap();
+        let parsed = url::Url::parse(&issued.url).unwrap();
+        let port = transport.port;
+        let state = crate::LINUX_MEDIA_TRANSPORT.get_or_init(|| std::sync::Mutex::new(None));
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::clone(&transport));
+
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let (finished_sender, finished_receiver) = mpsc::channel();
+        install_catalog_media_test_gate(Some(std::sync::Arc::new(CatalogMediaTestGate {
+            generation,
+            io: CatalogMediaTestIo::Range,
+            entered: entered_sender,
+            release: Mutex::new(release_receiver),
+            finished: finished_sender,
+        })));
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            client,
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+            parsed.path()
+        )
+        .unwrap();
+        let mut headers = Vec::new();
+        loop {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+            assert!(headers.len() <= crate::MAX_LINUX_MEDIA_HEADER_BYTES);
+            if headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+
+        let gate_entered = entered_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        let shutdown_started = std::time::Instant::now();
+        crate::vault_close();
+        let shutdown_elapsed = shutdown_started.elapsed();
+
+        let address = ("127.0.0.1", port)
+            .to_socket_addrs()
+            .unwrap()
+            .next()
+            .unwrap();
+        let old_listener_closed =
+            TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_err();
+        let mut before_release = [0];
+        let no_body_before_release = match client.read(&mut before_release) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+        };
+
+        let _ = release_sender.send(());
+        let gate_finished = finished_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        install_catalog_media_test_gate(None);
+        let mut after_release = [0];
+        let no_body_after_release = match client.read(&mut after_release) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+        };
+
+        close();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(
+            gate_entered,
+            "the synthetic range read did not enter its gate"
+        );
+        assert!(gate_finished, "the blocked read did not leave its gate");
+        assert!(shutdown_elapsed < Duration::from_secs(2));
+        assert!(old_listener_closed, "shutdown left the old listener bound");
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert!(
+            no_body_before_release,
+            "body bytes arrived before the read gate opened"
+        );
+        assert!(
+            no_body_after_release,
+            "a detached read delivered bytes after shutdown"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_media_404_revokes_capability_without_cancelling_its_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let _session = session_guard();
+        close();
+        let root =
+            std::env::temp_dir().join(format!("morrow-linux-media-404-{}", uuid::Uuid::new_v4()));
+        let media = root.join("Media/Revoked.webm");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        fs::File::create(&media)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        let generation = open(&root.to_string_lossy(), |_| {}).unwrap();
+        let transport = crate::LinuxMediaTransport::start().unwrap();
+        let issued = transport.issue(generation, "Media/Revoked.webm").unwrap();
+        let issued_path = url::Url::parse(&issued.url).unwrap().path().to_string();
+        let port = transport.port;
+
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let (finished_sender, finished_receiver) = mpsc::channel();
+        install_catalog_media_test_gate(Some(std::sync::Arc::new(CatalogMediaTestGate {
+            generation,
+            io: CatalogMediaTestIo::Range,
+            entered: entered_sender,
+            release: Mutex::new(release_receiver),
+            finished: finished_sender,
+        })));
+
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            first,
+            "GET {issued_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut first_headers = Vec::new();
+        loop {
+            let mut byte = [0];
+            first.read_exact(&mut byte).unwrap();
+            first_headers.push(byte[0]);
+            assert!(first_headers.len() <= crate::MAX_LINUX_MEDIA_HEADER_BYTES);
+            if first_headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let gate_entered = entered_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+
+        let removed = fs::remove_file(&media);
+        let http_request = |range: &str| -> std::io::Result<(u16, String, Vec<u8>)> {
+            let mut request = TcpStream::connect(("127.0.0.1", port))?;
+            request.set_read_timeout(Some(Duration::from_secs(5)))?;
+            write!(
+                request,
+                "GET {issued_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: {range}\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut response = Vec::new();
+            request.read_to_end(&mut response)?;
+            let header_end = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP headers")
+                })?;
+            let headers = String::from_utf8(response[..header_end].to_vec())
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let status = headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|status| status.parse::<u16>().ok())
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status")
+                })?;
+            Ok((status, headers, response[header_end + 4..].to_vec()))
+        };
+        let second_response = http_request("bytes=0-1");
+
+        let mut body_before_release = [0];
+        let first_closed_before_release = match first.read(&mut body_before_release) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+        };
+
+        let third_response = http_request("bytes=0-1");
+
+        let _ = release_sender.send(());
+        let gate_finished = finished_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        install_catalog_media_test_gate(None);
+        let mut body_after_release = [0];
+        let first_closed_after_release = match first.read(&mut body_after_release) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+        };
+
+        transport.shutdown();
+        close();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(
+            gate_entered,
+            "the first stream did not reach the chunk gate"
+        );
+        assert!(
+            gate_finished,
+            "the first stream did not leave the chunk gate"
+        );
+        assert!(first_headers.starts_with(b"HTTP/1.1 200"));
+        assert!(removed.is_ok(), "synthetic media could not be removed");
+        let (second_status, second_headers, second_body) = second_response.unwrap();
+        assert_eq!(second_status, 404);
+        assert!(second_body.is_empty());
+        assert!(second_headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+        assert!(
+            first_closed_before_release,
+            "the active stream stayed open after 404"
+        );
+        assert!(
+            first_closed_after_release,
+            "the gated chunk published after revocation"
+        );
+        let (third_status, _, third_body) = third_response.unwrap();
+        assert_eq!(
+            third_status, 404,
+            "the terminal 404 must revoke the capability"
+        );
+        assert!(third_body.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_media_url_recreates_a_transport_after_the_listener_exits() {
+        use std::net::TcpStream;
+
+        let _session = session_guard();
+        crate::revoke_linux_media_capabilities();
+        close();
+        let root =
+            std::env::temp_dir().join(format!("morrow-linux-media-retry-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("Media")).unwrap();
+        fs::write(root.join("Media/Retry.webm"), b"synthetic media bytes").unwrap();
+        let generation = open(&root.to_string_lossy(), |_| {}).unwrap();
+
+        let expired_transport = std::sync::Arc::new(crate::LinuxMediaTransport::start().unwrap());
+        let expired_port = expired_transport.port;
+        let state = crate::LINUX_MEDIA_TRANSPORT.get_or_init(|| std::sync::Mutex::new(None));
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::clone(&expired_transport));
+        expired_transport.shutdown();
+        assert!(TcpStream::connect(("127.0.0.1", expired_port)).is_err());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let media_url = runtime
+            .block_on(crate::linux_media_url(
+                generation,
+                "Media/Retry.webm".to_string(),
+            ))
+            .unwrap();
+        let parsed = url::Url::parse(&media_url.url).unwrap();
+        let active = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+            .unwrap();
+        assert!(active.available.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(parsed.port(), Some(active.port));
+        assert!(TcpStream::connect(("127.0.0.1", active.port)).is_ok());
+
+        crate::revoke_linux_media_capabilities();
+        close();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

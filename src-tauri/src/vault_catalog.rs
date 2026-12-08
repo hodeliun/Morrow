@@ -39,6 +39,13 @@ const MOVE_MARK: &str = ".morrow-move-";
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+pub(crate) const MAX_MEDIA_RANGE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +116,27 @@ pub enum VaultPdfReadStatus {
     TooLarge,
     Unavailable,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VaultMediaReadStatus {
+    Ready,
+    NotFound,
+    Blocked,
+    InvalidResource,
+    Stale,
+    OfflinePlaceholder,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMediaReadResult {
+    pub generation: u64,
+    pub status: VaultMediaReadStatus,
+    pub size: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -329,6 +357,22 @@ fn is_alias(metadata: &cap_std::fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     {
+        false
+    }
+}
+
+fn is_offline_placeholder(metadata: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        file_attributes(metadata)
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
         false
     }
 }
@@ -628,14 +672,160 @@ pub(crate) fn supports_open_extension(extension: &str) -> bool {
             | "flac"
             | "aac"
             | "opus"
+            | "weba"
             | "mp4"
             | "m4v"
             | "webm"
             | "mov"
+            | "ogv"
             | "mkv"
             | "pdf"
             | "psd"
     )
+}
+
+fn is_media_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "mp3"
+            | "m4a"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "flac"
+            | "aac"
+            | "opus"
+            | "weba"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "ogv"
+            | "mkv"
+    )
+}
+
+fn media_path_extension(requested: &str) -> Option<&str> {
+    let name = requested.rsplit('/').next()?;
+    let extension = Path::new(name).extension()?.to_str()?;
+    Some(extension)
+}
+
+fn media_action_status(status: VaultFileActionStatus) -> VaultMediaReadStatus {
+    match status {
+        VaultFileActionStatus::NotFound => VaultMediaReadStatus::NotFound,
+        VaultFileActionStatus::Blocked => VaultMediaReadStatus::Blocked,
+        VaultFileActionStatus::InvalidResource => VaultMediaReadStatus::InvalidResource,
+        VaultFileActionStatus::Stale => VaultMediaReadStatus::Stale,
+        VaultFileActionStatus::Unavailable => VaultMediaReadStatus::Unavailable,
+        VaultFileActionStatus::Opened
+        | VaultFileActionStatus::Revealed
+        | VaultFileActionStatus::NoAssociation
+        | VaultFileActionStatus::Failed => VaultMediaReadStatus::Failed,
+    }
+}
+
+fn media_io_status(error: &io::Error) -> VaultMediaReadStatus {
+    match error.kind() {
+        io::ErrorKind::NotFound => VaultMediaReadStatus::NotFound,
+        io::ErrorKind::PermissionDenied => VaultMediaReadStatus::Blocked,
+        io::ErrorKind::Unsupported => VaultMediaReadStatus::Unavailable,
+        _ => VaultMediaReadStatus::Failed,
+    }
+}
+
+fn media_page_status(status: FilePageStatus) -> VaultMediaReadStatus {
+    match status {
+        FilePageStatus::NotFound => VaultMediaReadStatus::NotFound,
+        FilePageStatus::Blocked => VaultMediaReadStatus::Blocked,
+        FilePageStatus::Unavailable => VaultMediaReadStatus::Unavailable,
+        FilePageStatus::Stale => VaultMediaReadStatus::Stale,
+        FilePageStatus::IoError | FilePageStatus::Ready | FilePageStatus::Empty => {
+            VaultMediaReadStatus::Failed
+        }
+    }
+}
+
+/// Checks a media path through the vault's no-follow metadata capability without opening its data.
+/// Online-only cloud placeholders are reported as unavailable instead of being hydrated by a preview.
+pub(crate) fn media_info(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+) -> Result<u64, VaultMediaReadStatus> {
+    let extension = media_path_extension(requested).ok_or(VaultMediaReadStatus::InvalidResource)?;
+    if !is_media_extension(&extension.to_ascii_lowercase()) {
+        return Err(VaultMediaReadStatus::InvalidResource);
+    }
+    let name = requested
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(VaultMediaReadStatus::InvalidResource)?;
+    let directory_path = requested
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .unwrap_or_default();
+    let directory = metadata_directory(snapshot, directory_path).map_err(media_page_status)?;
+    let file_name = canonical_child_name(&directory, name)
+        .map_err(|status| media_action_status(action_page_status(status)))?;
+    let metadata = directory
+        .symlink_metadata(&file_name)
+        .map_err(|error| media_io_status(&error))?;
+    if is_offline_placeholder(&metadata) {
+        return Err(VaultMediaReadStatus::OfflinePlaceholder);
+    }
+    if is_alias(&metadata) || has_hidden_attribute(&metadata) {
+        return Err(VaultMediaReadStatus::Blocked);
+    }
+    if !metadata.is_file() {
+        return Err(VaultMediaReadStatus::InvalidResource);
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(VaultMediaReadStatus::Unavailable);
+    }
+    Ok(size)
+}
+
+/// Reads only a bounded media byte range through a pinned, generation-authorized file handle.
+pub(crate) fn read_media_range(
+    snapshot: &CatalogSnapshot,
+    requested: &str,
+    start: u64,
+    end: u64,
+) -> Result<(u64, Vec<u8>), VaultMediaReadStatus> {
+    if end < start || end - start + 1 > MAX_MEDIA_RANGE_BYTES {
+        return Err(VaultMediaReadStatus::InvalidResource);
+    }
+    let extension = media_path_extension(requested).ok_or(VaultMediaReadStatus::InvalidResource)?;
+    if !is_media_extension(&extension.to_ascii_lowercase()) {
+        return Err(VaultMediaReadStatus::InvalidResource);
+    }
+    let mut target =
+        action_target(snapshot, requested, VaultFileAction::Open).map_err(media_action_status)?;
+    #[cfg(any(unix, windows))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = &mut target._pin._file;
+        let metadata = file.metadata().map_err(|error| media_io_status(&error))?;
+        if is_offline_placeholder(&metadata) {
+            return Err(VaultMediaReadStatus::OfflinePlaceholder);
+        }
+        let size = metadata.len();
+        if start >= size || end >= size {
+            return Err(VaultMediaReadStatus::NotFound);
+        }
+        let mut data = vec![0; (end - start + 1) as usize];
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut data))
+            .map_err(|error| media_io_status(&error))?;
+        Ok((size, data))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        Err(VaultMediaReadStatus::Unavailable)
+    }
 }
 
 fn action_target(
@@ -1314,6 +1504,89 @@ mod tests {
 
         drop(snapshot);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn media_info_avoids_data_reads_and_media_ranges_are_bounded_and_path_safe() {
+        let root = test_root("media-read");
+        fs::create_dir_all(root.join("Media")).unwrap();
+        fs::write(
+            root.join("Media/Review.webm"),
+            (0u8..=255).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        fs::write(root.join("Media/Empty.wav"), b"").unwrap();
+        let snapshot = snapshot_for(&root, 117);
+
+        assert_eq!(media_info(&snapshot, "Media/Review.webm"), Ok(256));
+        assert_eq!(
+            media_info(&snapshot, "Media/Missing.webm"),
+            Err(VaultMediaReadStatus::NotFound)
+        );
+        assert_eq!(
+            media_info(&snapshot, "Media/Empty.wav"),
+            Err(VaultMediaReadStatus::Unavailable)
+        );
+        assert_eq!(
+            media_info(&snapshot, "Media/Guide.pdf"),
+            Err(VaultMediaReadStatus::InvalidResource)
+        );
+        assert_eq!(
+            media_info(&snapshot, "../outside.webm"),
+            Err(VaultMediaReadStatus::Blocked)
+        );
+
+        let (size, bytes) = read_media_range(&snapshot, "Media/Review.webm", 10, 19).unwrap();
+        assert_eq!(size, 256);
+        assert_eq!(bytes, (10u8..20).collect::<Vec<_>>());
+        assert_eq!(
+            read_media_range(&snapshot, "Media/Review.webm", 0, MAX_MEDIA_RANGE_BYTES),
+            Err(VaultMediaReadStatus::InvalidResource)
+        );
+        assert_eq!(
+            read_media_range(&snapshot, "../outside.webm", 0, 1),
+            Err(VaultMediaReadStatus::Blocked)
+        );
+
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_info_reports_offline_placeholder_from_metadata_without_reading_data() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+
+        let root = test_root("media-offline-placeholder");
+        fs::create_dir_all(root.join("Media")).unwrap();
+        let media = root.join("Media/OnlineOnly.wav");
+        fs::write(&media, b"synthetic online-only bytes").unwrap();
+        let wide_path: Vec<u16> = media
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(wide_path.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_OFFLINE),
+            )
+            .unwrap();
+        }
+
+        let result = {
+            let snapshot = snapshot_for(&root, 118);
+            media_info(&snapshot, "Media/OnlineOnly.wav")
+        };
+
+        unsafe {
+            SetFileAttributesW(PCWSTR(wide_path.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0x80))
+                .unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result, Err(VaultMediaReadStatus::OfflinePlaceholder));
     }
 
     fn snapshot_for(root: &Path, generation: u64) -> CatalogSnapshot {

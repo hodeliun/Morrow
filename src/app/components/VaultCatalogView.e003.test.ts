@@ -511,6 +511,56 @@ describe('integrated vault catalog view', () => {
     expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
   });
 
+  it('opens internal audio and video in media tabs without reading or changing note storage', async () => {
+    setPreferences({ fileOpenPreferences: { webm: { mode: 'internal' }, wav: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-media-vault', name: 'Media vault' }),
+      listFilesPage: async () => page(67, [entry('Media/Review.webm'), entry('Media/Voice.WAV')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const sourceTabId = getTabs().active;
+    const { closeTab } = await import('../tabs');
+    const storedFilesBefore = await session!.listVaultFiles();
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    const rows = [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')];
+    for (const [index, expectedPath] of ['Media/Review.webm', 'Media/Voice.WAV'].entries()) {
+      await act(async () => {
+        rows.find((row) => row.dataset.filePath === expectedPath)!
+          .querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!
+          .click();
+        await Promise.resolve();
+      });
+      const tabs = getTabs();
+      const activeTab = tabs.tabs.find((tab) => tab.id === tabs.active);
+      expect(activeTab).toBeDefined();
+      expect(parseRoute(activeTab?.hash ?? '')).toMatchObject({
+        name: 'media',
+        path: expectedPath,
+        vaultId: 'catalog-media-vault',
+        originTabId: sourceTabId,
+      });
+      if (index === 0 && activeTab) {
+        await act(async () => closeTab(activeTab.id));
+      }
+    }
+
+    expect(getTabs().tabs.length).toBe(tabsBefore + 1);
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(getPreferences().fileOpenPreferences).toMatchObject({
+      webm: { mode: 'internal' },
+      wav: { mode: 'internal' },
+    });
+    expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
   it('keeps PDF system opening routed through the selected file action', async () => {
     setPreferences({ fileOpenPreferences: { pdf: { mode: 'system' } } });
     const actOnFile = vi.fn(async (_path: string, generation: number) => ({

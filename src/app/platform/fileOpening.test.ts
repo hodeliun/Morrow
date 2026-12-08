@@ -38,6 +38,8 @@ describe('file opening preferences', () => {
     expect(internalViewerForExtension('PNG')).toBe('image');
     expect(internalViewerForExtension('manual.pdf')).toBe('pdf');
     expect(internalViewerForExtension('recording.MP4')).toBe('video');
+    expect(internalViewerForExtension('recording.ogv')).toBe('video');
+    expect(internalViewerForExtension('voice.weba')).toBe('audio');
     expect(internalViewerForExtension('manual.docx')).toBeNull();
     expect(internalViewerForExtension('page.html')).toBeNull();
   });

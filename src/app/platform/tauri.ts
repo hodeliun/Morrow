@@ -400,6 +400,15 @@ export function tauriBridge(): DesktopBridge | null {
         vaultFilePages.actOnFile(path, generation, action, applicationId),
       readCatalogImage: (path, generation) => vaultFilePages.readImageAtGeneration(path, generation),
       readCatalogPdf: (path, generation) => vaultFilePages.readPdfAtGeneration(path, generation),
+      readCatalogMedia: (path, generation) => invoke('vault_catalog_media_info', { path, generation }),
+      ...(info.platform === 'linux'
+        ? {
+          createCatalogMediaUrl: (path: string, generation: number) =>
+            invoke<{ capability: string; url: string }>('vault_catalog_media_url', { path, generation }),
+          revokeCatalogMediaUrl: (capability: string) =>
+            invoke<void>('vault_revoke_catalog_media_url', { capability }),
+        }
+        : {}),
       subscribeGeneration: (listener) => vaultFilePages.subscribeGeneration(listener),
       listOpenApplications: (extension) => invoke<OpenApplication[]>('vault_open_applications', { extension }),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing

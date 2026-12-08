@@ -20,6 +20,7 @@ import { JournalView } from './components/JournalView';
 import { FilesView } from './components/FilesView';
 import { VaultCatalogView } from './components/VaultCatalogView';
 import { VaultImageView } from './components/VaultImageView';
+import { VaultMediaView } from './components/VaultMediaView';
 import { VaultPdfView } from './components/VaultPdfView';
 import { commitEditors, ownsUndo, undoRedo } from './editor/commits';
 import { captureFilesToToday, captureToToday, ensureToday, writeAutoBackup } from './operations';
@@ -378,6 +379,8 @@ function viewFor(route: Route, pane: PaneId) {
       return <VaultImageView key={`${route.vaultId}:${route.path}`} path={route.path} vaultId={route.vaultId} />;
     case 'pdf':
       return <VaultPdfView key={`${route.vaultId}:${route.path}`} path={route.path} vaultId={route.vaultId} />;
+    case 'media':
+      return <VaultMediaView key={`${route.vaultId}:${route.path}`} path={route.path} vaultId={route.vaultId} />;
     case 'tags':
       return <TagsView />;
     case 'tag':

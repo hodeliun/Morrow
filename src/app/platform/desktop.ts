@@ -67,6 +67,22 @@ export interface VaultImageReadResult {
 
 export type VaultPdfReadStatus = VaultImageReadStatus;
 
+export type VaultMediaReadStatus =
+  | 'ready'
+  | 'notFound'
+  | 'blocked'
+  | 'invalidResource'
+  | 'stale'
+  | 'offlinePlaceholder'
+  | 'unavailable'
+  | 'failed';
+
+export interface VaultMediaReadResult {
+  generation: number;
+  status: VaultMediaReadStatus;
+  size: number | null;
+}
+
 export interface VaultPdfReadResult {
   generation: number;
   status: VaultPdfReadStatus;
@@ -111,6 +127,11 @@ export interface DesktopVaultApi {
   readCatalogImage?(path: string, generation: number): Promise<VaultImageReadResult>;
   // Reads one bounded PDF from a pinned target bound to the listed native vault generation.
   readCatalogPdf?(path: string, generation: number): Promise<VaultPdfReadResult>;
+  // Checks one audio/video file without reading its data, identifying offline cloud placeholders without hydrating them.
+  readCatalogMedia?(path: string, generation: number): Promise<VaultMediaReadResult>;
+  // Linux issues a short-lived, revocable URL for the catalogued media transport.
+  createCatalogMediaUrl?(path: string, generation: number): Promise<{ capability: string; url: string }>;
+  revokeCatalogMediaUrl?(capability: string): Promise<void>;
   subscribeGeneration?(listener: () => void): () => void;
   listOpenApplications?(extension: string): Promise<OpenApplication[]>;
   reveal(path?: string): Promise<void>;
