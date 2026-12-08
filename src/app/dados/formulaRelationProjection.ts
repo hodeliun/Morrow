@@ -8,6 +8,7 @@ import type {
   FormulaSpan,
   FormulaTableRef,
 } from '../../core/legacyFormula';
+import { formulaBindingsMatchSyntaxRoles } from '../../core/namedReferenceNetwork';
 import { displayTitle, isCalculatedProperty } from '../../core/model';
 import type { DatabaseDef, FormulaReferenceBinding, PageMeta, PropDef } from '../../core/model';
 import type { DataApiRow } from '../plugins/dataApi';
@@ -71,6 +72,7 @@ export function createFormulaRelationProjectionContext(
   const bindingAt = (span: FormulaSpan): FormulaReferenceBinding | undefined =>
     options.bindings.find(
       (binding) =>
+        formulaBindingsMatchSyntaxRoles(options.source, [binding]) &&
         binding.start === span.start &&
         binding.end === span.end &&
         options.source.slice(binding.start, binding.end) === binding.source,

@@ -3,7 +3,7 @@ import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react';
 import { formatFormulaResultValue, formulaResult, rowsOf } from '../../../core/database';
 import { formatFormulaPropNumber, formatPropNumber } from '../../../core/numberFormatting';
 import type { FormulaOutputValue } from '../../../core/legacyFormula';
-import { isCalculatedProperty, newPageMeta } from '../../../core/model';
+import { displayTitle, isCalculatedProperty, newPageMeta } from '../../../core/model';
 import type {
   DatabaseDef,
   FormulaReferenceBinding,
@@ -14,6 +14,7 @@ import type {
 } from '../../../core/model';
 import { dateLocale, t, useTranslation } from '../../i18n';
 import { tr } from '../../i18n/rich';
+import { bindPageFormulaReferences, namedFormulaReferences } from '../../../core/namedReferenceNetwork';
 import { run, useWorkspace } from '../../workspace';
 import { databaseOf } from './data';
 import {
@@ -21,6 +22,8 @@ import {
   FORMULA_EXAMPLES,
   FORMULA_FUNCTIONS,
   formulaDecorations,
+  insertNamedFormulaReference,
+  namedFormulaReferenceChoices,
   formulaPropertyStringSuggestions,
   formulaSuggestions,
 } from './formulaEditorModel';
@@ -262,6 +265,17 @@ export function FormulaEditor({
 }) {
   const { locale } = useTranslation();
   const state = useWorkspace();
+  const referenceChoices = namedFormulaReferenceChoices(
+    namedFormulaReferences(state),
+    Object.fromEntries(Object.values(state.pages).map((page) => [page.id, displayTitle(page)])),
+    {
+      control: (name) => t('controls.referenceControl', { name }, locale),
+      result: (name) => t('controls.referenceResult', { name }, locale),
+      database: (name) => t('controls.referenceTable', { name }, locale),
+      property: (name) => t('controls.referenceColumn', { name }, locale),
+      unnamed: t('controls.unnamedReference', undefined, locale),
+    },
+  );
   const formula = prop.formula ?? '';
   const savedBindings = prop.formulaBindings ?? [];
   const savedBindingsKey = JSON.stringify(savedBindings);
@@ -393,6 +407,23 @@ export function FormulaEditor({
     setSuggestionsOpen(false);
   };
 
+  const insertNamedReference = (key: string) => {
+    const reference = referenceChoices.find((item) => item.key === key);
+    if (!reference) return;
+    const textarea = textareaRef.current;
+    const selection = textarea
+      ? { start: textarea.selectionStart, end: textarea.selectionEnd }
+      : { start: caret, end: caret };
+    const insertion = insertNamedFormulaReference(draft, draftBindings, reference, selection);
+    if (!isFormulaWithinLimit(insertion.source)) {
+      setSaveError(t('database.formulaTooLong', undefined, locale));
+      return;
+    }
+    setDraftSource(insertion.source, insertion.bindings, insertion.caret);
+    pendingCaretRef.current = insertion.caret;
+    setSuggestionsOpen(false);
+  };
+
   const save = () => {
     if (!dirty) return;
     if (externalConflict) {
@@ -420,7 +451,7 @@ export function FormulaEditor({
       setApplied(false);
       return;
     }
-    const formulaBindings = draftBindings;
+    const formulaBindings = bindPageFormulaReferences(draft, dbId, state, draftBindings);
     const saved = run({
       type: 'database.set',
       id: dbId,
@@ -653,6 +684,28 @@ export function FormulaEditor({
           </span>
         ))}
       </div>
+      {referenceChoices.length > 0 && (
+        <label className="field formula-reference-picker">
+          <span className="visually-hidden">{t('controls.insertReference', undefined, locale)}</span>
+          <select
+            className="text-input small"
+            data-testid="formula-named-reference-picker"
+            aria-label={t('controls.insertReference', undefined, locale)}
+            value=""
+            onChange={(event) => {
+              if (event.target.value) insertNamedReference(event.target.value);
+              event.currentTarget.value = '';
+            }}
+          >
+            <option value="">{t('controls.chooseReference', undefined, locale)}</option>
+            {referenceChoices.map((reference) => (
+              <option key={reference.key} value={reference.key}>
+                {reference.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {suggestions.length > 0 && (
         <div
           className="formula-suggestions"

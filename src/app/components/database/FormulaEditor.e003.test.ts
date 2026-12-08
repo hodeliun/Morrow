@@ -457,6 +457,55 @@ describe('formula editor (#389)', () => {
     ).toBe('thisRow.`Amount Due` / 2');
   });
 
+  it('inserts and persists a cross-page control reference by page and control ID', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const vault = makeVault(true);
+    const originalInvoice = vault.text('Amounts/Invoice.md');
+    const session = await openSession(vault);
+    expect(session.execute({
+      type: 'page.control.configure',
+      id: 'row-robin',
+      now: 5,
+      control: { id: 'forecast', name: 'Forecast', type: 'number', value: 0.5, defaultValue: 0.5 },
+    }).ok).toBe(true);
+    await mountDatabase();
+
+    const input = await openFormulaEditor();
+    await act(async () => setTextareaValue(input, ''));
+    const picker = document.body.querySelector<HTMLSelectElement>('[data-testid="formula-named-reference-picker"]');
+    const choice = [...(picker?.options ?? [])].find(
+      (option) => option.textContent?.includes('Robin') && option.textContent.includes('Forecast'),
+    );
+    expect(choice).toBeDefined();
+    await act(async () => setSelectValue(picker!, choice!.value));
+    expect(input.value).toBe('Forecast');
+    await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="formula-editor-save"]')?.click());
+    await flushTicks(8);
+
+    let database = session.getState().pages['db-amounts']!.database!;
+    let prop = database.properties.find((property) => property.id === 'ratio')!;
+    expect(prop.formula).toBe('Forecast');
+    expect(prop.formulaBindings).toEqual([
+      { start: 0, end: 8, source: 'Forecast', kind: 'control', pageId: 'row-robin', controlId: 'forecast' },
+    ]);
+    expect(formulaResult(rowsOf(session.getState(), 'db-amounts')[0]!, prop, database)).toEqual({ value: 0.5, error: null });
+    await session.flush();
+    expect(vault.text('Amounts/Invoice.md')).toBe(originalInvoice);
+
+    await session.close();
+    activeSession = null;
+    const reopened = await openSession(vault);
+    await mountDatabase();
+    const reopenedInput = await openFormulaEditor();
+    expect(reopened.protectedReasons.has('db-amounts')).toBe(false);
+    expect(reopened.unreadable.has('db-amounts')).toBe(false);
+    expect(reopenedInput.value).toBe('Forecast');
+    database = reopened.getState().pages['db-amounts']!.database!;
+    prop = database.properties.find((property) => property.id === 'ratio')!;
+    expect(prop.formulaBindings?.[0]).toMatchObject({ kind: 'control', pageId: 'row-robin', controlId: 'forecast' });
+    expect(formulaResult(rowsOf(reopened.getState(), 'db-amounts')[0]!, prop, database)).toEqual({ value: 0.5, error: null });
+  });
+
   it('uses UTF-16 length limits for the input contract', () => {
     expect(MAX_FORMULA_LENGTH).toBe(2000);
     expect('😀'.repeat(1000).length).toBe(MAX_FORMULA_LENGTH);

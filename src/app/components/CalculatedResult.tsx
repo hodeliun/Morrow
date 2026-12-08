@@ -1,20 +1,21 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { NodeViewProps } from '@tiptap/react';
 import { NodeViewWrapper } from '@tiptap/react';
 import { closeHistory } from '@tiptap/pm/history';
+import { documentFormulaResult } from '../../core/database';
 import { encodeInlineFormulaAttrs, presentInlineFormulaResult } from '../../core/inlineFormula';
 import type { FormulaRuntimeValue } from '../../core/legacyFormula';
-import { computeRuntimeFormula } from '../../core/legacyFormula';
-import type { NamedControlValue } from '../../core/model';
-import { TEXT_HEX } from '../../core/model';
+import { bindPageFormulaReferences, namedFormulaReferences } from '../../core/namedReferenceNetwork';
+import type { FormulaReferenceBinding } from '../../core/model';
+import { displayTitle, TEXT_HEX } from '../../core/model';
 import { newId } from '../platform/files';
 import { dateLocale, t } from '../i18n';
 import { useWorkspace } from '../workspace';
-
-function controlFormulaValue(value: NamedControlValue): FormulaRuntimeValue {
-  if (Array.isArray(value)) return [...value];
-  return value;
-}
+import {
+  adjustFormulaBindings,
+  insertNamedFormulaReference,
+  namedFormulaReferenceChoices,
+} from './database/formulaEditorModel';
 
 export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeViewProps) {
   const state = useWorkspace();
@@ -26,6 +27,9 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
     typeof node.attrs.resultId === 'string' && node.attrs.resultId ? node.attrs.resultId : newId();
   const name = String(node.attrs.name ?? '');
   const formula = String(node.attrs.formula ?? '');
+  const savedBindings: FormulaReferenceBinding[] = Array.isArray(node.attrs.bindings)
+    ? (node.attrs.bindings as FormulaReferenceBinding[])
+    : [];
   const outputType = typeof node.attrs.outputType === 'string' ? node.attrs.outputType : 'auto';
   const format =
     node.attrs.format && typeof node.attrs.format === 'object' && !Array.isArray(node.attrs.format)
@@ -35,12 +39,39 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
   const [editing, setEditing] = useState(provisional);
   const [draftName, setDraftName] = useState(name);
   const [draftFormula, setDraftFormula] = useState(formula);
-  const [baseConfig, setBaseConfig] = useState({ name, formula });
+  const [baseConfig, setBaseConfig] = useState({ name, formula, bindings: JSON.stringify(savedBindings) });
+  const [draftBindings, setDraftBindings] = useState<FormulaReferenceBinding[]>(savedBindings);
   const [saveError, setSaveError] = useState('');
+  const formulaInputRef = useRef<HTMLTextAreaElement>(null);
+  const pendingCaretRef = useRef<number | null>(null);
 
-  const page = state.pages[pageId];
-  const controls = page?.controls ?? [];
-  let unconfigured = !formula.trim();
+  const referenceChoices = namedFormulaReferenceChoices(
+    namedFormulaReferences(state),
+    Object.fromEntries(Object.values(state.pages).map((candidate) => [candidate.id, displayTitle(candidate)])),
+    {
+      control: (referenceName) => t('controls.referenceControl', { name: referenceName }),
+      result: (referenceName) => t('controls.referenceResult', { name: referenceName }),
+      database: (referenceName) => t('controls.referenceTable', { name: referenceName }),
+      property: (referenceName) => t('controls.referenceColumn', { name: referenceName }),
+      unnamed: t('controls.unnamedReference'),
+    },
+  );
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (pending === null || !formulaInputRef.current) return;
+    formulaInputRef.current.focus();
+    formulaInputRef.current.setSelectionRange(pending, pending);
+    pendingCaretRef.current = null;
+  }, [draftFormula]);
+
+  const evaluationFormula = editing ? draftFormula : formula;
+  const evaluationBindings = bindPageFormulaReferences(
+    evaluationFormula,
+    pageId,
+    state,
+    editing ? draftBindings : savedBindings,
+  );
+  let unconfigured = !evaluationFormula.trim();
   let value = unconfigured ? t('formulaResult.unconfigured') : '';
   let valueError: string | undefined;
   let valueVisual:
@@ -48,20 +79,19 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
     | { type: 'progress'; value: number; min: number; max: number; color?: string }
     | undefined;
   if (!unconfigured) {
-    const result = computeRuntimeFormula(formula, {
-      resolveIdentifier(identifier) {
-        const matches = controls.filter(
-          (control) => control.name.trim().toLocaleLowerCase() === identifier.trim().toLocaleLowerCase(),
-        );
-        if (matches.length > 1) throw new Error(`“${identifier}” matches more than one control.`);
-        return matches[0] ? controlFormulaValue(matches[0].value) : undefined;
-      },
-    });
+    const result = documentFormulaResult(
+      pageId,
+      resultId,
+      state,
+      evaluationFormula,
+      evaluationBindings,
+      editing ? draftName : name,
+    );
     value = result.error ? t('formulaResult.error') : '';
     valueError = result.error ?? undefined;
     if (!valueError) {
       try {
-        const presentation = presentInlineFormulaResult(formula, result.value, {
+        const presentation = presentInlineFormulaResult(evaluationFormula, result.value as FormulaRuntimeValue, {
           outputType,
           format,
           locale: dateLocale(),
@@ -92,6 +122,7 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
     }
     setDraftName(name);
     setDraftFormula(formula);
+    setDraftBindings(savedBindings);
     setSaveError('');
     setEditing(false);
   };
@@ -104,6 +135,12 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
     }
     const position = getPos();
     const current = typeof position === 'number' ? editor.state.doc.nodeAt(position) : null;
+    const bindings = bindPageFormulaReferences(
+      draftFormula,
+      pageId,
+      state,
+      draftBindings,
+    );
     if (
       !current ||
       current.type.name !== 'calculatedResult' ||
@@ -112,7 +149,9 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
       return;
     if (
       !provisional &&
-      (current.attrs.name !== baseConfig.name || current.attrs.formula !== baseConfig.formula)
+      (current.attrs.name !== baseConfig.name ||
+        current.attrs.formula !== baseConfig.formula ||
+        JSON.stringify(current.attrs.bindings ?? []) !== baseConfig.bindings)
     ) {
       setSaveError(t('formulaResult.conflict'));
       return;
@@ -123,7 +162,7 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
       pageId,
       name: draftName.trim(),
       formula: draftFormula,
-      bindings: Array.isArray(current.attrs.bindings) ? current.attrs.bindings : [],
+      bindings,
       outputType: typeof current.attrs.outputType === 'string' ? current.attrs.outputType : 'auto',
       format:
         current.attrs.format && typeof current.attrs.format === 'object' && !Array.isArray(current.attrs.format)
@@ -149,13 +188,32 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
     transaction = closeHistory(transaction);
     if (provisional) transaction = transaction.setMeta('addToHistory', false);
     editor.view.dispatch(transaction);
-    setBaseConfig({ name: String(attrs.name), formula: draftFormula });
+    setBaseConfig({ name: String(attrs.name), formula: draftFormula, bindings: JSON.stringify(bindings) });
+    setDraftBindings(bindings);
     setSaveError('');
     setEditing(false);
     editor.commands.focus();
   };
 
   const stopMouseDown = (event: React.MouseEvent) => event.stopPropagation();
+
+  const insertNamedReference = (key: string) => {
+    const reference = referenceChoices.find((candidate) => candidate.key === key);
+    if (!reference) return;
+    const textarea = formulaInputRef.current;
+    const selection = textarea
+      ? { start: textarea.selectionStart, end: textarea.selectionEnd }
+      : { start: draftFormula.length, end: draftFormula.length };
+    const insertion = insertNamedFormulaReference(draftFormula, draftBindings, reference, selection);
+    if (insertion.source.length > 2000) {
+      setSaveError(t('formulaResult.tooLong'));
+      return;
+    }
+    setDraftFormula(insertion.source);
+    setDraftBindings(insertion.bindings);
+    pendingCaretRef.current = insertion.caret;
+    setSaveError('');
+  };
 
   return (
     <NodeViewWrapper
@@ -190,12 +248,39 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
           <label>
             {t('formulaResult.formula')}
             <textarea
+              ref={formulaInputRef}
               value={draftFormula}
               maxLength={2000}
               rows={3}
-              onChange={(event) => setDraftFormula(event.target.value)}
+              onChange={(event) => {
+                const source = event.target.value;
+                setDraftBindings((current) => adjustFormulaBindings(draftFormula, source, current));
+                setDraftFormula(source);
+              }}
             />
           </label>
+          {referenceChoices.length > 0 && (
+            <label>
+              {t('controls.insertReference')}
+              <select
+                className="text-input small"
+                data-testid="formula-named-reference-picker"
+                aria-label={t('controls.insertReference')}
+                value=""
+                onChange={(event) => {
+                  if (event.target.value) insertNamedReference(event.target.value);
+                  event.currentTarget.value = '';
+                }}
+              >
+                <option value="">{t('controls.chooseReference')}</option>
+                {referenceChoices.map((reference) => (
+                  <option key={reference.key} value={reference.key}>
+                    {reference.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {saveError && (
             <span className="banner is-error" role="alert">
               {saveError}
@@ -228,9 +313,10 @@ export function CalculatedResultNode({ node, editor, getPos, deleteNode }: NodeV
           disabled={!editor.isEditable}
           onClick={() => {
             if (!editor.isEditable) return;
-            setBaseConfig({ name, formula });
             setDraftName(name);
             setDraftFormula(formula);
+            setDraftBindings(savedBindings);
+            setBaseConfig({ name, formula, bindings: JSON.stringify(savedBindings) });
             setSaveError('');
             setEditing(true);
           }}

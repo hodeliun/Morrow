@@ -25,6 +25,7 @@ import type {
   ColorName,
   ConditionalFormatRule,
   DatabaseDef,
+  FormulaReferenceBinding,
   FilterOp,
   FilterRule,
   PageId,
@@ -40,6 +41,7 @@ import type {
   WorkspaceState,
 } from './model';
 import { computeFormulaWithRelationReference } from './formula';
+import { bindPageFormulaReferences } from './namedReferenceNetwork';
 import type { FormulaRelationReference, FormulaValue } from './formula';
 import {
   computeRuntimeFormula,
@@ -57,7 +59,8 @@ import {
   resolveDisplayLocale,
   validateNumericConstraint,
 } from './numberFormatting';
-import { childrenOf } from './tree';
+import { childrenOf, isEffectivelyTrashed } from './tree';
+import { documentResults } from './namedReferenceNetwork';
 import {
   isVaultFilePropType,
   isVaultImageFile,
@@ -257,6 +260,25 @@ export function setRelatedLookup(lookup: RelatedLookup | null): void {
   relatedLookup = lookup;
 }
 
+const MAX_LEGACY_FORMULA_REFERENCES = 64;
+const MAX_DOCUMENT_FORMULA_EVALUATIONS = MAX_LEGACY_FORMULA_REFERENCES;
+const MAX_DOCUMENT_FORMULA_NESTING = MAX_LEGACY_FORMULA_REFERENCES;
+
+export interface DocumentFormulaEvaluationContext {
+  /** A single immutable workspace snapshot; contexts are never shared across snapshots. */
+  workspace: WorkspaceState | null;
+  /** One invocation timestamp shared by every referenced result in this evaluation. */
+  readonly now: Date;
+  readonly completed: Map<string, { value: FormulaOutputValue; error: string | null }>;
+  /** Active formula stack is deliberately separate from the completed-result memo. */
+  readonly active: Map<string, string>;
+  evaluatedResults: number;
+}
+
+export function createDocumentFormulaEvaluationContext(now = new Date()): DocumentFormulaEvaluationContext {
+  return { workspace: null, now, completed: new Map(), active: new Map(), evaluatedResults: 0 };
+}
+
 export interface FormulaResultOptions {
   /** Use the command timestamp when a formula is materialized as a row default. */
   now?: Date;
@@ -264,6 +286,81 @@ export interface FormulaResultOptions {
   relatedLookup?: RelatedLookup | null;
   /** Evaluate this formula with the bounded legacy interpreter so ID bindings are honored. */
   forceLegacy?: boolean;
+  /** Share named-result work only within this top-level formula invocation. */
+  documentFormulaEvaluationContext?: DocumentFormulaEvaluationContext;
+}
+
+/** Evaluate one persisted or in-progress inline result through the integrated formula runtime. */
+export function documentFormulaResult(
+  pageId: PageId,
+  resultId: string,
+  workspace: WorkspaceState,
+  sourceOverride?: string,
+  bindingsOverride?: FormulaReferenceBinding[],
+  nameOverride?: string,
+  evaluationContext?: DocumentFormulaEvaluationContext,
+): { value: FormulaOutputValue; error: string | null } {
+  const context =
+    !evaluationContext || evaluationContext.workspace === null || evaluationContext.workspace === workspace
+      ? (evaluationContext ?? createDocumentFormulaEvaluationContext())
+      : createDocumentFormulaEvaluationContext(evaluationContext.now);
+  context.workspace = workspace;
+  const storedResult =
+    sourceOverride === undefined && bindingsOverride === undefined && nameOverride === undefined;
+  const key = storedResult
+    ? JSON.stringify([pageId, resultId, 'stored'])
+    : JSON.stringify([pageId, resultId, 'override', nameOverride, sourceOverride, bindingsOverride]);
+  const activeKey = JSON.stringify([pageId, resultId]);
+  if (context.active.has(activeKey))
+    return { value: null, error: `Formula cycle detected at “${context.active.get(activeKey) ?? resultId}”` };
+  const cached = context.completed.get(key);
+  if (cached) return cached;
+
+  const page = workspace.pages[pageId];
+  const unavailable = `Bound calculated result “${nameOverride || resultId}” is unavailable.`;
+  if (!page || isEffectivelyTrashed(workspace.pages, pageId)) return { value: null, error: unavailable };
+  const matches = documentResults(workspace.docs[pageId]).filter(
+    (candidate) => candidate.attrs?.resultId === resultId,
+  );
+  if (matches.length > 1) return { value: null, error: `Calculated result ID “${resultId}” is ambiguous.` };
+  const node = matches[0];
+  const source = sourceOverride ?? (typeof node?.attrs?.formula === 'string' ? node.attrs.formula : undefined);
+  if (source === undefined) return { value: null, error: unavailable };
+  const storedBindings =
+    bindingsOverride ??
+    (Array.isArray(node?.attrs?.bindings) ? (node.attrs.bindings as FormulaReferenceBinding[]) : []);
+  const bindings = bindPageFormulaReferences(source, pageId, workspace, storedBindings);
+  const name = nameOverride ?? (typeof node?.attrs?.name === 'string' ? node.attrs.name : resultId);
+  if (context.active.size >= MAX_DOCUMENT_FORMULA_NESTING)
+    return { value: null, error: `Formula nesting is limited to ${MAX_DOCUMENT_FORMULA_NESTING} levels` };
+  if (context.evaluatedResults >= MAX_DOCUMENT_FORMULA_EVALUATIONS)
+    return { value: null, error: 'This formula references too many calculated results.' };
+
+  context.evaluatedResults += 1;
+  context.active.set(activeKey, name);
+  try {
+    const parent = page.parentId ? workspace.pages[page.parentId] : undefined;
+    const database = parent?.kind === 'database' && parent.database
+      ? parent.database
+      : { properties: [], views: [] };
+    const property: PropDef = {
+      id: `document-result:${pageId}:${resultId}`,
+      name,
+      type: 'formula',
+      options: [],
+      formula: source,
+      formulaBindings: bindings,
+    };
+    const result = formulaResult(page, property, database, undefined, {
+      forceLegacy: true,
+      now: context.now,
+      documentFormulaEvaluationContext: context,
+    });
+    context.completed.set(key, result);
+    return result;
+  } finally {
+    context.active.delete(activeKey);
+  }
 }
 
 // one number from the rows a relation points at: how many, or the sum, average, smallest or largest of a
@@ -321,8 +418,9 @@ export function formulaResult(
       cache: new Map(),
       visiting: new Set(),
       evaluatedLegacy: new Set(),
-      now: options?.now ?? new Date(),
+      now: options?.documentFormulaEvaluationContext?.now ?? options?.now ?? new Date(),
       forceLegacyPropertyIds: options?.forceLegacy ? new Set([prop.id]) : new Set(),
+      documentFormulaEvaluationContext: options?.documentFormulaEvaluationContext,
       relatedLookup:
         options && Object.hasOwn(options, 'relatedLookup') ? (options.relatedLookup ?? null) : relatedLookup,
     },
@@ -336,10 +434,9 @@ interface FormulaResultEvaluationState {
   readonly evaluatedLegacy: Set<string>;
   readonly now: Date;
   readonly forceLegacyPropertyIds: ReadonlySet<string>;
+  documentFormulaEvaluationContext?: DocumentFormulaEvaluationContext;
   readonly relatedLookup: RelatedLookup | null;
 }
-
-const MAX_LEGACY_FORMULA_REFERENCES = 64;
 
 export type FormulaDependencyEvaluator = (
   page: PageMeta,
@@ -352,7 +449,12 @@ export type LegacyFormulaContextFactory = (
   property: PropDef,
   database: DatabaseDef,
   evaluateDependency: FormulaDependencyEvaluator,
+  documentFormulaEvaluationContext: DocumentFormulaEvaluationContext,
 ) => FormulaEvaluationContext | undefined;
+
+function documentFormulaEvaluationContextFor(state: FormulaResultEvaluationState): DocumentFormulaEvaluationContext {
+  return (state.documentFormulaEvaluationContext ??= createDocumentFormulaEvaluationContext(state.now));
+}
 
 let activeLegacyFormulaContextFactory: LegacyFormulaContextFactory | null = null;
 
@@ -371,8 +473,12 @@ function formulaResultWithState(
 ): { value: FormulaOutputValue; error: string | null } {
   if (depth > 8) return { value: null, error: 'Formulas refer to each other in a loop' };
   const source = prop.formula ?? '';
+  const hasNamedReferenceBinding = (prop.formulaBindings ?? []).some(
+    (binding) => binding.kind === 'control' || binding.kind === 'result' || binding.kind === 'ambiguous',
+  );
   const legacy =
     state.forceLegacyPropertyIds.has(prop.id) ||
+    hasNamedReferenceBinding ||
     shouldUseLegacyFormula(source, {
       hasResultMetadata: prop.formulaResultType !== undefined || prop.format !== undefined,
       optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
@@ -423,7 +529,13 @@ function evaluateNativeFormula(
   const evaluateDependency: FormulaDependencyEvaluator = (dependencyPage, dependencyProperty, dependencyDatabase) =>
     formulaResultWithState(dependencyPage, dependencyProperty, dependencyDatabase, 0, state, legacyContextForProperty);
   const extensions = isCalculatedRelation
-    ? legacyContextForProperty?.(page, prop, database, evaluateDependency)
+    ? legacyContextForProperty?.(
+        page,
+        prop,
+        database,
+        evaluateDependency,
+        documentFormulaEvaluationContextFor(state),
+      )
     : undefined;
   const relationAwareValue = (
     property: PropDef,
@@ -636,7 +748,13 @@ function evaluateLegacyFormula(
     return toFormulaRuntimeValue(page.properties[referenced.id] ?? null);
   };
 
-  const extensions = legacyContextForProperty?.(page, property, database, evaluateDependency);
+  const extensions = legacyContextForProperty?.(
+    page,
+    property,
+    database,
+    evaluateDependency,
+    documentFormulaEvaluationContextFor(state),
+  );
   const result = computeRuntimeFormula(property.formula ?? '', {
     resolveIdentifier(name, span) {
       if (name.trim().toLowerCase() === 'thisrow') return currentRow;

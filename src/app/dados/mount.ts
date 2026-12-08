@@ -17,7 +17,7 @@ import {
   validateDurationValue,
 } from '../../core/dateTimeDuration';
 import type { LinkedViewDependencyInspection } from '../../core/databaseDependencies';
-import { databaseRowLabel, formatFormulaResultValue } from '../../core/database';
+import { databaseRowLabel, documentFormulaResult, formatFormulaResultValue } from '../../core/database';
 import { planGridFill } from '../../core/gridFill';
 import type {
   GridFillCellUpdate,
@@ -27,9 +27,13 @@ import type {
   GridFillResult,
   GridFillRow,
 } from '../../core/gridFill';
-import type { PropDef, PropType, PropValue } from '../../core/model';
+import type { PropDef, PropType, PropValue, WorkspaceState } from '../../core/model';
 import { isCalculatedProperty } from '../../core/model';
 import { resolveRelationTargetRow } from '../../core/relations';
+import {
+  namedFormulaBindingSignature,
+  resolveNamedFormulaBinding,
+} from '../../core/namedReferenceNetwork';
 import {
   isVaultFilePropType,
   isVaultImageFile,
@@ -826,6 +830,15 @@ export function mountPolarisDados(
     const scope = createFormulaEvaluationScope(snapshot, databaseTitle, {
       databasePages,
       readDatabaseSnapshot: readFormulaDatabaseSnapshot,
+      resolveNamedReference: (binding, documentEvaluationContext) => {
+        const state = getSession().getState();
+        const value = resolveNamedFormulaBinding(binding, state, (pageId, resultId) =>
+          documentFormulaResult(pageId, resultId, state, undefined, undefined, undefined, documentEvaluationContext),
+        );
+        if (value === undefined) throw new Error(`Bound named reference “${binding.source}” is unavailable.`);
+        return value;
+      },
+      namedReferenceSignature: (binding) => namedFormulaBindingSignature(binding, getSession().getState()),
     });
     formulaScopes.set(snapshot, { signature, scope });
     return scope;
@@ -7365,6 +7378,17 @@ export function mountPolarisDados(
       }
       for (const [title, previousSignature] of scope.databaseTitleDependencies) {
         if (formulaDatabaseTitleCandidatesSignature(title, pages) !== previousSignature) return true;
+      }
+    }
+    if (scope.namedReferenceDependencies.size > 0) {
+      let state: WorkspaceState;
+      try {
+        state = getSession().getState();
+      } catch {
+        return true;
+      }
+      for (const dependency of scope.namedReferenceDependencies.values()) {
+        if (namedFormulaBindingSignature(dependency.binding, state) !== dependency.signature) return true;
       }
     }
     return false;

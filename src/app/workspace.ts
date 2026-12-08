@@ -3,8 +3,19 @@ import { createNamedControlHistoryReplayCommand, type Command } from '../core/co
 import { noteStyleValue } from '../core/noteStyle';
 import { automationValues } from '../core/automations';
 import { dateKey } from '../core/daily';
-import { formulaResult, rowsOf, setLegacyFormulaContextFactory, setRelatedLookup } from '../core/database';
+import {
+  documentFormulaResult,
+  formulaResult,
+  rowsOf,
+  setLegacyFormulaContextFactory,
+  setRelatedLookup,
+} from '../core/database';
 import type { FormulaDependencyEvaluator } from '../core/database';
+import {
+  formulaBindingAt,
+  resolveNamedFormulaBinding,
+  type ResolvableNamedFormulaBinding,
+} from '../core/namedReferenceNetwork';
 import {
   shouldUseLegacyFormula,
   type FormulaEvaluationContext,
@@ -126,71 +137,101 @@ export function setSession(next: WorkspaceSession): void {
     if (result.status === 'ready') snapshots.set(databaseId, result);
     return result;
   };
-  setLegacyFormulaContextFactory((page, property, database, evaluateDependency) => {
+  setLegacyFormulaContextFactory((page, property, database, evaluateDependency, documentEvaluation) => {
     const state = next.getState();
     const databaseId = page.parentId;
-    if (!databaseId) return undefined;
-    const databasePage = state.pages[databaseId];
+    const databasePage = databaseId ? state.pages[databaseId] : undefined;
+    const ownerDatabase = databasePage?.kind === 'database' ? databasePage.database : undefined;
+    const source = property.formula ?? '';
+    const bindings = property.formulaBindings ?? [];
+    const hasNamedReferenceBinding = bindings.some(
+      (binding) =>
+        binding.kind === 'control' ||
+        binding.kind === 'result' ||
+        binding.kind === 'ambiguous' ||
+        binding.kind === 'database' ||
+        binding.kind === 'property',
+    );
+    const hasDatabaseReferenceBinding = bindings.some(
+      (binding) => binding.kind === 'database' || binding.kind === 'property',
+    );
+    const previewRow = Boolean(databaseId && page.id === `formula-preview:${databaseId}`);
     if (
-      state.pages[page.id] !== page ||
-      !databasePage ||
-      databasePage.kind !== 'database' ||
-      databasePage.database !== database
+      (state.pages[page.id] !== page && !previewRow) ||
+      (ownerDatabase && ownerDatabase !== database) ||
+      (!ownerDatabase && !hasNamedReferenceBinding)
     ) {
       return undefined;
     }
-    const source = property.formula ?? '';
     const isCalculatedRelation = property.type === 'relation' && property.fillMode === 'calculated';
-    if (!isCalculatedRelation && !shouldUseLegacyFormula(source, {
+    const useProjection = Boolean(ownerDatabase && databaseId);
+    if (!hasNamedReferenceBinding && !isCalculatedRelation && !shouldUseLegacyFormula(source, {
       hasResultMetadata: property.formulaResultType !== undefined || property.format !== undefined,
       optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
     })) {
       return undefined;
     }
 
-    let scopesForState = projectionScopes.get(state);
-    if (!scopesForState) {
-      scopesForState = new Map();
-      projectionScopes.set(state, scopesForState);
-    }
-    if (!scopesForState.has(databaseId)) {
-      const databasePages = Object.values(state.pages)
-        .filter((candidate) => !isEffectivelyTrashed(state.pages, candidate.id))
-        .map((candidate) => ({ id: candidate.id, title: displayTitle(candidate), kind: candidate.kind }));
-      scopesForState.set(databaseId, {
-        databaseTitle: resolveLegacyTableDatabaseTitle(databaseId, databasePages),
-        databasePages,
-        projectionCandidates: new Map(),
-      });
-    }
-
-    const projectionEntry = scopesForState.get(databaseId)!;
-    let mayProject = projectionEntry.projectionCandidates.get(source);
-    if (mayProject === undefined) {
-      mayProject = formulaMayProjectLegacyTable(source, projectionEntry.databaseTitle);
-      projectionEntry.projectionCandidates.set(source, mayProject);
-    }
-    if (mayProject && projectionEntry.scope === undefined) {
-      const currentRows = rowsOf(state, databaseId);
-      if (currentRows.length > MAX_TABLE_PROJECTION_ROWS) {
-        // The adapter rejects before reading row properties; avoid cloning a source already over limit.
-        projectionEntry.scope = createLegacyTableProjectionScope(
-          { databaseId, rows: currentRows },
-          projectionEntry.databaseTitle,
-        );
-      } else {
-        const snapshot = pilotData.snapshot(databaseId);
-        projectionEntry.scope =
-          snapshot.status === 'ready'
-            ? createLegacyTableProjectionScope(snapshot, projectionEntry.databaseTitle)
-            : null;
+    let projectionEntry:
+      | {
+          readonly databaseTitle: LegacyTableDatabaseTitleResolution;
+          readonly databasePages: readonly { readonly id: string; readonly title: string; readonly kind: string }[];
+          readonly projectionCandidates: Map<string, boolean>;
+          scope?: LegacyTableProjectionScope | null;
+        }
+      | undefined;
+    if (useProjection && databaseId) {
+      let scopesForState = projectionScopes.get(state);
+      if (!scopesForState) {
+        scopesForState = new Map();
+        projectionScopes.set(state, scopesForState);
+      }
+      if (!scopesForState.has(databaseId)) {
+        const databasePages = Object.values(state.pages)
+          .filter((candidate) => !isEffectivelyTrashed(state.pages, candidate.id))
+          .map((candidate) => ({ id: candidate.id, title: displayTitle(candidate), kind: candidate.kind }));
+        scopesForState.set(databaseId, {
+          databaseTitle: resolveLegacyTableDatabaseTitle(databaseId, databasePages),
+          databasePages,
+          projectionCandidates: new Map(),
+        });
+      }
+      projectionEntry = scopesForState.get(databaseId);
+      let mayProject = projectionEntry!.projectionCandidates.get(source);
+      if (mayProject === undefined) {
+        mayProject = formulaMayProjectLegacyTable(source, projectionEntry!.databaseTitle);
+        projectionEntry!.projectionCandidates.set(source, mayProject);
+      }
+      if (mayProject && projectionEntry!.scope === undefined) {
+        const currentRows = rowsOf(state, databaseId);
+        if (currentRows.length > MAX_TABLE_PROJECTION_ROWS) {
+          // The adapter rejects before reading row properties; avoid cloning a source already over limit.
+          projectionEntry!.scope = createLegacyTableProjectionScope(
+            { databaseId, rows: currentRows },
+            projectionEntry!.databaseTitle,
+          );
+        } else {
+          const snapshot = pilotData.snapshot(databaseId);
+          projectionEntry!.scope =
+            snapshot.status === 'ready'
+              ? createLegacyTableProjectionScope(snapshot, projectionEntry!.databaseTitle)
+              : null;
+        }
       }
     }
 
-    const relationalSnapshot = snapshotResultFor(state, databaseId);
-    const formulaSnapshotsForContext = new Map<string, FormulaProjectionSnapshotResult>([
-      [databaseId, relationalSnapshot],
-    ]);
+    const relationalDatabase = ownerDatabase ?? { properties: [], views: [] };
+    const relationalDatabaseId = useProjection && databaseId ? databaseId : page.id;
+    const relationalSnapshot = useProjection && databaseId
+      ? snapshotResultFor(state, databaseId)
+      : hasDatabaseReferenceBinding
+        ? {
+            status: 'ready' as const,
+            snapshot: { databaseId: relationalDatabaseId, schema: relationalDatabase, rows: [] },
+          }
+        : null;
+    const formulaSnapshotsForContext = new Map<string, FormulaProjectionSnapshotResult>();
+    if (databaseId && relationalSnapshot) formulaSnapshotsForContext.set(databaseId, relationalSnapshot);
     const snapshotResultForContext = (targetDatabaseId: string): FormulaProjectionSnapshotResult => {
       let result = formulaSnapshotsForContext.get(targetDatabaseId);
       if (!result) {
@@ -199,15 +240,19 @@ export function setSession(next: WorkspaceSession): void {
       }
       return result;
     };
-    const relational = relationalSnapshot.status === 'ready'
+    const relational = relationalSnapshot?.status === 'ready' && (ownerDatabase && databaseId || hasDatabaseReferenceBinding)
       ? createFormulaRelationProjectionContext({
           source,
-          bindings: property.formulaBindings ?? [],
+          bindings,
           currentPage: page,
-          currentDatabase: database,
+          currentDatabase: relationalDatabase,
           currentFormulaProperty: property,
           currentSnapshot: relationalSnapshot.snapshot,
-          databasePages: projectionEntry.databasePages,
+          databasePages:
+            projectionEntry?.databasePages ??
+            Object.values(state.pages)
+              .filter((candidate) => !isEffectivelyTrashed(state.pages, candidate.id))
+              .map((candidate) => ({ id: candidate.id, title: displayTitle(candidate), kind: candidate.kind })),
           snapshotFor: (targetDatabaseId) => {
             const result = snapshotResultForContext(targetDatabaseId);
             if (result.status !== 'ready') throw new Error(result.message);
@@ -217,10 +262,10 @@ export function setSession(next: WorkspaceSession): void {
             readRelatedFormulaCell(state, targetSnapshot, row, targetProperty, evaluateDependency),
         })
       : undefined;
-    const localTable = mayProject && projectionEntry.scope
+    const localTable = projectionEntry && projectionEntry.projectionCandidates.get(source) && projectionEntry.scope
       ? createLegacyTableProjectionContext(
-          projectionEntry.scope,
-          database.properties,
+          projectionEntry.scope!,
+          ownerDatabase?.properties ?? database.properties,
           source,
           (row, projectedProperty) => {
             const propertyToRead = database.properties.find((candidate) => candidate.id === projectedProperty.id);
@@ -234,7 +279,22 @@ export function setSession(next: WorkspaceSession): void {
           },
         )
       : undefined;
-    if (!relational && !localTable) return undefined;
+    const resolveNamedReference = (span: { start: number; end: number }): FormulaRuntimeValue | undefined => {
+      const binding = formulaBindingAt(source, bindings, span);
+      if (
+        !binding ||
+        binding.kind === 'database' ||
+        binding.kind === 'property'
+      )
+        return undefined;
+      return resolveNamedFormulaBinding(
+        binding as ResolvableNamedFormulaBinding,
+        state,
+        (pageId, resultId) =>
+          documentFormulaResult(pageId, resultId, state, undefined, undefined, undefined, documentEvaluation),
+      );
+    };
+    if (!relational && !localTable && !hasNamedReferenceBinding) return undefined;
 
     const relationalTables = new WeakSet<object>();
     const markRelationalTable = (value: FormulaRuntimeValue | undefined): FormulaRuntimeValue | undefined => {
@@ -243,6 +303,8 @@ export function setSession(next: WorkspaceSession): void {
     };
     const context: FormulaEvaluationContext = {
       resolveIdentifier(name, span, resolveDefault) {
+        const named = resolveNamedReference(span);
+        if (named !== undefined) return named;
         const resolved = relational?.resolveIdentifier?.(name, span, resolveDefault);
         if (resolved !== undefined) return markRelationalTable(resolved);
         return localTable?.resolveIdentifier?.(name, span, resolveDefault);

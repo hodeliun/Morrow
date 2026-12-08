@@ -637,7 +637,7 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         ),
       ),
     ).toMatch(/formula binding contains fields/i);
-    const protectedBindings = [
+    const namedBindings = [
       {
         start: 0,
         end: 8,
@@ -656,7 +656,7 @@ describe('vault representability guard for Morrow 2.3.0', () => {
       },
       { start: 0, end: 8, source: 'Forecast', kind: 'ambiguous', pageId: 'Inputs' },
     ];
-    for (const binding of protectedBindings) {
+    for (const binding of namedBindings) {
       const protectedSchema = databaseNote(
         {
           properties: [
@@ -672,8 +672,8 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         },
         { polarisDados: { version: 1, provider: 'polaris-dados' } },
       );
-      expect(findUnrepresentablePageContent(protectedSchema)).toMatch(/control, result, or ambiguous/i);
-      expect(hasUnrepresentableDatabaseSchema(protectedSchema)).toBe(true);
+      expect(findUnrepresentablePageContent(protectedSchema)).toBeNull();
+      expect(hasUnrepresentableDatabaseSchema(protectedSchema)).toBe(false);
     }
     expect(
       findUnrepresentablePageContent(

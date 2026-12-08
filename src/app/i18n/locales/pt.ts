@@ -1077,6 +1077,13 @@ export const pt: TranslationSchema = {
     resetUnavailable:
       'O valor padrão aponta para uma opção ou registro indisponível e não pode ser restaurado.',
     relationUnavailable: 'Escolha uma tabela disponível para esta relação.',
+    insertReference: 'Inserir referência nomeada',
+    chooseReference: 'Escolha uma referência nomeada',
+    referenceControl: 'Controle: {name}',
+    referenceResult: 'Resultado calculado: {name}',
+    referenceTable: 'Tabela: {name}',
+    referenceColumn: 'Coluna: {name}',
+    unnamedReference: 'Resultado sem nome',
     relationValuesMustBelong: 'Escolha registros da tabela selecionada.',
     invalidName: 'Digite um nome com até 100 caracteres.',
     duplicateName: 'Já existe um controle com esse nome.',

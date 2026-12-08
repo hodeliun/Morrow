@@ -2,13 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { findUnrepresentablePageContent } from '../core/vault/compatibility';
 import type { DatabaseDef } from '../core/model';
 import { newView } from '../core/database';
+import { documentResults } from '../core/namedReferenceNetwork';
 import { planDuplicateRows } from '../core/rowOperations';
 import { MemoryVault } from './memoryVault';
 import { WorkspaceSession } from './session';
 import { VaultRepository } from './vaultRepository';
 
-describe('literalized named controls in a vault', () => {
-  it('reopens a duplicated label documenting a full HTML tag without protecting either file', async () => {
+describe('named reference IDs in a vault', () => {
+  it('duplicates controls and results with internal references remapped without changing the source', async () => {
     const literalLabel = 'Document <span data-morrow-control="owner">Owner</span>';
     const vault = new MemoryVault();
     const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated-id'), { delayMs: 0 });
@@ -27,15 +28,39 @@ describe('literalized named controls in a vault', () => {
           type: 'page.setDoc', id: 'source-note', now: 2,
           doc: {
             type: 'doc',
-            content: [{
-              type: 'paragraph',
-              content: [{
-                type: 'namedControl',
-                attrs: {
-                  controlId: 'owner', pageId: 'source-note', label: literalLabel, provisional: false,
-                },
-              }],
-            }],
+            content: [
+              {
+                type: 'paragraph',
+                content: [{
+                  type: 'namedControl',
+                  attrs: {
+                    controlId: 'owner', pageId: 'source-note', label: literalLabel, provisional: false,
+                  },
+                }],
+              },
+              {
+                type: 'paragraph',
+                content: [{
+                  type: 'calculatedResult',
+                  attrs: {
+                    resultId: 'summary', pageId: 'source-note', name: 'Summary', formula: 'Owner + 1',
+                    bindings: [{ start: 0, end: 5, source: 'Owner', kind: 'control', pageId: 'source-note', controlId: 'owner' }],
+                    outputType: 'auto', format: {},
+                  },
+                }],
+              },
+              {
+                type: 'paragraph',
+                content: [{
+                  type: 'calculatedResult',
+                  attrs: {
+                    resultId: 'doubled', pageId: 'source-note', name: 'Doubled', formula: 'Summary * 2',
+                    bindings: [{ start: 0, end: 7, source: 'Summary', kind: 'result', pageId: 'source-note', resultId: 'summary' }],
+                    outputType: 'auto', format: {},
+                  },
+                }],
+              },
+            ],
           },
         },
       ]).ok).toBe(true);
@@ -67,8 +92,25 @@ describe('literalized named controls in a vault', () => {
 
       expect(active.protectedReasons.has('literal-copy')).toBe(false);
       expect(active.unreadable.has('literal-copy')).toBe(false);
-      expect(active.getState().pages['literal-copy']?.controls ?? []).toEqual([]);
+      expect(active.getState().pages['literal-copy']?.controls?.map((item) => item.id)).toEqual(['literal-copy_c1']);
+      expect(active.getState().pages['source-note']?.controls?.map((item) => item.id)).toEqual(['owner']);
       expect(JSON.stringify(active.getState().docs['literal-copy'])).toContain('data-morrow-control');
+      const copiedResults = documentResults(active.getState().docs['literal-copy']);
+      const copiedSummary = copiedResults.find((node) => node.attrs?.name === 'Summary');
+      const copiedDoubled = copiedResults.find((node) => node.attrs?.name === 'Doubled');
+      expect(copiedSummary?.attrs?.resultId).toMatch(/^literal-copy_r\d+$/);
+      expect(copiedDoubled?.attrs?.resultId).toMatch(/^literal-copy_r\d+$/);
+      expect(copiedSummary?.attrs?.bindings).toEqual([
+        { start: 0, end: 5, source: 'Owner', kind: 'control', pageId: 'literal-copy', controlId: 'literal-copy_c1' },
+      ]);
+      expect(copiedDoubled?.attrs?.bindings).toEqual([
+        {
+          start: 0, end: 7, source: 'Summary', kind: 'result', pageId: 'literal-copy',
+          resultId: copiedSummary?.attrs?.resultId,
+        },
+      ]);
+      expect(documentResults(active.getState().docs['source-note']).map((node) => node.attrs?.resultId).sort())
+        .toEqual(['doubled', 'summary']);
       expect(vault.text(sourcePath!)).toBe(sourceText);
     } finally {
       if (active) await active.close();

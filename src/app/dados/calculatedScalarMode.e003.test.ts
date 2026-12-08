@@ -4,7 +4,9 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { encodePolarisDadosViewMarker } from '../../core/polarisDadosView';
+import { decodePolarisDadosViewMarker, encodePolarisDadosViewMarker } from '../../core/polarisDadosView';
+import { encodeInlineFormulaAttrs } from '../../core/inlineFormula';
+import { documentFormulaResult } from '../../core/database';
 import { MemoryVault } from '../../storage/memoryVault';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
@@ -253,6 +255,232 @@ afterEach(async () => {
 });
 
 describe('calculated scalar column mode (#423)', () => {
+  it('resolves a remote named control in origin and linked cells and invalidates after its value changes', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const session = await openSession(makeVault());
+    expect(session.execute({ type: 'page.create', id: 'inputs', parentId: null, now: 3, title: 'Inputs' }).ok).toBe(
+      true,
+    );
+    expect(
+      session.execute({
+        type: 'page.control.configure',
+        id: 'inputs',
+        now: 4,
+        control: { id: 'forecast', name: 'Forecast', type: 'number', value: 40, defaultValue: 40 },
+      }).ok,
+    ).toBe(true);
+    const schema = session.getState().pages['db-calculated']!.database!;
+    const source = schema.properties.find((property) => property.id === 'source')!;
+    const updated = session.execute({
+      type: 'database.set',
+      id: 'db-calculated',
+      now: 5,
+      database: {
+        ...schema,
+        properties: [
+          ...schema.properties,
+          {
+            ...source,
+            id: 'remote-control',
+            name: 'Remote control',
+            fillMode: 'calculated',
+            formula: 'Forecast + 2',
+            formulaBindings: [
+              {
+                start: 0,
+                end: 8,
+                source: 'Forecast',
+                kind: 'control',
+                pageId: 'inputs',
+                controlId: 'forecast',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(updated.ok).toBe(true);
+
+    await renderBoth(session);
+    expect(originCell('remote-control')?.textContent?.trim()).toBe('42');
+    expect(embedCell('remote-control')?.textContent?.trim()).toBe('42');
+
+    expect(
+      session.execute({
+        type: 'page.control.setValue',
+        id: 'inputs',
+        controlId: 'forecast',
+        value: 50,
+        now: 6,
+      }).ok,
+    ).toBe(true);
+    await flushTicks(12);
+    expect(originCell('remote-control')?.textContent?.trim()).toBe('52');
+    expect(embedCell('remote-control')?.textContent?.trim()).toBe('52');
+  });
+
+  it('invalidates a remote named result when a referenced table row changes in origin and linked cells', async () => {
+    setPreferences({ locale: 'en', readingMode: false });
+    const vault = makeVault();
+    const report = vault.text('Report.md')!;
+    const viewMarker = /<!-- morrow:polaris-dados-view:v1:[A-Za-z0-9_-]+ -->/.exec(report)?.[0];
+    if (!viewMarker) throw new Error('Could not find the synthetic linked-view marker.');
+    const view = decodePolarisDadosViewMarker(viewMarker);
+    if (!view) throw new Error('Could not decode the synthetic linked-view marker.');
+    const resultFormula = 'Sum(Inventory.Amount)';
+    const resultMarker = encodeInlineFormulaAttrs({
+      resultId: 'table-total',
+      pageId: 'summary',
+      name: 'RemoteTotal',
+      formula: resultFormula,
+      bindings: [
+        { start: 4, end: 13, source: 'Inventory', kind: 'database', databaseId: 'inventory' },
+        {
+          start: 14,
+          end: 20,
+          source: 'Amount',
+          kind: 'property',
+          databaseId: 'inventory',
+          propertyId: 'amount',
+        },
+      ],
+      outputType: 'auto',
+      format: {},
+    });
+    if (!resultMarker) throw new Error('Could not encode the synthetic named result.');
+    const registry = JSON.parse(vault.text('.morrow/workspace.json')!) as {
+      version: number;
+      pages: Record<string, { id: string; created: number; order: number; parent?: string }>;
+    };
+    const updatedRegistry = {
+      ...registry,
+      pages: {
+        ...registry.pages,
+        'Inventory.md': { id: 'inventory', created: 4, order: 2 },
+        'Inventory/Alpha.md': { id: 'inventory-row', parent: 'inventory', created: 5, order: 0 },
+        'Summary.md': { id: 'summary', created: 6, order: 3 },
+      },
+    };
+    const inventoryText = `---
+title: Inventory
+kind: database
+polarisDados: { version: 1, provider: polaris-dados }
+database:
+  properties:
+    - id: amount
+      name: Amount
+      type: number
+    - id: scaled
+      name: Scaled
+      type: number
+      fillMode: calculated
+      formula: '1'
+  views:
+    - id: table
+      name: Table
+      type: table
+      columns: [amount, scaled]
+---
+# Inventory
+`;
+    const applied = await vault.apply([
+      { op: 'write', path: 'Inventory.md', text: inventoryText },
+      { op: 'write', path: 'Inventory/Alpha.md', text: '---\nAmount: 40\n---\nAlpha\n' },
+      { op: 'write', path: 'Summary.md', text: `---\ntitle: Summary\n---\n<span data-morrow-result="${resultMarker}">RemoteTotal</span>\n` },
+      {
+        op: 'write',
+        path: 'Report.md',
+        text: report.replace(
+          viewMarker,
+          encodePolarisDadosViewMarker({
+            ...view,
+            columnOrder: [...view.columnOrder, 'remote-total', 'remote-total-repeated'],
+          }),
+        ),
+      },
+      { op: 'write', path: '.morrow/workspace.json', text: JSON.stringify(updatedRegistry) },
+    ]);
+    expect(applied.every((result) => result.ok)).toBe(true);
+    const session = await openSession(vault);
+    const schema = session.getState().pages['db-calculated']!.database!;
+    const source = schema.properties.find((property) => property.id === 'source')!;
+    const updated = session.execute({
+      type: 'database.set',
+      id: 'db-calculated',
+      now: 7,
+      database: {
+        ...schema,
+        properties: [
+          ...schema.properties,
+          {
+            ...source,
+            id: 'remote-total',
+            name: 'Remote total',
+            fillMode: 'calculated',
+            formula: 'RemoteTotal + 2',
+            formulaBindings: [
+              {
+                start: 0,
+                end: 11,
+                source: 'RemoteTotal',
+                kind: 'result',
+                pageId: 'summary',
+                resultId: 'table-total',
+              },
+            ],
+          },
+          {
+            ...source,
+            id: 'remote-total-repeated',
+            name: 'Remote total repeated',
+            fillMode: 'calculated',
+            formula: 'RemoteTotal + RemoteTotal + 2',
+            formulaBindings: [
+              {
+                start: 0,
+                end: 11,
+                source: 'RemoteTotal',
+                kind: 'result',
+                pageId: 'summary',
+                resultId: 'table-total',
+              },
+              {
+                start: 14,
+                end: 25,
+                source: 'RemoteTotal',
+                kind: 'result',
+                pageId: 'summary',
+                resultId: 'table-total',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(updated.ok).toBe(true);
+
+    expect(documentFormulaResult('summary', 'table-total', session.getState())).toEqual({ value: 40, error: null });
+
+    await renderBoth(session);
+    expect(originCell('remote-total')?.textContent?.trim()).toBe('42');
+    expect(embedCell('remote-total')?.textContent?.trim()).toBe('42');
+    expect(originCell('remote-total-repeated')?.textContent?.trim()).toBe('82');
+    expect(embedCell('remote-total-repeated')?.textContent?.trim()).toBe('82');
+    expect(
+      session.execute({
+        type: 'page.setProperties',
+        id: 'inventory-row',
+        values: { amount: 50 },
+        now: 8,
+      }).ok,
+    ).toBe(true);
+    await flushTicks(12);
+    expect(originCell('remote-total')?.textContent?.trim()).toBe('52');
+    expect(embedCell('remote-total')?.textContent?.trim()).toBe('52');
+    expect(originCell('remote-total-repeated')?.textContent?.trim()).toBe('102');
+    expect(embedCell('remote-total-repeated')?.textContent?.trim()).toBe('102');
+  });
+
   it('reopens legacy calculated YAML, recalculates in source and linked view, shows diagnostics, and keeps the manual value', async () => {
     setPreferences({ locale: 'en', readingMode: false });
     const vault = makeVault();

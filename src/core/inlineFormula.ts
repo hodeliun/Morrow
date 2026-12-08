@@ -1,12 +1,14 @@
 import { boundedNumericControlFormatError } from './controls';
 import { formatFormulaNumber, validateNumericConstraint } from './numberFormatting';
 import { formulaDateKeyToUtcDate } from './dateTimeDuration';
+import { formulaBindingsMatchSyntaxRoles } from './namedReferenceNetwork';
 import { COLORS, DURATION_UNITS, isValidCurrencyCode, isValidTimeZone } from './model';
-import type { NamedControlFormat } from './model';
+import type { FormulaReferenceBinding, NamedControlFormat } from './model';
 import type { FormulaRuntimeValue } from './legacyFormula';
 
 /** One encoded-size cap is shared by persistence and the safety gate. */
 export const MAX_INLINE_FORMULA_MARKER_LENGTH = 30_000;
+export const MAX_INLINE_FORMULA_BINDINGS = 256;
 
 const INLINE_FORMULA_FIELDS = new Set([
   'resultId',
@@ -54,7 +56,7 @@ export interface InlineFormulaAttrs {
   /** Empty string is the supported representation of an unnamed result. */
   name: string;
   formula: string;
-  bindings: [];
+  bindings: FormulaReferenceBinding[];
   outputType: string;
   format: Record<string, unknown>;
 }
@@ -74,11 +76,53 @@ export function isInlineFormulaAttrs(value: unknown): value is InlineFormulaAttr
     typeof attrs.formula === 'string' &&
     attrs.formula.length <= 2000 &&
     isSafeText(attrs.formula, false) &&
-    Array.isArray(attrs.bindings) &&
-    attrs.bindings.length === 0 &&
+    isInlineFormulaBindings(attrs.formula, attrs.bindings) &&
     typeof attrs.outputType === 'string' &&
     OUTPUT_TYPES.has(attrs.outputType) &&
     isSupportedFormat(attrs.format, attrs.outputType)
+  );
+}
+
+function isInlineFormulaBindings(formula: string, value: unknown): value is FormulaReferenceBinding[] {
+  if (!Array.isArray(value) || value.length > MAX_INLINE_FORMULA_BINDINGS) return false;
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const item of value) {
+    if (!isRecord(item)) return false;
+    const { start, end, source, kind } = item;
+    if (
+      typeof start !== 'number' ||
+      !Number.isInteger(start) ||
+      typeof end !== 'number' ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end <= start ||
+      end > formula.length ||
+      typeof source !== 'string' ||
+      source.length > 256 ||
+      formula.slice(start, end) !== source
+    )
+      return false;
+
+    const id = (candidate: unknown) => typeof candidate === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(candidate);
+    const fields = Object.keys(item).sort().join(',');
+    if (kind === 'database') {
+      if (fields !== 'databaseId,end,kind,source,start' || !id(item.databaseId)) return false;
+    } else if (kind === 'property') {
+      if (fields !== 'databaseId,end,kind,propertyId,source,start' || !id(item.databaseId) || !id(item.propertyId))
+        return false;
+    } else if (kind === 'control') {
+      if (fields !== 'controlId,end,kind,pageId,source,start' || !id(item.pageId) || !id(item.controlId)) return false;
+    } else if (kind === 'result') {
+      if (fields !== 'end,kind,pageId,resultId,source,start' || !id(item.pageId) || !id(item.resultId)) return false;
+    } else if (kind === 'ambiguous') {
+      if (fields !== 'end,kind,pageId,source,start' || !id(item.pageId)) return false;
+    } else return false;
+    spans.push({ start, end });
+  }
+  spans.sort((left, right) => left.start - right.start || left.end - right.end);
+  return (
+    spans.every((span, index) => index === 0 || spans[index - 1]!.end <= span.start) &&
+    formulaBindingsMatchSyntaxRoles(formula, value as FormulaReferenceBinding[])
   );
 }
 

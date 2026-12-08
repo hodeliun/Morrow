@@ -13,7 +13,7 @@ afterEach(async () => {
 });
 
 describe('named text control vault roundtrip (#452)', () => {
-  it('reopens a saved text control with its current and default values', async () => {
+  it('reopens a saved control and a duplicated page with the control ID remapped', async () => {
     const vault = new MemoryVault();
     const opened = await WorkspaceSession.open(new VaultRepository(vault, () => 'generated'), { delayMs: 0 });
     if (!opened.ok) throw new Error(opened.error);
@@ -72,8 +72,8 @@ describe('named text control vault roundtrip (#452)', () => {
     const duplicateBytes = vault.text(copyPath) ?? '';
     expect(vault.text(sourcePath)).toBe(sourceBeforeDuplicate);
     expect(duplicateBytes).toContain('Summary');
-    expect(duplicateBytes).not.toContain('morrowControls:');
-    expect(duplicateBytes).not.toContain('data-morrow-control');
+    expect(duplicateBytes).toContain('morrowControls:');
+    expect(duplicateBytes).toContain('<span data-morrow-control="control-copy_c1">Summary</span>');
 
     await activeSession.close();
     activeSession = null;
@@ -88,6 +88,11 @@ describe('named text control vault roundtrip (#452)', () => {
     expect(activeSession.getState().docs['control-page']!.content?.[0]?.content?.[0]).toMatchObject({
       type: 'namedControl',
       attrs: { controlId: 'summary', label: 'Summary' },
+    });
+    expect(activeSession.getState().pages['control-copy']?.controls?.map((item) => item.id)).toEqual(['control-copy_c1']);
+    expect(activeSession.getState().docs['control-copy']!.content?.[0]?.content?.[0]).toMatchObject({
+      type: 'namedControl',
+      attrs: { controlId: 'control-copy_c1', label: 'Summary' },
     });
   });
 

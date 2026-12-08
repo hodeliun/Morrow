@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { computeRuntimeFormula } from './legacyFormula';
+import { formulaBindingsMatchSyntaxRoles } from './namedReferenceNetwork';
 import {
   decodeInlineFormulaAttrs,
   displayInlineFormulaValue,
@@ -31,6 +32,105 @@ describe('inline formula markers and scalar values', () => {
     expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
     expect(decodeInlineFormulaAttrs(encoded)).toEqual(attrs);
     expect(inlineFormulaMarkerFromHtml(`<span data-morrow-result="${encoded}">`)).toEqual(attrs);
+  });
+
+  it('round trips named control and result bindings by page and object ID', () => {
+    const attrs = {
+      resultId: 'named_result',
+      pageId: 'writer',
+      name: 'Total',
+      formula: 'Budget + Fee',
+      bindings: [
+        { start: 0, end: 6, source: 'Budget', kind: 'control', pageId: 'source', controlId: 'budget' },
+        { start: 9, end: 12, source: 'Fee', kind: 'result', pageId: 'source', resultId: 'fee' },
+      ],
+      outputType: 'auto',
+      format: {},
+    };
+    const encoded = encodeInlineFormulaAttrs(attrs)!;
+
+    expect(decodeInlineFormulaAttrs(encoded)).toEqual(attrs);
+    expect(markdownToDoc(`<span data-morrow-result="${encoded}">Total</span>`)
+      .content?.[0]?.content?.find((node) => node.type === 'calculatedResult')?.attrs).toEqual(attrs);
+    expect(encodeInlineFormulaAttrs({ ...attrs, bindings: [attrs.bindings[0], { ...attrs.bindings[1], start: 5 }] })).toBeNull();
+    expect(encodeInlineFormulaAttrs({ ...attrs, bindings: [{ ...attrs.bindings[0], controlId: 'bad id' }, attrs.bindings[1]] })).toBeNull();
+  });
+
+  it('rejects bindings on literals and preserves explicit aliases for reserved names', () => {
+    const attrs = {
+      resultId: 'literal_binding',
+      pageId: 'note',
+      name: 'Total',
+      formula: '1 + 2',
+      bindings: [
+        { start: 0, end: 1, source: '1', kind: 'control', pageId: 'inputs', controlId: 'amount' },
+      ],
+      outputType: 'auto',
+      format: {},
+    };
+    expect(encodeInlineFormulaAttrs(attrs)).toBeNull();
+
+    const aliased = {
+      ...attrs,
+      resultId: 'reserved_alias',
+      formula: 'ref_blank + 2',
+      bindings: [
+        {
+          start: 0,
+          end: 9,
+          source: 'ref_blank',
+          kind: 'control',
+          pageId: 'inputs',
+          controlId: 'blank',
+        },
+      ],
+    };
+    expect(decodeInlineFormulaAttrs(encodeInlineFormulaAttrs(aliased))).toEqual(aliased);
+  });
+
+  it('accepts a bound literal key in row indexing but rejects a free string literal binding', () => {
+    const indexed = 'thisRow["Amount"]';
+    const propertyStart = indexed.indexOf('"Amount"');
+    const propertyBinding = {
+      start: propertyStart,
+      end: propertyStart + '"Amount"'.length,
+      source: '"Amount"',
+      kind: 'property' as const,
+      databaseId: 'inventory',
+      propertyId: 'amount',
+    };
+    expect(formulaBindingsMatchSyntaxRoles(indexed, [propertyBinding])).toBe(true);
+    expect(
+      encodeInlineFormulaAttrs({
+        resultId: 'indexed_property',
+        pageId: 'note',
+        name: 'Amount',
+        formula: indexed,
+        bindings: [propertyBinding],
+        outputType: 'auto',
+        format: {},
+      }),
+    ).not.toBeNull();
+
+    const unrelated = '1 + "Amount"';
+    const literalStart = unrelated.indexOf('"Amount"');
+    expect(
+      formulaBindingsMatchSyntaxRoles(unrelated, [
+        { ...propertyBinding, start: literalStart, end: literalStart + '"Amount"'.length },
+      ]),
+    ).toBe(false);
+
+    const computedObject = '(1 + 2)["Amount"]';
+    const computedPropertyStart = computedObject.indexOf('"Amount"');
+    expect(
+      formulaBindingsMatchSyntaxRoles(computedObject, [
+        {
+          ...propertyBinding,
+          start: computedPropertyStart,
+          end: computedPropertyStart + '"Amount"'.length,
+        },
+      ]),
+    ).toBe(false);
   });
 
   it('round trips a valid non-ASCII formula beyond the former encoded limit', () => {

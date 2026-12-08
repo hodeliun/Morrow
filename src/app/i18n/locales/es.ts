@@ -1078,6 +1078,13 @@ export const es: TranslationSchema = {
     resetUnavailable:
       'El valor predeterminado contiene una opción o un registro no disponible y no se puede restaurar.',
     relationUnavailable: 'Elige una tabla disponible para esta relación.',
+    insertReference: 'Insertar referencia con nombre',
+    chooseReference: 'Elige una referencia con nombre',
+    referenceControl: 'Control: {name}',
+    referenceResult: 'Resultado calculado: {name}',
+    referenceTable: 'Tabla: {name}',
+    referenceColumn: 'Columna: {name}',
+    unnamedReference: 'Resultado sin nombre',
     relationValuesMustBelong: 'Elige registros de la tabla seleccionada.',
     invalidName: 'Escribe un nombre de hasta 100 caracteres.',
     duplicateName: 'Ya existe un control con ese nombre.',

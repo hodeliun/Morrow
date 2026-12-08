@@ -1,5 +1,5 @@
 import { formulaResult, formatValue } from '../../core/database';
-import type { FormulaDependencyEvaluator } from '../../core/database';
+import type { DocumentFormulaEvaluationContext, FormulaDependencyEvaluator } from '../../core/database';
 import {
   isFormulaOutputValue,
   usesLegacyFormulaSyntax,
@@ -12,6 +12,11 @@ import type {
 } from '../../core/legacyFormula';
 import { isCalculatedProperty } from '../../core/model';
 import type { DatabaseDef, PageMeta, PropDef, PropValue } from '../../core/model';
+import {
+  formulaBindingAt,
+  namedFormulaBindingKey,
+  type ResolvableNamedFormulaBinding,
+} from '../../core/namedReferenceNetwork';
 import {
   createFormulaRelationProjectionContext,
   type FormulaProjectionDatabaseSnapshot,
@@ -52,6 +57,16 @@ export interface FormulaEvaluationScope {
   readonly databaseSnapshotDependencies: Map<string, string>;
   /** Candidate IDs captured for each title-based table lookup, including empty matches. */
   readonly databaseTitleDependencies: Map<string, string>;
+  /** ID-bound controls/results read by formulas and their last observed dependency signature. */
+  readonly namedReferenceDependencies: Map<
+    string,
+    { readonly binding: ResolvableNamedFormulaBinding; readonly signature: string }
+  >;
+  resolveNamedReference?(
+    binding: ResolvableNamedFormulaBinding,
+    evaluationContext: DocumentFormulaEvaluationContext,
+  ): FormulaRuntimeValue;
+  namedReferenceSignature?(binding: ResolvableNamedFormulaBinding): string;
   snapshotFor(databaseId: string): FormulaProjectionDatabaseSnapshot;
   tableProjectionFor(databaseId: string): LegacyTableProjectionScope;
   readonly evaluatingFormulaCells: Set<string>;
@@ -60,6 +75,11 @@ export interface FormulaEvaluationScope {
 export interface FormulaEvaluationScopeOptions {
   readonly databasePages?: readonly FormulaDatabasePage[];
   readonly readDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult;
+  readonly resolveNamedReference?: (
+    binding: ResolvableNamedFormulaBinding,
+    evaluationContext: DocumentFormulaEvaluationContext,
+  ) => FormulaRuntimeValue;
+  readonly namedReferenceSignature?: (binding: ResolvableNamedFormulaBinding) => string;
 }
 
 export function formulaDatabaseSnapshotSignature(result: FormulaProjectionSnapshotResult | undefined): string {
@@ -111,6 +131,10 @@ export function createFormulaEvaluationScope(
   const tableScopes = new Map<string, LegacyTableProjectionScope>();
   const databaseSnapshotDependencies = new Map<string, string>();
   const databaseTitleDependencies = new Map<string, string>();
+  const namedReferenceDependencies = new Map<
+    string,
+    { readonly binding: ResolvableNamedFormulaBinding; readonly signature: string }
+  >();
   const localScope = createLegacyTableProjectionScope(snapshot, databaseTitle);
   tableScopes.set(snapshot.databaseId, localScope);
   return {
@@ -120,6 +144,9 @@ export function createFormulaEvaluationScope(
     databasePages,
     databaseSnapshotDependencies,
     databaseTitleDependencies,
+    namedReferenceDependencies,
+    resolveNamedReference: options.resolveNamedReference,
+    namedReferenceSignature: options.namedReferenceSignature,
     evaluatingFormulaCells: new Set(),
     snapshotFor(databaseId) {
       const cached = snapshots.get(databaseId);
@@ -248,13 +275,14 @@ function evaluateFormulaProperty(
         property as unknown as PropDef,
         database,
         scope
-          ? (formulaPage, formulaProperty, formulaDatabase, evaluateDependency) =>
+          ? (formulaPage, formulaProperty, formulaDatabase, evaluateDependency, documentEvaluation) =>
               createLegacyFormulaContext(
                 scope,
                 formulaPage,
                 formulaProperty,
                 formulaDatabase,
                 evaluateDependency,
+                documentEvaluation,
               )
           : undefined,
       );
@@ -281,6 +309,7 @@ function createLegacyFormulaContext(
   property: PropDef,
   database: DatabaseDef,
   evaluateDependency: FormulaDependencyEvaluator,
+  documentEvaluationContext: DocumentFormulaEvaluationContext,
 ): FormulaEvaluationContext {
   const databaseId = page.parentId ?? scope.snapshot.databaseId;
   const snapshot = scope.snapshotFor(databaseId);
@@ -335,6 +364,7 @@ function createLegacyFormulaContext(
                 formulaProperty,
                 formulaDatabase,
                 evaluateDependencyForFormula,
+                documentEvaluationContext,
               ),
           ),
       );
@@ -347,6 +377,20 @@ function createLegacyFormulaContext(
   };
   return {
     resolveIdentifier(name, span, resolveDefault) {
+      const binding = formulaBindingAt(source, property.formulaBindings ?? [], span);
+      if (
+        binding &&
+        (binding.kind === 'control' || binding.kind === 'result' || binding.kind === 'ambiguous')
+      ) {
+        if (binding.kind !== 'ambiguous') {
+          const signature = scope.namedReferenceSignature?.(binding);
+          if (signature !== undefined) {
+            scope.namedReferenceDependencies.set(namedFormulaBindingKey(binding), { binding, signature });
+          }
+        }
+        const named = scope.resolveNamedReference?.(binding, documentEvaluationContext);
+        if (named !== undefined) return named;
+      }
       const resolved = relational.resolveIdentifier?.(name, span, resolveDefault);
       if (resolved !== undefined) return asRelationalTable(resolved);
       return localTable.resolveIdentifier?.(name, span, resolveDefault);

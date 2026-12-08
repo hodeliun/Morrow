@@ -308,13 +308,17 @@ describe('named scalar controls (#453)', () => {
     expect(findUnrepresentablePageContent(body)).toBeNull();
   });
 
-  it('duplicates a note with literal control text and no copied definition', () => {
+  it('duplicates a note with an internal control reference remapped to the copy', () => {
     const source = {
       ...newPageMeta({ id: 'source', parentId: null, title: 'Source', createdAt: 1 }),
       controls: [control],
     };
+    const remote = {
+      ...newPageMeta({ id: 'other', parentId: null, title: 'Other', createdAt: 1 }),
+      controls: [{ ...control, name: 'Remote summary' }],
+    };
     const state: WorkspaceState = {
-      pages: { source },
+      pages: { source, other: remote },
       docs: {
         source: {
           type: 'doc',
@@ -328,17 +332,32 @@ describe('named scalar controls (#453)', () => {
                 },
               ],
             },
+            {
+              type: 'paragraph',
+              content: [{
+                type: 'namedControl',
+                attrs: { controlId: control.id, pageId: 'other', label: 'Remote summary' },
+              }],
+            },
           ],
         },
+        other: emptyDoc(),
       },
     };
     const duplicated = apply(state, { type: 'page.duplicate', id: 'source', newId: 'copy', now: 2 });
-    expect(duplicated.pages.copy!.controls).toEqual([]);
+    expect(duplicated.pages.copy!.controls?.map((item) => item.id)).toEqual(['copy_c1']);
     expect(duplicated.docs.source!.content?.[0]?.content?.[0]).toMatchObject({
       type: 'namedControl',
       attrs: { pageId: 'source', controlId: control.id },
     });
-    expect(duplicated.docs.copy!.content?.[0]?.content?.[0]).toEqual({ type: 'text', text: control.name });
+    expect(duplicated.docs.copy!.content?.[0]?.content?.[0]).toMatchObject({
+      type: 'namedControl',
+      attrs: { pageId: 'copy', controlId: 'copy_c1' },
+    });
+    expect(duplicated.docs.copy!.content?.[1]?.content?.[0]).toMatchObject({
+      type: 'namedControl',
+      attrs: { pageId: 'other', controlId: control.id },
+    });
   });
 });
 

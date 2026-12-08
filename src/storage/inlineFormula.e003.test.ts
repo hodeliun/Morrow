@@ -394,7 +394,7 @@ describe('stored inline formula markers', () => {
     const encodedBindings = encodeURIComponent(
       JSON.stringify({
         ...supported,
-        bindings: [{ start: 0, end: 1, source: '1', kind: 'result', pageId: 'other', resultId: 'x' }],
+        bindings: [{ start: 0, end: 1, source: '1', kind: 'future', pageId: 'other', resultId: 'x' }],
       }),
     );
     const encodedExtra = encodeURIComponent(JSON.stringify({ ...supported, futureFlag: true }));

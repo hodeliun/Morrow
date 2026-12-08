@@ -1018,9 +1018,6 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       } else {
         return 'A database formula binding target uses a format this version cannot preserve.';
       }
-      if (kind === 'control' || kind === 'result' || kind === 'ambiguous') {
-        return 'A database formula binding targets a control, result, or ambiguous reference this version cannot safely edit.';
-      }
       if (unknownKey(binding, bindingFields)) {
         return 'A database formula binding contains fields this version cannot preserve.';
       }

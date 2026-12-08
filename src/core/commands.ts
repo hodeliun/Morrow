@@ -8,12 +8,14 @@ import {
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
 import { sameValue } from './vault/pageFile';
-import { isRecord, literalizeNamedControls, validateDoc } from './doc';
+import { isRecord, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
 import { conditionalFormatRulesProblem, normalizeDatabase } from './migrations';
 import { tableActionsIssue } from './tableActionSchema';
 import { bindFormulaReferences } from './formulaBindings';
 import type { FormulaBindingDatabase } from './formulaBindings';
+import { bindPageFormulaReferences, documentResults } from './namedReferenceNetwork';
+import { encodeInlineFormulaAttrs } from './inlineFormula';
 import { isValidNoteStyleInput, mergeNoteStyleExtra } from './noteStyle';
 import type { NoteStyle } from './noteStyle';
 import { conditionalFormatRuleConfigurationProblem, formulaResult } from './database';
@@ -1245,9 +1247,38 @@ function duplicatePage(
   if (!ID_PATTERN.test(command.newId) || state.pages[command.newId]) return fail('Invalid id for the copy.');
   const source = page.value;
   const siblings = childrenOf(state.pages, source.parentId);
+  const sourceDoc = state.docs[source.id] ?? emptyDoc();
+  const usedIds = new Set<string>([
+    ...Object.keys(state.pages),
+    ...Object.values(state.pages).flatMap((candidate) => candidate.controls?.map((control) => control.id) ?? []),
+    ...Object.values(state.docs).flatMap((document) =>
+      documentResults(document).flatMap((result) =>
+        typeof result.attrs?.resultId === 'string' ? [result.attrs.resultId] : [],
+      ),
+    ),
+  ]);
+  const uniqueId = (kind: string, ordinal: number): string => {
+    for (let attempt = ordinal; ; attempt++) {
+      const suffix = `_${kind}${attempt.toString(36)}`;
+      const candidate = `${command.newId.slice(0, 64 - suffix.length)}${suffix}`;
+      if (!usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+    }
+  };
+  const controlIds = new Map((source.controls ?? []).map((control, index) => [control.id, uniqueId('c', index + 1)]));
+  const resultIds = new Map<string, string>();
+  for (const result of documentResults(sourceDoc)) {
+    const id = result.attrs?.resultId;
+    if (typeof id === 'string' && id) {
+      if (resultIds.has(id)) return fail(`Calculated result ID “${id}” is ambiguous; the page cannot be duplicated safely.`);
+      resultIds.set(id, uniqueId('r', resultIds.size + 1));
+    }
+  }
   const copy: PageMeta = {
     ...source,
-    controls: [],
+    controls: (source.controls ?? []).map((control) => ({ ...control, id: controlIds.get(control.id)! })),
     id: command.newId,
     title: normalizeTitle(source.title ? `${source.title} (copy)` : ''),
     kind: 'page',
@@ -1259,10 +1290,88 @@ function duplicatePage(
     trashedAt: null,
   };
   const index = siblings.findIndex((sibling) => sibling.id === source.id) + 1;
-  const doc = literalizeNamedControls(state.docs[source.id] ?? emptyDoc());
+  const doc = cloneNamedReferenceDocument(sourceDoc, source.id, copy.id, state, controlIds, resultIds);
+  for (const result of documentResults(doc)) {
+    const attrs = result.attrs;
+    if (
+      !encodeInlineFormulaAttrs({
+        resultId: attrs?.resultId,
+        pageId: attrs?.pageId,
+        name: attrs?.name,
+        formula: attrs?.formula,
+        bindings: attrs?.bindings,
+        outputType: attrs?.outputType,
+        format: attrs?.format,
+      })
+    )
+      return fail('The copied calculated result cannot be represented by the formula marker codec.');
+  }
   return setDocs(withChanges(state, { pages: placeAmong(siblings, copy, index) }), {
     [copy.id]: doc,
   });
+}
+
+function cloneNamedReferenceDocument(
+  document: DocNode,
+  sourcePageId: PageId,
+  copyPageId: PageId,
+  state: WorkspaceState,
+  controlIds: ReadonlyMap<string, string>,
+  resultIds: ReadonlyMap<string, string>,
+): DocNode {
+  const cloneValue = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(cloneValue);
+    if (!value || typeof value !== 'object') return value;
+    const record = value as Record<string, unknown>;
+    const kind = record.kind;
+    const boundPageId = record.pageId;
+    if (boundPageId === sourcePageId && kind === 'control' && typeof record.controlId === 'string') {
+      const mapped = controlIds.get(record.controlId);
+      if (mapped) return { ...record, pageId: copyPageId, controlId: mapped };
+    }
+    if (boundPageId === sourcePageId && kind === 'result' && typeof record.resultId === 'string') {
+      const mapped = resultIds.get(record.resultId);
+      if (mapped) return { ...record, pageId: copyPageId, resultId: mapped };
+    }
+    return Object.fromEntries(Object.entries(record).map(([key, nested]) => [key, cloneValue(nested)]));
+  };
+  const visit = (node: DocNode): DocNode => {
+    const attrs = node.attrs ? (cloneValue(node.attrs) as Record<string, unknown>) : undefined;
+    if (node.type === 'namedControl' && attrs) {
+      const controlId = attrs.controlId;
+      if (
+        typeof controlId === 'string' && controlIds.has(controlId) &&
+        (attrs.pageId === undefined || attrs.pageId === sourcePageId)
+      ) {
+        attrs.controlId = controlIds.get(controlId)!;
+        attrs.pageId = copyPageId;
+      }
+    }
+    if (node.type === 'calculatedResult' && attrs) {
+      const resultId = attrs.resultId;
+      if (typeof resultId === 'string' && resultIds.has(resultId)) attrs.resultId = resultIds.get(resultId)!;
+      attrs.pageId = copyPageId;
+      if (typeof attrs.formula === 'string') {
+        const existing = Array.isArray(attrs.bindings)
+          ? (attrs.bindings as FormulaReferenceBinding[])
+          : [];
+        attrs.bindings = bindPageFormulaReferences(
+          attrs.formula,
+          sourcePageId,
+          state,
+          existing,
+          { [sourcePageId]: document },
+        ).map((binding) => cloneValue(binding) as FormulaReferenceBinding);
+      }
+    }
+    return {
+      ...node,
+      ...(attrs ? { attrs } : {}),
+      ...(node.content ? { content: node.content.map(visit) } : {}),
+      ...(node.marks ? { marks: node.marks.map((mark) => ({ ...mark, attrs: mark.attrs ? cloneValue(mark.attrs) as Record<string, unknown> : undefined })) } : {}),
+    };
+  };
+  return visit(document);
 }
 
 function restorePage(state: WorkspaceState, id: PageId): Result<Applied> {
