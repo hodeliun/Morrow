@@ -1,10 +1,28 @@
 import { isAlias, isMap, isPair, isScalar, parse, parseDocument, stringify } from 'yaml';
 import { isRecord } from '../doc';
-import { isValidNoteStyle } from '../noteStyle';
+import {
+  isValidNoteStyle,
+  isValidNoteStyleInput,
+  matchesAppliedNoteStyleValues,
+} from '../noteStyle';
 import type { NoteStyle } from '../noteStyle';
 
+const NOTE_STYLE_FIELDS = ['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width'] as const;
+type NoteStyleField = (typeof NOTE_STYLE_FIELDS)[number];
+
 // frontmatter keys morrow reads and writes, every other key is kept exactly as it was
-export const MANAGED_KEYS = new Set(['title', 'icon', 'kind', 'tags', 'tag', 'database', 'cover']);
+export const MANAGED_KEYS = new Set([
+  'title',
+  'icon',
+  'kind',
+  'tags',
+  'tag',
+  'database',
+  'cover',
+  'morrowControls',
+  'morrowCalculatedResultBackground',
+  'morrowCoverPosition',
+]);
 const MAX_KEY_LENGTH = 200;
 const MAX_EXTRA_KEYS = 200;
 
@@ -232,7 +250,7 @@ export function updateFrontmatter(
 }
 
 /**
- * Changes only the five fields owned by Morrow inside the legacy style mapping. Other YAML nodes,
+ * Changes only the fields owned by Morrow inside the legacy style mapping. Other YAML nodes,
  * comments, key order, and the Markdown body remain byte-for-byte intact. Ambiguous YAML is refused.
  */
 export function updateMorrowNoteStyleFile(text: string, style: NoteStyle): string | null {
@@ -263,7 +281,14 @@ export function updateMorrowNoteStyleFile(text: string, style: NoteStyle): strin
     : undefined;
   const lineBreak = (split.head || source).includes('\r\n') ? '\r\n' : '\n';
   let yaml = split.yaml;
-  const styleFields = ['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width'] as const;
+  const styleFields = [
+    'font',
+    'fontSize',
+    'lineHeight',
+    'blockSpacing',
+    'width',
+    ...(typeof style.formulaResultBackground === 'boolean' ? ['formulaResultBackground' as const] : []),
+  ] as const;
   if (!stylePair) {
     const block = [
       `${styleKey}:`,
@@ -346,6 +371,591 @@ function leadingIndent(source: string, offset: number): string {
 
 function same(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Exact source values needed to restore a note's explicit style after a confirmed batch write. */
+export interface ExplicitMorrowNoteStyleSnapshot {
+  readonly kind: 'explicit';
+  readonly fields: Readonly<Partial<Record<NoteStyleField, string>>>;
+  readonly separatorAdded: boolean;
+  readonly separatorAnchorKey: string | null;
+}
+
+/** Captures the original scalar spelling and field presence without normalizing YAML. */
+export function captureExplicitMorrowNoteStyleFile(text: string): ExplicitMorrowNoteStyleSnapshot | null {
+  const source = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  const split = splitFrontmatter(source);
+  if (!split.head || split.error || !split.data || !isUnambiguousFrontmatter(split.yaml, split.data)) return null;
+
+  const styleKey = findKey(split.data, 'morrowNoteStyle');
+  if (!styleKey) return null;
+  const document = parseDocument(split.yaml, { uniqueKeys: true });
+  if (document.errors.length > 0 || !isMap(document.contents) || document.contents.flow) return null;
+  const stylePairs = document.contents.items.filter(
+    (item) => isPair(item) && isScalar(item.key) && item.key.value === styleKey,
+  );
+  if (stylePairs.length !== 1) return null;
+  const stylePair = stylePairs[0];
+  if (
+    !stylePair ||
+    !isPair(stylePair) ||
+    !isScalar(stylePair.key) ||
+    !stylePair.key.range ||
+    !isMap(stylePair.value) ||
+    stylePair.value.flow ||
+    !stylePair.value.range ||
+    hasYamlAnchorOrAlias(stylePair)
+  )
+    return null;
+
+  const fields: Partial<Record<NoteStyleField, string>> = {};
+  for (const item of stylePair.value.items) {
+    if (!isPair(item) || !isScalar(item.key) || typeof item.key.value !== 'string') continue;
+    const key = item.key.value;
+    if (key === '<<') return null;
+    if (!NOTE_STYLE_FIELDS.includes(key as NoteStyleField)) continue;
+    if (
+      Object.hasOwn(fields, key) ||
+      !isScalar(item.value) ||
+      isAlias(item.value) ||
+      hasExplicitYamlTag(item.key) ||
+      hasExplicitYamlTag(item.value) ||
+      !item.key.range ||
+      !item.value.range
+    )
+      return null;
+
+    const keyLine = lineBounds(split.yaml, item.key.range[0]);
+    const valueLine = lineBounds(split.yaml, item.value.range[0]);
+    const valueEndLine = lineBounds(split.yaml, item.value.range[1]);
+    if (
+      keyLine.start !== valueLine.start ||
+      keyLine.end !== valueLine.end ||
+      keyLine.start !== valueEndLine.start ||
+      keyLine.end !== valueEndLine.end
+    )
+      return null;
+
+    const colon = split.yaml.indexOf(':', item.key.range[1]);
+    if (
+      colon < item.key.range[1] ||
+      colon >= keyLine.end ||
+      split.yaml.slice(item.key.range[1], colon).trim() !== ''
+    )
+      return null;
+    const raw = split.yaml.slice(colon + 1, item.value.range[1]);
+    if (/[\r\n]/.test(raw) || readStyleScalarLexeme(raw) === null) return null;
+    fields[key as NoteStyleField] = raw;
+  }
+
+  const missingFields = NOTE_STYLE_FIELDS.filter((field) => !Object.hasOwn(fields, field));
+  const lastItem = stylePair.value.items[stylePair.value.items.length - 1];
+  const endNode = lastItem && isPair(lastItem) ? (lastItem.value ?? lastItem.key) : stylePair.key;
+  const offset = lineEndAfter(split.yaml, endNode?.range?.[1] ?? stylePair.key.range[1]);
+  const separatorAdded =
+    missingFields.length > 0 && offset === split.yaml.length && offset > 0 && !split.yaml.endsWith('\n');
+  const anchorKey = lastItem && isPair(lastItem) && isScalar(lastItem.key) ? lastItem.key.value : null;
+  if (separatorAdded && typeof anchorKey !== 'string') return null;
+
+  return {
+    kind: 'explicit',
+    fields,
+    separatorAdded,
+    separatorAnchorKey: separatorAdded && typeof anchorKey === 'string' ? anchorKey : null,
+  };
+}
+
+/** Restores only the original owned YAML fields, retaining current body and sibling metadata. */
+export function restoreExplicitMorrowNoteStyleFile(
+  text: string,
+  appliedStyle: NoteStyle,
+  snapshot: ExplicitMorrowNoteStyleSnapshot,
+): string | null {
+  if (!isValidNoteStyleInput(appliedStyle) || !isValidExplicitStyleSnapshot(snapshot)) return null;
+
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const source = bom ? text.slice(1) : text;
+  const split = splitFrontmatter(source);
+  if (!split.head || split.error || !split.data || !isUnambiguousFrontmatter(split.yaml, split.data)) return null;
+  const styleKey = findKey(split.data, 'morrowNoteStyle');
+  if (!styleKey) return null;
+  const currentStyle = split.data[styleKey];
+  if (!isRecord(currentStyle) || !matchesAppliedNoteStyleValues(currentStyle, appliedStyle)) return null;
+
+  const document = parseDocument(split.yaml, { uniqueKeys: true });
+  if (document.errors.length > 0 || !isMap(document.contents) || document.contents.flow) return null;
+  const stylePairs = document.contents.items.filter(
+    (item) => isPair(item) && isScalar(item.key) && item.key.value === styleKey,
+  );
+  if (stylePairs.length !== 1) return null;
+  const stylePair = stylePairs[0];
+  if (
+    !stylePair ||
+    !isPair(stylePair) ||
+    !isScalar(stylePair.key) ||
+    !stylePair.key.range ||
+    !isMap(stylePair.value) ||
+    stylePair.value.flow ||
+    !stylePair.value.range ||
+    hasYamlAnchorOrAlias(stylePair)
+  )
+    return null;
+
+  const currentPairs = new Map<NoteStyleField, unknown>();
+  for (const item of stylePair.value.items) {
+    if (!isPair(item) || !isScalar(item.key) || typeof item.key.value !== 'string') continue;
+    const key = item.key.value;
+    if (key === '<<') return null;
+    if (!NOTE_STYLE_FIELDS.includes(key as NoteStyleField)) continue;
+    if (
+      currentPairs.has(key as NoteStyleField) ||
+      !isScalar(item.value) ||
+      isAlias(item.value) ||
+      !item.key.range ||
+      !item.value.range
+    )
+      return null;
+    currentPairs.set(key as NoteStyleField, item);
+  }
+  if (!NOTE_STYLE_FIELDS.every((field) => currentPairs.has(field))) return null;
+
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const restoredStyle: Record<string, unknown> = { ...currentStyle };
+  for (const field of NOTE_STYLE_FIELDS) {
+    const pair = currentPairs.get(field);
+    if (
+      !pair ||
+      !isPair(pair) ||
+      !isScalar(pair.key) ||
+      !pair.key.range ||
+      !isScalar(pair.value) ||
+      !pair.value.range
+    )
+      return null;
+    if (hasExplicitYamlTag(pair.key) || hasExplicitYamlTag(pair.value)) return null;
+    const keyLine = lineBounds(split.yaml, pair.key.range[0]);
+    const valueLine = lineBounds(split.yaml, pair.value.range[0]);
+    const valueEndLine = lineBounds(split.yaml, pair.value.range[1]);
+    if (
+      keyLine.start !== valueLine.start ||
+      keyLine.end !== valueLine.end ||
+      keyLine.start !== valueEndLine.start ||
+      keyLine.end !== valueEndLine.end
+    )
+      return null;
+    const colon = split.yaml.indexOf(':', pair.key.range[1]);
+    if (
+      colon < pair.key.range[1] ||
+      colon >= keyLine.end ||
+      split.yaml.slice(pair.key.range[1], colon).trim() !== ''
+    )
+      return null;
+
+    if (Object.hasOwn(snapshot.fields, field)) {
+      const raw = snapshot.fields[field]!;
+      const priorValue = readStyleScalarLexeme(raw);
+      if (priorValue === null) return null;
+      edits.push({ start: colon + 1, end: pair.value.range[1], text: raw });
+      restoredStyle[field] = priorValue.value;
+    } else {
+      const lineStartAt = lineStart(split.yaml, pair.key.range[0]);
+      if (
+        split.yaml.slice(lineStartAt, pair.key.range[0]).trim() !== '' ||
+        split.yaml.slice(pair.value.range[1], keyLine.end).trim() !== ''
+      )
+        return null;
+      edits.push({ start: lineStartAt, end: lineEndAfter(split.yaml, pair.key.range[0]), text: '' });
+      delete restoredStyle[field];
+    }
+  }
+
+  let yaml = split.yaml;
+  for (const edit of edits.sort((a, b) => b.start - a.start))
+    yaml = `${yaml.slice(0, edit.start)}${edit.text}${yaml.slice(edit.end)}`;
+
+  if (snapshot.separatorAdded) {
+    const cleaned = removeAddedStyleSeparator(yaml, styleKey, snapshot.separatorAnchorKey);
+    if (cleaned === null) return null;
+    yaml = cleaned;
+  }
+
+  const expected = { ...split.data, [styleKey]: restoredStyle };
+  if (!isUnambiguousFrontmatter(yaml, expected)) return null;
+  const updated = replaceFrontmatterYaml(source, yaml);
+  if (updated === null) return null;
+  const verified = splitFrontmatter(updated);
+  const restoredSnapshot = captureExplicitMorrowNoteStyleFile(updated);
+  if (
+    verified.error ||
+    !verified.data ||
+    !isUnambiguousFrontmatter(verified.yaml, expected) ||
+    verified.body !== split.body ||
+    !sameExplicitStyleSnapshot(restoredSnapshot, snapshot)
+  )
+    return null;
+  return `${bom}${updated}`;
+}
+
+function isValidExplicitStyleSnapshot(value: unknown): value is ExplicitMorrowNoteStyleSnapshot {
+  if (
+    !isRecord(value) ||
+    value.kind !== 'explicit' ||
+    !isRecord(value.fields) ||
+    typeof value.separatorAdded !== 'boolean' ||
+    (value.separatorAdded ? typeof value.separatorAnchorKey !== 'string' : value.separatorAnchorKey !== null)
+  )
+    return false;
+  for (const [field, raw] of Object.entries(value.fields)) {
+    if (
+      !NOTE_STYLE_FIELDS.includes(field as NoteStyleField) ||
+      typeof raw !== 'string' ||
+      readStyleScalarLexeme(raw) === null
+    )
+      return false;
+  }
+  return true;
+}
+
+function sameExplicitStyleSnapshot(
+  value: ExplicitMorrowNoteStyleSnapshot | null,
+  expected: ExplicitMorrowNoteStyleSnapshot,
+): boolean {
+  if (!value || value.kind !== expected.kind) return false;
+  return NOTE_STYLE_FIELDS.every((field) => {
+    const hasValue = Object.hasOwn(value.fields, field);
+    const hasExpected = Object.hasOwn(expected.fields, field);
+    return hasValue === hasExpected && (!hasValue || value.fields[field] === expected.fields[field]);
+  });
+}
+
+function removeAddedStyleSeparator(yaml: string, styleKey: string, anchorKey: string | null): string | null {
+  if (anchorKey === null) return null;
+  try {
+    const document = parseDocument(yaml, { uniqueKeys: true });
+    if (document.errors.length > 0 || !isMap(document.contents)) return null;
+    const stylePair = document.contents.items.find(
+      (item) => isPair(item) && isScalar(item.key) && item.key.value === styleKey,
+    );
+    if (!isPair(stylePair) || !isMap(stylePair.value)) return null;
+    const anchor = stylePair.value.items.find(
+      (item) => isPair(item) && isScalar(item.key) && item.key.value === anchorKey,
+    );
+    if (!isPair(anchor)) return null;
+    const nodeEnd = (anchor.value ?? anchor.key).range?.[1];
+    if (nodeEnd === undefined) return null;
+    const line = lineBounds(yaml, yaml[nodeEnd - 1] === '\n' ? nodeEnd - 1 : nodeEnd);
+    const tail = yaml.slice(line.end);
+    if (!tail || !/^\s*$/.test(tail)) return yaml;
+    const lineBreak = /^(?:\r\n|\n)/.exec(tail);
+    if (!lineBreak) return yaml;
+    return `${yaml.slice(0, line.end)}${tail.slice(lineBreak[0].length)}`;
+  } catch {
+    return null;
+  }
+}
+
+function readStyleScalarLexeme(raw: string): { readonly value: unknown } | null {
+  if (/[\r\n]/.test(raw)) return null;
+  try {
+    const source = `value:${raw}\n`;
+    const document = parseDocument(source, { uniqueKeys: true });
+    if (document.errors.length > 0 || !isMap(document.contents) || document.contents.items.length !== 1)
+      return null;
+    const pair = document.contents.items[0];
+    if (
+      !pair ||
+      !isPair(pair) ||
+      !isScalar(pair.key) ||
+      pair.key.value !== 'value' ||
+      !isScalar(pair.value) ||
+      isAlias(pair.value) ||
+      !pair.value.range ||
+      hasExplicitYamlTag(pair.key) ||
+      hasExplicitYamlTag(pair.value) ||
+      hasYamlComments(pair) ||
+      hasYamlAnchorOrAlias(pair)
+    )
+      return null;
+    const start = lineBounds(source, pair.value.range[0]);
+    const end = lineBounds(source, pair.value.range[1]);
+    if (start.start !== end.start || start.end !== end.end) return null;
+    return { value: pair.value.value };
+  } catch {
+    return null;
+  }
+}
+
+export interface ExplicitMorrowNoteStylePatch {
+  readonly set: Readonly<Partial<Record<NoteStyleField, unknown>>>;
+  readonly remove: readonly NoteStyleField[];
+}
+
+export function decodeExplicitMorrowNoteStyleSnapshot(
+  snapshot: ExplicitMorrowNoteStyleSnapshot,
+): ExplicitMorrowNoteStylePatch | null {
+  if (!isValidExplicitStyleSnapshot(snapshot)) return null;
+  const set: Partial<Record<NoteStyleField, unknown>> = {};
+  const remove: NoteStyleField[] = [];
+  for (const field of NOTE_STYLE_FIELDS) {
+    if (!Object.hasOwn(snapshot.fields, field)) {
+      remove.push(field);
+      continue;
+    }
+    const decoded = readStyleScalarLexeme(snapshot.fields[field]!);
+    if (!decoded) return null;
+    set[field] = decoded.value;
+  }
+  return { set, remove };
+}
+
+export interface MorrowNoteStyleRestoreContext {
+  readonly hadFrontmatter: boolean;
+  readonly separatorAdded: boolean;
+  readonly emptyFrontmatterHadBlankLine: boolean | null;
+}
+
+/** Captures whether a batch will add frontmatter around an inherited style. */
+export function captureInheritedMorrowNoteStyleContext(text: string): MorrowNoteStyleRestoreContext | null {
+  const source = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  const split = splitFrontmatter(source);
+  if (split.error) return null;
+
+  if (split.head === '') {
+    if (OPEN.test(source)) return null;
+    return { hadFrontmatter: false, separatorAdded: false, emptyFrontmatterHadBlankLine: null };
+  }
+  if (!split.data || !isUnambiguousFrontmatter(split.yaml, split.data)) return null;
+  if (findKey(split.data, 'morrowNoteStyle') !== undefined) return null;
+
+  const opening = OPEN.exec(source);
+  if (!opening) return null;
+  const closing = CLOSE.exec(`\n${source.slice(opening[0].length)}`);
+  if (!closing) return null;
+
+  return {
+    hadFrontmatter: true,
+    separatorAdded: split.yaml.length > 0 && !split.yaml.endsWith('\n'),
+    emptyFrontmatterHadBlankLine: split.yaml === '' ? closing.index > 0 : null,
+  };
+}
+
+/** Removes the applied style fields while preserving any later unknown style metadata. */
+export function restoreInheritedMorrowNoteStyleFile(
+  text: string,
+  appliedStyle: NoteStyle,
+  context: MorrowNoteStyleRestoreContext,
+): string | null {
+  if (
+    !context ||
+    typeof context.hadFrontmatter !== 'boolean' ||
+    typeof context.separatorAdded !== 'boolean' ||
+    (context.emptyFrontmatterHadBlankLine !== null &&
+      typeof context.emptyFrontmatterHadBlankLine !== 'boolean') ||
+    (!context.hadFrontmatter && context.separatorAdded) ||
+    (!context.hadFrontmatter && context.emptyFrontmatterHadBlankLine !== null) ||
+    !isValidNoteStyleInput(appliedStyle)
+  )
+    return null;
+
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const source = bom ? text.slice(1) : text;
+  const split = splitFrontmatter(source);
+  if (split.error || !split.head || !split.data || !isUnambiguousFrontmatter(split.yaml, split.data)) return null;
+
+  const styleKey = findKey(split.data, 'morrowNoteStyle');
+  const currentStyle = styleKey === undefined ? undefined : split.data[styleKey];
+  if (styleKey === undefined || !matchesAppliedNoteStyleValues(currentStyle, appliedStyle)) return null;
+
+  const document = parseDocument(split.yaml, { uniqueKeys: true });
+  if (document.errors.length > 0 || !isMap(document.contents)) return null;
+  const stylePairs = document.contents.items.filter(
+    (item) => isPair(item) && isScalar(item.key) && item.key.value === styleKey,
+  );
+  if (stylePairs.length !== 1) return null;
+  const stylePair = stylePairs[0];
+  if (
+    !stylePair ||
+    !isPair(stylePair) ||
+    !isScalar(stylePair.key) ||
+    !stylePair.key.range ||
+    stylePair.key.comment !== undefined ||
+    !isMap(stylePair.value) ||
+    stylePair.value.flow ||
+    !stylePair.value.range ||
+    hasYamlComments(stylePair.value) ||
+    hasYamlAnchorOrAlias(stylePair.key) ||
+    hasYamlAnchorOrAlias(stylePair.value)
+  )
+    return null;
+
+  const owned = new Map<NoteStyleField, unknown>();
+  const unknown: unknown[] = [];
+  for (const item of stylePair.value.items) {
+    if (!isPair(item) || !isScalar(item.key) || typeof item.key.value !== 'string') return null;
+    if (NOTE_STYLE_FIELDS.includes(item.key.value as NoteStyleField)) {
+      const field = item.key.value as NoteStyleField;
+      if (owned.has(field) || !isScalar(item.value) || isAlias(item.value)) return null;
+      owned.set(field, item);
+    } else {
+      unknown.push(item);
+    }
+  }
+  if (!NOTE_STYLE_FIELDS.every((field) => owned.has(field))) return null;
+
+  let yaml: string;
+  const expected = { ...split.data };
+  if (unknown.length === 0) {
+    const start = lineStart(split.yaml, stylePair.key.range[0]);
+    const lastStyleField = stylePair.value.items[stylePair.value.items.length - 1];
+    if (
+      !lastStyleField ||
+      !isPair(lastStyleField) ||
+      !isScalar(lastStyleField.value) ||
+      !lastStyleField.value.range
+    )
+      return null;
+    const end = lastStyleField.value.range[1];
+    if (split.yaml.slice(start, stylePair.key.range[0]).trim() !== '' || end <= start || end > split.yaml.length)
+      return null;
+
+    let prefix = split.yaml.slice(0, start);
+    const rawSuffix = split.yaml.slice(end);
+    const { suffix, consumedTerminator } = consumeStyleLineTerminator(rawSuffix);
+    const hadSuffix = consumedTerminator || suffix.length > 0;
+    if (context.separatorAdded && !hadSuffix && prefix !== '') {
+      const withoutSeparator = removeLineBreakBefore(prefix);
+      if (withoutSeparator === null) return null;
+      prefix = withoutSeparator;
+    }
+    yaml = `${prefix}${suffix}`;
+    delete expected[styleKey];
+  } else {
+    const edits: Array<{ start: number; end: number }> = [];
+    for (const field of NOTE_STYLE_FIELDS) {
+      const pair = owned.get(field);
+      if (!isPair(pair) || !isScalar(pair.key) || !pair.key.range || !isScalar(pair.value) || !pair.value.range)
+        return null;
+      const line = lineBounds(split.yaml, pair.key.range[0]);
+      const valueLine = lineBounds(split.yaml, pair.value.range[0]);
+      const valueEnd = lineBounds(split.yaml, pair.value.range[1]);
+      if (
+        line.start !== valueLine.start ||
+        line.end !== valueLine.end ||
+        line.start !== valueEnd.start ||
+        line.end !== valueEnd.end ||
+        split.yaml.slice(line.start, pair.key.range[0]).trim() !== '' ||
+        split.yaml.slice(pair.value.range[1], line.end).trim() !== ''
+      )
+        return null;
+      edits.push({ start: line.start, end: lineEndAfter(split.yaml, pair.key.range[0]) });
+    }
+    yaml = split.yaml;
+    for (const edit of edits.sort((a, b) => b.start - a.start))
+      yaml = `${yaml.slice(0, edit.start)}${yaml.slice(edit.end)}`;
+    const remainingStyle = Object.fromEntries(
+      Object.entries(currentStyle as Record<string, unknown>).filter(
+        ([field]) => !NOTE_STYLE_FIELDS.includes(field as NoteStyleField),
+      ),
+    );
+    expected[styleKey] = remainingStyle;
+  }
+
+  if (!isUnambiguousFrontmatter(yaml, expected)) return null;
+  if (!context.hadFrontmatter && findKey(expected, 'morrowNoteStyle') === undefined && Object.keys(expected).length === 0) {
+    const unwrapped = splitFrontmatter(split.body);
+    if (unwrapped.error || unwrapped.head !== '' || unwrapped.body !== split.body) return null;
+    return `${bom}${split.body}`;
+  }
+
+  const updated = replaceFrontmatterYaml(source, yaml, context.emptyFrontmatterHadBlankLine);
+  if (updated === null) return null;
+  const verified = splitFrontmatter(updated);
+  if (
+    verified.error ||
+    !verified.data ||
+    !isUnambiguousFrontmatter(verified.yaml, expected) ||
+    verified.body !== split.body
+  )
+    return null;
+  return `${bom}${updated}`;
+}
+
+function replaceFrontmatterYaml(
+  source: string,
+  yaml: string,
+  emptyFrontmatterHadBlankLine: boolean | null = null,
+): string | null {
+  const opening = OPEN.exec(source);
+  if (!opening) return null;
+  const rest = `\n${source.slice(opening[0].length)}`;
+  const closing = CLOSE.exec(rest);
+  if (!closing) return null;
+  const closeStart = opening[0].length + closing.index - 1;
+  const closeLineEndingLength = closing[0].startsWith('\r\n') ? 2 : 1;
+  return yaml === '' && emptyFrontmatterHadBlankLine === false
+    ? `${source.slice(0, opening[0].length)}${source.slice(closeStart + closeLineEndingLength)}`
+    : `${source.slice(0, opening[0].length)}${yaml}${source.slice(closeStart)}`;
+}
+
+function hasYamlComments(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const candidate = node as {
+    readonly comment?: unknown;
+    readonly commentBefore?: unknown;
+    readonly key?: unknown;
+    readonly value?: unknown;
+    readonly items?: readonly unknown[];
+  };
+  if (candidate.comment !== undefined || candidate.commentBefore !== undefined) return true;
+  if (candidate.key && hasYamlComments(candidate.key)) return true;
+  if (candidate.value && hasYamlComments(candidate.value)) return true;
+  return candidate.items?.some(hasYamlComments) ?? false;
+}
+
+function hasYamlAnchorOrAlias(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  if (isAlias(node)) return true;
+  const candidate = node as {
+    readonly anchor?: unknown;
+    readonly key?: unknown;
+    readonly value?: unknown;
+    readonly items?: readonly unknown[];
+  };
+  if (candidate.anchor !== undefined) return true;
+  if (candidate.key && hasYamlAnchorOrAlias(candidate.key)) return true;
+  if (candidate.value && hasYamlAnchorOrAlias(candidate.value)) return true;
+  return candidate.items?.some(hasYamlAnchorOrAlias) ?? false;
+}
+
+function hasExplicitYamlTag(node: unknown): boolean {
+  return !!node && typeof node === 'object' && (node as { readonly tag?: unknown }).tag !== undefined;
+}
+
+function lineStart(source: string, offset: number): number {
+  return source.lastIndexOf('\n', Math.max(0, offset - 1)) + 1;
+}
+
+function lineBounds(source: string, offset: number): { start: number; end: number; line: string } {
+  const start = lineStart(source, offset);
+  const newline = source.indexOf('\n', offset);
+  let end = newline < 0 ? source.length : newline;
+  if (end > start && source[end - 1] === '\r') end -= 1;
+  return { start, end, line: source.slice(start, end) };
+}
+
+function removeLineBreakBefore(source: string): string | null {
+  if (source.endsWith('\r\n')) return source.slice(0, -2);
+  if (source.endsWith('\n')) return source.slice(0, -1);
+  return null;
+}
+
+function consumeStyleLineTerminator(source: string): { suffix: string; consumedTerminator: boolean } {
+  const linePadding = /^[ \t]*/.exec(source)?.[0] ?? '';
+  const rest = source.slice(linePadding.length);
+  const lineTerminator = /^(?:\r\n|\n)/.exec(rest);
+  return lineTerminator
+    ? { suffix: rest.slice(lineTerminator[0].length), consumedTerminator: true }
+    : { suffix: rest, consumedTerminator: false };
 }
 
 // tags may be a list, a single string or a comma separated string, with or without the leading #

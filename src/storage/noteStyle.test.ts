@@ -41,6 +41,7 @@ const EDITED: NoteStyle = {
   lineHeight: 1.84,
   blockSpacing: 17,
   width: 'wide',
+  formulaResultBackground: false,
 };
 
 async function open(vault: MemoryVault): Promise<WorkspaceSession> {

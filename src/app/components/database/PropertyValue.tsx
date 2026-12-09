@@ -4,7 +4,7 @@ import type { ContactPropType } from '../../../core/contacts';
 import { databaseRowLabel, rowsOf, titleLabelMatchesProperty } from '../../../core/database';
 import { Check, ExternalLink, FileText, Image as ImageIcon, Mail, Paperclip, Pencil, Phone, Plus, Upload, X } from 'lucide-react';
 import type { CompositionEvent as ReactCompositionEvent } from 'react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CELL_EDIT_START_EVENT,
   isImeComposingEvent,
@@ -22,7 +22,7 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from '../../../core/dateTimeDuration';
-import { displayTitle, DURATION_UNITS } from '../../../core/model';
+import { displayTitle, DURATION_UNITS, isCalculatedProperty } from '../../../core/model';
 import {
   formatFormulaPropNumber,
   formatPropNumber,
@@ -38,7 +38,15 @@ import { isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../.
 import { openPage } from '../../router';
 import { fileUrl, openVaultFile, resolveVaultFileInfo, storeFiles, type VaultFileResolution } from '../../platform/attachments';
 import { pickFiles } from '../../platform/files';
-import { getSession, propertyChangeCount, stepProperties, useWorkspace } from '../../workspace';
+import {
+  getSession,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  propertyChangeCount,
+  stepProperties,
+  useWorkspace,
+} from '../../workspace';
+import type { WorkspaceHistoryContext } from '../../workspace';
 import { PageIcon } from '../Sidebar';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
@@ -262,16 +270,23 @@ export function PropertyDisplay({ prop, value }: { prop: PropDef; value: PropVal
 export function RelationChips({
   targets,
   targetDatabaseId,
+  targetsById = false,
 }: {
   targets: string[];
   targetDatabaseId?: string;
+  targetsById?: boolean;
 }) {
   const state = useWorkspace();
   return (
     <>
       {targets.map((target) => {
         const page = targetDatabaseId
-          ? resolveRelationTargetRow(state, targetDatabaseId, target)
+          ? targetsById
+            ? (() => {
+                const candidate = state.pages[target];
+                return candidate?.parentId === targetDatabaseId ? candidate : undefined;
+              })()
+            : resolveRelationTargetRow(state, targetDatabaseId, target)
           : (() => {
               const id = resolveLinkTarget(state, target);
               return id ? state.pages[id] : undefined;
@@ -327,6 +342,8 @@ export function PropertyInput({
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const label = t('properties.valueOf', { key: prop.name, title: displayTitle(row) });
 
+  if (isCalculatedProperty(prop)) return <FormulaCell dbId={dbId} prop={prop} row={row} />;
+
   switch (prop.type) {
     case 'formula':
       return <FormulaCell dbId={dbId} prop={prop} row={row} />;
@@ -369,6 +386,7 @@ export function PropertyInput({
     case 'number':
       return (
         <NumberCell
+          dbId={dbId}
           rowId={row.id}
           prop={prop}
           value={typeof value === 'number' ? value : null}
@@ -422,6 +440,7 @@ export function PropertyInput({
     case 'phone':
       return (
         <ContactCell
+          dbId={dbId}
           row={row}
           prop={prop as PropDef & { type: ContactPropType }}
           value={typeof value === 'string' ? value : ''}
@@ -498,6 +517,7 @@ export function PropertyInput({
           label={label}
           value={text}
           editable={editable}
+          historyContext={{ kind: 'database', databaseId: dbId }}
           onCommit={(next) => setValue(row.id, prop.id, next || null)}
         />
       );
@@ -543,12 +563,14 @@ function useImeComposition(onSync?: (value: string) => void) {
 }
 
 function NumberCell({
+  dbId,
   rowId,
   prop,
   value,
   label,
   editable,
 }: {
+  dbId: PageId;
   rowId: PageId;
   prop: PropDef;
   value: number | null;
@@ -723,7 +745,7 @@ function NumberCell({
           if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === 'z' || key === 'y')) {
             if (draft === initialRaw) {
               event.preventDefault();
-              stepProperties(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+              stepProperties(key === 'y' || event.shiftKey ? 'redo' : 'undo', { kind: 'database', databaseId: dbId });
               requestFocusReturn();
               settled.current = true;
               setEditing(false);
@@ -1110,12 +1132,14 @@ function CheckboxCell({
 }
 
 function ContactCell({
+  dbId,
   row,
   prop,
   value,
   label,
   editable,
 }: {
+  dbId: PageId;
   row: PageMeta;
   prop: PropDef & { type: ContactPropType };
   value: string;
@@ -1179,6 +1203,7 @@ function ContactCell({
             label={label}
             value={value}
             editable={editable}
+            historyContext={{ kind: 'database', databaseId: dbId }}
             onCommit={(text) =>
               setValue(row.id, prop.id, text.trim() ? (prop.type === 'phone' ? text : text.trim()) : null)
             }
@@ -1585,50 +1610,79 @@ function VaultFileCell({
   );
 }
 
-function VaultPickerThumb({ file }: { file: FileMeta }) {
+function VaultPickerThumb({
+  file,
+  targetSession,
+  loadPreview = true,
+}: {
+  file: FileMeta;
+  targetSession?: ReturnType<typeof getSession>;
+  loadPreview?: boolean;
+}) {
   const [url, setUrl] = useState<string | null>(null);
   const isImage = isVaultImageFile(file.id, file.type);
   useEffect(() => {
-    if (!isImage) return;
+    if (!isImage || !loadPreview) return;
     let live = true;
-    void fileUrl(file.id).then((next) => {
+    void fileUrl(file.id, targetSession).then((next) => {
       if (live) setUrl(next);
     });
     return () => {
       live = false;
     };
-  }, [file.id, isImage]);
+  }, [file.id, isImage, loadPreview, targetSession]);
+  if (!loadPreview) return isImage ? <ImageIcon size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />;
   if (isImage && url) {
     return <img className="prop-file-thumb" src={url} alt="" loading="lazy" draggable={false} />;
   }
   return isImage ? <ImageIcon size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />;
 }
 
-function VaultFilePicker({
+export function VaultFilePicker({
   prop,
   row,
   value,
   anchor,
   onClose,
+  onChoose,
+  allowUpload = true,
+  targetSession,
+  targetGeneration,
+  showThumbnails = true,
 }: {
   prop: PropDef;
   row: PageMeta;
   value: string | null;
   anchor: HTMLElement;
   onClose: () => void;
+  onChoose?: (path: string | null) => boolean | void | Promise<boolean | void>;
+  allowUpload?: boolean;
+  targetSession?: ReturnType<typeof getSession>;
+  targetGeneration?: number;
+  showThumbnails?: boolean;
 }) {
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<FileMeta[]>([]);
+  const session = targetSession ?? getSession();
+  const generation = targetGeneration ?? getWorkspaceSessionGeneration();
+  const choiceRevision = useRef(0);
+  useEffect(() => () => {
+    choiceRevision.current += 1;
+  }, []);
+  const isCurrent = useCallback(
+    () => isCurrentWorkspaceSession(session, generation) && !session.isClosed,
+    [session, generation],
+  );
 
   useEffect(() => {
     let live = true;
-    const session = getSession();
+    if (!isCurrent()) return () => { live = false; };
     const refresh = () => {
       void session
         .listVaultFiles()
         .catch(() => [])
         .then((list) => {
-          if (live) setFiles(list);
+          if (live && isCurrent()) setFiles(list);
         });
     };
     refresh();
@@ -1637,7 +1691,7 @@ function VaultFilePicker({
       live = false;
       unsubscribe();
     };
-  }, []);
+  }, [session, isCurrent]);
 
   const candidates = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -1652,24 +1706,44 @@ function VaultFilePicker({
       );
   }, [files, prop.type, query]);
 
-  const choose = (path: string | null) => {
+  const close = () => {
+    choiceRevision.current += 1;
+    onClose();
+  };
+
+  const choose = async (path: string | null) => {
+    const revision = ++choiceRevision.current;
+    const anchorConnected = () => !(anchor instanceof HTMLElement) || anchor.isConnected;
+    if (!isCurrent() || !anchorConnected()) {
+      close();
+      return;
+    }
     if (path !== null) {
       const checked = validateVaultFilePath(path);
       if (!checked.ok) {
         toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
         return;
       }
-      setValue(row.id, prop.id, checked.value);
+      if (onChoose) {
+        if ((await onChoose(checked.value)) === false) return;
+        if (choiceRevision.current !== revision || !isCurrent() || !anchorConnected()) return;
+      } else {
+        setValue(row.id, prop.id, checked.value);
+      }
+    } else if (onChoose) {
+      if ((await onChoose(null)) === false) return;
+      if (choiceRevision.current !== revision || !isCurrent() || !anchorConnected()) return;
     } else {
       setValue(row.id, prop.id, null);
     }
-    onClose();
+    if (choiceRevision.current !== revision || !isCurrent() || !anchorConnected()) return;
+    close();
   };
 
   return (
     <Popover
       anchor={anchor}
-      onClose={onClose}
+      onClose={close}
       label={prop.type === 'image' ? t('database.chooseImage') : t('database.chooseFile')}
       className="option-picker db-file-picker"
     >
@@ -1684,7 +1758,7 @@ function VaultFilePicker({
         onKeyDown={(event) => {
           if (event.key !== 'Enter') return;
           event.preventDefault();
-          if (candidates[0]) choose(candidates[0].id);
+          if (candidates[0]) void choose(candidates[0].id);
         }}
       />
       <ul className="option-list" role="listbox">
@@ -1696,9 +1770,9 @@ function VaultFilePicker({
               aria-selected={value === file.id}
               data-file-option={file.id}
               className="option-row"
-              onClick={() => choose(file.id)}
+              onClick={() => void choose(file.id)}
             >
-              <VaultPickerThumb file={file} />
+              <VaultPickerThumb file={file} targetSession={session} loadPreview={showThumbnails} />
               <span className="db-file-option-meta">
                 <span>{file.name}</span>
                 <span className="db-file-option-path">{file.id}</span>
@@ -1710,25 +1784,27 @@ function VaultFilePicker({
         {candidates.length === 0 && <li className="muted small">{t('database.noVaultFilesMatch')}</li>}
       </ul>
       <div className="popover-actions">
-        <button
-          type="button"
-          className="button small"
-          data-action="file-upload"
-          onClick={() =>
-            void pickFiles(prop.type === 'image' ? 'image/*' : '*', false).then(async (picked) => {
-              const [stored] = await storeFiles(picked, row.id);
-              if (stored) choose(stored.id);
-            })
-          }
-        >
-          <Upload size={13} /> {t('database.uploadVaultFile')}
-        </button>
+        {allowUpload && (
+          <button
+            type="button"
+            className="button small"
+            data-action="file-upload"
+            onClick={() =>
+              void pickFiles(prop.type === 'image' ? 'image/*' : '*', false).then(async (picked) => {
+                const [stored] = await storeFiles(picked, row.id);
+                if (stored) void choose(stored.id);
+              })
+            }
+          >
+            <Upload size={13} /> {t('database.uploadVaultFile')}
+          </button>
+        )}
         {value && (
           <button
             type="button"
             className="button small"
             data-action="file-clear"
-            onClick={() => choose(null)}
+            onClick={() => void choose(null)}
           >
             <X size={13} /> {t('database.clear')}
           </button>
@@ -1833,6 +1909,9 @@ export function DraftInput({
   value,
   editable,
   onCommit,
+  historyContext,
+  rejectableCommit,
+  recordLocalHistory = true,
   placeholder,
   className,
   dataAction,
@@ -1843,7 +1922,11 @@ export function DraftInput({
   label: string;
   value: string;
   editable: boolean;
-  onCommit: (text: string) => void;
+  onCommit: (text: string) => unknown;
+  historyContext?: WorkspaceHistoryContext;
+  // When enabled, a false onCommit result rejects the draft instead of adding it to local undo history.
+  rejectableCommit?: boolean;
+  recordLocalHistory?: boolean;
   placeholder?: string;
   className?: string;
   dataAction?: string;
@@ -1869,19 +1952,27 @@ export function DraftInput({
   const redone = useRef<Array<{ before: string; after: string }>>([]);
   // enter and escape already dealt with the draft, the blur they cause still sees the old one
   const settled = useRef(false);
-  const commit = () => {
+  const commit = (retainRejectedDraft = false): boolean => {
     const currentDraft = draftRef.current;
     if (currentDraft !== null && currentDraft !== value) {
       const count = propertyChangeCount();
-      onCommit(currentDraft);
+      const result = onCommit(currentDraft);
+      if (rejectableCommit && result === false) {
+        if (!retainRejectedDraft) {
+          updateDraft(null);
+          onDone?.();
+        }
+        return false;
+      }
       // property changes join the shared history, anything else, such as a row's title, is kept here
-      if (propertyChangeCount() === count) {
+      if (recordLocalHistory && propertyChangeCount() === count) {
         undone.current.push({ before: value, after: currentDraft });
         redone.current = [];
       }
     }
     updateDraft(null);
     onDone?.();
+    return true;
   };
   const step = (direction: 'undo' | 'redo') => {
     // typing that is not saved yet goes first
@@ -1894,7 +1985,7 @@ export function DraftInput({
     const change = from.current.pop();
     if (!change) {
       updateDraft(null);
-      stepProperties(direction);
+      if (historyContext) stepProperties(direction, historyContext);
       return;
     }
     to.current.push(change);
@@ -1967,8 +2058,8 @@ export function DraftInput({
         if (isImeComposingEvent(event.nativeEvent, isComposing())) return;
         if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
           event.preventDefault();
-          commit();
-          if (onDone) {
+          const accepted = commit(true);
+          if (accepted && onDone) {
             settled.current = true;
             event.currentTarget.blur();
           }
@@ -2453,6 +2544,31 @@ function FormulaCell({ dbId, prop, row }: { dbId: PageId; prop: PropDef; row: Pa
         {t('database.error')}
       </span>
     );
+  if (prop.type === 'relation') {
+    const targets = Array.isArray(result.value)
+      ? result.value.filter((value): value is string => typeof value === 'string')
+      : typeof result.value === 'string'
+        ? [result.value]
+        : [];
+    return <RelationChips targets={targets} targetDatabaseId={prop.relation} targetsById />;
+  }
+  if (prop.type === 'number' && typeof result.value === 'number') {
+    if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
+    if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;
+    return (
+      <span className="prop-text formula-value" data-value-kind="number">
+        {formatPropNumber(result.value, prop, dateLocale())}
+      </span>
+    );
+  }
+  if (prop.type === 'duration' && typeof result.value === 'number')
+    return <span className="prop-text formula-value">{formatDuration(result.value, prop.durationUnit)}</span>;
+  if (prop.type === 'date' && typeof result.value === 'string')
+    return <span className="prop-text formula-value">{formatCivilDate(result.value, dateLocale())}</span>;
+  if (prop.type === 'datetime' && typeof result.value === 'string')
+    return <span className="prop-text formula-value">{formatTimestampDisplay(result.value, dateLocale(), prop.timezone)}</span>;
+  if (prop.type === 'select')
+    return <span className="prop-text formula-value">{formatValue(prop, result.value as PropValue)}</span>;
   if (typeof result.value === 'number') {
     if (prop.display === 'bar') return <ProgressBar value={result.value} prop={prop} />;
     if (prop.display === 'scale') return <ScaleDisplay value={result.value} prop={prop} />;

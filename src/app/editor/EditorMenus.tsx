@@ -1,9 +1,10 @@
 import type { Editor } from '@tiptap/core';
 import { findParentNode, getMarkRange } from '@tiptap/core';
+import { closeHistory } from '@tiptap/pm/history';
 import { Fragment } from '@tiptap/pm/model';
 import type { Node as PmNode } from '@tiptap/pm/model';
 import { NodeSelection, TextSelection } from '@tiptap/pm/state';
-import type { Transaction } from '@tiptap/pm/state';
+import type { Selection, Transaction } from '@tiptap/pm/state';
 import { useEditorState } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import type { BubbleMenuProps } from '@tiptap/react/menus';
@@ -46,6 +47,7 @@ import {
   List,
   ListChecks,
   ListOrdered,
+  MessageSquare,
   Palette,
   Pencil,
   Pilcrow,
@@ -64,17 +66,32 @@ import { ListLettered } from './icons';
 import { TEXT_ALIGNS } from './extensions';
 import type { TextAlign } from './extensions';
 import { columnAt, moveColumn } from './ColumnGrip';
+import {
+  columnRemovalTargetAt,
+  createPreservingColumnRemovalTransaction,
+  isDefaultEmptyColumn,
+} from './columnRemoval';
+import type { ColumnRemovalTarget } from './columnRemoval';
+import { createParagraphInsertionTransaction, paragraphInsertionTargetAt } from './paragraphInsertion';
+import type { ParagraphInsertionTarget } from './paragraphInsertion';
+import { closeColumnWidthResizeHistory } from './columnResize';
 import type { LucideIcon } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { pageIdFromHref } from '../../core/links';
-import { COLORS } from '../../core/model';
-import type { ColorName } from '../../core/model';
+import { BACKGROUND_HEX, COLORS, TEXT_HEX, validEditorColor, validHexColor } from '../../core/model';
+import type { ColorName, DocNode, EditorColorValue, HexColor } from '../../core/model';
+import { isToggleBoundary } from '../../core/markdown/toggleBoundary';
+import { hasUnsupportedEmptyParagraphShape } from '../../core/markdown/emptyParagraphRepresentability';
+import type { ToggleBoundary } from '../../core/markdown/toggleBoundary';
+import { createToggleBoundary, matchesToggleBoundaryBlocks } from './toggleBoundary';
+import { isImagePath } from '../../core/vault/paths';
+import { validateVaultFilePath } from '../../core/vaultFiles';
 import { formatShortcut } from '../actions';
 import { Menu } from '../components/Menu';
 import { colourSwatch } from '../components/TagColorMenu';
 import { t } from '../i18n';
 import type { MenuEntry } from '../components/Menu';
-import { copyImageFile, downloadFile } from '../platform/attachments';
+import { copyImageFile, downloadFile, openVaultFile } from '../platform/attachments';
 import { copyText, desktop, openExternal } from '../platform/desktop';
 import { attachSelection } from '../assistant/selection';
 import { setPreferences, usePreferences } from '../platform/preferences';
@@ -86,9 +103,29 @@ import { clearBlockSelection, selectedBlocks } from './BlockSelect';
 import type { BlockRange } from './BlockSelect';
 import { turnListItem } from './turnInto';
 import type { TurnTarget } from './turnInto';
-import { openDialog, toast } from '../ui';
-import { getSession } from '../workspace';
+import { closeConfirm, confirmAction, getUi, openDialog, subscribeUi, toast } from '../ui';
+import type { Confirm } from '../ui';
+import { getSession, getWorkspaceSessionGeneration, isCurrentWorkspaceSession } from '../workspace';
 import { colorLabel } from '../i18n/labels';
+import { canSerializeImageCaption } from './imageActionSafety';
+import type { WorkspaceSession } from '../../storage/session';
+import { isPageEditorInsertionContextCurrent } from './pageEditorCoordination';
+import type { PageEditorInsertionPeer } from './pageEditorCoordination';
+import { tabIdForPane, targetPane } from '../tabs';
+
+export interface BlockMenuOwner {
+  readonly editor: Editor;
+  readonly pageId: string;
+  readonly paneId: string;
+  readonly tabId: string | null;
+  readonly session: WorkspaceSession;
+  readonly generation: number;
+  readonly mutationFenceGeneration: number;
+  readonly peer: PageEditorInsertionPeer;
+  readonly request: BlockMenuRequest;
+  readonly doc: PmNode;
+  readonly selection: Selection;
+}
 
 function ToolButton({
   label,
@@ -289,14 +326,107 @@ function escapeTo(event: React.KeyboardEvent, back: () => void): void {
   back();
 }
 
+function CustomColorPicker({
+  value,
+  palette,
+  fallback,
+  label,
+  disabled = false,
+  onChange,
+}: {
+  value: EditorColorValue | null;
+  palette: Record<ColorName, string>;
+  fallback: string;
+  label: string;
+  disabled?: boolean;
+  onChange: (color: HexColor) => void;
+}) {
+  const currentHex = value ? (validHexColor(value) ?? palette[value as ColorName]) : fallback;
+  const [draft, setDraft] = useState(currentHex);
+  const errorId = useId();
+  const validDraft = validHexColor(draft);
+  const selectedCustom = validHexColor(value) !== null;
+
+  const apply = (raw: string) => {
+    setDraft(raw);
+    const color = validHexColor(raw);
+    if (color) onChange(color);
+  };
+
+  return (
+    <span
+      className={`color-custom-control${selectedCustom ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`}
+    >
+      <label className="color-custom-picker" title={label}>
+        <Palette size={14} aria-hidden="true" />
+        <input
+          type="color"
+          aria-label={label}
+          disabled={disabled}
+          value={validDraft ?? currentHex}
+          onChange={(event) => apply(event.target.value)}
+        />
+      </label>
+      <input
+        className="color-hex-input"
+        type="text"
+        aria-label={t('editor.hexColorFor', { target: label })}
+        aria-invalid={validDraft === null}
+        aria-describedby={validDraft === null ? errorId : undefined}
+        disabled={disabled}
+        value={draft}
+        placeholder="#RRGGBB"
+        maxLength={7}
+        spellCheck={false}
+        onChange={(event) => apply(event.target.value)}
+      />
+      <span className="visually-hidden" id={errorId}>
+        {t('editor.invalidHexColor')}
+      </span>
+    </span>
+  );
+}
+
+function supportsCustomBlockBackground(doc: Editor['state']['doc'], pos: number): boolean {
+  const node = doc.nodeAt(pos);
+  if (!node || !Object.hasOwn(node.attrs, 'backgroundColor')) return false;
+  if (hasUnsupportedEmptyParagraphShape(node)) return false;
+  const $inside = doc.resolve(pos + 1);
+  let targetDepth = $inside.depth;
+  while (targetDepth > 0 && $inside.before(targetDepth) !== pos) targetDepth--;
+  if (targetDepth === 0) return false;
+  const ancestors = Array.from({ length: targetDepth - 1 }, (_, index) => $inside.node(index + 1).type.name);
+  if (
+    ancestors.some(
+      (name) => name === 'tableCell' || name === 'tableHeader' || name === 'listItem' || name === 'taskItem',
+    )
+  )
+    return false;
+  return [
+    'paragraph',
+    'heading',
+    'blockquote',
+    'bulletList',
+    'orderedList',
+    'taskList',
+    'listItem',
+    'taskItem',
+  ].includes(node.type.name);
+}
+
 function ColorPanel({ editor, onDone }: { editor: Editor; onDone: () => void }) {
   const current = useEditorState({
     editor,
     selector: ({ editor: e }) => ({
-      text: (e.getAttributes('textColor').color as ColorName | undefined) ?? null,
-      bg: e.isActive('highlight')
-        ? ((e.getAttributes('highlight').color as ColorName | undefined) ?? 'yellow')
-        : null,
+      text: validEditorColor(e.getAttributes('textColor').color),
+      bg: e.isActive('highlight') ? (validEditorColor(e.getAttributes('highlight').color) ?? 'yellow') : null,
+      blockBackground: validEditorColor(e.state.selection.$from.parent.attrs.backgroundColor),
+      canSetBlockBackground:
+        e.state.selection.$from.sameParent(e.state.selection.$to) &&
+        supportsCustomBlockBackground(
+          e.state.doc,
+          e.state.selection.$from.before(e.state.selection.$from.depth),
+        ),
     }),
   });
   // a colour is picked, then the menu goes back to bold, italic and the rest for the same words
@@ -306,49 +436,90 @@ function ColorPanel({ editor, onDone }: { editor: Editor; onDone: () => void }) 
     else editor.chain().focus().setHighlightColor(color).run();
     onDone();
   };
-  const row = (kind: 'text' | 'bg') => (
-    <div
-      className="color-row"
-      role="group"
-      aria-label={kind === 'text' ? t('editor.textColour') : t('editor.highlight')}
-    >
-      <button
-        type="button"
-        className={`color-dot default${(kind === 'text' ? current.text : current.bg) === null ? ' is-active' : ''}`}
-        title={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
-        aria-label={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
-        onMouseDown={(event) => event.preventDefault()}
-        onClick={() => pick(kind, null)}
+  const setCurrentBlockBackground = (color: HexColor) => {
+    const { $from, $to } = editor.state.selection;
+    if (!$from.sameParent($to) || !supportsCustomBlockBackground(editor.state.doc, $from.before($from.depth)))
+      return;
+    editor.view.dispatch(
+      editor.state.tr.setNodeMarkup($from.before($from.depth), undefined, {
+        ...$from.parent.attrs,
+        backgroundColor: color,
+      }),
+    );
+  };
+  const row = (kind: 'text' | 'bg') => {
+    const value = kind === 'text' ? current.text : current.bg;
+    const customLabel = t(kind === 'text' ? 'editor.customTextColor' : 'editor.customHighlightColor');
+    return (
+      <div
+        className="color-row"
+        role="group"
+        aria-label={kind === 'text' ? t('editor.textColour') : t('editor.highlight')}
       >
-        {kind === 'text' ? 'A' : ''}
-      </button>
-      {COLORS.map((color) => (
         <button
-          key={color}
           type="button"
-          className={`color-dot ${kind}-${color}${(kind === 'text' ? current.text : current.bg) === color ? ' is-active' : ''}`}
-          title={
-            kind === 'bg' ? t('editor.colourHighlight', { colour: colorLabel(color) }) : colorLabel(color)
-          }
-          aria-label={
-            kind === 'bg'
-              ? t('editor.colourHighlight', { colour: colorLabel(color) })
-              : t('editor.colourText', { colour: colorLabel(color) })
-          }
+          className={`color-dot default${value === null ? ' is-active' : ''}`}
+          title={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
+          aria-label={kind === 'text' ? t('editor.defaultTextColor') : t('editor.noHighlight')}
+          aria-pressed={value === null}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => pick(kind, color)}
+          onClick={() => pick(kind, null)}
         >
           {kind === 'text' ? 'A' : ''}
         </button>
-      ))}
-    </div>
-  );
+        {COLORS.map((color) => (
+          <button
+            key={color}
+            type="button"
+            className={`color-dot ${kind}-${color}${value === color ? ' is-active' : ''}`}
+            title={
+              kind === 'bg' ? t('editor.colourHighlight', { colour: colorLabel(color) }) : colorLabel(color)
+            }
+            aria-label={
+              kind === 'bg'
+                ? t('editor.colourHighlight', { colour: colorLabel(color) })
+                : t('editor.colourText', { colour: colorLabel(color) })
+            }
+            aria-pressed={value === color}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => pick(kind, color)}
+          >
+            {kind === 'text' ? 'A' : ''}
+          </button>
+        ))}
+        <CustomColorPicker
+          key={`${kind}-${value ?? 'default'}`}
+          value={value}
+          palette={kind === 'text' ? TEXT_HEX : BACKGROUND_HEX}
+          fallback={kind === 'text' ? TEXT_HEX.gray : BACKGROUND_HEX.yellow}
+          label={customLabel}
+          onChange={(hex) =>
+            kind === 'text'
+              ? editor.chain().focus().setTextColor(hex).run()
+              : editor.chain().focus().setHighlightColor(hex).run()
+          }
+        />
+      </div>
+    );
+  };
   return (
     <div className="color-panel" onKeyDown={(event) => escapeTo(event, onDone)}>
       <span className="color-panel-label">{t('slash.items.text.title')}</span>
       {row('text')}
       <span className="color-panel-label">{t('editor.highlight')}</span>
       {row('bg')}
+      <span className="color-panel-label">{t('editor.colour')}</span>
+      <div className="color-row" role="group" aria-label={t('editor.colour')}>
+        <CustomColorPicker
+          key={`block-${current.blockBackground ?? 'default'}`}
+          value={current.blockBackground}
+          palette={BACKGROUND_HEX}
+          fallback={BACKGROUND_HEX.yellow}
+          label={t('editor.customBlockBackgroundColor')}
+          disabled={!current.canSetBlockBackground}
+          onChange={setCurrentBlockBackground}
+        />
+      </div>
     </div>
   );
 }
@@ -924,6 +1095,65 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
     intoColumns(editor, pos, pos + node.nodeSize, target.count);
     return;
   }
+  const summary = node.type.name === 'details' && node.firstChild?.type.name === 'detailsSummary' ? node.firstChild : null;
+  const detailsContent =
+    node.type.name === 'details' && node.lastChild?.type.name === 'detailsContent' ? node.lastChild : null;
+  let restorationBoundary: ToggleBoundary | null = null;
+  if (node.type.name === 'details' && target.kind === 'heading') {
+    const bodyBlocks = detailsContent?.content.content.map((block) => block.toJSON() as DocNode) ?? [];
+    restorationBoundary = createToggleBoundary(node.attrs.open === true, bodyBlocks);
+    if (!restorationBoundary) {
+      editor.commands.focus();
+      return;
+    }
+  }
+  if (node.type.name === 'heading' && target.kind === 'toggle' && node.attrs.toggleBoundary != null) {
+    if (!isToggleBoundary(node.attrs.toggleBoundary)) {
+      editor.commands.focus();
+      return;
+    }
+    const $position = editor.state.doc.resolve(pos);
+    const following = Array.from({ length: node.attrs.toggleBoundary.blockCount }, (_, offset) => {
+      const index = $position.index() + offset + 1;
+      return index < $position.parent.childCount ? ($position.parent.child(index).toJSON() as DocNode) : null;
+    });
+    if (
+      following.some((block) => block === null) ||
+      !matchesToggleBoundaryBlocks(node.attrs.toggleBoundary, following as DocNode[])
+    ) {
+      editor.commands.focus();
+      return;
+    }
+    restorationBoundary = node.attrs.toggleBoundary;
+  }
+  const summaryBackground = summary?.attrs.backgroundColor;
+  const summaryHex =
+    typeof summaryBackground === 'string' && /^#[\da-f]{6}$/i.test(summaryBackground)
+      ? summaryBackground.toLowerCase()
+      : null;
+  const headingBackground = node.type.name === 'heading' ? node.attrs.backgroundColor : null;
+  const headingHex =
+    typeof headingBackground === 'string' && /^#[\da-f]{6}$/i.test(headingBackground)
+      ? headingBackground.toLowerCase()
+      : null;
+  if (
+    summaryBackground != null &&
+    (target.kind !== 'toggle' && !(target.kind === 'heading' && summaryHex))
+  ) {
+    // keep the legacy HEX title background unless the target heading can store it reversibly
+    editor.commands.focus();
+    return;
+  }
+  if (headingBackground != null && target.kind === 'toggle' && !headingHex) {
+    // the toggle summary only has a reversible representation for a six-digit HEX color
+    editor.commands.focus();
+    return;
+  }
+  if (headingHex && target.kind !== 'toggle' && target.kind !== 'heading') {
+    // this heading's HEX background has no representation on the requested block
+    editor.commands.focus();
+    return;
+  }
   if (turnListItem(editor, pos, target)) return;
   if (node.type.name === 'details' && target.kind === 'toggle') {
     // a toggle stays a toggle with what it folds inside it, only its title's level changes
@@ -937,12 +1167,15 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
   }
   if (node.type.name === 'details') {
     // a toggle opens up into its title as a line followed by what was folded inside it
-    const summary = firstTextPosition(editor, pos);
-    if (summary === null) return;
+    const summaryPosition = firstTextPosition(editor, pos);
+    if (summaryPosition === null) return;
     const folded = node.lastChild;
     const empty =
       folded?.childCount === 1 && folded.firstChild!.isTextblock && !folded.firstChild!.content.size;
-    editor.chain().setTextSelection(summary).unsetDetails().run();
+    if (!editor.chain().setTextSelection(summaryPosition).unsetDetails().run()) {
+      editor.commands.focus();
+      return;
+    }
     // nothing was folded inside, so its empty line goes with it
     const title = editor.state.doc.nodeAt(pos);
     if (empty && title) {
@@ -959,7 +1192,12 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
       chain.run();
       return;
     case 'heading':
-      chain.setHeading({ level: target.level }).run();
+      if (summaryHex || restorationBoundary) {
+        chain.setHeading({ level: target.level }).updateAttributes('heading', {
+          ...(summaryHex ? { backgroundColor: summaryHex } : {}),
+          ...(restorationBoundary ? { toggleBoundary: restorationBoundary } : {}),
+        }).run();
+      } else chain.setHeading({ level: target.level }).run();
       return;
     case 'bulletList':
       chain.toggleBulletList().run();
@@ -1007,16 +1245,45 @@ export function turnInto(editor: Editor, pos: number, target: TurnTarget): void 
           const { details, detailsSummary, detailsContent, paragraph } = state.schema.nodes;
           if (!details || !detailsSummary || !detailsContent || !paragraph) return false;
           const start = $from.before();
-          const toggle = details.create({ open: true }, [
-            detailsSummary.create(target.level ? { level: target.level } : null, line.content),
-            detailsContent.create(null, paragraph.create()),
+          const parent = $from.node($from.depth - 1);
+          const index = $from.index($from.depth - 1);
+          const bodyBlocks: PmNode[] = [];
+          let replaceEnd = start + line.nodeSize;
+          if (restorationBoundary) {
+            for (let offset = 0; offset < restorationBoundary.blockCount; offset++) {
+              const childIndex = index + offset + 1;
+              if (childIndex >= parent.childCount) return false;
+              bodyBlocks.push(parent.child(childIndex));
+            }
+            if (
+              !matchesToggleBoundaryBlocks(
+                restorationBoundary,
+                bodyBlocks.map((block) => block.toJSON() as DocNode),
+              )
+            ) {
+              return false;
+            }
+            replaceEnd += bodyBlocks.reduce((sum, block) => sum + block.nodeSize, 0);
+          }
+          const backgroundColor = headingHex;
+          const toggle = details.create({ open: restorationBoundary?.open ?? true }, [
+            detailsSummary.create(
+              target.level || backgroundColor ? { ...(target.level ? { level: target.level } : {}), ...(backgroundColor ? { backgroundColor } : {}) } : null,
+              line.content,
+            ),
+            detailsContent.create(
+              null,
+              restorationBoundary && restorationBoundary.blockCount > 0
+                ? Fragment.fromArray(bodyBlocks)
+                : paragraph.create(),
+            ),
           ]);
-          tr.replaceWith(start, start + line.nodeSize, toggle);
+          tr.replaceWith(start, replaceEnd, toggle);
           tr.setSelection(TextSelection.create(tr.doc, start + 2 + line.content.size));
           return true;
         })
         .run();
-      foldSectionInto(editor);
+      if (!restorationBoundary) foldSectionInto(editor);
       return;
   }
 }
@@ -1162,19 +1429,30 @@ function AlignPanel({ editor, onDone }: { editor: Editor; onDone: () => void }) 
   );
 }
 
-export function setBlockBackground(editor: Editor, positions: number[], color: ColorName | null): void {
+export function setBlockBackground(
+  editor: Editor,
+  positions: number[],
+  color: EditorColorValue | null,
+): void {
+  const validatedColor = color === null ? null : validEditorColor(color);
+  if (color !== null && !validatedColor) return;
   const { tr, doc } = editor.state;
+  if (
+    positions.some((pos) => {
+      const node = doc.nodeAt(pos);
+      return node !== null && 'backgroundColor' in node.attrs && hasUnsupportedEmptyParagraphShape(node);
+    })
+  ) {
+    return;
+  }
   const done = new Set<number>();
   for (const pos of positions) {
     const node = doc.nodeAt(pos);
-    if (!node || done.has(pos) || !('backgroundColor' in node.attrs)) continue;
+    if (!node || node.type.name === 'detailsSummary' || done.has(pos) || !('backgroundColor' in node.attrs))
+      continue;
+    if (validatedColor?.startsWith('#') && node.type.name === 'details') continue;
     done.add(pos);
-    tr.setNodeMarkup(pos, undefined, { ...node.attrs, backgroundColor: color });
-    if (['bulletList', 'orderedList', 'taskList'].includes(node.type.name))
-      node.forEach((item, offset) => {
-        if (item.attrs.backgroundColor)
-          tr.setNodeMarkup(pos + 1 + offset, undefined, { ...item.attrs, backgroundColor: null });
-      });
+    tr.setNodeMarkup(pos, undefined, { ...node.attrs, backgroundColor: validatedColor });
   }
   if (tr.docChanged) editor.view.dispatch(tr);
   clearBlockSelection(editor);
@@ -1259,18 +1537,307 @@ function currentKind(editor: Editor, pos: number): { kind: string; level: number
   return { kind: name, level: null };
 }
 
+function columnBlockPreview(block: PmNode): string {
+  const headings = [
+    t('slash.items.h1.title'),
+    t('slash.items.h2.title'),
+    t('slash.items.h3.title'),
+    t('slash.items.h4.title'),
+    t('slash.items.h5.title'),
+    t('slash.items.h6.title'),
+  ];
+  const name = block.type.name;
+  const label =
+    name === 'paragraph'
+      ? block.content.size === 0
+        ? t('editor.removeColumnEmptyParagraph')
+        : t('slash.items.text.title')
+      : name === 'heading'
+        ? headings[Math.max(0, Math.min(5, Number(block.attrs.level) - 1))]!
+        : name === 'bulletList'
+          ? t('slash.items.bullet.title')
+          : name === 'orderedList'
+            ? block.attrs.type === 'a'
+              ? t('slash.items.lettered.title')
+              : t('slash.items.ordered.title')
+            : name === 'taskList'
+              ? t('slash.items.task.title')
+              : name === 'blockquote'
+                ? t('slash.items.quote.title')
+                : name === 'codeBlock'
+                  ? t('slash.items.code.title')
+                  : name === 'blockMath'
+                    ? t('slash.items.math.title')
+                    : name === 'image'
+                      ? t('slash.items.image.title')
+                      : name === 'table'
+                        ? t('slash.items.table.title')
+                        : name === 'columns'
+                          ? t('editor.columns')
+                          : name;
+  const text =
+    block.textContent.trim() || (typeof block.attrs.alt === 'string' ? block.attrs.alt.trim() : '');
+  const excerpt = text.replace(/\s+/g, ' ').slice(0, 72);
+  const suffix = text.length > excerpt.length ? '…' : '';
+  const blockId = typeof block.attrs.blockId === 'string' ? block.attrs.blockId : '';
+  const hasOtherAttributes = Object.entries(block.attrs).some(
+    ([key, value]) => key !== 'blockId' && value !== null && value !== undefined,
+  );
+  return [
+    excerpt ? label + ': ' + excerpt + suffix : label,
+    blockId ? '^' + blockId : '',
+    hasOtherAttributes ? '(' + t('editor.removeColumnFormatted') + ')' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function columnRemovalPreview(column: PmNode): string {
+  const blocks: PmNode[] = [];
+  column.forEach((block) => blocks.push(block));
+  const preview = blocks.slice(0, 3).map(columnBlockPreview);
+  if (blocks.length > preview.length)
+    preview.push(t('editor.removeColumnMore', { count: blocks.length - preview.length }));
+  return preview.join('; ');
+}
+
+function insertParagraphFromMenu(
+  editor: Editor,
+  target: ParagraphInsertionTarget,
+  isOwner: () => boolean,
+  expectedDoc: PmNode,
+  expectedSelection: Editor['state']['selection'],
+): boolean {
+  if (editor.isDestroyed || !editor.isEditable || !editor.view.dom.isConnected) return false;
+  const isCurrentTarget = () => {
+    if (
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      !editor.view.dom.isConnected ||
+      !isOwner() ||
+      selectedTextBlocks(editor.state) !== null ||
+      editor.state.doc !== expectedDoc ||
+      editor.state.selection !== expectedSelection
+    ) {
+      return false;
+    }
+    const current = paragraphInsertionTargetAt(editor.state, target.position, target.side);
+    return Boolean(
+      current &&
+      current.node === target.node &&
+      current.parent === target.parent &&
+      current.index === target.index &&
+      current.at === target.at,
+    );
+  };
+  if (!isCurrentTarget()) return false;
+
+  const transaction = createParagraphInsertionTransaction(editor.state, target);
+  if (!transaction || !isCurrentTarget()) return false;
+  editor.view.dispatch(transaction);
+  if (editor.isDestroyed || !editor.view.dom.isConnected) return true;
+  editor.view.dispatch(closeHistory(editor.state.tr));
+  if (
+    !editor.isDestroyed &&
+    editor.view.dom.isConnected &&
+    isOwner() &&
+    !getUi().dialog &&
+    !getUi().confirm &&
+    !getUi().palette
+  ) {
+    editor.view.focus();
+  }
+  return true;
+}
+
+function removeColumnFromMenu(editor: Editor, position: number, target: ColumnRemovalTarget): void {
+  if (editor.isDestroyed || !editor.isEditable) return;
+  const expectedDoc = editor.state.doc;
+  const expectedSelection = editor.state.selection;
+  const isCurrentTarget = () => {
+    if (
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      editor.state.doc !== expectedDoc ||
+      editor.state.selection !== expectedSelection
+    ) {
+      return false;
+    }
+    const current = columnRemovalTargetAt(editor.state, position);
+    return Boolean(
+      current &&
+      current.columnsPosition === target.columnsPosition &&
+      current.index === target.index &&
+      current.columns === target.columns &&
+      current.column === target.column,
+    );
+  };
+  if (!isCurrentTarget()) return;
+
+  if (isDefaultEmptyColumn(target.column)) {
+    const transaction = createPreservingColumnRemovalTransaction(editor.state, target);
+    if (!transaction) return;
+    editor.view.dispatch(transaction);
+    editor.view.dispatch(closeColumnWidthResizeHistory(editor.state.tr));
+    editor.view.focus();
+    return;
+  }
+
+  // Refuse this action before opening a confirmation when Markdown cannot represent the projection.
+  const transaction = createPreservingColumnRemovalTransaction(editor.state, target);
+  if (!transaction) return;
+
+  const destination =
+    target.columns.childCount === 2
+      ? t('editor.removeColumnAfterSurvivor')
+      : t('editor.removeColumnAfterGroup');
+  let invalidated = false;
+  let accepted = false;
+  let disposed = false;
+  let observer: MutationObserver | null = null;
+  let stopUi = () => {};
+  const flushEditabilityChanges = () => {
+    const records = observer?.takeRecords() ?? [];
+    if (
+      records.some(
+        (record) => record.attributeName === 'contenteditable' && record.oldValue?.toLowerCase() === 'false',
+      ) ||
+      !editor.isEditable
+    ) {
+      invalidated = true;
+    }
+  };
+  const cleanupConfirmation = () => {
+    if (disposed) return;
+    flushEditabilityChanges();
+    disposed = true;
+    observer?.disconnect();
+    observer = null;
+    stopUi();
+    stopUi = () => {};
+    editor.off('transaction', onEditorTransaction);
+    editor.off('update', onEditorUpdate);
+    editor.off('destroy', onEditorDestroy);
+  };
+  const invalidate = () => {
+    invalidated = true;
+    cleanupConfirmation();
+    if (getUi().confirm === confirmation) closeConfirm();
+  };
+  const onEditorTransaction = () => {
+    if (editor.state.doc !== expectedDoc || editor.state.selection !== expectedSelection) invalidate();
+  };
+  const onEditorUpdate = () => {
+    if (!editor.isEditable) invalidate();
+  };
+  const onEditorDestroy = () => {
+    invalidated = true;
+    cleanupConfirmation();
+    if (getUi().confirm === confirmation) closeConfirm();
+  };
+  const commit = (afterDialogClose = false) => {
+    flushEditabilityChanges();
+    if (!accepted || getUi().confirm !== null || invalidated || !isCurrentTarget()) {
+      cleanupConfirmation();
+      if (getUi().confirm === confirmation) closeConfirm();
+      return;
+    }
+    cleanupConfirmation();
+    if (getUi().confirm === confirmation) closeConfirm();
+    editor.view.dispatch(transaction);
+    editor.view.dispatch(closeColumnWidthResizeHistory(editor.state.tr));
+    const restoreEditorFocus = () => {
+      const ui = getUi();
+      if (
+        editor.isDestroyed ||
+        !editor.isEditable ||
+        !editor.view.dom.isConnected ||
+        ui.dialog !== null ||
+        ui.confirm !== null ||
+        Boolean(document.activeElement?.closest('[role="dialog"]'))
+      ) {
+        return;
+      }
+      editor.view.focus();
+    };
+    if (afterDialogClose) requestAnimationFrame(restoreEditorFocus);
+    else restoreEditorFocus();
+  };
+  const confirmation: Confirm = {
+    title: t('editor.removeColumnConfirmTitle'),
+    body: t('editor.removeColumnConfirmBody', {
+      destination,
+      preview: columnRemovalPreview(target.column),
+    }),
+    confirmLabel: t('editor.removeColumnConfirmButton'),
+    danger: true,
+    onAccept: () => {
+      if (getUi().confirm !== confirmation) {
+        invalidated = true;
+        cleanupConfirmation();
+        return false;
+      }
+      flushEditabilityChanges();
+      if (invalidated || !isCurrentTarget()) {
+        invalidate();
+        return false;
+      }
+      accepted = true;
+      return true;
+    },
+    onConfirm: () => commit(true),
+    onCancel: () => {
+      invalidated = true;
+      cleanupConfirmation();
+    },
+  };
+  if (typeof MutationObserver !== 'undefined') {
+    observer = new MutationObserver((records) => {
+      const wasRevoked = records.some(
+        (record) => record.attributeName === 'contenteditable' && record.oldValue?.toLowerCase() === 'false',
+      );
+      if (wasRevoked || !editor.isEditable) invalidate();
+    });
+    observer.observe(editor.view.dom, {
+      attributes: true,
+      attributeFilter: ['contenteditable'],
+      attributeOldValue: true,
+    });
+  }
+  editor.on('transaction', onEditorTransaction);
+  editor.on('update', onEditorUpdate);
+  editor.on('destroy', onEditorDestroy);
+  stopUi = subscribeUi(() => {
+    if (getUi().confirm !== confirmation) {
+      if (!accepted) invalidated = true;
+      cleanupConfirmation();
+    }
+  });
+  confirmAction(confirmation);
+}
+
 export function BlockMenu({
   editor,
   request,
   pageTitle,
   onClose,
+  owner,
+  isOwner = () => true,
+  isOriginCurrent = isOwner,
 }: {
   editor: Editor;
   request: BlockMenuRequest;
   pageTitle: string;
   onClose: () => void;
+  owner?: BlockMenuOwner;
+  isOwner?: () => boolean;
+  // Unlike the mounted-menu owner, the editor origin remains valid after a menu action closes the menu.
+  isOriginCurrent?: () => boolean;
 }) {
+  const expectedDoc = owner?.doc ?? editor.state.doc;
+  const expectedSelection = owner?.selection ?? editor.state.selection;
   const picked = request.range ?? selectedBlocks(editor.state);
+  const hasMultiBlockTextSelection = selectedTextBlocks(editor.state) !== null;
   const range = picked && request.pos >= picked.from && request.pos < picked.to ? picked : null;
   const turn = (target: TurnTarget) => () =>
     range ? turnBlocks(editor, range, target) : turnInto(editor, request.pos, target);
@@ -1278,6 +1845,93 @@ export function BlockMenu({
   const is = (kind: string, level: number | null = null) =>
     current !== null && current.kind === kind && current.level === level;
   const block = editor.state.doc.nodeAt(request.pos);
+  const imageFileId = block?.type.name === 'image' ? block.attrs.fileId : null;
+  const imageSrc = block?.type.name === 'image' ? block.attrs.src : null;
+  const route = activeRoute();
+  const imagePageId = owner?.pageId ?? (route.name === 'page' ? route.id : null);
+  const workspaceGeneration = owner?.generation ?? getWorkspaceSessionGeneration();
+  const captionCandidateKey = JSON.stringify([
+    imagePageId,
+    request.pos,
+    imageFileId,
+    imageSrc,
+    block?.type.name === 'image' ? block.attrs : null,
+    workspaceGeneration,
+  ]);
+  const [captionCandidate, setCaptionCandidate] = useState<{ key: string; ready: boolean } | null>(null);
+  const canEditImageCaption = captionCandidate?.key === captionCandidateKey && captionCandidate.ready;
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      !editor.isEditable ||
+      block?.type.name !== 'image' ||
+      typeof imageFileId !== 'string' ||
+      !imagePageId
+    )
+      return () => {
+        cancelled = true;
+      };
+
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = owner?.session ?? getSession();
+    } catch {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const generation = owner?.generation ?? getWorkspaceSessionGeneration();
+    const rawImagePath = session.currentFileId(imageFileId);
+    const imagePath = validateVaultFilePath(rawImagePath);
+    const pagePath = session.pathOf(imagePageId);
+    if (!imagePath.ok || !isImagePath(imagePath.value) || !pagePath || !/\.md$/i.test(pagePath))
+      return () => {
+        cancelled = true;
+      };
+
+    const isCurrent = () => {
+      const live = editor.state.doc.nodeAt(request.pos);
+      return (
+        !cancelled &&
+        !editor.isDestroyed &&
+        isOwner() &&
+        !session.isClosed &&
+        isCurrentWorkspaceSession(session, generation) &&
+        live?.type.name === 'image' &&
+        live.attrs.fileId === imageFileId &&
+        live.attrs.src === imageSrc
+      );
+    };
+    void session
+      .hasVaultFile(imagePath.value)
+      .then((exists) => {
+        if (
+          !exists ||
+          !isCurrent() ||
+          !canSerializeImageCaption(
+            pagePath,
+            imagePath.value,
+            block.attrs as Record<string, unknown>,
+          )
+        )
+          return;
+        if (isCurrent()) setCaptionCandidate({ key: captionCandidateKey, ready: true });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    block,
+    captionCandidateKey,
+    editor,
+    imageFileId,
+    imagePageId,
+    imageSrc,
+    isOwner,
+    owner,
+    request.pos,
+  ]);
   // pictures, dividers and other blocks without words have no colour to change
   const colourable = range !== null || (block !== null && block.textContent.trim() !== '');
   // words in lines and headings can be set left, in the middle, right or across the line, also in a list
@@ -1302,10 +1956,65 @@ export function BlockMenu({
     }
     return positions;
   };
+  const canSetCustomBlockBackground = blockPositions().every((pos) =>
+    supportsCustomBlockBackground(editor.state.doc, pos),
+  );
   const background = range
     ? null
-    : ((editor.state.doc.nodeAt(request.pos)?.attrs.backgroundColor as ColorName | null | undefined) ?? null);
+    : validEditorColor(editor.state.doc.nodeAt(request.pos)?.attrs.backgroundColor);
+  const colorTargetIsCurrent = () => {
+    if (
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      !editor.view.dom.isConnected ||
+      editor.state.doc !== expectedDoc ||
+      !editor.state.selection.eq(expectedSelection)
+    )
+      return false;
+    if (!isOriginCurrent()) return false;
+    if (!owner) return isOwner();
+    const route = activeRoute();
+    return Boolean(
+      owner.editor === editor &&
+      owner.doc === expectedDoc &&
+      owner.selection.eq(expectedSelection) &&
+      !owner.session.isClosed &&
+      !owner.session.isMutationFenced &&
+      getWorkspaceSessionGeneration() === owner.generation &&
+      isCurrentWorkspaceSession(owner.session, owner.generation) &&
+      isPageEditorInsertionContextCurrent(editor, owner.peer) &&
+      targetPane() === owner.paneId &&
+      tabIdForPane(owner.paneId) === owner.tabId &&
+      route.name === 'page' &&
+      route.id === owner.pageId,
+    );
+  };
+  const columnRemoval = range ? null : columnRemovalTargetAt(editor.state, request.pos);
+  const canRemoveColumn = Boolean(
+    editor.isEditable &&
+    columnRemoval &&
+    createPreservingColumnRemovalTransaction(editor.state, columnRemoval),
+  );
+  const paragraphInsertions: MenuEntry[] =
+    picked || hasMultiBlockTextSelection
+      ? []
+      : (['before', 'after'] as const).flatMap((side) => {
+          const target = paragraphInsertionTargetAt(editor.state, request.pos, side);
+          if (!editor.isEditable || !target) return [];
+          return [
+            {
+              label: t(side === 'before' ? 'editor.insertParagraphBefore' : 'editor.insertParagraphAfter'),
+              icon: Pilcrow,
+              onSelect: () => {
+                if (owner && (owner.editor !== editor || owner.request !== request)) return;
+                insertParagraphFromMenu(editor, target, isOwner, expectedDoc, expectedSelection);
+              },
+            },
+          ];
+        });
   const entries: MenuEntry[] = [
+    ...paragraphInsertions,
+    ...(paragraphInsertions.length > 0 ? [{ separator: true as const }] : []),
     { heading: t('editor.turnInto') },
     {
       label: t('slash.items.text.title'),
@@ -1437,6 +2146,38 @@ export function BlockMenu({
                 checked: background === color,
                 onSelect: () => setBlockBackground(editor, blockPositions(), color),
               })),
+              ...(canSetCustomBlockBackground
+                ? [
+                    {
+                      label: t('editor.customBlockBackgroundColor'),
+                      icon: Palette,
+                      checked: Boolean(background?.startsWith('#')),
+                      onSelect: () => {
+                        const positions = blockPositions();
+                        const initialColor = background
+                          ? background.startsWith('#')
+                            ? background
+                            : BACKGROUND_HEX[background as ColorName]
+                          : BACKGROUND_HEX.yellow;
+                        openDialog({
+                          kind: 'hexColor',
+                          title: t('editor.customBlockBackgroundColor'),
+                          value: initialColor,
+                          onSave: (color) => {
+                            if (!colorTargetIsCurrent()) return;
+                            setBlockBackground(editor, positions, color);
+                          },
+                          onCancel: () => {
+                            requestAnimationFrame(() => {
+                              if (!colorTargetIsCurrent() || document.querySelector('[role="dialog"]')) return;
+                              editor.view.focus();
+                            });
+                          },
+                        });
+                      },
+                    },
+                  ]
+                : []),
             ],
           },
           { separator: true as const },
@@ -1462,6 +2203,16 @@ export function BlockMenu({
                 label: t('editor.moveColumnRight'),
                 icon: ArrowRight,
                 onSelect: () => moveColumn(editor.state, editor.view.dispatch, request.pos, column.index + 1),
+              },
+            ]
+          : []),
+        ...(canRemoveColumn && columnRemoval
+          ? [
+              {
+                label: t('editor.removeColumn'),
+                icon: Trash2,
+                danger: true,
+                onSelect: () => removeColumnFromMenu(editor, request.pos, columnRemoval),
               },
             ]
           : []),
@@ -1595,44 +2346,103 @@ export function BlockMenu({
           );
       },
     });
-    entries.unshift(
-      { heading: t('editor.alignPicture') },
-      align('left', t('editor.alignLeft'), AlignLeft),
-      align(null, t('editor.alignCentre'), AlignCenter),
-      align('right', t('editor.alignRight'), AlignRight),
-      { separator: true },
-    );
-  }
-  if (blockType === 'image' && fileId) {
+    const dispatchImageAction = (name: string) => {
+      const dom = editor.view.nodeDOM(request.pos);
+      const image = editor.state.doc.nodeAt(request.pos);
+      if (!(dom instanceof HTMLElement) || !imagePageId || image?.type.name !== 'image') return;
+      let session: ReturnType<typeof getSession>;
+      try {
+        session = owner?.session ?? getSession();
+      } catch {
+        return;
+      }
+      const generation = owner?.generation ?? getWorkspaceSessionGeneration();
+      const fileId = image.attrs.fileId;
+      const src = image.attrs.src;
+      const isCurrent = () => {
+        try {
+          const live = editor.state.doc.nodeAt(request.pos);
+          return (
+            !editor.isDestroyed &&
+            editor.isEditable &&
+            isOriginCurrent() &&
+            !session.isClosed &&
+            !session.isMutationFenced &&
+            isCurrentWorkspaceSession(session, generation) &&
+            Boolean(session.pathOf(imagePageId)) &&
+            live === image &&
+            live?.type.name === 'image' &&
+            live.attrs.fileId === fileId &&
+            live.attrs.src === src
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (!isCurrent()) return;
+      dom.dispatchEvent(
+        new CustomEvent(name, {
+          detail: { pageId: imagePageId, session, generation, isCurrent },
+        }),
+      );
+    };
     entries.unshift(
       { heading: t('slash.items.image.title') },
       ...(editor.isEditable
         ? [
             {
-              label: t('editor.crop.title'),
-              icon: Crop,
-              // the page's editor shows the cropping over the page
-              onSelect: () =>
-                editor.view.dom.dispatchEvent(new CustomEvent('morrow:crop', { detail: request.pos })),
+              label: t('editor.replaceImage'),
+              icon: RefreshCw,
+              onSelect: () => dispatchImageAction('morrow:image-replace'),
             },
+            ...(canEditImageCaption
+              ? [
+                  {
+                    label: t('editor.editCaption'),
+                    icon: MessageSquare,
+                    onSelect: () => dispatchImageAction('morrow:image-caption'),
+                  },
+                ]
+              : []),
+            ...(fileId
+              ? [
+                  {
+                    label: t('editor.crop.title'),
+                    icon: Crop,
+                    // the page's editor shows the cropping over the page
+                    onSelect: () =>
+                      editor.view.dom.dispatchEvent(new CustomEvent('morrow:crop', { detail: request.pos })),
+                  },
+                ]
+              : []),
           ]
         : []),
-      { label: t('editor.copyImage'), icon: ImageIcon, onSelect: () => void copyImageFile(fileId) },
-      { label: t('editor.saveACopy'), icon: Download, onSelect: () => void downloadFile(fileId) },
-      ...(vault
+      ...(fileId
         ? [
-            {
-              label: t('editor.openInDefaultApp'),
-              icon: ExternalLink,
-              onSelect: () => void vault.openFile(fileId),
-            },
-            {
-              label: t('pageMenu.showInFolder'),
-              icon: FolderOpen,
-              onSelect: () => void vault.reveal(fileId),
-            },
+            { separator: true as const },
+            { label: t('editor.copyImage'), icon: ImageIcon, onSelect: () => void copyImageFile(fileId) },
+            { label: t('editor.saveACopy'), icon: Download, onSelect: () => void downloadFile(fileId) },
+            ...(vault
+              ? [
+                  {
+                    label: t('editor.openFile'),
+                    icon: ExternalLink,
+                    onSelect: () => void openVaultFile(fileId),
+                  },
+                  {
+                    label: t('pageMenu.showInFolder'),
+                    icon: FolderOpen,
+                    onSelect: () => void vault.reveal(fileId),
+                  },
+                ]
+              : []),
           ]
         : []),
+      { separator: true },
+      { heading: t('editor.alignPicture') },
+      align('left', t('editor.alignLeft'), AlignLeft),
+      align(null, t('editor.alignCentre'), AlignCenter),
+      align('right', t('editor.alignRight'), AlignRight),
       { separator: true },
     );
   }
@@ -1706,10 +2516,22 @@ export function BlockMenu({
   const shown = textual
     ? entries
     : entries.filter((_entry, index) => index < firstTurnInto || index > afterTurnInto);
+  const guardEntries = (items: MenuEntry[]): MenuEntry[] =>
+    items.map((entry) => {
+      if ('submenu' in entry) return { ...entry, submenu: guardEntries(entry.submenu) };
+      if ('onSelect' in entry)
+        return {
+          ...entry,
+          onSelect: () => {
+            if (isOwner()) entry.onSelect();
+          },
+        };
+      return entry;
+    });
   return (
     <Menu
       anchor={request.rect}
-      entries={shown}
+      entries={guardEntries(shown)}
       onClose={onClose}
       placement="left-start"
       label={t('editor.blockOptions')}

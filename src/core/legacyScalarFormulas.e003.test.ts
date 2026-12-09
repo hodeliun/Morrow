@@ -33,6 +33,7 @@ function page(id: string, databaseId: string, title: string, properties: PageMet
     extra: {},
     database: null,
     cover: null,
+    coverPosition: 50,
     tags: [],
     encrypted: false,
   };

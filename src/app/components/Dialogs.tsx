@@ -5,15 +5,18 @@ import { foldText } from '../../core/search';
 import { ancestorsOf, childrenOf, flattenTree, isDescendantOf } from '../../core/tree';
 import { allActions, formatShortcut } from '../actions';
 import { expandPage, movePage } from '../operations';
-import { closeConfirm, closeDialog, useUi } from '../ui';
+import { closeConfirm, closeDialog, getUi, useUi } from '../ui';
 import type { Confirm } from '../ui';
 import { run, useWorkspace } from '../workspace';
 import { CaptureDialog } from './CaptureDialog';
+import { FilePreviewDialog } from './FilePreviewDialog';
 import { EmojiPicker } from './EmojiPicker';
 import { EncryptDialog } from './EncryptDialog';
 import { HistoryDialog } from './HistoryDialog';
+import { HexColorDialog } from './HexColorDialog';
 import { MathDialog } from './MathDialog';
 import { NoteStyleDialog } from './NoteStyleDialog';
+import { NoteStyleBatchDialog } from './NoteStyleBatchDialog';
 import { Dialog } from './primitives';
 import { SettingsDialog } from './Settings';
 import { useTranslation } from '../i18n';
@@ -48,24 +51,33 @@ export function Dialogs() {
 
 function ConfirmDialog({ confirm }: { confirm: Confirm }) {
   const { t } = useTranslation();
+  const cancel = () => {
+    if (getUi().confirm !== confirm) return;
+    closeConfirm();
+    confirm.onCancel?.();
+  };
+  const accept = () => {
+    if (getUi().confirm !== confirm) return;
+    if (confirm.onAccept && !confirm.onAccept()) return;
+    if (getUi().confirm !== confirm) return;
+    closeConfirm();
+    void confirm.onConfirm();
+  };
   return (
     <Dialog
       title={confirm.title}
       size="small"
-      onClose={closeConfirm}
+      onClose={cancel}
       footer={
         <>
-          <button type="button" className="button" onClick={closeConfirm}>
+          <button type="button" className="button" onClick={cancel}>
             {t('common.cancel')}
           </button>
           <button
             type="button"
             className={`button ${confirm.danger ? 'danger-solid' : 'primary'}`}
             data-autofocus
-            onClick={() => {
-              closeConfirm();
-              confirm.onConfirm();
-            }}
+            onClick={accept}
           >
             {confirm.confirmLabel}
           </button>
@@ -73,6 +85,11 @@ function ConfirmDialog({ confirm }: { confirm: Confirm }) {
       }
     >
       <p>{confirm.body}</p>
+      {confirm.details && confirm.details.length > 0 && (
+        <ul className="confirm-details">
+          {confirm.details.map((detail, index) => <li key={`${index}-${detail}`}>{detail}</li>)}
+        </ul>
+      )}
     </Dialog>
   );
 }
@@ -95,6 +112,17 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <NoteStyleDialog pageId={dialog.pageId} />;
     case 'defaultNoteStyle':
       return <NoteStyleDialog />;
+    case 'noteStyleBatch':
+      return <NoteStyleBatchDialog />;
+    case 'hexColor':
+      return (
+        <HexColorDialog
+          title={dialog.title}
+          value={dialog.value}
+          onSave={dialog.onSave}
+          onCancel={dialog.onCancel}
+        />
+      );
     case 'emoji':
       return <EmojiPicker title={dialog.title} current={dialog.current} onPick={dialog.onPick} />;
     case 'source':
@@ -126,6 +154,15 @@ function OpenDialog({ dialog }: { dialog: NonNullable<ReturnType<typeof useUi>['
       return <CaptureDialog />;
     case 'sessionManager':
       return <SessionManagerModal />;
+    case 'filePreview':
+      return (
+        <FilePreviewDialog
+          file={dialog.file}
+          session={dialog.session}
+          workspaceGeneration={dialog.workspaceGeneration}
+          viewer={dialog.viewer}
+        />
+      );
   }
 }
 

@@ -13,7 +13,7 @@ import { displayTitle } from '../../core/model';
 import type { FileMeta, PageMeta } from '../../core/model';
 import { livePages } from '../../core/tree';
 import { t } from '../i18n';
-import { fileUrl, formatBytes } from '../platform/attachments';
+import { fileUrl, formatBytes, openVaultFile } from '../platform/attachments';
 import { desktop } from '../platform/desktop';
 import { openPage } from '../router';
 import { getSession, useWorkspace } from '../workspace';
@@ -128,8 +128,8 @@ function FileCard({ file, pages }: { file: FileMeta; pages: PageMeta[] }) {
       <button
         type="button"
         className="file-card-preview"
-        title={t('editor.openInDefaultApp')}
-        onClick={() => void vault?.openFile(file.id)}
+        title={t('editor.openFile')}
+        onClick={() => void openVaultFile(file.id)}
         disabled={!vault}
       >
         {picture && url ? <img src={url} alt="" loading="lazy" /> : <FileKindIcon file={file} />}
@@ -164,9 +164,9 @@ function FileCard({ file, pages }: { file: FileMeta; pages: PageMeta[] }) {
           <button
             type="button"
             className="icon-button small"
-            aria-label={t('editor.openInDefaultApp')}
-            title={t('editor.openInDefaultApp')}
-            onClick={() => void vault.openFile(file.id)}
+            aria-label={t('editor.openFile')}
+            title={t('editor.openFile')}
+            onClick={() => void openVaultFile(file.id)}
           >
             <ExternalLink size={14} />
           </button>

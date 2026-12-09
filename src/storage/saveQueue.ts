@@ -31,6 +31,7 @@ export interface SaveQueueOptions {
 export class SaveQueue {
   private readonly dirtyPages = new Set<PageId>();
   private readonly dirtyDocs = new Set<PageId>();
+  private readonly dirtyFileRetargets = new Set<PageId>();
   private readonly removed = new Set<PageId>();
   private readonly checkPages = new Set<PageId>();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -54,6 +55,10 @@ export class SaveQueue {
   private retryBlocked = false;
   private disposed = false;
   private rowMoveRecovery: WriteBatch['rowMoveRecovery'] | null = null;
+  private reciprocalRowBatchRecovery: WriteBatch['reciprocalRowBatchRecovery'] | null = null;
+  private lastFailureBeforeMutation = false;
+  private revisionClock = 0;
+  private committedRevisionClock = 0;
 
   constructor(
     private readonly writer: { write(batch: WriteBatch): Promise<void> },
@@ -70,6 +75,16 @@ export class SaveQueue {
 
   get status(): SaveStatus {
     return this.current;
+  }
+
+  /** Monotonic candidate for each non-quiet queued mutation. */
+  get revision(): number {
+    return this.revisionClock;
+  }
+
+  /** Highest queued-mutation candidate included in a successful write. */
+  get committedRevision(): number {
+    return this.committedRevisionClock;
   }
 
   subscribe(listener: () => void): () => void {
@@ -97,12 +112,72 @@ export class SaveQueue {
   }
 
   hasPending(): boolean {
-    return this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0 || this.inFlight !== null;
+    return (
+      this.dirtyPages.size + this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0 ||
+      this.inFlight !== null
+    );
+  }
+
+  get failedBeforeMutation(): boolean {
+    return this.lastFailureBeforeMutation && this.current.state === 'error';
+  }
+
+  /** Drop an isolated staged batch only when its guarded preflight failed before any mutation. */
+  discardPreMutationConflict(beforeSaved?: () => void): boolean {
+    if (this.current.errorCode !== 'save-conflict') return false;
+    return this.discardPreMutationFailure(beforeSaved);
+  }
+
+  /** Drop a staged batch only when its writer confirmed that no file mutation started. */
+  discardPreMutationFailure(
+    beforeSaved?: () => void,
+    expectedBatch?: {
+      revision: number;
+      changes: Changes;
+      reciprocalRowBatchPhase: NonNullable<WriteBatch['reciprocalRowBatchRecovery']>['phase'];
+    },
+  ): boolean {
+    const matches = (actual: ReadonlySet<PageId>, expected: ReadonlySet<PageId>) =>
+      actual.size === expected.size && [...expected].every((id) => actual.has(id));
+    if (
+      this.inFlight !== null ||
+      this.writing.size > 0 ||
+      this.dirtyFileRetargets.size > 0 ||
+      !this.failedBeforeMutation ||
+      (expectedBatch && (
+        this.revisionClock !== expectedBatch.revision ||
+        this.rowMoveRecovery !== null ||
+        this.reciprocalRowBatchRecovery?.phase !== expectedBatch.reciprocalRowBatchPhase ||
+        !matches(this.dirtyPages, expectedBatch.changes.pages) ||
+        !matches(this.dirtyDocs, expectedBatch.changes.docs) ||
+        !matches(this.removed, expectedBatch.changes.removed)
+      ))
+    ) return false;
+    this.clearTimer();
+    this.dirtyPages.clear();
+    this.dirtyDocs.clear();
+    this.removed.clear();
+    this.checkPages.clear();
+    this.quiet.clear();
+    this.rowMoveRecovery = null;
+    this.reciprocalRowBatchRecovery = null;
+    this.retryBlocked = false;
+    this.lastFailureBeforeMutation = false;
+    beforeSaved?.();
+    this.setStatus({
+      ...this.current,
+      state: 'saved',
+      error: null,
+      errorCode: null,
+      failures: 0,
+    });
+    return true;
   }
 
   private hasNonQuietPendingChanges(): boolean {
     return (
-      this.dirtyDocs.size + this.removed.size > 0 || [...this.dirtyPages].some((id) => !this.quiet.has(id))
+      this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0 ||
+      [...this.dirtyPages].some((id) => !this.quiet.has(id))
     );
   }
 
@@ -113,6 +188,7 @@ export class SaveQueue {
     quiet = false,
     checkPages: PageId[] = [],
     rowMoveRecovery?: WriteBatch['rowMoveRecovery'],
+    reciprocalRowBatchRecovery?: WriteBatch['reciprocalRowBatchRecovery'],
   ): void {
     if (this.disposed) return;
     if (quiet) {
@@ -127,8 +203,11 @@ export class SaveQueue {
         this.schedule(this.current.state === 'error' ? this.retryDelay() : this.quietDelayMs);
       return;
     }
+    this.revisionClock += 1;
     this.retryBlocked = false;
+    this.lastFailureBeforeMutation = false;
     if (rowMoveRecovery) this.rowMoveRecovery = rowMoveRecovery;
+    if (reciprocalRowBatchRecovery) this.reciprocalRowBatchRecovery = reciprocalRowBatchRecovery;
     for (const id of checkPages) this.checkPages.add(id);
     for (const id of [...changes.pages, ...changes.docs, ...changes.removed]) this.quiet.delete(id);
     for (const id of changes.pages) this.dirtyPages.add(id);
@@ -137,8 +216,20 @@ export class SaveQueue {
       this.removed.add(id);
       this.dirtyPages.delete(id);
       this.dirtyDocs.delete(id);
+      this.dirtyFileRetargets.delete(id);
     }
     if (!this.hasPending()) return;
+    if (this.current.state !== 'error') this.setStatus({ ...this.current, state: 'pending' });
+    this.schedule(this.current.state === 'error' ? this.retryDelay() : this.delayMs);
+  }
+
+  // File-reference retargets need a save but are not user edits. External changes can be accepted and
+  // incorporated before retrying the retarget.
+  enqueueFileRetargets(ids: readonly PageId[]): void {
+    if (this.disposed || ids.length === 0) return;
+    for (const id of ids) this.dirtyFileRetargets.add(id);
+    this.retryBlocked = false;
+    this.lastFailureBeforeMutation = false;
     if (this.current.state !== 'error') this.setStatus({ ...this.current, state: 'pending' });
     this.schedule(this.current.state === 'error' ? this.retryDelay() : this.delayMs);
   }
@@ -147,7 +238,7 @@ export class SaveQueue {
   async flush(): Promise<boolean> {
     this.clearTimer();
     while (this.inFlight) await this.inFlight;
-    if (this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0) {
+    if (this.dirtyPages.size + this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0) {
       this.inFlight = this.writeOnce();
       await this.inFlight;
     }
@@ -163,22 +254,34 @@ export class SaveQueue {
   private async writeOnce(): Promise<void> {
     const pages = [...this.dirtyPages];
     const docs = [...this.dirtyDocs];
+    const fileRetargets = [...this.dirtyFileRetargets];
     const removed = [...this.removed];
     const checkPages = [...this.checkPages];
     const rowMoveRecovery = this.rowMoveRecovery;
+    const reciprocalRowBatchRecovery = this.reciprocalRowBatchRecovery;
     this.rowMoveRecovery = null;
+    this.reciprocalRowBatchRecovery = null;
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
+    this.dirtyFileRetargets.clear();
     this.removed.clear();
     this.checkPages.clear();
     const quietPages = new Set(pages.filter((id) => this.quiet.has(id)));
     const quietOnly =
-      pages.length > 0 && docs.length === 0 && removed.length === 0 && quietPages.size === pages.length;
+      pages.length > 0 &&
+      docs.length === 0 &&
+      fileRetargets.length === 0 &&
+      removed.length === 0 &&
+      quietPages.size === pages.length;
     this.quiet.clear();
     this.writing = new Set([...pages, ...docs, ...removed]);
+    const writtenBatch: { value: WriteBatch | null; revision: number } = {
+      value: null,
+      // Capture before notifying subscribers; a saving listener can synchronously enqueue a later batch.
+      revision: this.revisionClock,
+    };
     if (!quietOnly) this.setStatus({ ...this.current, state: 'saving' });
 
-    const writtenBatch: { value: WriteBatch | null } = { value: null };
     try {
       const write = async () => {
         // The session may serialize with another direct write. Capture the latest state only after
@@ -188,9 +291,11 @@ export class SaveQueue {
           pages: [],
           docs: [],
           removed: [],
+          ...(fileRetargets.length > 0 ? { fileRetargets } : {}),
           quietPageIds: [...quietPages].filter((id) => state.pages[id]),
           ...(checkPages.length > 0 ? { checkPages } : {}),
           ...(rowMoveRecovery ? { rowMoveRecovery } : {}),
+          ...(reciprocalRowBatchRecovery ? { reciprocalRowBatchRecovery } : {}),
           state,
         };
         for (const id of pages) {
@@ -213,9 +318,11 @@ export class SaveQueue {
       else await write();
       const snapshots = writtenBatch.value?.snapshots;
       if (snapshots?.length) this.options.onSnapshotsWritten?.(snapshots);
+      this.committedRevisionClock = Math.max(this.committedRevisionClock, writtenBatch.revision);
       this.writing.clear();
       this.inFlight = null;
-      const more = this.dirtyPages.size + this.dirtyDocs.size + this.removed.size > 0;
+      const more =
+        this.dirtyPages.size + this.dirtyDocs.size + this.dirtyFileRetargets.size + this.removed.size > 0;
       const moreReal = this.hasNonQuietPendingChanges();
       if (!quietOnly || this.current.state === 'error')
         this.setStatus({
@@ -226,12 +333,15 @@ export class SaveQueue {
           failures: 0,
         });
       this.retryBlocked = false;
+      this.lastFailureBeforeMutation = false;
       if (more && this.timer === null) this.schedule(moreReal ? this.delayMs : this.quietDelayMs);
     } catch (error) {
       // put the ids back so the next attempt writes the latest version of each record
       for (const id of checkPages) this.checkPages.add(id);
       if (rowMoveRecovery) this.rowMoveRecovery ??= rowMoveRecovery;
+      if (reciprocalRowBatchRecovery) this.reciprocalRowBatchRecovery ??= reciprocalRowBatchRecovery;
       for (const id of docs) if (!this.removed.has(id)) this.dirtyDocs.add(id);
+      for (const id of fileRetargets) if (!this.removed.has(id)) this.dirtyFileRetargets.add(id);
       for (const id of removed) this.removed.add(id);
       for (const id of pages) {
         if (this.removed.has(id)) {
@@ -249,6 +359,7 @@ export class SaveQueue {
       this.inFlight = null;
       const nonRetryable = error instanceof WorkspaceWriteError && !error.retryable;
       this.retryBlocked = nonRetryable;
+      this.lastFailureBeforeMutation = error instanceof WorkspaceWriteError && error.beforeMutation;
       this.setStatus({
         ...this.current,
         state: 'error',

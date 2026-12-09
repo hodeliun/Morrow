@@ -1,10 +1,10 @@
 import type { Command } from './commands';
-import { insertPropertyInDatabase, rowsOf, titleLabelMatchesProperty } from './database';
-import { displayTitle } from './model';
+import { insertPropertyInDatabase, rowsOf, titleLabelMatchesProperty, withViewHiddenColumns } from './database';
+import { displayTitle, isCalculatedProperty } from './model';
 import type { DatabaseDef, PageId, PageMeta, PropDef, PropValue, RelationLimit, WorkspaceState } from './model';
-import { resolveLinkTarget } from './search';
+import { linkTargetMatches, resolveLinkTarget } from './search';
 import { isEffectivelyTrashed } from './tree';
-import { reservedPropertyName } from './vault/pageFile';
+import { readProperty, reservedPropertyName, writeProperty } from './vault/pageFile';
 
 export interface InverseRelationStatus {
   readonly status: 'none' | 'valid' | 'broken';
@@ -60,6 +60,33 @@ export function resolveRelationTargetRow(
   const id = resolveLinkTarget(state, target);
   const page = id ? state.pages[id] : undefined;
   return page && !isEffectivelyTrashed(state.pages, page.id) ? page : null;
+}
+
+/** Check that a title survives Morrow's stored wikilink codec and resolves uniquely to the same row. */
+export function relationTitleResolvesUniquelyToRow(
+  state: WorkspaceState,
+  targetDbId: string | undefined,
+  title: string,
+  rowId: PageId,
+): boolean {
+  const codecProperty: PropDef = {
+    id: 'relation-title-check',
+    name: 'Relation title check',
+    type: 'relation',
+    options: [],
+  };
+  const stored = writeProperty(codecProperty, title);
+  const decoded = readProperty(codecProperty, stored, () => 'relation-title-check-option').value;
+  const tokens = relationTargets(decoded);
+  if (tokens.length !== 1) return false;
+  if (resolveRelationTargetRow(state, targetDbId, tokens[0]!)?.id !== rowId) return false;
+
+  const matches = targetDbId
+    ? rowsOf(state, targetDbId).filter(
+        (row) => displayTitle(row).trim().toLowerCase() === tokens[0]!.trim().toLowerCase(),
+      )
+    : linkTargetMatches(state, tokens[0]!);
+  return matches.length === 1 && matches[0]?.id === rowId;
 }
 
 function rowsMatchingRelationTitle(state: WorkspaceState, databaseId: PageId, title: string): PageMeta[] {
@@ -210,6 +237,10 @@ export function planCreateRelationProperty(input: {
   };
   delete cleanSourceProp.inversePropertyId;
 
+  if (isCalculatedProperty(cleanSourceProp) && inverse?.create) {
+    return { ok: false, reason: 'A calculated relation cannot have a manual inverse.' };
+  }
+
   if (!inverse?.create) {
     const nextDb = insertAt
       ? insertPropertyInDatabase(
@@ -333,6 +364,9 @@ export function planEnableInverseRelation(input: {
   if (!sourceDb || sourceDb.kind !== 'database' || !sourceDb.database || !sourceProp || sourceProp.type !== 'relation') {
     return { ok: false, reason: 'Relation property not found.' };
   }
+  if (isCalculatedProperty(sourceProp)) {
+    return { ok: false, reason: 'A calculated relation cannot have a manual inverse.' };
+  }
   if (!sourceProp.relation) {
     return { ok: false, reason: 'Select a target database before creating an inverse relation.' };
   }
@@ -371,6 +405,9 @@ export function planEnableInverseRelation(input: {
     const existingTarget = targetDb.database.properties.find((item) => item.id === inversePropId);
     if (!existingTarget || existingTarget.type !== 'relation') {
       return { ok: false, reason: 'Selected inverse property does not exist.' };
+    }
+    if (isCalculatedProperty(existingTarget)) {
+      return { ok: false, reason: 'A calculated relation cannot be used as a manual inverse.' };
     }
     if (targetDb.id === dbId && existingTarget.id === propId) {
       return { ok: false, reason: 'A relation property cannot be linked to itself.' };
@@ -683,6 +720,12 @@ export function planUpdateRelationSettings(input: {
     ...(nextRelation ? { relation: nextRelation } : {}),
     ...(nextLimit === 'single' ? { relationLimit: 'single' as const } : {}),
   };
+  if (nextLimit === 'single' && (updatedSourceProp.defaultRelationRowIds?.length ?? 0) > 1) {
+    updatedSourceProp = {
+      ...updatedSourceProp,
+      defaultRelationRowIds: updatedSourceProp.defaultRelationRowIds!.slice(0, 1),
+    };
+  }
   if (!nextRelation) delete updatedSourceProp.relation;
   if (nextLimit !== 'single') delete updatedSourceProp.relationLimit;
 
@@ -803,22 +846,29 @@ export function planDeletePropertyWithCleanup(input: {
 
   const removePropFromDb = (database: DatabaseDef, extraPropUnlinkId?: string): DatabaseDef => {
     const { displayPropertyId: currentDisplay, ...rest } = database;
-    return {
-      ...rest,
-      ...(currentDisplay && currentDisplay !== propId ? { displayPropertyId: currentDisplay } : {}),
-      properties: database.properties
-        .filter((item) => item.id !== propId)
-        .map((item) => (extraPropUnlinkId && item.id === extraPropUnlinkId ? stripInverseOnProp(item) : item)),
-      views: database.views.map((item) => ({
+    const properties = database.properties
+      .filter((item) => item.id !== propId)
+      .map((item) => (extraPropUnlinkId && item.id === extraPropUnlinkId ? stripInverseOnProp(item) : item));
+    const views = database.views.map((item) => {
+      const view = {
         ...item,
         filters: item.filters.filter((rule) => rule.prop !== propId),
         sorts: item.sorts.filter((sort) => sort.prop !== propId),
         hidden: item.hidden.filter((id) => id !== propId),
         columns: item.columns?.filter((id) => id !== propId),
+        order: item.order?.filter((id) => id !== propId),
+        ...(item.frozenThrough === propId ? { frozenThrough: undefined, frozen: undefined } : {}),
         groupBy: item.groupBy === propId ? null : item.groupBy,
         dateProp: item.dateProp === propId ? null : item.dateProp,
         endProp: item.endProp === propId ? null : item.endProp,
-      })),
+      };
+      return withViewHiddenColumns(view, view.hidden, properties);
+    });
+    return {
+      ...rest,
+      ...(currentDisplay && currentDisplay !== propId ? { displayPropertyId: currentDisplay } : {}),
+      properties,
+      views,
     };
   };
 
@@ -932,6 +982,18 @@ export function planRelationBatchUpdate(
         continue;
       }
 
+      if (isCalculatedProperty(prop)) {
+        return { ok: false, reason: `${prop.name} is calculated and cannot be edited.` };
+      }
+      const inverse = inspectInverseRelation(state, parentDb.id, prop.id);
+      if (
+        inverse.status === 'valid' &&
+        inverse.targetProp &&
+        isCalculatedProperty(inverse.targetProp)
+      ) {
+        return { ok: false, reason: 'The inverse relation is calculated and cannot receive manual values.' };
+      }
+
       const currentProps = getProps(row);
       const oldTargets = relationTargets(currentProps[prop.id] ?? null);
       let nextTargets = relationTargets(update.value);
@@ -942,7 +1004,6 @@ export function planRelationBatchUpdate(
 
       setCell(row, prop.id, normalizedNext);
 
-      const inverse = parentDb ? inspectInverseRelation(state, parentDb.id, prop.id) : { status: 'none' as const };
       const targetDb = prop.relation ? state.pages[prop.relation] : undefined;
       if (targetDb && isProtectedOrUnavailable(state, targetDb.id, protectedIds)) {
         return { ok: false, reason: 'The target database is protected or read-only.' };

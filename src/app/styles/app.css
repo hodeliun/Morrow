@@ -171,6 +171,117 @@ kbd,
   min-height: 0;
 }
 
+.browser-tab {
+  background: var(--bg);
+}
+
+.browser-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: no-drag;
+}
+
+.browser-address-form {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-muted);
+  background: var(--bg-sidebar);
+}
+
+.browser-address-form input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  color: var(--text);
+  background: transparent;
+}
+
+.browser-address-form input::placeholder {
+  color: var(--text-faint);
+}
+
+.browser-go {
+  flex: none;
+  padding: 4px 9px;
+}
+
+.browser-site-policy,
+.browser-restriction {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 14px;
+  color: var(--text-muted);
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+
+.browser-site-policy svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.browser-restriction {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.browser-error {
+  flex: none;
+  padding: 7px 14px;
+  color: var(--text);
+  background: var(--hover);
+  font-size: var(--text-sm);
+}
+
+.browser-host {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.browser-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.browser-suspended {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
 /* the content of a tab, two sides when it is split */
 
 .panes {
@@ -181,6 +292,7 @@ kbd,
 }
 
 .pane {
+  position: relative;
   flex: 1 1 0;
   min-width: 0;
   display: flex;
@@ -190,6 +302,97 @@ kbd,
 .pane > * {
   flex: 1;
   min-height: 0;
+}
+
+.pane-empty-state {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.pane-empty-state h2 {
+  color: var(--text);
+  font-size: 18px;
+}
+
+.pane-empty-state > p {
+  max-width: 280px;
+  font-size: var(--text-sm);
+}
+
+.pane-empty-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: var(--text-sm);
+}
+
+.pane-empty-select {
+  margin-top: 2px;
+}
+
+.pane-drop-indicator {
+  position: absolute;
+  inset: 18%;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 8px;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+}
+
+.pane-drop-indicator.is-limited {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.pane-drop-indicator.is-rejected {
+  border-style: solid;
+  border-color: var(--danger, #c54b4b);
+  background: var(--surface);
+  color: var(--danger, #c54b4b);
+}
+
+.pane[data-drop-position='left'] .pane-drop-indicator {
+  inset: 0 76% 0 0;
+  border-radius: 0 10px 10px 0;
+}
+
+.pane[data-drop-position='right'] .pane-drop-indicator {
+  inset: 0 0 0 76%;
+  border-radius: 10px 0 0 10px;
+}
+
+.pane[data-drop-position='top'] .pane-drop-indicator {
+  inset: 0 0 76%;
+  border-radius: 0 0 10px 10px;
+}
+
+.pane[data-drop-position='bottom'] .pane-drop-indicator {
+  inset: 76% 0 0;
+  border-radius: 10px 10px 0 0;
 }
 
 .split-resizer {
@@ -1350,10 +1553,44 @@ button.crumb:hover {
   border-bottom: 1px solid var(--border);
 }
 
+.vault-catalog-entry.has-pane-drag-handle {
+  grid-template-columns: auto minmax(120px, 1fr) minmax(0, 2fr) auto;
+}
+
+.vault-catalog-drag-handle {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: grab;
+  user-select: none;
+}
+
+.vault-catalog-drag-handle:hover,
+.vault-catalog-drag-handle:focus-visible {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.vault-catalog-drag-handle:active {
+  cursor: grabbing;
+}
+
 .vault-catalog-entry-name,
 .vault-catalog-entry-path {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.vault-catalog-rename-error {
+  display: block;
+  margin-top: 4px;
 }
 
 .vault-catalog-entry-kind {
@@ -1380,6 +1617,10 @@ button.crumb:hover {
 
   .vault-catalog-entry {
     grid-template-columns: 1fr auto;
+  }
+
+  .vault-catalog-entry.has-pane-drag-handle {
+    grid-template-columns: auto 1fr auto;
   }
 
   .vault-catalog-entry-path {
@@ -1653,6 +1894,14 @@ input[type='checkbox']:checked::after {
   overflow-y: auto;
 }
 
+.confirm-details {
+  max-height: 12rem;
+  overflow-y: auto;
+  margin: 0;
+  padding-left: 1.25rem;
+  color: var(--text-muted);
+}
+
 .dialog-footer {
   display: flex;
   justify-content: flex-end;
@@ -1796,6 +2045,18 @@ input[type='checkbox']:checked::after {
   border-bottom: 1px solid var(--border);
 }
 
+.palette-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding-right: 10px;
+  border-right: 1px solid var(--border);
+  color: var(--accent-strong);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
 .palette-search-icon {
   color: var(--text-faint);
   flex: none;
@@ -1842,6 +2103,8 @@ input[type='checkbox']:checked::after {
 .palette-item-icon {
   color: var(--text-faint);
   flex: none;
+  display: inline-flex;
+  align-items: center;
 }
 
 .palette-item-text {
@@ -1863,6 +2126,19 @@ input[type='checkbox']:checked::after {
   color: var(--text-faint);
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.palette-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.palette-item-state {
+  color: var(--accent-strong);
+  font-size: var(--text-xs);
+  white-space: nowrap;
 }
 
 .palette-snippet {

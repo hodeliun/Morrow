@@ -7,11 +7,13 @@
 mod acp;
 mod ai;
 mod background;
+mod browser_tabs;
 mod cloud;
 #[cfg(target_os = "android")]
 mod device;
 mod mcp;
 mod native;
+mod open_apps;
 mod paths;
 mod spell;
 mod sync;
@@ -21,7 +23,7 @@ mod vault_catalog;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -41,8 +43,17 @@ const LIGHT: tauri::window::Color = tauri::window::Color(0xf8, 0xf8, 0xf7, 0xff)
 const DARK: tauri::window::Color = tauri::window::Color(0x20, 0x20, 0x20, 0xff);
 
 static READY_TO_CLOSE: AtomicBool = AtomicBool::new(false);
+static CLOSE_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static CLOSE_VETO_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 type Res<T> = Result<T, String>;
+
+fn opener_result_to_io(result: Result<(), tauri_plugin_opener::Error>) -> std::io::Result<()> {
+    result.map_err(|error| match error {
+        tauri_plugin_opener::Error::Io(error) => error,
+        error => std::io::Error::other(error.to_string()),
+    })
+}
 
 fn platform() -> &'static str {
     // the names node used, which the interface already knows
@@ -59,10 +70,6 @@ fn main_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
 
 fn to_window<R: Runtime>(app: &AppHandle<R>, event: &str, payload: impl serde::Serialize + Clone) {
     let _ = app.emit_to("main", event, payload);
-}
-
-fn command<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    to_window(app, "morrow:command", id.to_string());
 }
 
 fn bring_forward<R: Runtime>(app: &AppHandle<R>) {
@@ -253,10 +260,21 @@ fn set_background_settings<R: Runtime>(app: AppHandle<R>, settings: BackgroundSe
 }
 
 fn is_web_url(url: &str) -> bool {
+    if url.len() > 8_192 || url.chars().any(char::is_control) {
+        return false;
+    }
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
-        return true;
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return url::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        });
+    }
+    if lower.starts_with("mailto:") {
+        return url::Url::parse(url)
+            .is_ok_and(|parsed| parsed.scheme() == "mailto" && !parsed.path().is_empty());
     }
     if let Some(rest) = lower.strip_prefix("tel:") {
         let mut chars = rest.chars();
@@ -280,7 +298,14 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 // ---- the app
 
 #[tauri::command]
-fn close_ready<R: Runtime>(app: AppHandle<R>) {
+fn close_ready<R: Runtime>(app: AppHandle<R>, attempt: u64, ready: bool) {
+    if attempt != CLOSE_REQUEST_SEQUENCE.load(Ordering::SeqCst) {
+        return;
+    }
+    if !ready {
+        CLOSE_VETO_SEQUENCE.store(attempt, Ordering::SeqCst);
+        return;
+    }
     READY_TO_CLOSE.store(true, Ordering::SeqCst);
     if let Some(window) = main_window(&app) {
         let _ = window.close();
@@ -369,10 +394,13 @@ fn set_zoom<R: Runtime>(window: WebviewWindow<R>, factor: f64) {
 }
 
 #[tauri::command]
-fn open_external<R: Runtime>(app: AppHandle<R>, url: String) {
-    if is_web_url(&url) {
-        let _ = app.opener().open_url(url, None::<&str>);
+fn open_external<R: Runtime>(app: AppHandle<R>, url: String) -> Res<()> {
+    if !is_web_url(&url) {
+        return Err("This link cannot be opened in the system browser.".into());
     }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|error| format!("Could not open the link in the system browser: {error}"))
 }
 
 #[tauri::command]
@@ -928,33 +956,40 @@ async fn vault_reorder(order: Vec<String>) -> Res<()> {
 #[tauri::command]
 async fn vault_open<R: Runtime>(app: AppHandle<R>) -> Res<Value> {
     blocking(move || {
-        let state = vault::state();
-        let Some(current) = state["current"].as_str().map(String::from) else {
-            vault::close();
-            return Ok(json!({
-                "ok": false,
-                "root": null,
-                "generation": vault::session_generation(),
-                "sessionGeneration": null
-            }));
-        };
-        let handle = app.clone();
-        let generation = vault::open(&current, move |changes| {
-            to_window(&handle, "vault:changes", changes)
-        })?;
-        Ok(json!({
-            "ok": true,
-            "root": current,
-            "generation": generation,
-            "sessionGeneration": generation
-        }))
+        revoke_linux_media_capabilities();
+        let result = (|| {
+            let state = vault::state();
+            let Some(current) = state["current"].as_str().map(String::from) else {
+                vault::close();
+                return Ok(json!({
+                    "ok": false,
+                    "root": null,
+                    "generation": vault::session_generation(),
+                    "sessionGeneration": null
+                }));
+            };
+            let handle = app.clone();
+            let generation = vault::open(&current, move |changes| {
+                to_window(&handle, "vault:changes", changes)
+            })?;
+            Ok(json!({
+                "ok": true,
+                "root": current,
+                "generation": generation,
+                "sessionGeneration": generation
+            }))
+        })();
+        revoke_linux_media_capabilities();
+        result
     })
     .await?
 }
 
 #[tauri::command]
 fn vault_close() {
+    revoke_linux_media_capabilities();
     vault::close();
+    revoke_linux_media_capabilities();
 }
 
 #[tauri::command]
@@ -1022,24 +1057,180 @@ async fn vault_files_page(
 }
 
 #[tauri::command]
+async fn vault_rename_catalog_file(
+    generation: u64,
+    path: String,
+    name: String,
+    expected_size: Option<u64>,
+    expected_modified: Option<f64>,
+    expected_identity: Option<String>,
+) -> Res<vault::VaultFileRenameResult> {
+    blocking(move || {
+        vault::rename_catalog_file(
+            generation,
+            &path,
+            &name,
+            expected_size,
+            expected_modified,
+            expected_identity.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vault_catalog_read_image(generation: u64, path: String) -> Res<Response> {
+    blocking(move || vault::read_catalog_image(generation, &path))
+        .await?
+        .map(Response::new)
+        .map_err(|status| format!("morrow-image:{status:?}"))
+}
+
+#[tauri::command]
+async fn vault_catalog_read_pdf(generation: u64, path: String) -> Res<Response> {
+    blocking(move || vault::read_catalog_pdf(generation, &path))
+        .await?
+        .map(Response::new)
+        .map_err(|status| format!("morrow-pdf:{status:?}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+async fn vault_catalog_media_info(
+    generation: u64,
+    path: String,
+) -> Res<vault::VaultMediaReadResult> {
+    blocking(move || vault::catalog_media_info(generation, &path)).await
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn vault_catalog_media_info(
+    generation: u64,
+    path: String,
+) -> Res<vault::VaultMediaReadResult> {
+    Ok(linux_catalog_media_info(generation, path).await)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn vault_catalog_media_url<R: Runtime>(
+    webview: tauri::Webview<R>,
+    generation: u64,
+    path: String,
+) -> Res<CatalogMediaUrl> {
+    if webview.label() != "main" {
+        return Err("media previews are available only in the main window".into());
+    }
+    linux_media_url(generation, path).await
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn vault_catalog_media_url<R: Runtime>(
+    _webview: tauri::Webview<R>,
+    _generation: u64,
+    _path: String,
+) -> Res<CatalogMediaUrl> {
+    Err("the Linux media transport is unavailable on this platform".into())
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn vault_revoke_catalog_media_url<R: Runtime>(
+    webview: tauri::Webview<R>,
+    capability: String,
+) -> Res<()> {
+    if webview.label() != "main" {
+        return Err("media previews are available only in the main window".into());
+    }
+    if let Some(state) = LINUX_MEDIA_TRANSPORT.get() {
+        if let Some(transport) = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            transport.revoke(&capability);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn vault_revoke_catalog_media_url<R: Runtime>(
+    _webview: tauri::Webview<R>,
+    _capability: String,
+) -> Res<()> {
+    Err("the Linux media transport is unavailable on this platform".into())
+}
+
+#[tauri::command]
 async fn vault_catalog_file_action(
     generation: u64,
     path: String,
     action: vault::VaultFileAction,
+    application_id: Option<String>,
 ) -> Res<vault::VaultFileActionResult> {
     blocking(move || {
-        vault::act_on_catalog_file(generation, &path, action, |target, action| {
-            let result = match action {
-                vault::VaultFileAction::Open => {
-                    tauri_plugin_opener::open_path(target, None::<&str>)
-                }
-                vault::VaultFileAction::Reveal => tauri_plugin_opener::reveal_item_in_dir(target),
-            };
-            result.map_err(|error| match error {
-                tauri_plugin_opener::Error::Io(error) => error,
-                error => std::io::Error::new(std::io::ErrorKind::Other, error.to_string()),
-            })
-        })
+        vault::act_on_catalog_file_with_application(
+            generation,
+            &path,
+            action,
+            application_id.as_deref(),
+            |target, action, application_id| {
+                let result = match action {
+                    vault::VaultFileAction::Open => match application_id {
+                        Some(application_id) => {
+                            let extension = target
+                                .extension()
+                                .and_then(|value| value.to_str())
+                                .unwrap_or_default();
+                            open_apps::invoke_for_extension(extension, application_id, target)
+                        }
+                        None => opener_result_to_io(tauri_plugin_opener::open_path(
+                            target.to_string_lossy().into_owned(),
+                            None::<&str>,
+                        )),
+                    },
+                    vault::VaultFileAction::Reveal => {
+                        opener_result_to_io(tauri_plugin_opener::reveal_item_in_dir(target))
+                    }
+                };
+                result
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn vault_open_applications(extension: String) -> Res<Vec<open_apps::OpenApplication>> {
+    blocking(move || open_apps::list_for_extension(&extension)).await?
+}
+
+// The Android opener keeps using the established mobile command for ordinary system opens. The
+// generation-bound catalog action still supplies its safe file selection and stale checks.
+#[tauri::command]
+async fn vault_open_file<R: Runtime>(
+    app: AppHandle<R>,
+    generation: u64,
+    path: String,
+) -> Res<vault::VaultFileActionResult> {
+    blocking(move || {
+        vault::act_on_catalog_file(
+            generation,
+            &path,
+            vault::VaultFileAction::Open,
+            |target, _| {
+                app.opener()
+                    .open_path(target.to_string_lossy().into_owned(), None::<&str>)
+                    .map_err(|error| match error {
+                        tauri_plugin_opener::Error::Io(error) => error,
+                        error => std::io::Error::other(error.to_string()),
+                    })
+            },
+        )
     })
     .await
 }
@@ -1057,19 +1248,6 @@ async fn vault_reveal<R: Runtime>(app: AppHandle<R>, path: Option<String>) -> Re
     app.opener()
         .reveal_item_in_dir(target)
         .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn vault_open_file<R: Runtime>(app: AppHandle<R>, path: String) -> bool {
-    if !vault::openable(&path) {
-        return false;
-    }
-    let Some(absolute) = vault::file_path(&path) else {
-        return false;
-    };
-    app.opener()
-        .open_path(absolute.to_string_lossy(), None::<&str>)
-        .is_ok()
 }
 
 #[tauri::command]
@@ -1512,6 +1690,23 @@ fn not_found() -> tauri::http::Response<Vec<u8>> {
         .expect("valid response")
 }
 
+fn file_protocol_webview_allowed(webview_label: &str) -> bool {
+    // Vault and local-media files belong to Morrow's main workspace. The quick-capture window
+    // does not render those resources, and remote child webviews must never reach this handler.
+    webview_label == "main"
+}
+
+fn file_protocol_response_for_webview(
+    webview_label: &str,
+    request: &tauri::http::Request<Vec<u8>>,
+    serve: impl FnOnce(&tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    if !file_protocol_webview_allowed(webview_label) {
+        return not_found();
+    }
+    serve(request)
+}
+
 // pictures, sound and video a page links to elsewhere on the computer play from where they are, without a
 // copy in the vault. only those kinds of file are ever served this way
 fn local_media_path(value: &str) -> Option<PathBuf> {
@@ -1527,13 +1722,1173 @@ fn local_media_path(value: &str) -> Option<PathBuf> {
     let extension = file.extension()?.to_string_lossy().to_ascii_lowercase();
     let media = [
         "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "mp3", "m4a", "wav", "ogg",
-        "oga", "flac", "aac", "opus", "weba", "mp4", "m4v", "webm", "mov", "ogv",
+        "oga", "flac", "aac", "opus", "weba", "mp4", "m4v", "webm", "mov", "ogv", "mkv",
     ];
     (file.is_absolute() && media.contains(&extension.as_str())).then(|| paths::normalize(&file))
 }
 
 // addresses look like morrow-file://localhost/vault/<path> or /local/<path>. windows has no custom schemes in
 // its webview, there they arrive as http://morrow-file.localhost/vault/<path>
+const MAX_MEDIA_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn media_generation(query: Option<&str>) -> Result<Option<u64>, ()> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let Some((key, value)) = query.split_once('=') else {
+        return Err(());
+    };
+    if key != "generation" || value.is_empty() || value.contains('&') || value.contains('=') {
+        return Err(());
+    }
+    value.parse::<u64>().map(Some).map_err(|_| ())
+}
+
+fn requested_byte_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let Some(value) = header.strip_prefix("bytes=") else {
+        return Err(());
+    };
+    if value.contains(',') || size == 0 {
+        return Err(());
+    }
+    let Some((start, requested_end)) = value.split_once('-') else {
+        return Err(());
+    };
+    if start.is_empty() {
+        let suffix = requested_end.parse::<u64>().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let length = suffix.min(size).min(MAX_MEDIA_RANGE_BYTES);
+        return Ok(Some((size - length, size - 1)));
+    }
+    let start = start.parse::<u64>().map_err(|_| ())?;
+    if start >= size {
+        return Err(());
+    }
+    let end = if requested_end.is_empty() {
+        start
+            .saturating_add(MAX_MEDIA_RANGE_BYTES - 1)
+            .min(size - 1)
+    } else {
+        let end = requested_end.parse::<u64>().map_err(|_| ())?;
+        if end < start {
+            return Err(());
+        }
+        end.min(size - 1)
+            .min(start.saturating_add(MAX_MEDIA_RANGE_BYTES - 1))
+    };
+    Ok(Some((start, end)))
+}
+
+fn range_not_satisfiable(size: u64) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(416)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Range", format!("bytes */{size}"))
+        .header("Content-Length", "0")
+        .body(Vec::new())
+        .unwrap_or_else(|_| not_found())
+}
+
+fn catalog_media_response(
+    request: &tauri::http::Request<Vec<u8>>,
+    generation: u64,
+    relative: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    if request.method() != tauri::http::Method::GET && request.method() != tauri::http::Method::HEAD
+    {
+        return not_found();
+    }
+    let info = vault::catalog_media_info(generation, relative);
+    if info.status != vault::VaultMediaReadStatus::Ready {
+        return not_found();
+    }
+    let size = info.size.unwrap_or_default();
+    let range = match requested_byte_range(
+        request
+            .headers()
+            .get("range")
+            .and_then(|value| value.to_str().ok()),
+        size,
+    ) {
+        Ok(range) => range,
+        Err(()) => return range_not_satisfiable(size),
+    };
+    let mime = mime_guess::from_path(relative)
+        .first_or_octet_stream()
+        .to_string();
+    let mut builder = tauri::http::Response::builder()
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Access-Control-Allow-Origin", "*");
+    if let Some((start, end)) = range {
+        builder = builder
+            .status(206)
+            .header("Content-Range", format!("bytes {start}-{end}/{size}"))
+            .header("Content-Length", (end - start + 1).to_string());
+        if request.method() == tauri::http::Method::HEAD {
+            return builder.body(Vec::new()).unwrap_or_else(|_| not_found());
+        }
+        return match vault::read_catalog_media_range(generation, relative, start, end) {
+            Ok((actual_size, data))
+                if actual_size == size && data.len() as u64 == end - start + 1 =>
+            {
+                builder.body(data).unwrap_or_else(|_| not_found())
+            }
+            _ => not_found(),
+        };
+    }
+    builder = builder
+        .status(200)
+        .header("Content-Length", size.to_string());
+    if request.method() == tauri::http::Method::HEAD {
+        return builder.body(Vec::new()).unwrap_or_else(|_| not_found());
+    }
+    // A media GET without Range is kept small. WebViews normally request byte ranges; this fallback
+    // supports short fixtures and rejects unbounded reads instead of buffering a long recording.
+    if size > MAX_MEDIA_RANGE_BYTES {
+        return range_not_satisfiable(size);
+    }
+    if size == 0 {
+        return builder.body(Vec::new()).unwrap_or_else(|_| not_found());
+    }
+    match vault::read_catalog_media_range(generation, relative, 0, size - 1) {
+        Ok((actual_size, data)) if actual_size == size && data.len() as u64 == size => {
+            builder.body(data).unwrap_or_else(|_| not_found())
+        }
+        _ => not_found(),
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct CatalogMediaUrl {
+    capability: String,
+    url: String,
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_MEDIA_CAPABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+#[cfg(target_os = "linux")]
+const MAX_LINUX_MEDIA_CAPABILITIES: usize = 128;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct LinuxMediaCapability {
+    generation: u64,
+    relative: String,
+    expires_at: std::time::Instant,
+    cancellation: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxMediaTransport {
+    port: u16,
+    capabilities: std::sync::Mutex<std::collections::HashMap<String, LinuxMediaCapability>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    available: std::sync::atomic::AtomicBool,
+    server_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    write_idle_timeout: std::time::Duration,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_MEDIA_TRANSPORT: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<LinuxMediaTransport>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+const MAX_LINUX_MEDIA_CONNECTIONS: usize = 32;
+#[cfg(target_os = "linux")]
+const MAX_LINUX_MEDIA_HEADERS: usize = 32;
+#[cfg(target_os = "linux")]
+const MAX_LINUX_MEDIA_HEADER_BYTES: usize = 16 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_MEDIA_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const LINUX_MEDIA_IO_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(target_os = "linux")]
+const MAX_LINUX_MEDIA_BLOCKING_IO: usize = 8;
+
+#[cfg(target_os = "linux")]
+static LINUX_MEDIA_BLOCKING_IO: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+async fn linux_media_blocking<T, F>(operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let budget = LINUX_MEDIA_BLOCKING_IO
+        .get_or_init(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_LINUX_MEDIA_BLOCKING_IO))
+        })
+        .clone();
+    let permit = budget
+        .try_acquire_owned()
+        .map_err(|_| "media I/O capacity is busy".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .map_err(|error| format!("media I/O task failed: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_catalog_media_info(
+    generation: u64,
+    relative: String,
+) -> vault::VaultMediaReadResult {
+    let info = linux_media_blocking(move || {
+        let snapshot = match vault::catalog_media_snapshot(generation) {
+            Ok(snapshot) => snapshot,
+            Err(status) => {
+                return vault::VaultMediaReadResult {
+                    generation: vault::session_generation(),
+                    status,
+                    size: None,
+                };
+            }
+        };
+        vault::catalog_media_info_from_snapshot(&snapshot, generation, &relative)
+    })
+    .await;
+    info.unwrap_or_else(|_| vault::VaultMediaReadResult {
+        generation: vault::session_generation(),
+        status: vault::VaultMediaReadStatus::Failed,
+        size: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxMediaTransport {
+    fn start() -> std::io::Result<std::sync::Arc<Self>> {
+        Self::start_with_write_idle_timeout(LINUX_MEDIA_IO_IDLE_TIMEOUT)
+    }
+
+    fn start_with_write_idle_timeout(
+        write_idle_timeout: std::time::Duration,
+    ) -> std::io::Result<std::sync::Arc<Self>> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+        socket.listen(MAX_LINUX_MEDIA_CONNECTIONS as i32)?;
+        let listener: std::net::TcpListener = socket.into();
+        let address = listener.local_addr()?;
+        let std::net::SocketAddr::V4(address) = address else {
+            return Err(std::io::Error::other(
+                "media server did not bind IPv4 loopback",
+            ));
+        };
+        if !address.ip().is_loopback() {
+            return Err(std::io::Error::other("media server did not bind loopback"));
+        }
+        let transport = std::sync::Arc::new(Self {
+            port: address.port(),
+            capabilities: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            available: std::sync::atomic::AtomicBool::new(true),
+            server_thread: std::sync::Mutex::new(None),
+            write_idle_timeout,
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let server_transport = std::sync::Arc::clone(&transport);
+        let shutdown = transport.shutdown.clone();
+        let server_thread = std::thread::Builder::new()
+            .name("morrow-linux-media".into())
+            .spawn(move || {
+                let loop_transport = std::sync::Arc::clone(&server_transport);
+                let result = runtime.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener)?;
+                    linux_media_accept_loop(listener, loop_transport, shutdown).await
+                });
+                if let Err(error) = result {
+                    eprintln!("Linux media transport stopped: {error}");
+                }
+                server_transport.mark_unavailable();
+                runtime.shutdown_background();
+            })?;
+        *transport
+            .server_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server_thread);
+        Ok(transport)
+    }
+
+    fn issue(&self, generation: u64, relative: &str) -> Res<CatalogMediaUrl> {
+        if !self.available.load(std::sync::atomic::Ordering::Acquire)
+            || self.shutdown.is_cancelled()
+        {
+            return Err("media transport is shutting down".into());
+        }
+        if relative.is_empty() || relative.len() > 4096 || vault::session_generation() != generation
+        {
+            return Err("media resource is unavailable".into());
+        }
+
+        let now = std::time::Instant::now();
+        let current_generation = vault::session_generation();
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        capabilities.retain(|_, capability| {
+            let keep = capability.expires_at > now && capability.generation == current_generation;
+            if !keep {
+                capability.cancellation.cancel();
+            }
+            keep
+        });
+        if capabilities.len() >= MAX_LINUX_MEDIA_CAPABILITIES {
+            return Err("too many active media previews".into());
+        }
+
+        use base64::Engine as _;
+        use rand::RngCore;
+        let capability = loop {
+            let mut bytes = [0; 32];
+            rand::rngs::OsRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(|_| "could not create a secure media capability".to_string())?;
+            let candidate = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            if !capabilities.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        capabilities.insert(
+            capability.clone(),
+            LinuxMediaCapability {
+                generation,
+                relative: relative.to_string(),
+                expires_at: now + LINUX_MEDIA_CAPABILITY_TTL,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
+        );
+        Ok(CatalogMediaUrl {
+            url: format!("http://127.0.0.1:{}/{capability}", self.port),
+            capability,
+        })
+    }
+
+    fn resolve(
+        &self,
+        capability: &str,
+    ) -> Option<(u64, String, tokio_util::sync::CancellationToken)> {
+        if !self.available.load(std::sync::atomic::Ordering::Acquire)
+            || self.shutdown.is_cancelled()
+        {
+            return None;
+        }
+        if capability.len() != 43
+            || !capability
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let current_generation = vault::session_generation();
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        capabilities.retain(|_, item| {
+            let keep = item.expires_at > now && item.generation == current_generation;
+            if !keep {
+                item.cancellation.cancel();
+            }
+            keep
+        });
+        let item = capabilities.get_mut(capability)?;
+        item.expires_at = now + LINUX_MEDIA_CAPABILITY_TTL;
+        Some((
+            item.generation,
+            item.relative.clone(),
+            item.cancellation.clone(),
+        ))
+    }
+
+    fn revoke(&self, capability: &str) {
+        if let Some(capability) = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(capability)
+        {
+            capability.cancellation.cancel();
+        }
+    }
+
+    fn revoke_all(&self) {
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, capability) in capabilities.drain() {
+            capability.cancellation.cancel();
+        }
+    }
+
+    fn shutdown(&self) {
+        self.mark_unavailable();
+        let thread = self
+            .server_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(thread) = thread {
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn mark_unavailable(&self) {
+        self.available
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.shutdown.cancel();
+        self.revoke_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_MEDIA_STREAM_CHUNK_BYTES: u64 = 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+type LinuxMediaBody = http_body_util::combinators::UnsyncBoxBody<bytes::Bytes, std::io::Error>;
+
+#[cfg(target_os = "linux")]
+type LinuxMediaResponse = hyper::Response<LinuxMediaBody>;
+
+#[cfg(target_os = "linux")]
+struct LinuxMediaStream {
+    generation: u64,
+    relative: String,
+    next_position: u64,
+    end: u64,
+    size: u64,
+    capability: String,
+    cancellation: tokio_util::sync::CancellationToken,
+    transport: std::sync::Arc<LinuxMediaTransport>,
+    failed: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxAuthorizedMediaRequest {
+    method: tauri::http::Method,
+    range: Option<String>,
+    generation: u64,
+    relative: String,
+    capability: String,
+    cancellation: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_empty_body() -> LinuxMediaBody {
+    use http_body_util::BodyExt as _;
+    http_body_util::Empty::<bytes::Bytes>::new()
+        .map_err(|never| -> std::io::Error { match never {} })
+        .boxed_unsync()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_media_header(
+    name: &str,
+    value: &str,
+) -> (hyper::header::HeaderName, hyper::header::HeaderValue) {
+    (
+        hyper::header::HeaderName::from_bytes(name.as_bytes())
+            .unwrap_or_else(|_| unreachable!("static media header name must be valid")),
+        hyper::header::HeaderValue::from_str(value)
+            .unwrap_or_else(|_| unreachable!("media header value must be valid")),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_media_response(
+    status: hyper::StatusCode,
+    headers: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+    body: LinuxMediaBody,
+) -> LinuxMediaResponse {
+    let mut response = hyper::Response::new(body);
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    for (name, value) in headers {
+        response.headers_mut().insert(name, value);
+    }
+    response
+}
+
+#[cfg(target_os = "linux")]
+fn linux_media_empty_response(
+    status: hyper::StatusCode,
+    mut headers: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+) -> LinuxMediaResponse {
+    headers.push(linux_media_header("Content-Length", "0"));
+    linux_media_response(status, headers, linux_empty_body())
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_media_accept_loop(
+    listener: tokio::net::TcpListener,
+    transport: std::sync::Arc<LinuxMediaTransport>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> std::io::Result<()> {
+    use tokio::task::JoinSet;
+
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_LINUX_MEDIA_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        let permit = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            permit = std::sync::Arc::clone(&permits).acquire_owned() => {
+                permit.map_err(|_| std::io::Error::other("media server is shutting down"))?
+            }
+        };
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => {
+                drop(permit);
+                break;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                drop(permit);
+                return Err(error);
+            }
+        };
+        if !peer.ip().is_loopback() {
+            drop(permit);
+            drop(stream);
+            continue;
+        }
+
+        let transport = std::sync::Arc::clone(&transport);
+        let shutdown = shutdown.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            linux_media_connection(stream, peer, transport, shutdown).await;
+        });
+        while connections.try_join_next().is_some() {}
+    }
+
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_media_connection(
+    stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    transport: std::sync::Arc<LinuxMediaTransport>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+
+    let io = TokioIo::new(LinuxMediaIdleTimeoutIo::new(
+        stream,
+        transport.write_idle_timeout,
+    ));
+    let expected_host = format!("127.0.0.1:{}", transport.port);
+    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+    let cancel_sender = std::sync::Arc::new(std::sync::Mutex::new(Some(cancel_sender)));
+    let service_transport = std::sync::Arc::clone(&transport);
+    let service_cancel_sender = std::sync::Arc::clone(&cancel_sender);
+    let service = service_fn(move |request| {
+        let parsed = service_transport.authorize_request(request, peer, &expected_host);
+        let service_transport = std::sync::Arc::clone(&service_transport);
+        let service_cancel_sender = std::sync::Arc::clone(&service_cancel_sender);
+        async move {
+            let (response, cancellation) = match parsed {
+                Ok(parsed) => service_transport.respond(parsed).await,
+                Err(response) => (response, None),
+            };
+            if let Some(cancellation) = cancellation {
+                if let Some(sender) = service_cancel_sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = sender.send(cancellation);
+                }
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .max_headers(MAX_LINUX_MEDIA_HEADERS)
+        .max_buf_size(MAX_LINUX_MEDIA_HEADER_BYTES)
+        .timer(TokioTimer::new())
+        .header_read_timeout(Some(LINUX_MEDIA_HEADER_TIMEOUT));
+    let connection = builder.serve_connection(io, service);
+    tokio::pin!(connection);
+    let capability_cancelled = async move {
+        match cancel_receiver.await {
+            Ok(cancellation) => cancellation.cancelled().await,
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(capability_cancelled);
+
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        _ = &mut capability_cancelled => {}
+        _ = &mut connection => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxMediaIdleTimeoutIo {
+    stream: tokio::net::TcpStream,
+    write_idle_timeout: std::time::Duration,
+    read_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    write_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxMediaIdleTimeoutIo {
+    fn new(stream: tokio::net::TcpStream, write_idle_timeout: std::time::Duration) -> Self {
+        Self {
+            stream,
+            write_idle_timeout,
+            read_deadline: Box::pin(tokio::time::sleep(LINUX_MEDIA_IO_IDLE_TIMEOUT)),
+            write_deadline: Box::pin(tokio::time::sleep(write_idle_timeout)),
+        }
+    }
+
+    fn reset_read_deadline(&mut self) {
+        self.read_deadline
+            .as_mut()
+            .reset(tokio::time::Instant::now() + LINUX_MEDIA_IO_IDLE_TIMEOUT);
+    }
+
+    fn reset_write_deadline(&mut self) {
+        self.write_deadline
+            .as_mut()
+            .reset(tokio::time::Instant::now() + self.write_idle_timeout);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl tokio::io::AsyncRead for LinuxMediaIdleTimeoutIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future as _;
+
+        let this = self.get_mut();
+        if this.read_deadline.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "media request read timed out",
+            )));
+        }
+        let before = buffer.filled().len();
+        match std::pin::Pin::new(&mut this.stream).poll_read(context, buffer) {
+            std::task::Poll::Ready(Ok(())) => {
+                if buffer.filled().len() > before {
+                    this.reset_read_deadline();
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl tokio::io::AsyncWrite for LinuxMediaIdleTimeoutIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::future::Future as _;
+
+        let this = self.get_mut();
+        if this.write_deadline.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "media response write timed out",
+            )));
+        }
+        match std::pin::Pin::new(&mut this.stream).poll_write(context, buffer) {
+            std::task::Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    this.reset_write_deadline();
+                }
+                std::task::Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future as _;
+
+        let this = self.get_mut();
+        if this.write_deadline.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "media response flush timed out",
+            )));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future as _;
+
+        let this = self.get_mut();
+        if this.write_deadline.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "media response shutdown timed out",
+            )));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_shutdown(context)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxMediaTransport {
+    fn authorize_request(
+        self: &std::sync::Arc<Self>,
+        request: hyper::Request<hyper::body::Incoming>,
+        peer: std::net::SocketAddr,
+        expected_host: &str,
+    ) -> Result<LinuxAuthorizedMediaRequest, LinuxMediaResponse> {
+        let not_found = || linux_media_empty_response(hyper::StatusCode::NOT_FOUND, Vec::new());
+        let uri = request.uri();
+        let Some(capability) = uri.path().strip_prefix('/') else {
+            return Err(not_found());
+        };
+        if uri.query().is_some()
+            || capability.contains('/')
+            || capability.contains('?')
+            || capability.contains('#')
+            || capability.is_empty()
+        {
+            return Err(not_found());
+        }
+        let hosts = request.headers().get_all(hyper::header::HOST);
+        if hosts.iter().count() != 1
+            || hosts.iter().next().and_then(|host| host.to_str().ok()) != Some(expected_host)
+            || !peer.ip().is_loopback()
+        {
+            return Err(not_found());
+        }
+
+        let method = match *request.method() {
+            hyper::Method::GET => tauri::http::Method::GET,
+            hyper::Method::HEAD => tauri::http::Method::HEAD,
+            _ => return Err(not_found()),
+        };
+        if request
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .is_some_and(|length| length.as_bytes() != b"0")
+            || request
+                .headers()
+                .contains_key(hyper::header::TRANSFER_ENCODING)
+        {
+            return Err(not_found());
+        }
+        let ranges = request.headers().get_all(hyper::header::RANGE);
+        let range_values = ranges.iter().collect::<Vec<_>>();
+        if range_values.len() > 1 {
+            return Err(not_found());
+        }
+        let Some((generation, relative, cancellation)) = self.resolve(capability) else {
+            return Err(not_found());
+        };
+        let range = match range_values.first() {
+            Some(value) => match value.to_str() {
+                Ok(value) => Some(value.to_owned()),
+                Err(_) => {
+                    return Err(linux_media_empty_response(
+                        hyper::StatusCode::RANGE_NOT_SATISFIABLE,
+                        Vec::new(),
+                    ));
+                }
+            },
+            None => None,
+        };
+        Ok(LinuxAuthorizedMediaRequest {
+            method,
+            range,
+            generation,
+            relative,
+            capability: capability.to_owned(),
+            cancellation,
+        })
+    }
+
+    async fn respond(
+        self: &std::sync::Arc<Self>,
+        request: LinuxAuthorizedMediaRequest,
+    ) -> (
+        LinuxMediaResponse,
+        Option<tokio_util::sync::CancellationToken>,
+    ) {
+        let generation = request.generation;
+        let relative = request.relative.clone();
+        let info = tokio::select! {
+            _ = request.cancellation.cancelled() => {
+                return (
+                    linux_media_empty_response(hyper::StatusCode::NOT_FOUND, Vec::new()),
+                    None,
+                );
+            }
+            info = linux_catalog_media_info(generation, relative.clone()) => info,
+        };
+        if info.generation != generation
+            || info.status != vault::VaultMediaReadStatus::Ready
+            || vault::session_generation() != generation
+        {
+            self.revoke(&request.capability);
+            return (
+                linux_media_empty_response(hyper::StatusCode::NOT_FOUND, Vec::new()),
+                None,
+            );
+        }
+        let Some((active_generation, active_relative, active_cancellation)) =
+            self.resolve(&request.capability)
+        else {
+            self.revoke(&request.capability);
+            return (
+                linux_media_empty_response(hyper::StatusCode::NOT_FOUND, Vec::new()),
+                None,
+            );
+        };
+        if active_generation != generation
+            || active_relative != relative
+            || active_cancellation.is_cancelled()
+            || request.cancellation.is_cancelled()
+        {
+            self.revoke(&request.capability);
+            return (
+                linux_media_empty_response(hyper::StatusCode::NOT_FOUND, Vec::new()),
+                None,
+            );
+        }
+        let size = info.size.unwrap_or_default();
+        let cancellation = request.cancellation.clone();
+        let response = linux_catalog_media_response(
+            request.method,
+            request.range.as_deref(),
+            size,
+            generation,
+            &relative,
+            &request.capability,
+            request.cancellation,
+            std::sync::Arc::clone(self),
+        );
+        (response, Some(cancellation))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_media_stream_frame(
+    mut stream: LinuxMediaStream,
+) -> Option<(
+    Result<hyper::body::Frame<bytes::Bytes>, std::io::Error>,
+    LinuxMediaStream,
+)> {
+    if stream.failed || stream.next_position > stream.end {
+        return None;
+    }
+    let Some((generation, relative, cancellation)) = stream.transport.resolve(&stream.capability)
+    else {
+        stream.failed = true;
+        return Some((
+            Err(std::io::Error::other(
+                "media capability was revoked during streaming",
+            )),
+            stream,
+        ));
+    };
+    if generation != stream.generation || relative != stream.relative {
+        stream.failed = true;
+        stream.transport.revoke(&stream.capability);
+        return Some((
+            Err(std::io::Error::other(
+                "media capability no longer matches the stream",
+            )),
+            stream,
+        ));
+    }
+
+    let start = stream.next_position;
+    let end = start
+        .saturating_add(LINUX_MEDIA_STREAM_CHUNK_BYTES - 1)
+        .min(stream.end);
+    let expected_length = (end - start + 1) as usize;
+    let read_relative = relative.clone();
+    let read = tokio::select! {
+        _ = cancellation.cancelled() => {
+            stream.failed = true;
+            return Some((
+                Err(std::io::Error::other("media capability was revoked during streaming")),
+                stream,
+            ));
+        }
+        read = linux_media_blocking(move || {
+            let snapshot = vault::catalog_media_snapshot(generation)?;
+            vault::read_catalog_media_range_from_snapshot(
+                &snapshot,
+                generation,
+                &read_relative,
+                start,
+                end,
+            )
+        }) => read,
+    };
+    let still_active = stream.transport.resolve(&stream.capability);
+    match (read, still_active) {
+        (
+            Ok(Ok((actual_size, data))),
+            Some((active_generation, active_relative, active_cancellation)),
+        ) if actual_size == stream.size
+            && data.len() == expected_length
+            && active_generation == stream.generation
+            && active_relative == stream.relative
+            && !active_cancellation.is_cancelled()
+            && !stream.cancellation.is_cancelled() =>
+        {
+            stream.next_position = end.saturating_add(1);
+            Some((
+                Ok(hyper::body::Frame::data(bytes::Bytes::from(data))),
+                stream,
+            ))
+        }
+        (Err(error), _) => {
+            stream.failed = true;
+            stream.transport.revoke(&stream.capability);
+            Some((Err(std::io::Error::other(error)), stream))
+        }
+        (Ok(Err(status)), _) => {
+            stream.failed = true;
+            stream.transport.revoke(&stream.capability);
+            Some((
+                Err(std::io::Error::other(format!(
+                    "catalog media read failed: {status:?}"
+                ))),
+                stream,
+            ))
+        }
+        _ => {
+            stream.failed = true;
+            stream.transport.revoke(&stream.capability);
+            Some((
+                Err(std::io::Error::other(
+                    "catalogued media changed during streaming",
+                )),
+                stream,
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_media_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let Some(value) = header.strip_prefix("bytes=") else {
+        return Err(());
+    };
+    if value.contains(',') || size == 0 {
+        return Err(());
+    }
+    let Some((start, requested_end)) = value.split_once('-') else {
+        return Err(());
+    };
+    if start.is_empty() {
+        let suffix = requested_end.parse::<u64>().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let length = suffix.min(size).min(MAX_MEDIA_RANGE_BYTES);
+        return Ok(Some((size - length, size - 1)));
+    }
+    let start = start.parse::<u64>().map_err(|_| ())?;
+    if start >= size {
+        return Err(());
+    }
+    if requested_end.is_empty() {
+        return Ok(Some((start, size - 1)));
+    }
+    let requested_end = requested_end.parse::<u64>().map_err(|_| ())?;
+    if requested_end < start {
+        return Err(());
+    }
+    Ok(Some((
+        start,
+        requested_end
+            .min(size - 1)
+            .min(start.saturating_add(MAX_MEDIA_RANGE_BYTES - 1)),
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_catalog_media_response(
+    method: tauri::http::Method,
+    range: Option<&str>,
+    size: u64,
+    generation: u64,
+    relative: &str,
+    capability: &str,
+    cancellation: tokio_util::sync::CancellationToken,
+    transport: std::sync::Arc<LinuxMediaTransport>,
+) -> LinuxMediaResponse {
+    let range = match linux_media_range(range, size) {
+        Ok(range) => range,
+        Err(()) => {
+            return linux_media_empty_response(
+                hyper::StatusCode::RANGE_NOT_SATISFIABLE,
+                vec![
+                    linux_media_header("Accept-Ranges", "bytes"),
+                    linux_media_header("Content-Range", &format!("bytes */{size}")),
+                ],
+            );
+        }
+    };
+    let (start, end, status) = match range {
+        Some((start, end)) => (start, end, hyper::StatusCode::PARTIAL_CONTENT),
+        None => (0, size.saturating_sub(1), hyper::StatusCode::OK),
+    };
+    let content_length = if size == 0 { 0 } else { end - start + 1 };
+    let mime = mime_guess::from_path(relative)
+        .first_or_octet_stream()
+        .to_string();
+    let mut headers = vec![
+        linux_media_header("Content-Type", &mime),
+        linux_media_header("Accept-Ranges", "bytes"),
+        linux_media_header("Content-Length", &content_length.to_string()),
+        linux_media_header("X-Content-Type-Options", "nosniff"),
+    ];
+    if status == hyper::StatusCode::PARTIAL_CONTENT {
+        headers.push(linux_media_header(
+            "Content-Range",
+            &format!("bytes {start}-{end}/{size}"),
+        ));
+    }
+    let body = if method == tauri::http::Method::HEAD || content_length == 0 {
+        linux_empty_body()
+    } else {
+        use http_body_util::BodyExt as _;
+        let frames = futures_util::stream::unfold(
+            LinuxMediaStream {
+                generation,
+                relative: relative.to_string(),
+                next_position: start,
+                end,
+                size,
+                capability: capability.to_string(),
+                cancellation,
+                transport,
+                failed: false,
+            },
+            linux_media_stream_frame,
+        );
+        http_body_util::StreamBody::new(frames).boxed_unsync()
+    };
+    linux_media_response(status, headers, body)
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_media_url(generation: u64, relative: String) -> Res<CatalogMediaUrl> {
+    if relative.is_empty() || relative.len() > 4096 {
+        return Err("media resource is unavailable".into());
+    }
+    let info = linux_catalog_media_info(generation, relative.clone()).await;
+    if info.generation != generation
+        || vault::session_generation() != generation
+        || info.status != vault::VaultMediaReadStatus::Ready
+    {
+        return Err("media resource is unavailable".into());
+    }
+
+    let state = LINUX_MEDIA_TRANSPORT.get_or_init(|| std::sync::Mutex::new(None));
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(transport) = state.as_ref() {
+        if transport
+            .available
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !transport.shutdown.is_cancelled()
+        {
+            return transport.issue(generation, &relative);
+        }
+    }
+    if let Some(transport) = state.take() {
+        transport.shutdown();
+    }
+
+    let transport = LinuxMediaTransport::start()
+        .map_err(|error| format!("could not start local media transport: {error}"))?;
+    match transport.issue(generation, &relative) {
+        Ok(url) => {
+            *state = Some(transport);
+            Ok(url)
+        }
+        Err(error) => {
+            drop(state);
+            transport.shutdown();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn revoke_linux_media_capabilities() {
+    if let Some(state) = LINUX_MEDIA_TRANSPORT.get() {
+        let transport = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(transport) = transport {
+            transport.shutdown();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn revoke_linux_media_capabilities() {}
+
 fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     let raw_path = request.uri().path().trim_start_matches('/');
     let Some((kind, rest)) = raw_path.split_once('/') else {
@@ -1542,6 +2897,16 @@ fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<
     let Ok(relative) = percent_encoding::percent_decode_str(rest).decode_utf8() else {
         return not_found();
     };
+    let generation = match media_generation(request.uri().query()) {
+        Ok(generation) => generation,
+        Err(()) => return not_found(),
+    };
+    if let Some(generation) = generation {
+        if kind != "vault" {
+            return not_found();
+        }
+        return catalog_media_response(request, generation, &relative);
+    }
     let file = match kind {
         "vault" => vault::file_path(&relative),
         "local" => local_media_path(&relative),
@@ -1564,7 +2929,8 @@ fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<
         .header("Content-Type", &mime)
         .header("Accept-Ranges", "bytes")
         .header("X-Content-Type-Options", "nosniff")
-        .header("Access-Control-Allow-Origin", "*");
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Content-Length", size.to_string());
     // svg images can carry scripts, they are only ever shown as images, pdfs open in the built in viewer
     if mime != "application/pdf" {
         builder = builder.header(
@@ -1573,23 +2939,51 @@ fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<
         );
     }
     // sound and video ask for a part at a time, so long files start at once and can be skipped through
-    let range = request
+    let is_media = matches!(
+        file.extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp3"
+            | "m4a"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "flac"
+            | "aac"
+            | "opus"
+            | "weba"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "ogv"
+            | "mkv"
+    );
+    let range_header = request
         .headers()
         .get("range")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes="))
-        .and_then(|value| {
-            let (start, end) = value.split_once('-')?;
-            let start: u64 = start.parse().ok()?;
-            let end: u64 = if end.is_empty() {
-                (start + 4 * 1024 * 1024).min(size) - 1
-            } else {
-                end.parse().ok()?
-            };
-            (start <= end && end < size).then_some((start, end))
-        });
+        .and_then(|value| value.to_str().ok());
+    if request.method() == tauri::http::Method::HEAD && range_header.is_none() {
+        return builder
+            .status(200)
+            .body(Vec::new())
+            .unwrap_or_else(|_| not_found());
+    }
+    let range = match requested_byte_range(range_header, size) {
+        Ok(range) => range,
+        Err(()) => return range_not_satisfiable(size),
+    };
     if let Some((start, end)) = range {
         use std::io::{Read, Seek, SeekFrom};
+        builder = builder
+            .status(206)
+            .header("Content-Range", format!("bytes {start}-{end}/{size}"))
+            .header("Content-Length", (end - start + 1).to_string());
+        if request.method() == tauri::http::Method::HEAD {
+            return builder.body(Vec::new()).unwrap_or_else(|_| not_found());
+        }
         let mut data = vec![0u8; (end - start + 1) as usize];
         let read = std::fs::File::open(&file).and_then(|mut handle| {
             handle
@@ -1599,12 +2993,16 @@ fn serve_file(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<
         if read.is_err() {
             return not_found();
         }
+        return builder.body(data).unwrap_or_else(|_| not_found());
+    }
+    if request.method() == tauri::http::Method::HEAD {
         return builder
-            .status(206)
-            .header("Content-Range", format!("bytes {start}-{end}/{size}"))
-            .header("Content-Length", data.len().to_string())
-            .body(data)
+            .status(200)
+            .body(Vec::new())
             .unwrap_or_else(|_| not_found());
+    }
+    if is_media && size > MAX_MEDIA_RANGE_BYTES {
+        return range_not_satisfiable(size);
     }
     match std::fs::read(&file) {
         Ok(data) => builder
@@ -1689,17 +3087,27 @@ fn create_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
     let closing = app.clone();
     window.on_window_event(move |event| {
-        // the interface writes pending edits and a backup before the window closes, for five seconds at most
+        // the interface writes pending edits and a backup before the close-ready signal; a failed
+        // defaulted-row save vetoes only this attempt and keeps the normal timeout fallback intact
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             if READY_TO_CLOSE.load(Ordering::SeqCst) {
+                revoke_linux_media_capabilities();
                 vault::close();
+                revoke_linux_media_capabilities();
                 return;
             }
             api.prevent_close();
-            command(&closing, "app.prepareToClose");
+            let attempt = CLOSE_REQUEST_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+            to_window(&closing, "morrow:prepare-to-close", attempt);
             let later = closing.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if CLOSE_REQUEST_SEQUENCE.load(Ordering::SeqCst) != attempt
+                    || CLOSE_VETO_SEQUENCE.load(Ordering::SeqCst) == attempt
+                    || READY_TO_CLOSE.load(Ordering::SeqCst)
+                {
+                    return;
+                }
                 READY_TO_CLOSE.store(true, Ordering::SeqCst);
                 if let Some(window) = main_window(&later) {
                     let _ = window.close();
@@ -1734,8 +3142,17 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
-        .register_asynchronous_uri_scheme_protocol(FILE_SCHEME, |_context, request, responder| {
-            std::thread::spawn(move || responder.respond(serve_file(&request)));
+        .register_asynchronous_uri_scheme_protocol(FILE_SCHEME, |context, request, responder| {
+            // Copy the untrusted caller identity before leaving Tauri's callback. The allowlist
+            // check happens before `serve_file` can resolve a vault path or read any bytes.
+            let webview_label = context.webview_label().to_string();
+            std::thread::spawn(move || {
+                responder.respond(file_protocol_response_for_webview(
+                    &webview_label,
+                    &request,
+                    serve_file,
+                ))
+            });
         })
         .setup(|app| {
             paths::init_data_dir(app.path().app_config_dir().ok());
@@ -1792,6 +3209,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            browser_tabs::browser_tab_open,
+            browser_tabs::browser_tab_navigate,
+            browser_tabs::browser_tab_show,
+            browser_tabs::browser_tab_hide,
+            browser_tabs::browser_tab_back,
+            browser_tabs::browser_tab_forward,
+            browser_tabs::browser_tab_reload,
+            browser_tabs::browser_tab_close,
+            browser_tabs::browser_tab_clear_data,
             close_ready,
             set_theme,
             set_zoom,
@@ -1843,9 +3269,16 @@ pub fn run() {
             vault_exists,
             vault_list,
             vault_files_page,
+            vault_rename_catalog_file,
+            vault_catalog_read_image,
+            vault_catalog_read_pdf,
+            vault_catalog_media_info,
+            vault_catalog_media_url,
+            vault_revoke_catalog_media_url,
             vault_catalog_file_action,
-            vault_reveal,
+            vault_open_applications,
             vault_open_file,
+            vault_reveal,
             vault_open_link,
             vault_copy_image,
             vault_manifest,
@@ -1895,7 +3328,9 @@ pub fn run() {
                 #[cfg(desktop)]
                 acp::kill_all();
                 sync::close();
+                revoke_linux_media_capabilities();
                 vault::close();
+                revoke_linux_media_capabilities();
             }
         });
 }
@@ -1903,6 +3338,70 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn external_http_links_are_bounded_and_have_no_embedded_credentials() {
+        assert!(is_web_url("http://127.0.0.1:58080/fixture.html"));
+        assert!(is_web_url("https://example.test/path"));
+        assert!(!is_web_url("https://user:pass@example.test/path"));
+        assert!(!is_web_url("file:///synthetic/path"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url(&format!("https://{}.test/", "a".repeat(8_200))));
+    }
+
+    #[test]
+    fn file_protocol_authorizes_main_before_resolving_or_reading() {
+        let request = tauri::http::Request::builder()
+            .uri("morrow-file://localhost/vault/fixture.md")
+            .body(Vec::new())
+            .unwrap();
+        let served = Cell::new(false);
+        let denied = file_protocol_response_for_webview(
+            "morrow-web-00000000-0000-4000-8000-000000000000",
+            &request,
+            |_| {
+                served.set(true);
+                tauri::http::Response::builder()
+                    .status(200)
+                    .body(b"synthetic fixture".to_vec())
+                    .unwrap()
+            },
+        );
+        assert_eq!(denied.status(), 404);
+        assert!(
+            !served.get(),
+            "unauthorized labels must not call the resolver"
+        );
+        assert!(!file_protocol_webview_allowed("capture"));
+
+        let allowed = file_protocol_response_for_webview("main", &request, |_| {
+            served.set(true);
+            tauri::http::Response::builder()
+                .status(200)
+                .body(b"synthetic fixture".to_vec())
+                .unwrap()
+        });
+        assert_eq!(allowed.status(), 200);
+        assert_eq!(allowed.body(), b"synthetic fixture");
+        assert!(served.get());
+    }
+
+    #[test]
+    fn capabilities_exclude_dynamic_remote_webviews() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let webviews = config["webviews"].as_array().unwrap();
+        assert_eq!(webviews.len(), 2);
+        assert!(webviews.iter().any(|label| label == "main"));
+        assert!(webviews.iter().any(|label| label == "capture"));
+        assert!(config.get("remote").is_none());
+        assert!(!webviews.iter().any(|label| {
+            label
+                .as_str()
+                .is_some_and(|value| value.starts_with("morrow-web-"))
+        }));
+    }
 
     #[test]
     fn serves_local_media_in_parts() {
@@ -1919,24 +3418,57 @@ mod tests {
                 .to_string()
         };
         let path = address(&file);
-        let request = |range: Option<&str>| {
+        let make_request = |method: tauri::http::Method, range: Option<&str>| {
             let mut builder = tauri::http::Request::builder()
+                .method(method)
                 .uri(format!("morrow-file://localhost/local/{path}"));
             if let Some(range) = range {
                 builder = builder.header("range", range);
             }
             serve_file(&builder.body(Vec::new()).unwrap())
         };
+        let request = |range: Option<&str>| make_request(tauri::http::Method::GET, range);
         let whole = request(None);
         assert_eq!(whole.status(), 200);
         assert_eq!(whole.body().len(), 256);
         assert_eq!(whole.headers()["content-type"], "video/mp4");
+        let head = make_request(tauri::http::Method::HEAD, None);
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.body().len(), 0);
+        assert_eq!(head.headers()["content-length"], "256");
         let part = request(Some("bytes=10-19"));
         assert_eq!(part.status(), 206);
         assert_eq!(part.body(), &(10u8..20).collect::<Vec<_>>());
         assert_eq!(part.headers()["content-range"], "bytes 10-19/256");
         let open_ended = request(Some("bytes=250-"));
         assert_eq!(open_ended.body().len(), 6);
+        let suffix = request(Some("bytes=-10"));
+        assert_eq!(suffix.status(), 206);
+        assert_eq!(suffix.body(), &(246u8..=255).collect::<Vec<_>>());
+        let head_range = make_request(tauri::http::Method::HEAD, Some("bytes=10-19"));
+        assert_eq!(head_range.status(), 206);
+        assert_eq!(head_range.body().len(), 0);
+        assert_eq!(head_range.headers()["content-range"], "bytes 10-19/256");
+        let invalid_range = request(Some("bytes=256-"));
+        assert_eq!(invalid_range.status(), 416);
+        assert_eq!(invalid_range.headers()["content-range"], "bytes */256");
+        let large = dir.join("long.mp4");
+        let large_file = std::fs::File::create(&large).unwrap();
+        large_file.set_len(MAX_MEDIA_RANGE_BYTES + 1).unwrap();
+        drop(large_file);
+        let large_path = address(&large);
+        let large_request = |range: Option<&str>| {
+            let mut builder = tauri::http::Request::builder()
+                .uri(format!("morrow-file://localhost/local/{large_path}"));
+            if let Some(range) = range {
+                builder = builder.header("range", range);
+            }
+            serve_file(&builder.body(Vec::new()).unwrap())
+        };
+        assert_eq!(large_request(None).status(), 416);
+        let large_part = large_request(Some("bytes=0-"));
+        assert_eq!(large_part.status(), 206);
+        assert_eq!(large_part.body().len() as u64, MAX_MEDIA_RANGE_BYTES);
         // only media is served from outside the vault
         let text = dir.join("secret.txt");
         std::fs::write(&text, "no").unwrap();
@@ -1946,5 +3478,14 @@ mod tests {
             .unwrap();
         assert_eq!(serve_file(&other).status(), 404);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn media_url_generation_query_is_exact_and_required_when_present() {
+        assert_eq!(media_generation(None), Ok(None));
+        assert_eq!(media_generation(Some("generation=42")), Ok(Some(42)));
+        assert!(media_generation(Some("generation=42&other=1")).is_err());
+        assert!(media_generation(Some("origin=42")).is_err());
+        assert!(media_generation(Some("generation=not-a-number")).is_err());
     }
 }

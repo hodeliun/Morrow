@@ -393,20 +393,13 @@ describe('E003-G62 (#376 · PAR-019): expanded rich cell editor across Origin an
     await flushTicks(6);
     expect(session.getState().pages[rowAlphaId]!.properties['summary']).toBe(editedValue);
 
-    // Undo / Redo via Origin property history
+    // The older origin property step is stale after linked data history; it must not overwrite that edit.
     await act(async () => {
-      expect(stepProperties('undo')).toBe(true);
+      expect(stepProperties('undo', { kind: 'database', databaseId: dbId })).toBe(true);
     });
     await session.flush();
     await flushTicks(4);
-    expect(session.getState().pages[rowAlphaId]!.properties['summary']).toBeUndefined();
-
-    await act(async () => {
-      expect(stepProperties('redo')).toBe(true);
-    });
-    await session.flush();
-    await flushTicks(4);
-    expect(session.getState().pages[rowAlphaId]!.properties['summary']).toBe(savedValue);
+    expect(session.getState().pages[rowAlphaId]!.properties['summary']).toBe(editedValue);
 
     // Unknown YAML comments/anchors preserved and structure survives reopen
     const alphaDisk = vault.text('Projects/Alpha.md')!;

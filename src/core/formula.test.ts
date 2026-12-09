@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeFormula } from './formula';
+import { computeFormula, computeFormulaWithRelationReference } from './formula';
 
 const props: Record<string, number | string | boolean | null> = {
   Price: 12.5,
@@ -37,6 +37,53 @@ describe('formulas', () => {
     expect(run('nope(1)').error).toContain('nope');
     expect(run('"open').error).toContain('quote');
     expect(run('').value).toBeNull();
+  });
+});
+
+describe('native relation formula metadata', () => {
+  const relationReference = {
+    kind: 'relation-reference' as const,
+    value: 'Shared label',
+    reference: { databaseId: 'source-db', id: 'source-row' },
+  };
+
+  it('keeps metadata only when the selected if branch returns the relation prop', () => {
+    const direct = computeFormulaWithRelationReference('if(prop("Done"), prop("Manual"), "literal")', (name) =>
+      name === 'Done' ? true : relationReference,
+    );
+    expect(direct).toEqual({
+      value: 'Shared label',
+      relationReference: relationReference.reference,
+      error: null,
+    });
+
+    const literal = computeFormulaWithRelationReference('if(prop("Manual"), "literal", "other")', () =>
+      relationReference,
+    );
+    expect(literal).toEqual({ value: 'literal', error: null });
+
+    const unusedBranch = computeFormulaWithRelationReference('if(false, prop("Manual"), "literal")', () => {
+      throw new Error('The unselected branch must remain lazy.');
+    });
+    expect(unusedBranch).toEqual({ value: 'literal', error: null });
+  });
+
+  it('drops relation metadata from operands and rollups and keeps the scalar wrapper shape', () => {
+    const operand = computeFormulaWithRelationReference('prop("Manual") == "Shared label"', () => relationReference);
+    expect(operand).toEqual({ value: true, error: null });
+
+    const rollup = computeFormulaWithRelationReference(
+      'rollup("Manual", "Weight", "sum")',
+      () => relationReference,
+      new Date(2026, 9, 16),
+      () => 3,
+    );
+    expect(rollup).toEqual({ value: 3, error: null });
+
+    expect(computeFormula('if(true, "literal", "other")', () => 'unused')).toEqual({
+      value: 'literal',
+      error: null,
+    });
   });
 });
 

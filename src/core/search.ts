@@ -256,6 +256,21 @@ export function pageIdByTitle(state: WorkspaceState, title: string): PageId | nu
   return match?.id ?? null;
 }
 
+/** Every page that a wikilink could ambiguously resolve to, preserving the legacy title lookups. */
+export function linkTargetMatches(state: WorkspaceState, target: string): PageMeta[] {
+  const clean = target.trim().replace(/\.(md|canvas)$/i, '');
+  if (!clean) return [];
+  const pages = livePages(state.pages);
+  // pageIdByTitle trims each candidate independently. Keep that detail here: the legacy resolver
+  // accepts values such as "Alpha .md" and "dir/ Alpha" after stripping the extension/basename.
+  const folded = foldText(clean.trim());
+  const direct = pages.filter((page) => foldedTitle(page) === folded);
+  if (direct.length > 0) return direct;
+  const basename = clean.split('/').pop() ?? clean;
+  const foldedBasename = foldText(basename.trim());
+  return pages.filter((page) => foldedTitle(page) === foldedBasename);
+}
+
 // a written [[target]] to a page: by title, by file name, or by the last part of a path
 export function resolveLinkTarget(state: WorkspaceState, target: string): PageId | null {
   const clean = target.trim().replace(/\.(md|canvas)$/i, '');

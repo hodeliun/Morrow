@@ -27,13 +27,14 @@ import {
 import { docToPlainText, findUnknownTypes, isDocEmpty } from '../../core/doc';
 import { backlinksTo, unlinkedMentions } from '../../core/links';
 import { displayTitle, emptyDoc } from '../../core/model';
+import { resolveFormulaResultBackground } from '../../core/noteStyle';
 import type { DocNode, PageId, PageMeta } from '../../core/model';
 import { childrenOf, isEffectivelyTrashed } from '../../core/tree';
 import { findTemplatesPage, listTemplates } from '../../core/templates';
 import { RepeatBar } from './RepeatBar';
 import { findDatabaseOf } from '../../core/database';
 import { basename, conflictOriginal, stripExtension } from '../../core/vault/paths';
-import { opensAtPlace, PageEditor } from '../editor/PageEditor';
+import { consumeOpenedAtPlace, opensAtPlace, PageEditor } from '../editor/PageEditor';
 import { SourceEditor } from './SourceEditor';
 import { CoverBanner, CoverPicker } from './Cover';
 import { DailyNav, MadeThisDay } from './DailyNav';
@@ -45,9 +46,12 @@ import { applyTemplateTo, deleteForever, restorePage, setArchived, trashPage } f
 import { outlineShown, usePreferences } from '../platform/preferences';
 import type { FooterSection } from '../platform/preferences';
 import { readingPlace, rememberPlace } from '../readingPlace';
+import type { ReadingPlaceContext } from '../readingPlace';
 import { navigate, openPage, parseRoute, routeHash } from '../router';
 import {
   openSide,
+  isPrimaryPane,
+  readingPlaceIdentityForPane,
   routeHashForPane,
   startupReadingFocusAllowed,
   tabIdForPane,
@@ -72,8 +76,26 @@ import { exactTime, relativeTime, useShowMore } from './primitives';
 import { PageIcon } from './Sidebar';
 import { TopBar } from './TopBar';
 import { readSavedNoteStyle } from './noteStyleProjection';
+import { PendingRestoreCancels } from '../readingPlaceRestore';
 
 const EMPTY_DOC = emptyDoc();
+const MAX_PRIMARY_ROUTE_CONVERGENCE_FRAMES = 60;
+
+function isAvailableForReadingInput(element: Element): boolean {
+  for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+    if (
+      ancestor.hasAttribute('hidden') ||
+      ancestor.hasAttribute('inert') ||
+      ancestor.getAttribute('aria-hidden') === 'true'
+    )
+      return false;
+    if (typeof window !== 'undefined') {
+      const style = window.getComputedStyle(ancestor);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+  }
+  return document.visibilityState !== 'hidden';
+}
 
 // canvases and database views load the first time one is opened
 const CanvasView = lazy(() => import('./CanvasView').then((module) => ({ default: module.CanvasView })));
@@ -101,8 +123,150 @@ function openFirstLine(editor: Editor, text: string) {
   view.focus();
 }
 
+const pendingScrollIntentInvalidators = new WeakMap<HTMLElement, () => void>();
+const READING_WHEEL_INTENT_MS = 250;
+const READING_WHEEL_FRAME_IDLE_MS = 120;
+
+function invalidatePendingScrollIntents(scroller: HTMLElement | null): void {
+  if (scroller) pendingScrollIntentInvalidators.get(scroller)?.();
+}
+
+function hasNestedScrollConsumer(target: Element, scroller: HTMLElement, direction: number): boolean {
+  for (let ancestor: Element | null = target; ancestor && ancestor !== scroller; ancestor = ancestor.parentElement) {
+    if (!(ancestor instanceof HTMLElement)) continue;
+    const style = window.getComputedStyle(ancestor);
+    if (!['auto', 'scroll', 'overlay'].includes(style.overflowY)) continue;
+    const maximum = ancestor.scrollHeight - ancestor.clientHeight;
+    if (maximum <= 0.5) continue;
+    const canConsume = direction > 0 ? ancestor.scrollTop < maximum - 0.5 : ancestor.scrollTop > 0.5;
+    if (canConsume || ['contain', 'none'].includes(style.overscrollBehaviorY)) return true;
+  }
+  return false;
+}
+
+function canScrollInDirection(scroller: HTMLElement, direction: number): boolean {
+  const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  return direction > 0 ? scroller.scrollTop < maximum - 0.5 : scroller.scrollTop > 0.5;
+}
+
 // the first page shown after morrow opens also gets its cursor back, the way a document reopens
 let firstPage = true;
+
+interface RestoredFocusOwner {
+  readonly paneId: string;
+  readonly sessionGeneration: number;
+}
+
+const restoredFocusOwners = new WeakMap<Element, RestoredFocusOwner>();
+let focusStartedByRestore: Element | null = null;
+let restoredFocusedEditor: Element | null = null;
+
+function restoreEditorFocus(editor: Editor, owner: RestoredFocusOwner): void {
+  const element = editor.view.dom;
+  restoredFocusOwners.set(element, owner);
+  const previousFocusedEditor = restoredFocusedEditor;
+  const previous = focusStartedByRestore;
+  focusStartedByRestore = element;
+  try {
+    element.focus({ preventScroll: true });
+  } finally {
+    focusStartedByRestore = previous;
+    restoredFocusedEditor =
+      document.activeElement === element
+        ? element
+        : previousFocusedEditor && document.activeElement === previousFocusedEditor
+          ? previousFocusedEditor
+          : null;
+  }
+}
+
+function scheduledReadingFocusIsCurrent(
+  activeElement: Element | null,
+  paneId: string,
+  sessionGeneration: number,
+): boolean {
+  if (targetPane() !== paneId) return false;
+  const currentActiveElement = document.activeElement;
+  if (currentActiveElement === activeElement) return true;
+  if (!(currentActiveElement instanceof Element)) return false;
+  const owner = restoredFocusOwners.get(currentActiveElement);
+  return (
+    owner?.paneId === paneId &&
+    owner.sessionGeneration === sessionGeneration
+  );
+}
+
+function watchPageRestoreInteraction(
+  target: Element | null,
+  onInteract?: () => void,
+): { didInteract(): boolean; dispose(): void } {
+  let interacted = false;
+  let disposed = false;
+  const markInteracted = () => {
+    if (disposed || interacted) return;
+    interacted = true;
+    onInteract?.();
+  };
+  const base = watchReadingRestoreInteraction(target, markInteracted);
+  const onFocusIn: EventListener = (rawEvent) => {
+    const event = rawEvent as FocusEvent;
+    const focused = event.target instanceof Element ? event.target : null;
+    if (
+      focused &&
+      focusStartedByRestore &&
+      (focused === focusStartedByRestore || focusStartedByRestore.contains(focused))
+    )
+      return;
+    restoredFocusedEditor = null;
+    markInteracted();
+  };
+  const onFocusOut: EventListener = (rawEvent) => {
+    const event = rawEvent as FocusEvent;
+    const blurred = event.target instanceof Element ? event.target : null;
+    if (!blurred || blurred !== restoredFocusedEditor) return;
+    const transferTarget = focusStartedByRestore;
+    const currentOwner = restoredFocusOwners.get(blurred);
+    const transferOwner = transferTarget ? restoredFocusOwners.get(transferTarget) : undefined;
+    if (
+      transferTarget &&
+      transferTarget !== blurred &&
+      currentOwner &&
+      transferOwner?.paneId === currentOwner.paneId &&
+      transferOwner.sessionGeneration === currentOwner.sessionGeneration
+    ) {
+      queueMicrotask(() => {
+        const active = document.activeElement;
+        if (
+          active instanceof Element &&
+          (active === transferTarget || transferTarget.contains(active)) &&
+          restoredFocusedEditor === transferTarget
+        )
+          return;
+        if (restoredFocusedEditor === blurred) restoredFocusedEditor = null;
+        markInteracted();
+      });
+      return;
+    }
+    markInteracted();
+    queueMicrotask(() => {
+      if (restoredFocusedEditor === blurred) restoredFocusedEditor = null;
+    });
+  };
+  target?.addEventListener('focusin', onFocusIn, true);
+  target?.addEventListener('focusout', onFocusOut, true);
+  target?.addEventListener('blur', onFocusOut, true);
+
+  return {
+    didInteract: () => interacted || base.didInteract(),
+    dispose() {
+      disposed = true;
+      base.dispose();
+      target?.removeEventListener('focusin', onFocusIn, true);
+      target?.removeEventListener('focusout', onFocusOut, true);
+      target?.removeEventListener('blur', onFocusOut, true);
+    },
+  };
+}
 
 // puts the page back where it was left: scrolled as far down, the cursor where it was. the page can still be
 // growing as images load, so the scroll is set again for a moment until it holds
@@ -110,12 +274,16 @@ function restorePlace(
   editor: Editor,
   scroller: HTMLElement | null,
   id: PageId,
-  side: boolean,
+  context: ReadingPlaceContext,
   focus: boolean,
+  focusOwner: RestoredFocusOwner,
+  canContinue: () => boolean,
 ): void {
   // legacy side aliases are only a fallback; new side events use the page's canonical entry
-  const place = readingPlace(id, { side });
+  if (!canContinue()) return;
+  const place = readingPlace(id, context);
   if (!place || editor.isDestroyed) return;
+  invalidatePendingScrollIntents(scroller);
   const { doc, tr } = editor.state;
   const size = doc.content.size;
   editor.view.dispatch(
@@ -123,20 +291,31 @@ function restorePlace(
       TextSelection.between(doc.resolve(Math.min(place.from, size)), doc.resolve(Math.min(place.to, size))),
     ),
   );
-  if (focus) editor.view.dom.focus({ preventScroll: true });
+  if (focus) restoreEditorFocus(editor, focusOwner);
   if (!scroller) return;
   // at start the page can be filled in again after it was put back, the same page open on both sides of a
   // split is, so the scroll is held until it has stayed put for a while. scrolling by hand lets go at once
-  restoring.add(scroller);
   let frames = 0;
   let held = 0;
   const done = () => {
-    restoring.delete(scroller);
+    if (pendingPlaceRestoreCancels.finish(scroller, done)) restoring.delete(scroller);
     for (const type of STOP_RESTORING) scroller.removeEventListener(type, done);
+    interaction.dispose();
   };
+  const interaction = watchPageRestoreInteraction(document.body, done);
+  pendingPlaceRestoreCancels.replace(scroller, done);
+  restoring.add(scroller);
   for (const type of STOP_RESTORING) scroller.addEventListener(type, done, { passive: true, once: true });
   const apply = () => {
-    if (!scroller.isConnected || !restoring.has(scroller)) return done();
+    if (
+      !scroller.isConnected ||
+      !restoring.has(scroller) ||
+      !pendingPlaceRestoreCancels.isCurrent(scroller, done) ||
+      editor.isDestroyed ||
+      !editor.view.dom.isConnected ||
+      !canContinue()
+    )
+      return done();
     if (Math.abs(scroller.scrollTop - place.scroll) > 2) {
       scroller.scrollTop = place.scroll;
       held = 0;
@@ -149,11 +328,25 @@ function restorePlace(
 
 // pages being scrolled back to where they were left, their scrolling until then isn't a new place
 const restoring = new WeakSet<HTMLElement>();
+const pendingPlaceRestoreCancels = new PendingRestoreCancels<HTMLElement>();
 const STOP_RESTORING = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
+
+interface ReadingWheelIntent {
+  readonly event: WheelEvent;
+  readonly target: Element;
+  readonly direction: number;
+  readonly context: ReadingPlaceContext;
+  readonly expiresAt: number;
+  lastPosition: number;
+  lastScrollTime: number | null;
+  hasCapturedFrame: boolean;
+  timer: number | null;
+}
 
 export function PageView({ id, find, anchor }: { id: PageId; find: string | null; anchor?: string | null }) {
   const state = useWorkspace();
   const page = state.pages[id];
+  const pageReady = page !== undefined;
   const [editing, setEditing] = useState(false);
   const [coverPicker, setCoverPicker] = useState<HTMLElement | null>(null);
   // the page whose header asked for a first property, so the request does not follow to another page
@@ -166,12 +359,321 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const focusWhenReady = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pane = usePane();
-  const isSidePlace = pane === 'side';
-  // the place is only written down once it has been put back, the empty page loading first is not it
-  const placed = useRef(false);
+  const placeIdentity = readingPlaceIdentityForPane(pane);
+  const isSidePlace = placeIdentity?.side ?? pane === 'side';
+  const sessionGeneration = getWorkspaceSessionGeneration();
+  const placeContext: ReadingPlaceContext | null = placeIdentity
+    ? {
+        side: isSidePlace,
+        instance: {
+          sessionGeneration,
+          instanceId: placeIdentity.instanceId,
+          paneId: placeIdentity.paneId,
+        },
+      }
+    : null;
+  const activeReadingPointers = useRef(new Map<number, number>());
+  const activeReadingTouches = useRef(new Map<number, number>());
+  const wheelIntents = useRef<ReadingWheelIntent[]>([]);
+  const selectionKeyEvent = useRef<KeyboardEvent | null>(null);
+  const selectionChangeAfterKeyEvent = useRef<KeyboardEvent | null>(null);
+  const selectionKeyTimer = useRef<number | null>(null);
   const prefs = usePreferences();
   const reading = prefs.readingMode;
   const ui = useUi();
+
+  const currentReadingView = () => {
+    if (find || anchor) return false;
+    const scroller = scrollRef.current;
+    const expected = placeIdentity;
+    if (
+      !scroller?.isConnected ||
+      !expected ||
+      !placeContext?.instance ||
+      getWorkspaceSessionGeneration() !== placeContext.instance.sessionGeneration ||
+      !isAvailableForReadingInput(scroller)
+    )
+      return false;
+    const assigned = readingPlaceIdentityForPane(pane);
+    const route = parseRoute(routeHashForPane(pane));
+    return (
+      scroller.closest<HTMLElement>('.pane')?.dataset.pane === expected.paneId &&
+      assigned?.tabId === expected.tabId &&
+      assigned.instanceId === expected.instanceId &&
+      assigned.paneId === expected.paneId &&
+      assigned.side === expected.side &&
+      tabIdForPane(pane) === expected.tabId &&
+      route.name === 'page' &&
+      route.id === id &&
+      !route.find &&
+      !route.anchor
+    );
+  };
+  const readingCaptureState = useRef({ currentReadingView, placeContext });
+  useLayoutEffect(() => {
+    readingCaptureState.current = { currentReadingView, placeContext };
+  });
+
+  const persistScrollFromEvent = (event: Event, expectedDirection?: number, rejectCanceled = false) => {
+    const scroller = scrollRef.current;
+    const target = event.target instanceof Element ? event.target : null;
+    const current = currentReadingView();
+    if (
+      !event.isTrusted ||
+      (rejectCanceled && event.defaultPrevented) ||
+      !scroller?.isConnected ||
+      !target ||
+      !scroller.contains(target) ||
+      !isAvailableForReadingInput(target) ||
+      !current ||
+      !placeContext ||
+      (expectedDirection !== undefined &&
+        (hasNestedScrollConsumer(target, scroller, expectedDirection) ||
+          !canScrollInDirection(scroller, expectedDirection)))
+    )
+      return;
+
+    const before = scroller.scrollTop;
+    queueMicrotask(() => {
+      const microtaskCurrent = currentReadingView();
+      if ((rejectCanceled && event.defaultPrevented) || !microtaskCurrent) return;
+      requestAnimationFrame(() => {
+        const frameCurrent = currentReadingView();
+        if (
+          (rejectCanceled && event.defaultPrevented) ||
+          !scroller.isConnected ||
+          !scroller.contains(target) ||
+          !isAvailableForReadingInput(target) ||
+          !frameCurrent
+        )
+          return;
+        // Some browser scroll updates land after the next frame; the second frame observes them without
+        // keeping a long-lived intent.
+        requestAnimationFrame(() => {
+          const finalCurrent = currentReadingView();
+          const delta = scroller.scrollTop - before;
+          if (
+            (rejectCanceled && event.defaultPrevented) ||
+            !scroller.isConnected ||
+            !scroller.contains(target) ||
+            !isAvailableForReadingInput(target) ||
+            !finalCurrent
+          )
+            return;
+          if (delta === 0 || (expectedDirection !== undefined && Math.sign(delta) !== expectedDirection))
+            return;
+          rememberPlace(id, { scroll: scroller.scrollTop }, placeContext);
+        });
+      });
+    });
+  };
+  const noteSelectionKey = (event: KeyboardEvent) => {
+    if (
+      !event.isTrusted ||
+      ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Tab', 'Escape', 'Fn'].includes(event.key) ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    )
+      return;
+    selectionKeyEvent.current = event;
+    selectionChangeAfterKeyEvent.current = null;
+    if (selectionKeyTimer.current !== null) window.clearTimeout(selectionKeyTimer.current);
+    selectionKeyTimer.current = window.setTimeout(() => clearSelectionKeyIntent(), 100);
+  };
+
+  const clearSelectionKeyIntent = () => {
+    if (selectionKeyTimer.current !== null) window.clearTimeout(selectionKeyTimer.current);
+    selectionKeyTimer.current = null;
+    selectionKeyEvent.current = null;
+    selectionChangeAfterKeyEvent.current = null;
+  };
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const pendingIntents = wheelIntents.current;
+    const activePointers = activeReadingPointers.current;
+    const activeTouches = activeReadingTouches.current;
+    const onSelectionChange = () => {
+      const keyEvent = selectionKeyEvent.current;
+      const active = document.activeElement;
+      if (
+        keyEvent &&
+        performance.now() - keyEvent.timeStamp <= 100 &&
+        active instanceof Element &&
+        scroller.contains(active) &&
+        active.closest('.ProseMirror')
+      )
+        selectionChangeAfterKeyEvent.current = keyEvent;
+    };
+    const removeIntent = (intent: ReadingWheelIntent) => {
+      if (intent.timer !== null) window.clearTimeout(intent.timer);
+      const index = pendingIntents.indexOf(intent);
+      if (index >= 0) pendingIntents.splice(index, 1);
+    };
+    const armIntentExpiry = (intent: ReadingWheelIntent, delay: number) => {
+      if (intent.timer !== null) window.clearTimeout(intent.timer);
+      const remaining = Math.max(0, intent.expiresAt - performance.now());
+      intent.timer = window.setTimeout(() => removeIntent(intent), Math.min(delay, remaining));
+    };
+    const clearPendingIntents = () => {
+      for (const intent of [...pendingIntents]) removeIntent(intent);
+    };
+    const onWheelCapture = (event: WheelEvent) => {
+      const direction = Math.sign(event.deltaY);
+      const target = event.target instanceof Element ? event.target : null;
+      const context = readingCaptureState.current.placeContext;
+      if (!event.isTrusted) return;
+      if (target && scroller.contains(target) && hasNestedScrollConsumer(target, scroller, direction)) {
+        clearPendingIntents();
+        return;
+      }
+      if (
+        event.defaultPrevented ||
+        !direction ||
+        !target ||
+        !scroller.contains(target) ||
+        !isAvailableForReadingInput(target) ||
+        !readingCaptureState.current.currentReadingView() ||
+        !context ||
+        !canScrollInDirection(scroller, direction)
+      ) {
+        clearPendingIntents();
+        return;
+      }
+
+      // A newer eligible wheel is an observable input boundary, even if it is later canceled.
+      clearPendingIntents();
+
+      const intent: ReadingWheelIntent = {
+        event,
+        target,
+        direction,
+        context,
+        expiresAt: performance.now() + READING_WHEEL_INTENT_MS,
+        lastPosition: scroller.scrollTop,
+        lastScrollTime: null,
+        hasCapturedFrame: false,
+        timer: null,
+      };
+      armIntentExpiry(intent, READING_WHEEL_INTENT_MS);
+      pendingIntents.push(intent);
+      if (pendingIntents.length > 8) removeIntent(pendingIntents[0]!);
+      // Native capture runs before downstream handlers can cancel the wheel.
+      requestAnimationFrame(() => {
+        if (
+          event.defaultPrevented ||
+          !readingCaptureState.current.currentReadingView() ||
+          !isAvailableForReadingInput(target)
+        )
+          removeIntent(intent);
+      });
+    };
+    const onScroll = (event: Event) => {
+      if (
+        !readingCaptureState.current.currentReadingView() ||
+        !isAvailableForReadingInput(scroller) ||
+        restoring.has(scroller)
+      ) {
+        clearPendingIntents();
+        return;
+      }
+
+      const position = scroller.scrollTop;
+      const scrollTime = event.timeStamp;
+      // Scroll events have no origin metadata. Keep follow-on positions only while directionally
+      // continuous and within a short quiet window, still capped from the original wheel event.
+      for (const candidate of [...pendingIntents]) {
+        const sinceWheel = scrollTime - candidate.event.timeStamp;
+        const sinceScroll =
+          candidate.lastScrollTime === null ? null : scrollTime - candidate.lastScrollTime;
+        const delta = position - candidate.lastPosition;
+        if (
+          candidate.event.defaultPrevented ||
+          !candidate.target.isConnected ||
+          !scroller.contains(candidate.target) ||
+          !isAvailableForReadingInput(candidate.target) ||
+          performance.now() >= candidate.expiresAt
+        ) {
+          removeIntent(candidate);
+          continue;
+        }
+        // A delayed scroll event from before this wheel is unrelated and must not consume its intent.
+        if (sinceWheel < 0 || (sinceScroll !== null && sinceScroll < 0)) continue;
+        if (
+          sinceWheel > READING_WHEEL_INTENT_MS ||
+          (sinceScroll !== null && sinceScroll > READING_WHEEL_FRAME_IDLE_MS) ||
+          (candidate.hasCapturedFrame && delta !== 0 && Math.sign(delta) !== candidate.direction)
+        )
+          removeIntent(candidate);
+        else if (!candidate.hasCapturedFrame && delta !== 0 && Math.sign(delta) !== candidate.direction) {
+          // A new wheel can arrive while the previous gesture still has a residual scroll frame.
+          // Observe that position without consuming the new intent; its first compatible frame follows.
+          candidate.lastPosition = position;
+        }
+      }
+      const intent = pendingIntents.find((candidate) => {
+        const sinceWheel = scrollTime - candidate.event.timeStamp;
+        const sinceScroll =
+          candidate.lastScrollTime === null ? sinceWheel : scrollTime - candidate.lastScrollTime;
+        const delta = position - candidate.lastPosition;
+        const maximumGap =
+          candidate.lastScrollTime === null && !candidate.hasCapturedFrame
+            ? READING_WHEEL_INTENT_MS
+            : READING_WHEEL_FRAME_IDLE_MS;
+        if (sinceWheel < 0 || sinceWheel > READING_WHEEL_INTENT_MS || sinceScroll < 0 || sinceScroll > maximumGap)
+          return false;
+        return delta !== 0 && Math.sign(delta) === candidate.direction;
+      });
+      if (!intent) return;
+
+      rememberPlace(id, { scroll: position }, intent.context);
+      intent.lastPosition = position;
+      intent.lastScrollTime = scrollTime;
+      intent.hasCapturedFrame = true;
+      armIntentExpiry(intent, READING_WHEEL_FRAME_IDLE_MS);
+      for (const candidate of [...pendingIntents]) {
+        if (candidate !== intent && candidate.event.timeStamp <= scrollTime) removeIntent(candidate);
+      }
+    };
+    const invalidateOnUserGesture = (event: Event) => {
+      if (event.isTrusted) clearPendingIntents();
+    };
+    pendingScrollIntentInvalidators.set(scroller, clearPendingIntents);
+    for (const type of ['pointerdown', 'touchstart', 'keydown', 'click'] as const)
+      document.addEventListener(type, invalidateOnUserGesture, true);
+    // Keep wheel delivery on the main thread so the intent is registered before Chromium applies
+    // the compositor scroll. This handler never cancels the event; later listeners still can.
+    scroller.addEventListener('wheel', onWheelCapture, { capture: true, passive: false });
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      scroller.removeEventListener('wheel', onWheelCapture, true);
+      scroller.removeEventListener('scroll', onScroll);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      for (const type of ['pointerdown', 'touchstart', 'keydown', 'click'] as const)
+        document.removeEventListener(type, invalidateOnUserGesture, true);
+      if (pendingScrollIntentInvalidators.get(scroller) === clearPendingIntents)
+        pendingScrollIntentInvalidators.delete(scroller);
+      clearPendingIntents();
+      activePointers.clear();
+      activeTouches.clear();
+      if (selectionKeyTimer.current !== null) window.clearTimeout(selectionKeyTimer.current);
+      selectionKeyTimer.current = null;
+      selectionKeyEvent.current = null;
+      selectionChangeAfterKeyEvent.current = null;
+    };
+  }, [
+    id,
+    pane,
+    pageReady,
+    find,
+    anchor,
+    placeIdentity?.instanceId,
+    placeIdentity?.paneId,
+    sessionGeneration,
+  ]);
 
   useEffect(() => {
     if (state.pages[id]) run({ type: 'page.markOpened', id, now: Date.now() });
@@ -201,6 +703,10 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
   const isTemplate = page.parentId !== null && page.parentId === findTemplatesPage(state)?.id;
   const doc = state.docs[id] ?? EMPTY_DOC;
   const savedNoteStyle = page.kind === 'page' ? readSavedNoteStyle(page.extra) : null;
+  const formulaResultBackground = resolveFormulaResultBackground(
+    savedNoteStyle?.formulaResultBackground,
+    page.calculatedResultBackground,
+  );
 
   const menu = (): MenuEntry[] => {
     const words = docToPlainText(doc).split(/\s+/).filter(Boolean).length;
@@ -266,11 +772,79 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
       <div
         className="page-scroll"
         ref={scrollRef}
-        onScroll={(event) =>
-          placed.current &&
-          !restoring.has(event.currentTarget) &&
-          rememberPlace(id, { scroll: event.currentTarget.scrollTop }, { side: isSidePlace })
-        }
+        onTouchStartCapture={(event) => {
+          for (const touch of Array.from(event.touches))
+            activeReadingTouches.current.set(touch.identifier, touch.clientY);
+        }}
+        onTouchMoveCapture={(event) => {
+          const touch = event.changedTouches[0];
+          if (!touch) return;
+          const before = activeReadingTouches.current.get(touch.identifier);
+          activeReadingTouches.current.set(touch.identifier, touch.clientY);
+          const direction = before === undefined ? 0 : Math.sign(before - touch.clientY);
+          if (direction) persistScrollFromEvent(event.nativeEvent, direction, true);
+        }}
+        onTouchEndCapture={(event) => {
+          for (const touch of Array.from(event.changedTouches))
+            activeReadingTouches.current.delete(touch.identifier);
+        }}
+        onTouchCancelCapture={(event) => {
+          for (const touch of Array.from(event.changedTouches))
+            activeReadingTouches.current.delete(touch.identifier);
+        }}
+        onPointerDownCapture={(event) => {
+          clearSelectionKeyIntent();
+          if (event.button !== 0 || event.pointerType === 'touch') return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (
+            !target ||
+            target !== event.currentTarget ||
+            !isAvailableForReadingInput(target) ||
+            !currentReadingView()
+          )
+            return;
+          activeReadingPointers.current.set(event.pointerId, event.clientY);
+          // Native scrollbar track clicks can move the thumb without a pointermove.
+          persistScrollFromEvent(event.nativeEvent, undefined, true);
+        }}
+        onPointerMoveCapture={(event) => {
+          if (event.buttons === 0) {
+            activeReadingPointers.current.delete(event.pointerId);
+            return;
+          }
+          const before = activeReadingPointers.current.get(event.pointerId);
+          if (before === undefined) return;
+          activeReadingPointers.current.set(event.pointerId, event.clientY);
+          const direction = Math.sign(event.clientY - before);
+          if (direction) persistScrollFromEvent(event.nativeEvent, direction, true);
+        }}
+        onPointerUpCapture={(event) => activeReadingPointers.current.delete(event.pointerId)}
+        onPointerCancelCapture={(event) => activeReadingPointers.current.delete(event.pointerId)}
+        onKeyDownCapture={(event) => {
+          const target = event.target instanceof Element ? event.target : null;
+          if (
+            !target ||
+            !event.currentTarget.contains(target) ||
+            !isAvailableForReadingInput(target) ||
+            !currentReadingView()
+          )
+            return;
+          if (target.closest('.ProseMirror')) noteSelectionKey(event.nativeEvent);
+          if (
+            ['ArrowDown', 'PageDown', 'End', ' ', 'ArrowUp', 'PageUp', 'Home'].includes(event.key) &&
+            !target.closest('.ProseMirror, input, textarea, select, button, [role="button"]')
+          ) {
+            const down =
+              ['ArrowDown', 'PageDown', 'End'].includes(event.key) || (event.key === ' ' && !event.shiftKey);
+            const direction = down ? 1 : -1;
+            persistScrollFromEvent(event.nativeEvent, direction, true);
+          }
+        }}
+        onKeyPressCapture={(event) => {
+          const target = event.target instanceof Element ? event.target : null;
+          if (target?.closest('.ProseMirror') && isAvailableForReadingInput(target) && currentReadingView())
+            noteSelectionKey(event.nativeEvent);
+        }}
       >
         {trashed && (
           <div className="banner" role="note">
@@ -304,6 +878,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
         <article
           className={`page font-${savedNoteStyle?.font ?? prefs.font} width-${savedNoteStyle?.width ?? prefs.pageWidths[page.id] ?? prefs.width}${page.cover ? ' has-cover' : ''}`}
           data-note-style={savedNoteStyle ? 'saved' : undefined}
+          data-formula-result-background={formulaResultBackground ? undefined : 'false'}
           style={
             savedNoteStyle
               ? ({
@@ -434,14 +1009,26 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                   }}
                   onReady={(editor) => {
                     editorRef.current = editor;
-                    editor.on('selectionUpdate', ({ editor: current }) => {
-                      if (!placed.current) return;
+                    editor.on('selectionUpdate', ({ editor: current, transaction }) => {
+                      const pointerSelection = transaction.getMeta('pointer') === true;
+                      const keyEvent = selectionKeyEvent.current;
+                      const keyboardSelection =
+                        keyEvent !== null &&
+                        selectionChangeAfterKeyEvent.current === keyEvent &&
+                        performance.now() - keyEvent.timeStamp <= 100;
+                      if (
+                        current.isDestroyed ||
+                        !currentReadingView() ||
+                        !placeContext ||
+                        (!pointerSelection && !keyboardSelection)
+                      )
+                        return;
+                      if (keyboardSelection) clearSelectionKeyIntent();
                       const { from, to } = current.state.selection;
-                      rememberPlace(id, { from, to }, { side: isSidePlace });
+                      rememberPlace(id, { from, to }, placeContext);
                     });
                     if (focusWhenReady.current) {
                       firstPage = false;
-                      placed.current = true;
                       focusWhenReady.current = false;
                       requestAnimationFrame(() => focusStart(editor));
                       return;
@@ -449,10 +1036,18 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
 
                     const routeHashAtReady = routeHashForPane(pane);
                     const routeTarget = { id, find, anchor: anchor ?? null };
+                    const activeElementAtReady = document.activeElement;
+                    const focusedPaneAtReady = targetPane();
                     const routeMatchesAtReady =
                       routeHashAtReady !== null &&
                       matchesReadingPageRoute(parseRoute(routeHashAtReady), routeTarget);
                     const assignedTabId = routeHashAtReady === null ? null : tabIdForPane(pane);
+                    const expectedWindowHash = window.location.hash;
+                    const waitingForPrimaryRoute =
+                      !routeMatchesAtReady &&
+                      assignedTabId !== null &&
+                      isPrimaryPane(pane) &&
+                      matchesReadingPageRoute(parseRoute(expectedWindowHash), routeTarget);
                     const startupFocusTarget =
                       !find &&
                       !anchor &&
@@ -462,7 +1057,7 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                         firstPage,
                         pane,
                         assignedTabId,
-                        targetPane(),
+                        focusedPaneAtReady,
                         assignedTabId,
                       );
                     if (startupFocusTarget) firstPage = false;
@@ -474,47 +1069,154 @@ export function PageView({ id, find, anchor }: { id: PageId; find: string | null
                       routeHash: routeHashAtReady,
                       sessionGeneration: getWorkspaceSessionGeneration(),
                       editor,
-                      activeElement: document.activeElement,
+                      activeElement: activeElementAtReady,
                     };
-                    const restoreInteraction = watchReadingRestoreInteraction(document.body);
-                    requestAnimationFrame(() => {
-                      const locallyInteracted = restoreInteraction.didInteract();
+                    const restoreInteraction = watchPageRestoreInteraction(document.body);
+                    let restoreAttemptActive = true;
+                    let convergenceFrames = 0;
+                    const disposeRestoreAttempt = () => {
+                      if (!restoreAttemptActive) return;
+                      restoreAttemptActive = false;
                       restoreInteraction.dispose();
-                      const currentRouteHash = routeHashForPane(pane);
-                      const currentTabId = tabIdForPane(pane);
-                      const restoreState: ReadingFocusState = {
-                        ...focusLease,
-                        pageId: id,
-                        paneId: pane,
-                        tabId: currentTabId,
-                        routeHash: currentRouteHash,
-                        sessionGeneration: getWorkspaceSessionGeneration(),
-                        editor: editorRef.current ?? editor,
-                        activeElement: document.activeElement,
-                        focusedPaneId: targetPane(),
-                        assignedTabId: currentRouteHash === null ? null : currentTabId,
-                        startupAllowed: startupReadingFocusAllowed() && !locallyInteracted,
-                        editorDestroyed: editor.isDestroyed,
-                        editorConnected: editor.view.dom.isConnected,
-                      };
-                      const stillShowsPage =
-                        currentRouteHash !== null &&
-                        matchesReadingPageRoute(parseRoute(currentRouteHash), routeTarget);
-                      if (
-                        isCurrentReadingRestore(focusLease, restoreState) &&
-                        !locallyInteracted &&
-                        stillShowsPage &&
-                        !find &&
-                        !anchor &&
-                        !opensAtPlace(editor)
-                      ) {
-                        const shouldFocus =
-                          startupFocusTarget &&
-                          canFocusRestoredReadingPlace(focusLease, restoreState);
-                        restorePlace(editor, scrollRef.current, id, isSidePlace, shouldFocus);
-                      }
-                      placed.current = true;
-                    });
+                      window.removeEventListener('hashchange', cancelIfPrimaryRouteChanged);
+                    };
+                    const cancelIfPrimaryRouteChanged = () => {
+                      if (window.location.hash !== expectedWindowHash) disposeRestoreAttempt();
+                    };
+                    if (waitingForPrimaryRoute)
+                      window.addEventListener('hashchange', cancelIfPrimaryRouteChanged);
+
+                    const attemptRestore = () => {
+                      requestAnimationFrame(() => {
+                        if (!restoreAttemptActive) return;
+                        const openedAtPlaceForRestore = consumeOpenedAtPlace(editor);
+                        const locallyInteracted = restoreInteraction.didInteract();
+                        const scheduledFocusIsCurrent = scheduledReadingFocusIsCurrent(
+                          activeElementAtReady,
+                          focusedPaneAtReady,
+                          focusLease.sessionGeneration,
+                        );
+                        const currentRouteHash = routeHashForPane(pane);
+                        const currentTabId = tabIdForPane(pane);
+                        const currentIdentity = readingPlaceIdentityForPane(pane);
+                        const currentCapture = readingCaptureState.current;
+                        const currentInstance = currentCapture.placeContext?.instance;
+                        const expectedInstance = placeContext?.instance;
+                        const readingInstanceIsCurrent =
+                          !placeContext ||
+                          (currentCapture.placeContext?.side === placeContext.side &&
+                            currentInstance?.sessionGeneration === expectedInstance?.sessionGeneration &&
+                            currentInstance?.instanceId === expectedInstance?.instanceId &&
+                            currentInstance?.paneId === expectedInstance?.paneId &&
+                            currentIdentity?.tabId === placeIdentity?.tabId &&
+                            currentIdentity?.instanceId === placeIdentity?.instanceId &&
+                            currentIdentity?.paneId === placeIdentity?.paneId &&
+                            currentIdentity?.side === placeIdentity?.side);
+                        const waitingRouteIsCurrent =
+                          !waitingForPrimaryRoute || window.location.hash === expectedWindowHash;
+                        const routeMatchesNow =
+                          currentRouteHash !== null &&
+                          matchesReadingPageRoute(parseRoute(currentRouteHash), routeTarget);
+                        const routeWasStableWhenScheduled =
+                          waitingForPrimaryRoute || currentRouteHash === routeHashAtReady;
+                        if (
+                          locallyInteracted ||
+                          !scheduledFocusIsCurrent ||
+                          editorRef.current !== editor ||
+                          editor.isDestroyed ||
+                          !editor.view.dom.isConnected ||
+                          getWorkspaceSessionGeneration() !== focusLease.sessionGeneration ||
+                          currentTabId !== assignedTabId ||
+                          !readingInstanceIsCurrent ||
+                          !waitingRouteIsCurrent ||
+                          !routeWasStableWhenScheduled
+                        ) {
+                          disposeRestoreAttempt();
+                          return;
+                        }
+                        if (!routeMatchesNow) {
+                          if (
+                            waitingForPrimaryRoute &&
+                            convergenceFrames < MAX_PRIMARY_ROUTE_CONVERGENCE_FRAMES
+                          ) {
+                            convergenceFrames++;
+                            attemptRestore();
+                          } else disposeRestoreAttempt();
+                          return;
+                        }
+
+                        disposeRestoreAttempt();
+                        const restoreLease: ReadingFocusLease = {
+                          ...focusLease,
+                          tabId: currentTabId,
+                          routeHash: currentRouteHash,
+                        };
+                        const restoreState: ReadingFocusState = {
+                          ...restoreLease,
+                          pageId: id,
+                          paneId: pane,
+                          tabId: currentTabId,
+                          routeHash: currentRouteHash,
+                          sessionGeneration: getWorkspaceSessionGeneration(),
+                          editor: editorRef.current ?? editor,
+                          activeElement: document.activeElement,
+                          focusedPaneId: targetPane(),
+                          assignedTabId: currentRouteHash === null ? null : currentTabId,
+                          startupAllowed: startupReadingFocusAllowed() && !locallyInteracted,
+                          editorDestroyed: editor.isDestroyed,
+                          editorConnected: editor.view.dom.isConnected,
+                        };
+                        const stillShowsPage =
+                          currentRouteHash !== null &&
+                          matchesReadingPageRoute(parseRoute(currentRouteHash), routeTarget);
+                        if (
+                          isCurrentReadingRestore(restoreLease, restoreState) &&
+                          !locallyInteracted &&
+                          scheduledFocusIsCurrent &&
+                          stillShowsPage &&
+                          !find &&
+                          !anchor &&
+                          !openedAtPlaceForRestore
+                        ) {
+                          const shouldFocus =
+                            startupFocusTarget && canFocusRestoredReadingPlace(restoreLease, restoreState);
+                          if (placeContext) {
+                            const canContinue = () => {
+                              const current = readingCaptureState.current;
+                              const currentInstance = current.placeContext?.instance;
+                              return (
+                                editorRef.current === editor &&
+                                !editor.isDestroyed &&
+                                editor.view.dom.isConnected &&
+                                scheduledReadingFocusIsCurrent(
+                                  activeElementAtReady,
+                                  focusedPaneAtReady,
+                                  restoreLease.sessionGeneration,
+                                ) &&
+                                getWorkspaceSessionGeneration() === restoreLease.sessionGeneration &&
+                                routeHashForPane(pane) === restoreLease.routeHash &&
+                                current.placeContext?.side === placeContext.side &&
+                                currentInstance?.sessionGeneration === expectedInstance?.sessionGeneration &&
+                                currentInstance?.instanceId === expectedInstance?.instanceId &&
+                                currentInstance?.paneId === expectedInstance?.paneId &&
+                                !consumeOpenedAtPlace(editor) &&
+                                current.currentReadingView()
+                              );
+                            };
+                            restorePlace(
+                              editor,
+                              scrollRef.current,
+                              id,
+                              placeContext,
+                              shouldFocus,
+                              { paneId: focusedPaneAtReady, sessionGeneration: restoreLease.sessionGeneration },
+                              canContinue,
+                            );
+                          }
+                        }
+                      });
+                    };
+                    attemptRestore();
                   }}
                 />
               </>
@@ -946,7 +1648,14 @@ function Outline({ doc }: { doc: DocNode }) {
   }, [enough, doc]);
   // kept in the page while there are too few headings, so it can find them as they are written
   if (!enough) return <nav ref={ref} hidden />;
-  const jump = (index: number) => elements()[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const jump = (index: number) => {
+    const target = elements()[index];
+    if (!target) return;
+    invalidatePendingScrollIntents(
+      ref.current?.closest('.view')?.querySelector<HTMLElement>('.page-scroll') ?? null,
+    );
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
   // a heading owns the smaller headings after it, up to the next one of its size or bigger
   const hasChildren = (index: number) => (headings[index + 1]?.level ?? 0) > headings[index]!.level;
   const hidden = new Set<number>();

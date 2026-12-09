@@ -1,5 +1,5 @@
 import { canvasFromDoc } from './canvas';
-import { cloneDoc, fileIdsInDoc, isRecord } from './doc';
+import { cloneDoc, fileIdsInDoc, isRecord, walk } from './doc';
 import { findDailyNote, findJournal } from './daily';
 import { readImportedFile } from './importer';
 import { refreshLinkLabels } from './links';
@@ -14,6 +14,7 @@ import { childrenOf, livePages } from './tree';
 import { readPageText } from './vault/pageFile';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { isRichTextPropType, richCellImagePaths } from './richCell';
+import { parsePageIcon } from './icons';
 
 export const BACKUP_FORMAT = 'morrow-backup';
 
@@ -64,9 +65,16 @@ export function referencedFileIds(state: WorkspaceState): Set<FileId> {
   for (const doc of Object.values(state.docs)) {
     for (const id of fileIdsInDoc(doc)) ids.add(id);
     for (const node of canvasFromDoc(doc).nodes) if (node.type === 'file') ids.add(node.file);
+    walk(doc, (node) => {
+      if (node.type !== 'callout' || typeof node.attrs?.icon !== 'string') return;
+      const icon = parsePageIcon(node.attrs.icon);
+      if (icon?.kind === 'file') ids.add(icon.id);
+    });
   }
   for (const page of Object.values(state.pages)) {
     if (page.cover) ids.add(page.cover);
+    const icon = parsePageIcon(page.icon);
+    if (icon?.kind === 'file') ids.add(icon.id);
     const parentDb = page.parentId ? state.pages[page.parentId]?.database : null;
     if (!parentDb) continue;
     for (const prop of parentDb.properties) {
@@ -83,6 +91,14 @@ export function referencedFileIds(state: WorkspaceState): Set<FileId> {
     }
   }
   return ids;
+}
+
+export function unreferencedFileIds(
+  candidates: Iterable<FileId>,
+  referenced: ReadonlySet<FileId>,
+  currentFileId: (id: FileId) => FileId = (id) => id,
+): FileId[] {
+  return [...candidates].filter((id) => !referenced.has(currentFileId(id)));
 }
 
 export function parseBackup(text: string): Result<ParsedBackup> {

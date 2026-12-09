@@ -4,8 +4,10 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryVault } from '../../storage/memoryVault';
+import { ok } from '../../core/result';
 import { WorkspaceSession } from '../../storage/session';
 import { VaultRepository } from '../../storage/vaultRepository';
+import { t } from '../i18n';
 import { setSession } from '../workspace';
 import type {
   VaultFileAction,
@@ -13,11 +15,22 @@ import type {
   VaultFileMetadata,
   VaultFilePage,
 } from '../platform/desktop';
+import { getPreferences, setPreferences } from '../platform/preferences';
+import { parseRoute } from '../router';
+import { getTabs } from '../tabs';
+import { catalogFileForDragToken, CATALOG_FILE_DRAG_TYPE } from '../catalogFileDrag';
 import { VaultCatalogView } from './VaultCatalogView';
 import type { VaultCatalogBridge } from './VaultCatalogView';
 
 function entry(path: string, kind: VaultFileMetadata['kind'] = 'file'): VaultFileMetadata {
-  return { name: path.slice(path.lastIndexOf('/') + 1), path, kind, size: 1, modified: null };
+  return {
+    name: path.slice(path.lastIndexOf('/') + 1),
+    path,
+    kind,
+    size: 1,
+    modified: null,
+    identity: `synthetic:${path}`,
+  };
 }
 
 function page(
@@ -44,9 +57,12 @@ function mount() {
   const root = createRoot(container);
   return {
     container,
-    async render(nextVault: VaultCatalogBridge) {
+    async render(
+      nextVault: VaultCatalogBridge,
+      renameVaultFile?: Parameters<typeof VaultCatalogView>[0]['renameVaultFile'],
+    ) {
       await act(async () => {
-        root.render(createElement(VaultCatalogView, { vault: nextVault }));
+        root.render(createElement(VaultCatalogView, { vault: nextVault, renameVaultFile }));
         await Promise.resolve();
         await Promise.resolve();
       });
@@ -75,6 +91,7 @@ let session: WorkspaceSession | null = null;
 
 beforeEach(async () => {
   window.localStorage.clear();
+  setPreferences({ fileOpenPreferences: {} });
   const opened = await WorkspaceSession.open(
     new VaultRepository(
       new MemoryVault({ 'Catalog test.md': '# Catalog test\n' }),
@@ -142,6 +159,57 @@ describe('integrated vault catalog view', () => {
     expect(view.container.querySelector('[data-testid="vault-catalog-load-more"]')).toBeNull();
   });
 
+  it('renames a listed file from the catalog entry and reloads the catalog after the operation', async () => {
+    let current = entry('Media/Guide.pdf');
+    const calls: Array<[
+      string,
+      string,
+      number,
+      { size: number | null; modified: number | null; identity: string | null },
+    ]> = [];
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-rename', name: 'Test vault' }),
+      listFilesPage: async () => page(22, [current]),
+      renameCatalogFile: async () => ({ generation: 22, status: 'renamed', path: 'Media/Guide final.pdf' }),
+    };
+    const renameVaultFile = async (
+      path: string,
+      name: string,
+      generation: number,
+      expected: { size: number | null; modified: number | null; identity: string | null },
+    ) => {
+      calls.push([path, name, generation, expected]);
+      current = entry('Media/Guide final.pdf');
+      return ok('Media/Guide final.pdf');
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault, renameVaultFile);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-rename-file"]')!.click();
+      await Promise.resolve();
+    });
+    const input = view.container.querySelector<HTMLInputElement>(
+      '[data-testid="vault-catalog-rename-input"]',
+    )!;
+    await setControlValue(input, 'Guide final.pdf');
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-rename-save"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls).toEqual([[
+      'Media/Guide.pdf',
+      'Guide final.pdf',
+      22,
+      { size: 1, modified: null, identity: 'synthetic:Media/Guide.pdf' },
+    ]]);
+    expect(view.container.querySelector('[data-file-path="Media/Guide final.pdf"]')).not.toBeNull();
+  });
+
   it('navigates folders and applies type and text filters without opening a file', async () => {
     const requests: Array<[string, string | null]> = [];
     const vault: VaultCatalogBridge = {
@@ -204,7 +272,7 @@ describe('integrated vault catalog view', () => {
         (item) => item.dataset.filePath,
       ),
     ).toEqual(['Photo-plan.png']);
-    expect(view.container.querySelector('[data-testid="vault-catalog-entry"] button')).toBeNull();
+    expect(view.container.querySelector('[data-testid="vault-catalog-open-file"]')).not.toBeNull();
   });
 
   it('shows no matches instead of an empty folder and keeps available filter choices', async () => {
@@ -337,12 +405,15 @@ describe('integrated vault catalog view', () => {
     expect(firstA.listFilesPage).toHaveBeenCalledOnce();
   });
 
-  it('offers DOCX/PSD actions only and reports a missing system association', async () => {
+  it('routes catalog opens through the saved extension preference and reports a missing association', async () => {
+    const applicationId = 'OpenWith.DocumentEditor';
+    setPreferences({ fileOpenPreferences: { docx: { mode: 'application', applicationId } } });
     const actOnFile = vi.fn(
       async (
         _path: string,
         generation: number,
         _action: VaultFileAction,
+        _applicationId?: string,
       ): Promise<VaultFileActionResult> => ({ generation, status: 'noAssociation' }),
     );
     const vault: VaultCatalogBridge = {
@@ -360,17 +431,379 @@ describe('integrated vault catalog view', () => {
     mounts.push(view);
     await view.render(vault);
 
-    expect(view.container.querySelectorAll('[data-testid="vault-catalog-open-file"]')).toHaveLength(2);
+    expect(view.container.querySelectorAll('[data-testid="vault-catalog-open-file"]')).toHaveLength(3);
     expect(view.container.querySelectorAll('[data-testid="vault-catalog-reveal-file"]')).toHaveLength(2);
-    expect(view.container.querySelector('[data-file-path="Media/Preview.pdf"] button')).toBeNull();
+    expect(
+      view.container.querySelector(
+        '[data-file-path="Media/Preview.pdf"] [data-testid="vault-catalog-open-file"]',
+      ),
+    ).not.toBeNull();
 
     await act(async () => {
       view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
       await Promise.resolve();
     });
-    expect(actOnFile).toHaveBeenCalledWith('Media/Manual.DOCX', 55, 'open');
-    expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.getAttribute('data-action-status'))
-      .toBe('noAssociation');
+    expect(actOnFile).toHaveBeenCalledWith('Media/Manual.DOCX', 55, 'open', applicationId);
+    expect(
+      view.container
+        .querySelector('[data-testid="vault-catalog-file-action-status"]')
+        ?.getAttribute('data-action-status'),
+    ).toBe('noAssociation');
+  });
+
+  it('reports a saved application as unavailable when the native route cannot find it', async () => {
+    const applicationId = 'OpenWith.MissingWriter';
+    setPreferences({ fileOpenPreferences: { docx: { mode: 'application', applicationId } } });
+    const actOnFile = vi.fn(
+      async (
+        _path: string,
+        generation: number,
+        _action: VaultFileAction,
+        _applicationId?: string,
+      ): Promise<VaultFileActionResult> => ({ generation, status: 'unavailable' }),
+    );
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-app-unavailable', name: 'Test vault' }),
+      listFilesPage: async () => page(59, [entry('Media/Manual.DOCX')]),
+      actOnFile,
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).toHaveBeenCalledWith('Media/Manual.DOCX', 59, 'open', applicationId);
+    expect(
+      view.container
+        .querySelector('[data-testid="vault-catalog-file-action-status"]')
+        ?.getAttribute('data-action-status'),
+    ).toBe('unavailable');
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.textContent,
+    ).toContain(t('settings.general.fileOpening.openUnavailable'));
+    expect(getPreferences().fileOpenPreferences.docx).toEqual({ mode: 'application', applicationId });
+  });
+
+  it('rejects an internal catalog open when the selected extension has no integrated viewer', async () => {
+    setPreferences({ fileOpenPreferences: { docx: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-internal', name: 'Test vault' }),
+      listFilesPage: async () => page(58, [entry('Media/Manual.DOCX')]),
+      actOnFile,
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(
+      view.container
+        .querySelector('[data-testid="vault-catalog-file-action-status"]')
+        ?.getAttribute('data-action-status'),
+    ).toBe('unavailable');
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.textContent,
+    ).toContain(t('vaultCatalog.actionUnavailable'));
+  });
+
+  it('opens an internal image as its own tab while keeping the catalog file outside note storage', async () => {
+    setPreferences({ fileOpenPreferences: { png: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-image-vault', name: 'Image vault' }),
+      listFilesPage: async () => page(61, [entry(' Photo.png')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const storedFilesBefore = await session!.listVaultFiles();
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    const tabs = getTabs();
+    const activeTab = tabs.tabs.find((tab) => tab.id === tabs.active);
+    expect(tabs.tabs).toHaveLength(tabsBefore + 1);
+    expect(parseRoute(activeTab?.hash ?? '')).toEqual({
+      name: 'image',
+      path: ' Photo.png',
+      vaultId: 'catalog-image-vault',
+    });
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('drags only safe internal catalog resources with a vault and generation token', async () => {
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-drag-vault', name: 'Drag vault' }),
+      listFilesPage: async () =>
+        page(90, [
+          entry('Media/Photo.png'),
+          entry('Manuals/Guide.pdf'),
+          entry('Docs/Report.docx'),
+          entry('Folders/Archive', 'folder'),
+        ]),
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    const rows = [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')];
+    expect(rows.map((row) => row.hasAttribute('draggable'))).toEqual([false, false, false, false]);
+    const handles = rows.map((row) =>
+      row.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-drag-handle"]'),
+    );
+    expect(handles.map((handle) => handle?.getAttribute('draggable') === 'true')).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+    expect(rows[0]!.querySelector('.vault-catalog-entry-name')?.textContent).toBe('Photo.png');
+    const transferData = new Map<string, string>();
+    const transfer = {
+      effectAllowed: 'none',
+      dropEffect: 'none',
+      get types() {
+        return [...transferData.keys()];
+      },
+      getData: (type: string) => transferData.get(type) ?? '',
+      setData: (type: string, value: string) => transferData.set(type, value),
+    } as unknown as DataTransfer;
+    const dragStart = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragStart, 'dataTransfer', { value: transfer });
+    await act(async () => {
+      handles[0]!.dispatchEvent(dragStart);
+    });
+
+    const token = transfer.getData(CATALOG_FILE_DRAG_TYPE);
+    expect(transfer.effectAllowed).toBe('copyMove');
+    expect(catalogFileForDragToken(token)).toEqual({
+      vaultId: 'catalog-drag-vault',
+      generation: 90,
+      path: 'Media/Photo.png',
+      viewer: 'image',
+      size: 1,
+      modified: null,
+    });
+    const dragEnd = new Event('dragend', { bubbles: true });
+    Object.defineProperty(dragEnd, 'dataTransfer', { value: transfer });
+    await act(async () => {
+      handles[0]!.dispatchEvent(dragEnd);
+    });
+    expect(catalogFileForDragToken(token)).toBeNull();
+  });
+
+  it('opens an internal PDF as its own tab without changing the saved extension preference or note storage', async () => {
+    setPreferences({ fileOpenPreferences: { pdf: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-pdf-vault', name: 'PDF vault' }),
+      listFilesPage: async () => page(64, [entry('Manuals/Review.pdf')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const sourceTabId = getTabs().active;
+    const storedFilesBefore = await session!.listVaultFiles();
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    const tabs = getTabs();
+    const activeTab = tabs.tabs.find((tab) => tab.id === tabs.active);
+    expect(tabs.tabs).toHaveLength(tabsBefore + 1);
+    expect(parseRoute(activeTab?.hash ?? '')).toEqual({
+      name: 'pdf',
+      path: 'Manuals/Review.pdf',
+      vaultId: 'catalog-pdf-vault',
+      originTabId: sourceTabId,
+    });
+    expect(getPreferences().fileOpenPreferences.pdf).toEqual({ mode: 'internal' });
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('opens internal audio and video in media tabs without reading or changing note storage', async () => {
+    setPreferences({ fileOpenPreferences: { webm: { mode: 'internal' }, wav: { mode: 'internal' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-media-vault', name: 'Media vault' }),
+      listFilesPage: async () => page(67, [entry('Media/Review.webm'), entry('Media/Voice.WAV')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const sourceTabId = getTabs().active;
+    const { closeTab } = await import('../tabs');
+    const storedFilesBefore = await session!.listVaultFiles();
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    const rows = [...view.container.querySelectorAll<HTMLElement>('[data-testid="vault-catalog-entry"]')];
+    for (const [index, expectedPath] of ['Media/Review.webm', 'Media/Voice.WAV'].entries()) {
+      await act(async () => {
+        rows
+          .find((row) => row.dataset.filePath === expectedPath)!
+          .querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!
+          .click();
+        await Promise.resolve();
+      });
+      const tabs = getTabs();
+      const activeTab = tabs.tabs.find((tab) => tab.id === tabs.active);
+      expect(activeTab).toBeDefined();
+      expect(parseRoute(activeTab?.hash ?? '')).toMatchObject({
+        name: 'media',
+        path: expectedPath,
+        vaultId: 'catalog-media-vault',
+        originTabId: sourceTabId,
+      });
+      if (index === 0 && activeTab) {
+        await act(async () => closeTab(activeTab.id));
+      }
+    }
+
+    expect(getTabs().tabs.length).toBe(tabsBefore + 1);
+    expect(actOnFile).not.toHaveBeenCalled();
+    expect(getPreferences().fileOpenPreferences).toMatchObject({
+      webm: { mode: 'internal' },
+      wav: { mode: 'internal' },
+    });
+    expect(await session!.listVaultFiles()).toEqual(storedFilesBefore);
+  });
+
+  it('keeps PDF system opening routed through the selected file action', async () => {
+    setPreferences({ fileOpenPreferences: { pdf: { mode: 'system' } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-pdf-system', name: 'PDF vault' }),
+      listFilesPage: async () => page(65, [entry('Manuals/System.pdf')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).toHaveBeenCalledWith('Manuals/System.pdf', 65, 'open', undefined);
+    expect(getTabs().tabs).toHaveLength(tabsBefore);
+    expect(getPreferences().fileOpenPreferences.pdf).toEqual({ mode: 'system' });
+  });
+
+  it('shows an invalid image path in the catalog instead of silently navigating home', async () => {
+    setPreferences({ fileOpenPreferences: { png: { mode: 'internal' } } });
+    const path = `Media/${'x'.repeat(4096)}.png`;
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-image-too-long', name: 'Image vault' }),
+      listFilesPage: async () => page(63, [entry(path)]),
+      actOnFile: vi.fn(async (_path: string, generation: number) => ({
+        generation,
+        status: 'opened' as const,
+      })),
+    };
+    const tabsBefore = getTabs();
+    const activeBefore = tabsBefore.tabs.find((tab) => tab.id === tabsBefore.active)?.hash;
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    const status = view.container.querySelector('[data-testid="vault-catalog-file-action-status"]');
+    expect(status?.getAttribute('data-action-status')).toBe('invalidResource');
+    expect(status?.textContent).toContain(t('vaultCatalog.invalidImagePath'));
+    expect(getTabs().tabs).toHaveLength(tabsBefore.tabs.length);
+    expect(getTabs().tabs.find((tab) => tab.id === getTabs().active)?.hash).toBe(activeBefore);
+    expect(vault.actOnFile).not.toHaveBeenCalled();
+  });
+
+  it('preserves a saved application route for images instead of forcing the internal viewer', async () => {
+    const applicationId = 'OpenWith.ImageEditor';
+    setPreferences({ fileOpenPreferences: { png: { mode: 'application', applicationId } } });
+    const actOnFile = vi.fn(async (_path: string, generation: number) => ({
+      generation,
+      status: 'opened' as const,
+    }));
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-image-app', name: 'Image vault' }),
+      listFilesPage: async () => page(62, [entry('Media/Photo.png')]),
+      actOnFile,
+    };
+    const tabsBefore = getTabs().tabs.length;
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(actOnFile).toHaveBeenCalledWith('Media/Photo.png', 62, 'open', applicationId);
+    expect(getTabs().tabs).toHaveLength(tabsBefore);
+    expect(getPreferences().fileOpenPreferences.png).toEqual({ mode: 'application', applicationId });
+  });
+
+  it('keeps session-unavailable feedback for a system open route', async () => {
+    setPreferences({ fileOpenPreferences: { docx: { mode: 'system' } } });
+    const vault: VaultCatalogBridge = {
+      identity: async () => ({ id: 'catalog-vault-system-unavailable', name: 'Test vault' }),
+      listFilesPage: async () => page(60, [entry('Media/Manual.DOCX')]),
+      actOnFile: async (_path, generation) => ({ generation, status: 'unavailable' }),
+    };
+    const view = mount();
+    mounts.push(view);
+    await view.render(vault);
+
+    await act(async () => {
+      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
+      await Promise.resolve();
+    });
+
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.textContent,
+    ).toContain(t('vaultCatalog.actionUnavailable'));
   });
 
   it('refreshes the active identity after a stale file action', async () => {
@@ -392,17 +825,23 @@ describe('integrated vault catalog view', () => {
       view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-open-file"]')!.click();
       await Promise.resolve();
     });
-    expect(view.container.querySelector('[data-testid="vault-catalog-file-action-status"]')?.getAttribute('data-action-status'))
-      .toBe('stale');
+    expect(
+      view.container
+        .querySelector('[data-testid="vault-catalog-file-action-status"]')
+        ?.getAttribute('data-action-status'),
+    ).toBe('stale');
 
     await act(async () => {
-      view.container.querySelector<HTMLButtonElement>('[data-testid="vault-catalog-refresh-file-action"]')!.click();
+      view.container
+        .querySelector<HTMLButtonElement>('[data-testid="vault-catalog-refresh-file-action"]')!
+        .click();
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(identity).toHaveBeenCalledTimes(2);
-    expect(view.container.querySelector('[data-testid="vault-catalog-entry"]')?.getAttribute('data-file-path'))
-      .toBe('Current.psd');
+    expect(
+      view.container.querySelector('[data-testid="vault-catalog-entry"]')?.getAttribute('data-file-path'),
+    ).toBe('Current.psd');
   });
 });

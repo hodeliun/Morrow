@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from 'react';
-import type { PageId } from '../core/model';
+import type { HexColor, PageId } from '../core/model';
+import type { StoredFile } from '../storage/repository';
+import type { WorkspaceSession } from '../storage/session';
+import type { InternalFileViewer } from './platform/fileOpening';
 
 export type SettingsSection =
   'general' | 'language' | 'appearance' | 'assistant' | 'sync' | 'vault' | 'plugins' | 'about';
@@ -13,6 +16,14 @@ export type Dialog =
   | { kind: 'icon'; pageId: PageId }
   | { kind: 'noteStyle'; pageId: PageId }
   | { kind: 'defaultNoteStyle' }
+  | { kind: 'noteStyleBatch' }
+  | {
+      kind: 'hexColor';
+      title: string;
+      value: string;
+      onSave: (color: HexColor) => void;
+      onCancel?: () => void;
+    }
   // an emoji for something other than a page, such as a callout
   | { kind: 'emoji'; title: string; current: string | null; onPick: (icon: string | null) => void }
   // edit a formula or markdown kept as written, with a live preview for formulas
@@ -37,16 +48,27 @@ export type Dialog =
   | { kind: 'encrypt'; pageId: PageId }
   | { kind: 'pair' }
   | { kind: 'capture' }
-  | { kind: 'sessionManager' };
+  | { kind: 'sessionManager' }
+  | {
+      kind: 'filePreview';
+      file: StoredFile;
+      session: WorkspaceSession;
+      workspaceGeneration: number;
+      viewer: InternalFileViewer;
+    };
 
 // a question asked before something that can't be undone. it opens over whatever dialog is showing, such
 // as settings, which is still there once it is answered
 export interface Confirm {
   title: string;
   body: string;
+  details?: string[];
   confirmLabel: string;
   danger?: boolean;
-  onConfirm: () => void;
+  /** Return false to keep this confirmation open and skip its action. */
+  onAccept?: () => boolean;
+  onConfirm: () => void | Promise<void>;
+  onCancel?: () => void;
 }
 
 export interface Toast {
@@ -60,6 +82,8 @@ export interface UiState {
   palette: boolean;
   // the palette was opened to choose the page for the new side of a split
   paletteForSide: boolean;
+  // the palette was opened to move an existing tab into this empty pane
+  paletteTargetPane: string | null;
   dialog: Dialog | null;
   confirm: Confirm | null;
   toasts: Toast[];
@@ -78,6 +102,7 @@ export interface UiState {
 let state: UiState = {
   palette: false,
   paletteForSide: false,
+  paletteTargetPane: null,
   dialog: null,
   confirm: null,
   toasts: [],
@@ -95,23 +120,22 @@ export function getUi(): UiState {
   return state;
 }
 
+export function subscribeUi(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 export function setUi(patch: Partial<UiState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
 }
 
 export function useUi(): UiState {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => state,
-  );
+  return useSyncExternalStore(subscribeUi, () => state);
 }
 
 export function openDialog(dialog: Dialog): void {
-  setUi({ dialog, palette: false });
+  setUi({ dialog, palette: false, paletteForSide: false, paletteTargetPane: null });
 }
 
 export function closeDialog(): void {
@@ -119,7 +143,7 @@ export function closeDialog(): void {
 }
 
 export function confirmAction(options: Confirm): void {
-  setUi({ confirm: options, palette: false });
+  setUi({ confirm: options, palette: false, paletteForSide: false, paletteTargetPane: null });
 }
 
 export function closeConfirm(): void {

@@ -56,7 +56,7 @@ describe('note style dialog', () => {
     }
   });
 
-  it('keeps the preview local until save and applies all five controls to the note', async () => {
+  it('keeps the preview local until save and applies the style and formula background override', async () => {
     const vault = new MemoryVault({ 'Note.md': '# Body\n\nSome text with [[Linked]].\n' });
     const opened = await WorkspaceSession.open(new VaultRepository(vault, newId), { delayMs: 0 });
     if (!opened.ok) throw new Error(opened.error);
@@ -82,6 +82,10 @@ describe('note style dialog', () => {
     const preview = dialog!.querySelector<HTMLElement>('.note-style-preview');
     expect(preview?.className).toContain('font-sans');
     expect(vault.text('Note.md')).toBe(original);
+    const formulaBackground = dialog!.querySelector<HTMLInputElement>('.note-style-toggle input')!;
+    expect(formulaBackground.checked).toBe(true);
+    await act(async () => formulaBackground.click());
+    expect(preview?.getAttribute('data-formula-result-background')).toBe('false');
 
     const selects = dialog!.querySelectorAll<HTMLSelectElement>('select');
     const selectValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
@@ -115,6 +119,7 @@ describe('note style dialog', () => {
       lineHeight: 1.9,
       blockSpacing: 15,
       width: 'wide',
+      formulaResultBackground: false,
     });
     expect(vault.text('Note.md')).toContain('morrowNoteStyle:');
     expect(document.body.querySelector('.note-style-dialog')).toBeNull();

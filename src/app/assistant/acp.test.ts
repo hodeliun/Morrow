@@ -22,6 +22,7 @@ function makePage(id: string, title: string, content: DocNode[], aliases?: strin
       title,
       icon: null,
       cover: null,
+      coverPosition: 50,
       kind: 'page',
       dailyDate: null,
       order: 0,

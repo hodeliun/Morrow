@@ -111,6 +111,22 @@ export const COLORS = [
 ] as const;
 export type ColorName = (typeof COLORS)[number];
 
+/** A six-digit HEX color accepted by the editor's inline and block color controls. */
+export type HexColor = `#${string}`;
+export type EditorColorValue = ColorName | HexColor;
+
+export function validHexColor(value: unknown): HexColor | null {
+  return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? (value.toLowerCase() as HexColor) : null;
+}
+
+export function validEditorColor(value: unknown): EditorColorValue | null {
+  if (COLORS.includes(value as ColorName)) return value as ColorName;
+  return validHexColor(value);
+}
+
+/** A palette colour or an opaque six-digit colour used by conditional formatting. */
+export type ColorValue = ColorName | string;
+
 export interface SelectOption {
   id: string;
   name: string;
@@ -150,6 +166,8 @@ export interface PropDef {
   // manual values are the default; defaults are materialized once when a row is created
   fillMode?: 'manual' | 'default' | 'calculated';
   defaultValue?: PropValue;
+  /** Stable row identities for relation defaults; cells still store current unique display titles. */
+  defaultRelationRowIds?: PageId[];
   /** A numeric default assigned monotonically as rows are created, independent of format.step. */
   defaultSequence?: { start: number; increment: number };
   /** Persisted high-water mark so deletes, undo and restores never reuse assigned values. */
@@ -196,6 +214,79 @@ export interface PropDef {
   notifyWhen?: string;
 }
 
+const CALCULATED_SCALAR_TYPES: ReadonlySet<PropType> = new Set([
+  'text',
+  'richText',
+  'number',
+  'select',
+  'date',
+  'datetime',
+  'duration',
+  'checkbox',
+  'url',
+  'email',
+  'phone',
+]);
+
+/** Whether a scalar property type can keep its identity while its value is calculated. */
+export function isCalculatedScalarType(type: PropType): boolean {
+  return CALCULATED_SCALAR_TYPES.has(type);
+}
+
+/** Whether the property's schema can retain an inactive or active formula expression. */
+export function canStoreFormulaForProperty(property: Pick<PropDef, 'type'>): boolean {
+  return property.type === 'formula' || property.type === 'relation' || isCalculatedScalarType(property.type);
+}
+
+/** Whether a property computes a value rather than reading one from a row. */
+export function isCalculatedProperty(property: Pick<PropDef, 'type' | 'fillMode'>): boolean {
+  return (
+    property.type === 'formula' ||
+    (property.fillMode === 'calculated' &&
+      (property.type === 'relation' || isCalculatedScalarType(property.type)))
+  );
+}
+
+export type NamedControlType =
+  | 'text'
+  | 'number'
+  | 'slider'
+  | 'scale'
+  | 'progress'
+  | 'checkbox'
+  | 'date'
+  | 'dateRange'
+  | 'select'
+  | 'multiSelect'
+  | 'relation';
+
+export type NamedControlValue = string | number | boolean | string[] | null;
+
+/** Numeric and display settings supported by named controls. */
+export interface NamedControlFormat {
+  min?: number;
+  max?: number;
+  step?: number;
+  scaleIcon?: 'star' | 'number';
+  color?: ColorName;
+  showValue?: boolean;
+}
+
+/** A page-scoped input referenced by an inline Markdown marker. */
+export interface NamedControlDef {
+  id: string;
+  name: string;
+  type: NamedControlType;
+  /** Choice identities for select controls; the empty T23 field stays valid for scalar controls. */
+  options?: SelectOption[];
+  textFormat?: 'plain' | 'email';
+  format?: NamedControlFormat;
+  /** Relation target and cardinality; values contain row page IDs, never display titles. */
+  relation?: { targetDatabaseId: PageId | null; multiple: boolean };
+  value: NamedControlValue;
+  defaultValue: NamedControlValue;
+}
+
 export interface FormulaBindingSpan {
   start: number;
   end: number;
@@ -219,6 +310,54 @@ export interface FilterRule {
   op: FilterOp;
   value: PropValue;
 }
+
+/** A view-local style applied when a simple filter or row formula matches. */
+export interface ConditionalFormatRule extends FilterRule {
+  scope: 'row' | 'cell';
+  /** A named control can supply the comparison value for a simple rule. */
+  controlRef?: { pageId: PageId; controlId: string };
+  /** Legacy `color` is the background field. */
+  color?: ColorValue;
+  textColor?: ColorValue;
+  bold?: boolean;
+  italic?: boolean;
+  mode?: 'simple' | 'formula';
+  formula?: string;
+  formulaBindings?: FormulaReferenceBinding[];
+}
+
+/** A future or malformed stored rule that must survive unrelated view edits. */
+export interface UnsupportedConditionalFormat {
+  index: number;
+  raw: unknown;
+  reason: string;
+  wholeList?: boolean;
+  beforeRuleId?: string;
+  afterRuleId?: string;
+}
+
+/** Shared fields for a named, guarded table action. */
+interface DatabaseActionBase {
+  id: string;
+  name: string;
+  /** The button is disabled when this declarative row filter matches the selected source row. */
+  disabledWhen?: { prop: string; op: 'checked' | 'unchecked'; value: null };
+}
+
+/** A table button that creates one empty row. */
+export interface DatabaseCreateRowActionDef extends DatabaseActionBase {
+  type: 'createRow';
+}
+
+/** A table button that distributes one currency value into bounded rows. */
+export interface DatabaseDistributeCurrencyActionDef extends DatabaseActionBase {
+  type: 'distributeCurrency';
+  totalProp: string;
+  countProp: string;
+  amountProp: string;
+}
+
+export type DatabaseActionDef = DatabaseCreateRowActionDef | DatabaseDistributeCurrencyActionDef;
 
 export interface SortRule {
   // a property id, or title, created or updated
@@ -264,6 +403,47 @@ export const WIDGET_KINDS: readonly WidgetKind[] = [
 
 export type RowHeight = 'compact' | 'normal' | 'tall';
 
+export const FOOTER_CALCULATIONS = [
+  'countAll',
+  'countValues',
+  'countUnique',
+  'countEmpty',
+  'countNonEmpty',
+  'percentEmpty',
+  'percentNonEmpty',
+  'sum',
+  'average',
+  'median',
+  'min',
+  'max',
+  'range',
+  'checked',
+  'unchecked',
+  'percentChecked',
+  'percentUnchecked',
+] as const;
+export type FooterCalculation = (typeof FOOTER_CALCULATIONS)[number];
+
+export const SUMMARY_OPERATIONS = [
+  'sum',
+  'average',
+  'median',
+  'min',
+  'max',
+  'range',
+  'count',
+  'countValues',
+  'countUnique',
+  'countEmpty',
+  'countNotEmpty',
+  'percentEmpty',
+  'percentNotEmpty',
+  'checked',
+  'unchecked',
+  'percentChecked',
+] as const;
+export type SummaryOperation = (typeof SUMMARY_OPERATIONS)[number];
+
 export interface ViewDef {
   id: string;
   name: string;
@@ -279,6 +459,8 @@ export interface ViewDef {
   widths?: Record<string, number>;
   // the order of the table's columns by property id, title among them, missing keeps the database's order
   columns?: string[];
+  // the published fork's view-local column order wire key; kept separately for lossless roundtrips
+  order?: string[];
   // the groups rows are split into by groupBy: their order, the ones left out and the ones folded, by key,
   // and whether groups with no rows show
   groupOrder?: string[];
@@ -289,17 +471,27 @@ export interface ViewDef {
   limit?: number;
   // how many of a table's first columns stay in place while it scrolls sideways
   frozen?: number;
+  // the published fork's frozen-column anchor wire key; kept separately for lossless roundtrips
+  frozenThrough?: string;
   // row height density for table views, missing means 'normal'
   rowHeight?: RowHeight;
   // quick search query active for this view, missing when empty
   search?: string;
+  // one footer calculation per visible column, scoped to this view
+  footerCalculations?: Record<string, FooterCalculation>;
+  // summary operations from the published fork wire format; kept separately for lossless roundtrips
+  summaries?: Record<string, SummaryOperation>;
   // the tiles of a dashboard view, in order
   widgets?: Widget[];
+  conditionalFormats?: ConditionalFormatRule[];
+  unsupportedConditionalFormats?: UnsupportedConditionalFormat[];
 }
 
 export interface DatabaseDef {
   properties: PropDef[];
   views: ViewDef[];
+  /** Explicit buttons that can run guarded table operations. */
+  actions?: DatabaseActionDef[];
   // Inferred from the top-level Polaris Dados v1 opt-in marker; never emitted inside database YAML.
   legacyFormulaDialect?: 'polaris-dados-v1';
   // optional custom header label for the virtual title column, omitted when default
@@ -332,6 +524,7 @@ export interface PageMeta {
   dailyDate: string | null;
   lastOpenedAt: number | null;
   tags: string[];
+  controls?: NamedControlDef[];
   // values for the properties of the database this page is a row of, keyed by property id
   properties: Record<string, PropValue>;
   // frontmatter keys morrow gives no meaning to, such as obsidian properties, shown and edited as they are
@@ -339,11 +532,24 @@ export interface PageMeta {
   database: DatabaseDef | null;
   // a gradient such as gradient-3, or the path of an image in the vault
   cover: string | null;
+  // vertical image focus from 0 (top) to 100 (bottom), stored as morrowCoverPosition
+  coverPosition: number;
   // the page file is encrypted with a password, its content is only in memory while it is unlocked
   encrypted: boolean;
+  /** Legacy T29 per-page choice. Missing/null means the published default: background on. */
+  calculatedResultBackground?: boolean;
 }
 
 export const COVER_GRADIENTS = 12;
+export const DEFAULT_COVER_POSITION = 50;
+
+export function validCoverPosition(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+export function normalizeCoverPosition(value: unknown): number {
+  return validCoverPosition(value) ? Math.round(value) : DEFAULT_COVER_POSITION;
+}
 
 export function validCover(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -406,6 +612,8 @@ export const KNOWN_NODE_TYPES = new Set([
   'column',
   'tableOfContents',
   'dateMention',
+  'namedControl',
+  'calculatedResult',
   'webEmbed',
   'bookmark',
   'linkMention',
@@ -555,10 +763,12 @@ export function newPageMeta(fields: Pick<PageMeta, 'id' | 'parentId'> & Partial<
     dailyDate: null,
     lastOpenedAt: null,
     tags: [],
+    controls: [],
     properties: {},
     extra: {},
     database: null,
     cover: null,
+    coverPosition: DEFAULT_COVER_POSITION,
     encrypted: false,
     ...fields,
   };

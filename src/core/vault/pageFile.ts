@@ -10,23 +10,30 @@ import {
 import { validateVaultFilePath } from '../vaultFiles';
 import { MAX_RICH_CELL_LENGTH } from '../richCell';
 import { isRecord } from '../doc';
+import { validPageIcon } from '../icons';
 import { normalizeDatabase } from '../migrations';
+import { serializeConditionalFormats } from '../conditionalFormats';
+import { normalizeNamedControls } from '../controls';
 import {
   COLORS,
   displayTitle,
   DURATION_UNITS,
+  canStoreFormulaForProperty,
   isValidCurrencyCode,
   isValidLocaleTag,
   isValidTimeZone,
   MAX_ICON_LENGTH,
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
+  DEFAULT_COVER_POSITION,
+  normalizeCoverPosition,
   validCover,
 } from '../model';
 import type {
   DatabaseDef,
   PageKind,
   PageMeta,
+  NamedControlDef,
   PropDef,
   PropValue,
   SelectOption,
@@ -44,9 +51,11 @@ import type { NoteStyle } from '../noteStyle';
 
 export { MANAGED_KEYS };
 const FILE_KINDS = new Set<PageKind>(['journal', 'templates', 'database']);
+const RESERVED_MANAGED_PROPERTY_NAMES = new Set([...MANAGED_KEYS].map((key) => key.toLocaleLowerCase()));
 // a database property can not use a name morrow already gives a meaning to
 export function reservedPropertyName(name: string): boolean {
-  return MANAGED_KEYS.has(name.trim()) || name.trim() === 'aliases';
+  const clean = name.trim().toLocaleLowerCase();
+  return RESERVED_MANAGED_PROPERTY_NAMES.has(clean) || clean === 'aliases';
 }
 
 export interface PageSource {
@@ -66,8 +75,11 @@ export interface ReadPage {
   title: string | null;
   icon: string | null;
   cover: string | null;
+  calculatedResultBackground: boolean | null;
+  coverPosition: number;
   kind: PageKind | null;
   tags: string[];
+  controls: NamedControlDef[];
   database: DatabaseDef | null;
   // every frontmatter value, property values are mapped once the parent database is known
   data: Record<string, unknown>;
@@ -85,12 +97,19 @@ export function readPageText(text: string): ReadPage {
     typeof data.title === 'string' && data.title.trim()
       ? data.title.replace(/[\r\n\t]+/g, ' ').slice(0, MAX_TITLE_LENGTH)
       : null;
-  const icon =
-    typeof data.icon === 'string' && data.icon && [...data.icon].length <= MAX_ICON_LENGTH ? data.icon : null;
+  const icon = typeof data.icon === 'string' && data.icon && validPageIcon(data.icon) ? data.icon : null;
+  const cover = validCover(data.cover);
   const kind = FILE_KINDS.has(data.kind as PageKind) ? (data.kind as PageKind) : null;
+  const hasCalculatedResultBackground = Object.hasOwn(data, 'morrowCalculatedResultBackground');
+  const rawCalculatedResultBackground = data.morrowCalculatedResultBackground;
+  const calculatedResultBackgroundProblem =
+    hasCalculatedResultBackground && typeof rawCalculatedResultBackground !== 'boolean'
+      ? 'Calculated result background metadata is invalid. The file was left read only.'
+      : null;
   const extra: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) if (!MANAGED_KEYS.has(key)) extra[key] = value;
   const database = kind === 'database' ? normalizeDatabase(data.database) : null;
+  const controls = normalizeNamedControls(data.morrowControls);
   if (
     database &&
     isRecord(data.polarisDados) &&
@@ -108,9 +127,16 @@ export function readPageText(text: string): ReadPage {
   return {
     title,
     icon,
-    cover: validCover(data.cover),
+    calculatedResultBackground:
+      typeof rawCalculatedResultBackground === 'boolean' ? rawCalculatedResultBackground : null,
+    cover,
+    coverPosition:
+      cover && !cover.startsWith('gradient-')
+        ? normalizeCoverPosition(data.morrowCoverPosition)
+        : DEFAULT_COVER_POSITION,
     kind,
     tags: readTags(data.tags ?? data.tag),
+    controls: controls ?? [],
     database,
     data,
     extra,
@@ -123,7 +149,11 @@ export function readPageText(text: string): ReadPage {
       aliases,
     },
     body: split.body,
-    error: split.error,
+    error:
+      split.error ??
+      (controls === null
+        ? 'Named control metadata is invalid.'
+        : calculatedResultBackgroundProblem),
   };
 }
 
@@ -143,6 +173,17 @@ export function managedFrontmatter(
   if (title !== impliedTitle(fileBase, page.dailyDate)) out.set('title', title);
   if (page.icon && page.kind !== 'canvas') out.set('icon', page.icon);
   if (page.cover && page.kind !== 'canvas') out.set('cover', page.cover);
+  if (typeof page.calculatedResultBackground === 'boolean' && page.kind !== 'canvas')
+    out.set('morrowCalculatedResultBackground', page.calculatedResultBackground);
+  if (
+    page.cover &&
+    !page.cover.startsWith('gradient-') &&
+    page.kind !== 'canvas' &&
+    page.coverPosition !== DEFAULT_COVER_POSITION
+  )
+    out.set('morrowCoverPosition', page.coverPosition);
+  const controls = page.controls ?? [];
+  if (controls.length > 0 && page.kind !== 'canvas') out.set('morrowControls', controls);
   if (FILE_KINDS.has(page.kind)) out.set('kind', page.kind);
   if (page.tags.length > 0) out.set('tags', [...page.tags]);
   for (const prop of parentDatabase?.properties ?? []) {
@@ -200,7 +241,16 @@ function preserveEquivalentManagedValues(
     },
     { keys: ['icon'], same: sameValue(original.icon, managed.get('icon') ?? null) },
     { keys: ['cover'], same: sameValue(original.cover, validCover(managed.get('cover'))) },
+    {
+      keys: ['morrowCoverPosition'],
+      same:
+        sameValue(original.cover, validCover(managed.get('cover'))) &&
+        (original.cover === null || original.cover.startsWith('gradient-')
+          ? true
+          : sameValue(original.coverPosition, normalizeCoverPosition(managed.get('morrowCoverPosition')))),
+    },
     { keys: ['kind'], same: sameValue(original.kind, managed.get('kind') ?? null) },
+    { keys: ['morrowControls'], same: sameValue(original.controls ?? [], managed.get('morrowControls') ?? []) },
     {
       keys: ['tag', 'tags'],
       same: sameValue(original.tags, readTags(managed.get('tags') ?? managed.get('tag'))),
@@ -572,6 +622,9 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         type: prop.type,
         ...(prop.fillMode ? { fillMode: prop.fillMode } : {}),
         ...(prop.defaultValue !== undefined ? { defaultValue: prop.defaultValue } : {}),
+        ...(prop.defaultRelationRowIds !== undefined
+          ? { defaultRelationRowIds: [...prop.defaultRelationRowIds] }
+          : {}),
         ...(prop.defaultSequence ? { defaultSequence: { ...prop.defaultSequence } } : {}),
         ...(prop.sequenceNext !== undefined && Number.isFinite(prop.sequenceNext)
           ? { sequenceNext: prop.sequenceNext }
@@ -583,8 +636,8 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
         ...(icon && !/[\r\n\t]/.test(icon) && [...icon].length <= MAX_ICON_LENGTH ? { icon } : {}),
         ...(description ? { description } : {}),
         ...(prop.options.length ? { options: prop.options.map((option) => ({ ...option })) } : {}),
-        ...(prop.type === 'formula' && prop.formula ? { formula: prop.formula } : {}),
-        ...(prop.type === 'formula' && prop.formulaBindings?.length
+        ...(canStoreFormulaForProperty(prop) && prop.formula !== undefined ? { formula: prop.formula } : {}),
+        ...(canStoreFormulaForProperty(prop) && prop.formulaBindings?.length
           ? { formulaBindings: prop.formulaBindings.map((binding) => ({ ...binding })) }
           : {}),
         ...(prop.type === 'formula' && prop.formulaResultType
@@ -623,16 +676,47 @@ function databaseToYaml(database: DatabaseDef): Record<string, unknown> {
       ...(view.hidden.length ? { hidden: [...view.hidden] } : {}),
       ...(view.widths && Object.keys(view.widths).length ? { widths: { ...view.widths } } : {}),
       ...(view.columns?.length ? { columns: [...view.columns] } : {}),
+      ...(view.order !== undefined ? { order: [...view.order] } : {}),
       ...(view.groupOrder?.length ? { groupOrder: [...view.groupOrder] } : {}),
       ...(view.hiddenGroups?.length ? { hiddenGroups: [...view.hiddenGroups] } : {}),
       ...(view.collapsedGroups?.length ? { collapsedGroups: [...view.collapsedGroups] } : {}),
       ...(view.hideEmptyGroups ? { hideEmptyGroups: true } : {}),
       ...(view.limit !== undefined ? { limit: view.limit } : {}),
       ...(view.frozen ? { frozen: view.frozen } : {}),
+      ...(view.frozenThrough !== undefined ? { frozenThrough: view.frozenThrough } : {}),
       ...(view.rowHeight === 'compact' || view.rowHeight === 'tall' ? { rowHeight: view.rowHeight } : {}),
       ...(view.search?.trim() ? { search: view.search } : {}),
+      ...(view.footerCalculations && Object.keys(view.footerCalculations).length
+        ? { footerCalculations: { ...view.footerCalculations } }
+        : {}),
+      ...(view.summaries !== undefined ? { summaries: { ...view.summaries } } : {}),
       ...(view.widgets ? { widgets: view.widgets.map((widget) => ({ ...widget })) } : {}),
+      ...(view.conditionalFormats?.length || view.unsupportedConditionalFormats?.length
+        ? {
+            conditionalFormats: serializeConditionalFormats(
+              view.conditionalFormats,
+              view.unsupportedConditionalFormats,
+            ),
+          }
+        : {}),
     })),
+    ...(database.actions?.length
+      ? {
+          actions: database.actions.map((action) => ({
+            id: action.id,
+            name: action.name,
+            type: action.type,
+            ...(action.disabledWhen ? { disabledWhen: { ...action.disabledWhen } } : {}),
+            ...(action.type === 'distributeCurrency'
+              ? {
+                  totalProp: action.totalProp,
+                  countProp: action.countProp,
+                  amountProp: action.amountProp,
+                }
+              : {}),
+          })),
+        }
+      : {}),
     ...(database.automations?.length
       ? {
           automations: database.automations.map((automation) => ({

@@ -49,6 +49,7 @@ import type { PageId } from '../core/model';
 import { isEffectivelyTrashed } from '../core/tree';
 import {
   createPage,
+  createPageAsync,
   createTemplatesPage,
   duplicatePage,
   exportAllMarkdown,
@@ -82,6 +83,7 @@ import { getPreferences, resolvedTheme, setPreferences } from './platform/prefer
 import { activeRoute, navigate } from './router';
 import { pluginActions } from './plugins/registry';
 import { openBuiltinLinkedViewPicker } from './dados/builtinDados';
+import { webTabIdFromHash } from './routeIds';
 import { getUi, openDialog, setUi, toast } from './ui';
 import { t } from './i18n';
 import { getState } from './workspace';
@@ -146,7 +148,10 @@ export const ACTIONS: Action[] = [
     group: 'View',
     icon: Plus,
     keywords: 'tabs split',
-    run: () => openTab(activeHash()),
+    run: () => {
+      if (webTabIdFromHash(activeHash())) toast(t('browserTab.duplicateSplitUnsupported'));
+      else openTab(activeHash());
+    },
   },
   {
     id: 'tab.reopen',
@@ -192,8 +197,12 @@ export const ACTIONS: Action[] = [
     keywords: 'split pane side by side two pages columns',
     // the new side starts on the same page, with the search open to pick another one for it
     run: () => {
+      if (webTabIdFromHash(activeHash())) {
+        toast(t('browserTab.duplicateSplitUnsupported'));
+        return;
+      }
       openSide();
-      setUi({ palette: true, paletteForSide: true });
+      setUi({ palette: true, paletteForSide: true, paletteTargetPane: null });
     },
   },
   {
@@ -231,7 +240,7 @@ export const ACTIONS: Action[] = [
     shortcut: 'Alt+Shift+N',
     keywords: 'child nested',
     enabled: onLivePage,
-    run: ({ pageId }) => pageId && createPage({ parentId: pageId }),
+    run: ({ pageId }) => pageId && void createPageAsync({ parentId: pageId }),
   },
   {
     id: 'page.newDatabase',
@@ -344,7 +353,7 @@ export const ACTIONS: Action[] = [
     icon: Search,
     shortcut: 'Mod+K',
     keywords: 'find palette',
-    run: () => setUi({ palette: !getUi().palette }),
+    run: () => setUi({ palette: !getUi().palette, paletteForSide: false, paletteTargetPane: null }),
   },
   {
     id: 'search.all',

@@ -4,7 +4,7 @@ import { EditorState, TextSelection } from '@tiptap/pm/state';
 import type { Fragment, Node as ProseNode, Slice } from '@tiptap/pm/model';
 import { EditorContent } from '@tiptap/react';
 import katex from 'katex';
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { docToMarkdown } from '../../core/markdown/serialize';
@@ -25,16 +25,33 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { dateLocale, t } from '../i18n';
 import { addReminder, remindersFor, removeReminders } from '../reminders';
-import { toast } from '../ui';
+import { getUi, subscribeUi, toast } from '../ui';
 import { Popover } from '../components/Popover';
 import { createPage, openToday } from '../operations';
 import { navigate, openPage } from '../router';
-import { consumeStartupLaunchPosition, startupReadingFocusAllowed, targetPane, usePane } from '../tabs';
+import {
+  consumeStartupLaunchPosition,
+  startupReadingFocusAllowed,
+  subscribeTabs,
+  tabIdForPane,
+  targetPane,
+  usePane,
+} from '../tabs';
 import { canFocusLaunchPosition } from '../readingFocus';
-import { getSession, getState } from '../workspace';
+import {
+  getSession,
+  getState,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+} from '../workspace';
+import type { WorkspaceSession } from '../../storage/session';
 import type { BlockMenuRequest } from './BlockHandle';
-import { focusedEditor, setFocusedEditor } from './commits';
-import { registerPageEditorCoordinator } from './pageEditorCoordination';
+import { registerUndoEditor, setFocusedEditor } from './commits';
+import {
+  isPageEditorInsertionPeerCurrent,
+  pageEditorInsertionPeerFor,
+  registerPageEditorCoordinator,
+} from './pageEditorCoordination';
 import type { PageEditorCoordinator } from './pageEditorCoordination';
 import { revealAt } from './Blocks';
 import { pageIdFromHref } from '../../core/links';
@@ -48,6 +65,7 @@ import {
   openHref,
   TableMenu,
 } from './EditorMenus';
+import type { BlockMenuOwner } from './EditorMenus';
 import { FindBar } from './FindBar';
 import { createExtensions } from './extensions';
 import { anchorSlice, isBlockAnchor } from '../../core/anchors';
@@ -357,6 +375,10 @@ export function opensAtPlace(editor: Editor): boolean {
   return openedAtPlace.has(editor);
 }
 
+export function consumeOpenedAtPlace(editor: Editor): boolean {
+  return openedAtPlace.delete(editor);
+}
+
 // scrolls a block to the middle of the page and keeps it there for a moment, as pictures and embeds above it
 // load and push it down. scrolling, a click or a key lets go at once
 function holdInView(dom: HTMLElement): void {
@@ -383,19 +405,169 @@ function holdInView(dom: HTMLElement): void {
 }
 
 export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onDirty, onReady }: Props) {
+  const pane = usePane();
   const [editor, setEditor] = useState<Editor | null>(null);
   const [blockMenu, setBlockMenu] = useState<BlockMenuRequest | null>(null);
+  const [blockMenuOwner, setBlockMenuOwner] = useState<BlockMenuOwner | null>(null);
+  const blockMenuRef = useRef<BlockMenuRequest | null>(null);
+  const blockMenuOwnerRef = useRef<BlockMenuOwner | null>(null);
+  const editorOwnerRef = useRef<{
+    editor: Editor;
+    pageId: Props['pageId'];
+    session: WorkspaceSession;
+    generation: number;
+    mutationFenceGeneration: number;
+  } | null>(null);
+  const paneRef = useRef(pane);
+  useLayoutEffect(() => {
+    paneRef.current = pane;
+    blockMenuRef.current = blockMenu;
+    blockMenuOwnerRef.current = blockMenuOwner;
+  }, [blockMenu, blockMenuOwner, pane]);
+
+  const originIsCurrent = useCallback((owner: BlockMenuOwner): boolean => {
+    if (owner.editor.isDestroyed) return false;
+    if (
+      owner.session.isClosed ||
+      owner.session.isMutationFenced ||
+      !isCurrentWorkspaceSession(owner.session, owner.generation) ||
+      !owner.editor.isEditable ||
+      !isPageEditorInsertionPeerCurrent(owner.editor, owner.peer)
+    )
+      return false;
+    if (getUi().dialog || getUi().confirm || getUi().palette) return false;
+    const currentEditorOwner = editorOwnerRef.current;
+    if (
+      currentEditorOwner?.editor !== owner.editor ||
+      currentEditorOwner.pageId !== owner.pageId ||
+      currentEditorOwner.session !== owner.session ||
+      currentEditorOwner.generation !== owner.generation ||
+      currentEditorOwner.mutationFenceGeneration !== owner.mutationFenceGeneration ||
+      pageId !== owner.pageId
+    ) {
+      return false;
+    }
+    try {
+      if (!owner.session.pathOf(owner.pageId)) return false;
+    } catch {
+      return false;
+    }
+    const editorDom = owner.editor.view.dom;
+    if (!editorDom.isConnected) return false;
+    const livePane =
+      editorDom.closest<HTMLElement>('[data-pane]')?.dataset.pane ?? paneRef.current;
+    return Boolean(
+        livePane === owner.paneId &&
+        owner.paneId === targetPane() &&
+        owner.tabId === tabIdForPane(owner.paneId),
+    );
+  }, [pageId]);
+
+  const closeBlockMenu = useCallback((
+    owner: BlockMenuOwner | null = blockMenuOwnerRef.current,
+    restoreFocus = false,
+    invalidateOwner = false,
+  ) => {
+    if (owner && blockMenuOwnerRef.current !== owner) return;
+    const focusedMenuItem = document.activeElement?.closest<HTMLElement>('[role="menu"]')
+      ? (document.activeElement as HTMLElement)
+      : null;
+    setBlockMenu((current) => (owner ? (current === owner.request ? null : current) : null));
+    setBlockMenuOwner((current) => (owner ? (current === owner ? null : current) : null));
+    if (invalidateOwner && owner && blockMenuOwnerRef.current === owner) {
+      blockMenuRef.current = null;
+      blockMenuOwnerRef.current = null;
+    }
+    if (!restoreFocus || !owner || !focusedMenuItem) return;
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (
+        !originIsCurrent(owner) ||
+        blockMenuOwnerRef.current !== null ||
+        !owner.editor.isEditable ||
+        (active !== document.body && active !== focusedMenuItem) ||
+        document.querySelector('[role="dialog"]')
+      ) {
+        return;
+      }
+      owner.editor.view.focus();
+    });
+  }, [originIsCurrent]);
+
+  const openBlockMenu = useCallback((request: BlockMenuRequest, sourceEditor: Editor | null) => {
+    const currentEditorOwner = editorOwnerRef.current;
+    if (
+      !sourceEditor ||
+      sourceEditor.isDestroyed ||
+      !sourceEditor.view.dom.isConnected ||
+      currentEditorOwner?.editor !== sourceEditor
+    ) {
+      return;
+    }
+    const paneId =
+      sourceEditor.view.dom.closest<HTMLElement>('[data-pane]')?.dataset.pane ?? paneRef.current;
+    const peer = pageEditorInsertionPeerFor(sourceEditor);
+    if (
+      !peer ||
+      peer.session !== currentEditorOwner.session ||
+      peer.pageId !== currentEditorOwner.pageId ||
+      peer.pane !== paneId ||
+      !sourceEditor.isEditable
+    )
+      return;
+    const owner: BlockMenuOwner = {
+      editor: sourceEditor,
+      pageId: currentEditorOwner.pageId,
+      paneId,
+      tabId: tabIdForPane(paneId),
+      session: currentEditorOwner.session,
+      generation: currentEditorOwner.generation,
+      mutationFenceGeneration: currentEditorOwner.mutationFenceGeneration,
+      peer,
+      request,
+      doc: sourceEditor.state.doc,
+      selection: sourceEditor.state.selection,
+    };
+    if (!originIsCurrent(owner)) return;
+    blockMenuRef.current = request;
+    blockMenuOwnerRef.current = owner;
+    setBlockMenu(request);
+    setBlockMenuOwner(owner);
+  }, [originIsCurrent]);
+
+  const isCurrentBlockMenuOwner = useCallback((owner: BlockMenuOwner): boolean =>
+    blockMenuOwnerRef.current === owner &&
+    blockMenuRef.current === owner.request &&
+    originIsCurrent(owner), [originIsCurrent]);
+
+  useLayoutEffect(() => {
+    if (!blockMenuOwner) return;
+    const owner = blockMenuOwner;
+    const closeIfStale = () => {
+      if (blockMenuOwnerRef.current === owner && !originIsCurrent(owner))
+        closeBlockMenu(owner, false, true);
+    };
+    const unsubscribeTabs = subscribeTabs(closeIfStale);
+    const unsubscribeUi = subscribeUi(closeIfStale);
+    closeIfStale();
+    return () => {
+      unsubscribeTabs();
+      unsubscribeUi();
+    };
+  }, [blockMenuOwner, closeBlockMenu, originIsCurrent]);
+
   // the blocks a menu was opened for can be deleted from the keyboard while it is open, then it closes
   useEffect(() => {
-    if (!editor || !blockMenu) return;
+    if (!editor || !blockMenu || !blockMenuOwner) return;
+    const owner = blockMenuOwner;
     const close = ({ transaction }: { transaction: { docChanged: boolean } }) => {
-      if (transaction.docChanged) setBlockMenu(null);
+      if (transaction.docChanged) closeBlockMenu(owner);
     };
     editor.on('transaction', close);
     return () => {
       editor.off('transaction', close);
     };
-  }, [editor, blockMenu]);
+  }, [editor, blockMenu, blockMenuOwner, closeBlockMenu]);
   const [dateMenu, setDateMenu] = useState<{
     date: Date;
     anchor: HTMLElement;
@@ -413,7 +585,6 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
   } | null>(null);
   // the find bar opens with the words picked on the page, n changes so pressing it again refills it
   const [finding, setFinding] = useState<{ text: string; n: number } | null>(null);
-  const pane = usePane();
   const committed = useRef<DocNode>(doc);
   // the editor that already holds its page
   const filled = useRef<Editor | null>(null);
@@ -505,6 +676,9 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
     const instance = new Editor({
       extensions: [
         ...createExtensions({
+          hostPageId: pageId,
+          hostSession: session,
+          hostSessionGeneration: getWorkspaceSessionGeneration(),
           getTitle: titleOf,
           getIcon: (id) => getState().pages[id]?.icon ?? null,
           subscribe: (listener) => getSession().subscribe(listener),
@@ -539,7 +713,7 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           createChild: (kind) => createPage({ parentId: pageId, kind, open: false }),
           openDate: (date) => openToday(date),
           dateMenu: (date, anchor, time) => setDateMenu({ date, anchor, time }),
-          onBlockMenu: setBlockMenu,
+          onBlockMenu: (request) => openBlockMenu(request, instance),
           resolvePage: (title) => pageIdByTitle(getState(), title),
           linkedViewContext: { session, pageId },
         }),
@@ -584,10 +758,10 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
             const node = at && at.inside >= 0 ? view.state.doc.nodeAt(at.inside) : null;
             if (!at || node?.type.name !== 'image') return false;
             event.preventDefault();
-            setBlockMenu({
+            openBlockMenu({
               pos: at.inside,
               rect: new DOMRect(event.clientX, event.clientY, 0, 0),
-            });
+            }, instance);
             return true;
           },
         },
@@ -608,6 +782,18 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
       onUpdate: coordinator.handleUpdate,
     });
 
+    const menuOwner = {
+      editor: instance,
+      pageId,
+      session: getSession(),
+      generation: getWorkspaceSessionGeneration(),
+      mutationFenceGeneration: 0,
+    };
+    const unregisterUndoEditor = registerUndoEditor(instance);
+    editorOwnerRef.current = menuOwner;
+    const unsubscribeMutationFence = menuOwner.session.subscribeMutationFence(() => {
+      if (menuOwner.session.isMutationFenced) menuOwner.mutationFenceGeneration += 1;
+    });
     coordinator.attach(instance);
     instance.on('focus', () => setFocusedEditor(instance));
     setEditor(instance);
@@ -615,10 +801,15 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
 
     return () => {
       coordinator.dispose();
-      if (focusedEditor() === instance) setFocusedEditor(null);
+      unsubscribeMutationFence();
+      if (editorOwnerRef.current === menuOwner) editorOwnerRef.current = null;
+      unregisterUndoEditor();
       if (coordinatorRef.current === coordinator) coordinatorRef.current = null;
+      blockMenuRef.current = null;
+      blockMenuOwnerRef.current = null;
       setEditor(null);
       setBlockMenu(null);
+      setBlockMenuOwner(null);
       // menus unregister their plugins during the same unmount, destroy once they are done
       setTimeout(() => instance.destroy(), 0);
     };
@@ -759,7 +950,11 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
       <EditorContent editor={editor} className="editor-surface" />
       {editable && (
         <>
-          <FormattingMenu editor={editor} pageId={pageId} onBlockMenu={setBlockMenu} />
+          <FormattingMenu
+            editor={editor}
+            pageId={pageId}
+            onBlockMenu={(request) => openBlockMenu(request, editor)}
+          />
           <LinkMenu editor={editor} />
           <TableMenu editor={editor} />
         </>
@@ -830,7 +1025,10 @@ export function PageEditor({ pageId, doc, editable, find, anchor, onExitTop, onD
           editor={editor}
           request={blockMenu}
           pageTitle={displayTitle(getState().pages[pageId])}
-          onClose={() => setBlockMenu(null)}
+          owner={blockMenuOwner ?? undefined}
+          isOwner={() => Boolean(blockMenuOwner && isCurrentBlockMenuOwner(blockMenuOwner))}
+          isOriginCurrent={() => Boolean(blockMenuOwner && originIsCurrent(blockMenuOwner))}
+          onClose={() => closeBlockMenu(blockMenuOwner, true)}
         />
       )}
     </div>

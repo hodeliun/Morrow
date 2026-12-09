@@ -310,6 +310,116 @@ describe('turn into', () => {
     expect(json(target).content![0]!.attrs?.backgroundColor ?? null).toBeNull();
   });
 
+  it('applies, serializes, reopens, and undoes a custom paragraph HEX background', () => {
+    const target = make({ type: 'doc', content: [p('Custom paragraph')] });
+    setBlockBackground(target, [0], '#124abc');
+    expect(json(target).content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+
+    const saved = docToMarkdown(json(target));
+    expect(saved).toBe('<!-- morrow:block-background:#124abc -->\nCustom paragraph\n');
+    const reopened = markdownToDoc(saved);
+    expect(reopened.content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+    expect(reopened.content?.[0]?.content).toEqual(json(target).content?.[0]?.content);
+
+    expect(target.commands.undo()).toBe(true);
+    expect(json(target).content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+  });
+
+  it('does not apply an unrepresentable custom HEX background to a details container', () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'details',
+          attrs: { open: true },
+          content: [
+            { type: 'detailsSummary', content: [{ type: 'text', text: 'Toggle' }] },
+            { type: 'detailsContent', content: [p('Body')] },
+          ],
+        },
+      ],
+    });
+    const before = json(target);
+
+    setBlockBackground(target, [0], '#124abc');
+
+    expect(json(target)).toEqual(before);
+    expect(docToMarkdown(json(target))).not.toContain('morrow:block-background:#124abc');
+  });
+
+  it('applies custom HEX text and highlight marks and undoes both in one step', () => {
+    const target = make({ type: 'doc', content: [p('Custom')] });
+    target
+      .chain()
+      .setTextSelection({ from: 1, to: 7 })
+      .setTextColor('#124abc')
+      .setHighlightColor('#f0a5d2')
+      .run();
+
+    expect(json(target).content?.[0]?.content?.[0]?.marks).toEqual(
+      expect.arrayContaining([
+        { type: 'textColor', attrs: { color: '#124abc' } },
+        { type: 'highlight', attrs: { color: '#f0a5d2' } },
+      ]),
+    );
+    const saved = docToMarkdown(json(target));
+    expect(saved).toContain(
+      '<mark style="background: #f0a5d2"><span style="color: #124abc">Custom</span></mark>',
+    );
+    expect(docToMarkdown(markdownToDoc(saved))).toBe(saved);
+
+    expect(target.commands.undo()).toBe(true);
+    expect(json(target).content?.[0]?.content?.[0]?.marks).toBeUndefined();
+  });
+
+  it('keeps a custom heading background in its column and undoes without affecting its neighbor', () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            {
+              type: 'column',
+              content: [
+                {
+                  type: 'heading',
+                  attrs: { level: 2, align: 'center' },
+                  content: [{ type: 'text', text: 'Target' }],
+                },
+              ],
+            },
+            { type: 'column', content: [p('Neighbor')] },
+          ],
+        },
+      ],
+    });
+    let headingPos = -1;
+    target.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'heading') headingPos = pos;
+    });
+    expect(headingPos).toBeGreaterThanOrEqual(0);
+
+    setBlockBackground(target, [headingPos], '#124abc');
+
+    const heading = json(target).content?.[0]?.content?.[0]?.content?.[0];
+    expect(heading?.attrs).toMatchObject({ level: 2, align: 'center', backgroundColor: '#124abc' });
+    const headingDom = target.view.dom.querySelector('h2') as HTMLElement;
+    expect(headingDom.classList.contains('block-bg-custom')).toBe(true);
+    expect(headingDom.style.getPropertyValue('--block-bg')).toBe('#124abc');
+    expect(json(target).content?.[0]?.content?.[1]?.content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+    const saved = docToMarkdown(json(target));
+    expect(saved).toContain('<!-- morrow:block-background:#124abc -->\n<!-- align: center -->\n## Target');
+    expect(docToMarkdown(markdownToDoc(saved))).toBe(saved);
+    expect(markdownToDoc(saved).content?.[0]?.content?.[0]?.content?.[0]?.attrs?.backgroundColor).toBe(
+      '#124abc',
+    );
+
+    expect(target.commands.undo()).toBe(true);
+    expect(json(target).content?.[0]?.content?.[0]?.content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+    expect(json(target).content?.[0]?.content?.[1]?.content?.[0]?.content?.[0]?.text).toBe('Neighbor');
+  });
+
   it('colours one item of a list on its own', () => {
     const item = (text: string) => ({ type: 'listItem', content: [p(text)] });
     const target = make({
@@ -321,6 +431,137 @@ describe('turn into', () => {
     expect(list.attrs?.backgroundColor ?? null).toBeNull();
     expect(list.content![0]!.attrs?.backgroundColor).toBe('red');
     expect(list.content![1]!.attrs?.backgroundColor ?? null).toBeNull();
+  });
+
+  it('serializes backgrounds applied to empty bullet, ordered, and task items', () => {
+    const emptyItem = (type: 'listItem' | 'taskItem', content: DocNode[] = []) => ({
+      type,
+      ...(type === 'taskItem' ? { attrs: { checked: false } } : {}),
+      content: [{ type: 'paragraph', content }],
+    });
+    const target = make({
+      type: 'doc',
+      content: [
+        { type: 'bulletList', content: [emptyItem('listItem')] },
+        { type: 'orderedList', content: [emptyItem('listItem', [{ type: 'hardBreak' }])] },
+        { type: 'taskList', content: [emptyItem('taskItem')] },
+      ],
+    });
+    const positions: number[] = [];
+    target.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'listItem' || node.type.name === 'taskItem') positions.push(pos);
+    });
+    expect(positions).toHaveLength(3);
+    for (const pos of positions) setBlockBackground(target, [pos], '#123456');
+
+    const saved = docToMarkdown(json(target));
+    expect(saved.match(/<br> <!-- background: #123456 -->/g)).toHaveLength(3);
+    const reopened = markdownToDoc(saved);
+    const items: DocNode[] = [];
+    const visit = (node: DocNode) => {
+      if (node.type === 'listItem' || node.type === 'taskItem') items.push(node);
+      node.content?.forEach(visit);
+    };
+    visit(reopened);
+    expect(items.map((item) => item.attrs?.backgroundColor)).toEqual([
+      '#123456',
+      '#123456',
+      '#123456',
+    ]);
+    expect(docToMarkdown(reopened)).toBe(saved);
+  });
+
+  it('refuses backgrounds on noncanonical empty list paragraphs without changing document or selection', () => {
+    const shapes: Array<{ name: string; content: unknown[] }> = [
+      { name: 'two hard breaks', content: [{ type: 'hardBreak' }, { type: 'hardBreak' }] },
+      {
+        name: 'three hard breaks',
+        content: [{ type: 'hardBreak' }, { type: 'hardBreak' }, { type: 'hardBreak' }],
+      },
+      {
+        name: 'whitespace around hard breaks',
+        content: [
+          { type: 'text', text: ' ' },
+          { type: 'hardBreak' },
+          { type: 'text', text: '  ' },
+          { type: 'hardBreak' },
+        ],
+      },
+      { name: 'whitespace only', content: [{ type: 'text', text: ' ' }] },
+    ];
+    const lists = [
+      { listType: 'bulletList', itemType: 'listItem' },
+      { listType: 'orderedList', itemType: 'listItem' },
+      { listType: 'taskList', itemType: 'taskItem' },
+    ] as const;
+
+    for (const shape of shapes) {
+      for (const { listType, itemType } of lists) {
+        const target = make({
+          type: 'doc',
+          content: [
+            {
+              type: listType,
+              content: [
+                {
+                  type: itemType,
+                  ...(itemType === 'taskItem' ? { attrs: { checked: false } } : {}),
+                  content: [{ type: 'paragraph', content: shape.content }],
+                },
+              ],
+            },
+          ],
+        });
+        const before = json(target);
+        const selection = target.state.selection.toJSON();
+        const beforeMarkdown = docToMarkdown(before);
+        const positions: number[] = [];
+        target.state.doc.descendants((node, pos) => {
+          if (
+            node.type.name === listType ||
+            node.type.name === itemType ||
+            node.type.name === 'paragraph'
+          ) {
+            positions.push(pos);
+          }
+        });
+        expect(positions).toHaveLength(3);
+        for (const pos of positions) {
+          setBlockBackground(target, [pos], '#124abc');
+          expect(json(target), `${listType}, ${shape.name}, node at ${pos}`).toEqual(before);
+          expect(target.state.selection.toJSON()).toEqual(selection);
+          expect(docToMarkdown(json(target))).toBe(beforeMarkdown);
+        }
+        target.destroy();
+        editor = null;
+      }
+    }
+  });
+
+  it('keeps explicit list item colours when setting or clearing the container background', () => {
+    const item = (text: string, backgroundColor?: string) => ({
+      type: 'listItem',
+      ...(backgroundColor ? { attrs: { backgroundColor } } : {}),
+      content: [p(text)],
+    });
+    const target = make({
+      type: 'doc',
+      content: [{ type: 'bulletList', content: [item('One', '#124abc'), item('Two', 'green')] }],
+    });
+
+    setBlockBackground(target, [0], '#f0a5d2');
+    expect(json(target).content?.[0]?.attrs?.backgroundColor).toBe('#f0a5d2');
+    expect(json(target).content?.[0]?.content?.map((node) => node.attrs?.backgroundColor)).toEqual([
+      '#124abc',
+      'green',
+    ]);
+
+    setBlockBackground(target, [0], null);
+    expect(json(target).content?.[0]?.attrs?.backgroundColor ?? null).toBeNull();
+    expect(json(target).content?.[0]?.content?.map((node) => node.attrs?.backgroundColor)).toEqual([
+      '#124abc',
+      'green',
+    ]);
   });
 
   it('starts a lettered list from a. and a space', () => {
@@ -621,6 +862,264 @@ describe('blocks inside columns', () => {
 });
 
 describe('dragging a block by its handle', () => {
+  it('moves a rich block between columns without losing its drag source or destination', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const target = new Editor({
+      element: host,
+      extensions: createExtensions({
+        onBlockMenu: () => {},
+        resolvePage: () => null,
+        openTag: () => {},
+        createChild: () => null,
+        openDate: () => {},
+        pages: () => [],
+        findPages: () => [],
+        createPage: () => null,
+        renderEmbed: () => {},
+      } as never),
+      content: {
+        type: 'doc',
+        content: [
+          {
+            type: 'columns',
+            content: [
+              {
+                type: 'column',
+                content: [
+                  {
+                    type: 'blockquote',
+                    content: [
+                      {
+                        type: 'paragraph',
+                        content: [{ type: 'text', text: 'Rich block', marks: [{ type: 'bold' }] }],
+                      },
+                    ],
+                  },
+                ],
+              },
+              { type: 'column', content: [p('Destination')] },
+            ],
+          },
+        ],
+      } as never,
+    });
+    editor = target;
+    const initialMarkdown = docToMarkdown(json(target));
+    let documentChanges = 0;
+    target.on('transaction', ({ transaction }) => {
+      if (transaction.docChanged) documentChanges++;
+    });
+
+    const rect = (element: HTMLElement, left: number, top: number, width: number, height: number) =>
+      Object.defineProperty(element, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({
+          x: left,
+          y: top,
+          left,
+          top,
+          right: left + width,
+          bottom: top + height,
+          width,
+          height,
+          toJSON: () => ({}),
+        }),
+      });
+    const wrapper = target.view.dom.querySelector<HTMLElement>('.columns-editor')!;
+    const grid = wrapper.querySelector<HTMLElement>('.columns')!;
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    const source = columns[0]!.querySelector<HTMLElement>('blockquote')!;
+    const destination = columns[1]!.querySelector<HTMLElement>('p')!;
+    rect(target.view.dom, 0, 0, 600, 240);
+    rect(wrapper, 0, 0, 600, 200);
+    rect(grid, 0, 0, 600, 200);
+    rect(columns[0]!, 0, 0, 286, 180);
+    rect(columns[1]!, 314, 0, 286, 180);
+    rect(source, 0, 8, 286, 48);
+    rect(destination, 314, 90, 286, 36);
+
+    let destinationPosition = -1;
+    target.state.doc.descendants((node, position) => {
+      if (node.type.name === 'paragraph' && node.textContent === 'Destination') {
+        destinationPosition = position;
+        return false;
+      }
+      return true;
+    });
+    target.view.posAtCoords = () => ({ pos: destinationPosition, inside: -1 });
+    source.dispatchEvent(new MouseEvent('mousemove', { clientX: 100, clientY: 20, bubbles: true }));
+
+    const handle = host.querySelector<HTMLButtonElement>('.block-handle');
+    if (!handle) throw new Error('The rich block handle was not mounted.');
+    handle.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 61, clientX: 100, clientY: 20, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 61, clientX: 380, clientY: 105, bubbles: true }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(target.view.dom.querySelector('blockquote.is-drag-source')).not.toBeNull();
+    expect(document.querySelector<HTMLElement>('.block-drop-line')?.style.display).toBe('block');
+    expect(docToMarkdown(json(target))).toBe(initialMarkdown);
+    expect(documentChanges).toBe(0);
+
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 62, clientX: 380, clientY: 105, bubbles: true }));
+    expect(target.view.dom.querySelector('blockquote.is-drag-source')).not.toBeNull();
+    expect(document.querySelector<HTMLElement>('.block-drop-line')?.style.display).toBe('block');
+    expect(documentChanges).toBe(0);
+
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 61, clientX: 380, clientY: 105, bubbles: true }));
+    expect(target.view.dom.querySelector('blockquote.is-drag-source')).toBeNull();
+    expect(document.querySelector('.block-drag-ghost')).toBeNull();
+    expect(document.querySelector('.block-drop-line')).toBeNull();
+    const group = target.state.doc.firstChild!;
+    expect(group.child(1).firstChild?.type.name).toBe('blockquote');
+    expect(group.child(1).firstChild?.textContent).toBe('Rich block');
+    expect(group.child(0).textContent).not.toContain('Rich block');
+    expect(group.child(1).textContent).toContain('Destination');
+    expect(documentChanges).toBe(1);
+    expect(target.commands.undo()).toBe(true);
+    expect(docToMarkdown(json(target))).toBe(initialMarkdown);
+    host.remove();
+  });
+  it('clears a rich block drag and prevents its drop when the editor becomes read-only', async () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            {
+              type: 'column',
+              content: [
+                {
+                  type: 'blockquote',
+                  content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Rich source' }] }],
+                },
+              ],
+            },
+            { type: 'column', content: [p('Destination')] },
+          ],
+        },
+      ],
+    });
+    const initial = json(target);
+    const initialMarkdown = docToMarkdown(initial);
+    let documentChanges = 0;
+    target.on('transaction', ({ transaction }) => {
+      if (transaction.docChanged) documentChanges++;
+    });
+    const rect = (element: HTMLElement, left: number, top: number, width: number, height: number) =>
+      Object.defineProperty(element, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({
+          x: left,
+          y: top,
+          left,
+          top,
+          right: left + width,
+          bottom: top + height,
+          width,
+          height,
+          toJSON: () => ({}),
+        }),
+      });
+    const wrapper = target.view.dom.querySelector<HTMLElement>('.columns-editor')!;
+    const grid = wrapper.querySelector<HTMLElement>('.columns')!;
+    const columns = Array.from(grid.querySelectorAll<HTMLElement>(':scope > .column'));
+    const source = columns[0]!.querySelector<HTMLElement>('blockquote')!;
+    const destination = columns[1]!.querySelector<HTMLElement>('p')!;
+    rect(target.view.dom, 0, 0, 600, 240);
+    rect(wrapper, 0, 0, 600, 200);
+    rect(grid, 0, 0, 600, 200);
+    rect(columns[0]!, 0, 0, 286, 180);
+    rect(columns[1]!, 314, 0, 286, 180);
+    rect(source, 0, 8, 286, 48);
+    rect(destination, 314, 90, 286, 36);
+
+    let destinationPosition = -1;
+    target.state.doc.descendants((node, position) => {
+      if (node.type.name === 'paragraph' && node.textContent === 'Destination') {
+        destinationPosition = position;
+        return false;
+      }
+      return true;
+    });
+    target.view.posAtCoords = () => ({ pos: destinationPosition, inside: -1 });
+    source.dispatchEvent(new MouseEvent('mousemove', { clientX: 100, clientY: 20, bubbles: true }));
+    const handle = target.view.dom.parentElement?.querySelector<HTMLButtonElement>('.block-handle');
+    if (!handle) throw new Error('The rich block handle was not mounted.');
+    handle.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 301, clientX: 100, clientY: 20, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 301, clientX: 380, clientY: 105, bubbles: true }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(source.classList.contains('is-drag-source')).toBe(true);
+    expect(document.querySelector<HTMLElement>('.block-drop-line')?.style.display).toBe('block');
+    expect(docToMarkdown(json(target))).toBe(initialMarkdown);
+    expect(documentChanges).toBe(0);
+
+    target.setEditable(false);
+
+    expect(source.classList.contains('is-drag-source')).toBe(false);
+    expect(document.querySelector('.block-drag-ghost')).toBeNull();
+    expect(document.querySelector('.block-drop-line')).toBeNull();
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+    expect(json(target)).toEqual(initial);
+    expect(docToMarkdown(json(target))).toBe(initialMarkdown);
+    expect(documentChanges).toBe(0);
+
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 301, clientX: 380, clientY: 105, bubbles: true }));
+    expect(json(target)).toEqual(initial);
+    expect(documentChanges).toBe(0);
+  });
+  it('clears the visual source on cancel, selection change and pane teardown', async () => {
+    const target = make({ type: 'doc', content: [p('Source'), p('Destination')] });
+    const source = target.view.dom.querySelector<HTMLElement>('p')!;
+    const handle = target.view.dom.parentElement?.querySelector<HTMLButtonElement>('.block-handle');
+    if (!handle) throw new Error('The block handle was not mounted.');
+    const initial = json(target);
+    const initialMarkdown = docToMarkdown(initial);
+    let documentChanges = 0;
+    target.on('transaction', ({ transaction }) => {
+      if (transaction.docChanged) documentChanges++;
+    });
+    const beginDrag = async () => {
+      source.dispatchEvent(new MouseEvent('mousemove', { clientX: 0, clientY: 0, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 0, clientY: 0, bubbles: true }));
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX: 30, clientY: 30, bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(source.classList.contains('is-drag-source')).toBe(true);
+    };
+    const expectCleared = () => {
+      expect(source.classList.contains('is-drag-source')).toBe(false);
+      expect(document.querySelector('.block-drag-ghost')).toBeNull();
+      expect(document.querySelector('.block-drop-line')).toBeNull();
+      expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+      expect(json(target)).toEqual(initial);
+      expect(docToMarkdown(json(target))).toBe(initialMarkdown);
+      expect(documentChanges).toBe(0);
+    };
+
+    await beginDrag();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expectCleared();
+
+    await beginDrag();
+    window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }));
+    expectCleared();
+
+    await beginDrag();
+    target.commands.setTextSelection(2);
+    expectCleared();
+
+    await beginDrag();
+    target.destroy();
+    if (editor === target) editor = null;
+    expect(document.querySelector('.block-drag-ghost')).toBeNull();
+    expect(document.querySelector('.block-drop-line')).toBeNull();
+    expect(document.documentElement.classList.contains('is-dragging-blocks')).toBe(false);
+  });
   it('moves the block to where the pointer lets go', async () => {
     const host = document.createElement('div');
     document.body.append(host);
@@ -657,6 +1156,34 @@ describe('dragging a block by its handle', () => {
     expect(json(target).content!.map((node) => node.content![0]!.text)).toEqual(['Two', 'Three', 'One']);
     expect(document.querySelector('.block-drag-ghost')).toBeNull();
     host.remove();
+  });
+  it('keeps a pending block drag with the pointer that pressed its handle first', () => {
+    const target = make({ type: 'doc', content: [p('One'), p('Two'), p('Three')] });
+    const initial = json(target);
+    const end = target.state.doc.content.size;
+    target.view.posAtCoords = () => ({ pos: end, inside: -1 });
+    const host = target.view.dom.parentElement!;
+    const source = target.view.dom.querySelector<HTMLElement>('p')!;
+    source.dispatchEvent(new MouseEvent('mousemove', { clientX: 0, clientY: 0, bubbles: true }));
+    const handle = host.querySelector<HTMLButtonElement>('.block-handle');
+    if (!handle) throw new Error('The block handle was not mounted.');
+
+    handle.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 201, clientX: 0, clientY: 0, bubbles: true }),
+    );
+    handle.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 202, clientX: 0, clientY: 0, bubbles: true }),
+    );
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 202, clientX: 40, clientY: 40, bubbles: true }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 202, clientX: 40, clientY: 40, bubbles: true }));
+
+    expect(json(target)).toEqual(initial);
+    expect(source.classList.contains('is-drag-source')).toBe(false);
+    expect(document.querySelector('.block-drag-ghost')).toBeNull();
+    expect(document.querySelector('.block-drop-line')).toBeNull();
+
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 201, clientX: 40, clientY: 40, bubbles: true }));
+    expect(json(target)).toEqual(initial);
   });
 });
 
@@ -1035,6 +1562,48 @@ describe('columns', () => {
     }
   });
 
+  it('keeps an empty column and its Markdown unchanged on Backspace', () => {
+    const target = make({
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            { type: 'column', content: [p('Left')] },
+            { type: 'column', content: [p('')] },
+            { type: 'column', content: [p('Right')] },
+          ],
+        },
+      ],
+    });
+    let emptyPosition = -1;
+    target.state.doc.descendants((node, position) => {
+      if (node.type.name === 'paragraph' && node.content.size === 0) {
+        emptyPosition = position;
+        return false;
+      }
+      return true;
+    });
+    expect(emptyPosition).toBeGreaterThanOrEqual(0);
+    target.commands.setTextSelection(emptyPosition + 1);
+    const before = json(target);
+    const beforeMarkdown = docToMarkdown(before);
+    let docChanges = 0;
+    target.on('transaction', ({ transaction }) => {
+      if (transaction.docChanged) docChanges++;
+    });
+
+    const backspace = new KeyboardEvent('keydown', {
+      key: 'Backspace',
+      bubbles: true,
+      cancelable: true,
+    });
+    target.view.dom.dispatchEvent(backspace);
+
+    expect(json(target)).toEqual(before);
+    expect(docToMarkdown(json(target))).toBe(beforeMarkdown);
+    expect(docChanges).toBe(0);
+  });
   it('move a column to another place among the others', async () => {
     const { moveColumn } = await import('./ColumnGrip');
     const column = (text: string) => ({ type: 'column', content: [p(text)] });

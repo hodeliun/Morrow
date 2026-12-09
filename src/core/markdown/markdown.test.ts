@@ -7,6 +7,8 @@ import type { Placement } from '../vault/layout';
 import { scanMarkdownDestination } from './markdownLinkDestination';
 import { markdownHrefPath, markdownToDoc, markdownToPage } from './parse';
 import { docToMarkdown } from './serialize';
+import { encodeLucideIcon } from '../icons';
+import { toggleBoundaryContentHash } from './toggleBoundary';
 
 const text = (value: string, marks?: string[]): DocNode =>
   marks
@@ -122,6 +124,223 @@ describe('markdown import', () => {
     expect(summary).toEqual({ type: 'detailsSummary', attrs: { level: 2 }, content: [text('Section')] });
   });
 
+  it('keeps a colored toggle heading and nested Markdown table through save and reopen', () => {
+    const source = `<details open>
+<summary data-block-background="#1A2B3C"><h3>Plan **bold**</h3></summary>
+
+| Step | Status |
+| --- | --- |
+| Draft | Ready |
+| Ship | Done |
+
+Keep this anchor ^nested-table-anchor
+
+</details>
+`;
+    const parsed = markdownToDoc(source);
+    const toggle = parsed.content![0]!;
+    const summary = toggle.content![0]!;
+    const body = toggle.content![1]!;
+    expect(toggle).toMatchObject({ type: 'details', attrs: { open: true } });
+    expect(summary).toMatchObject({
+      type: 'detailsSummary',
+      attrs: { level: 3, backgroundColor: '#1a2b3c' },
+      content: [text('Plan '), text('bold', ['bold'])],
+    });
+    expect(body.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+    expect(body.content?.[0]?.content).toHaveLength(3);
+    expect(body.content?.[1]?.attrs?.blockId).toBe('nested-table-anchor');
+
+    const saved = docToMarkdown(parsed);
+    expect(saved).toContain('<summary data-block-background="#1a2b3c"><h3>Plan **bold**</h3></summary>');
+    expect(saved).toContain('| Draft | Ready |');
+    expect(saved).toContain('Keep this anchor ^nested-table-anchor');
+    expect(markdownToDoc(saved)).toEqual(parsed);
+  });
+
+  it('round-trips toggle restoration boundaries together with a heading HEX marker', () => {
+    const body: DocNode = {
+      type: 'doc',
+      content: [
+        p(text('Body')),
+        { type: 'heading', attrs: { level: 3 }, content: [text('Child')] },
+      ],
+    };
+    const boundary = {
+      open: false,
+      blockCount: 2,
+      contentHash: toggleBoundaryContentHash(docToMarkdown(body)),
+    };
+    const markdown = docToMarkdown({
+      type: 'doc',
+      content: [
+        {
+          type: 'heading',
+          attrs: { level: 2, backgroundColor: '#c8eaf4', toggleBoundary: boundary },
+          content: [text('Folded')],
+        },
+        ...(body.content ?? []),
+        p(text('Outside')),
+      ],
+    });
+
+    expect(markdown).toContain(
+      `<!-- morrow:block-background:#c8eaf4 -->\n<!-- morrow:toggle-boundary:v1:closed:2:${boundary.contentHash} -->\n## Folded`,
+    );
+    const reopened = markdownToDoc(markdown);
+    expect(reopened.content?.[0]).toMatchObject({
+      type: 'heading',
+      attrs: { level: 2, backgroundColor: '#c8eaf4', toggleBoundary: boundary },
+    });
+    expect(docToMarkdown(reopened)).toBe(markdown);
+  });
+
+  it('refuses to serialize invalid toggle restoration metadata', () => {
+    expect(() =>
+      docToMarkdown({
+        type: 'doc',
+        content: [
+          {
+            type: 'heading',
+            attrs: { level: 2, toggleBoundary: { open: true, blockCount: -1, contentHash: 'invalid' } },
+            content: [text('Folded')],
+          },
+        ],
+      }),
+    ).toThrow(/toggle restoration boundaries/i);
+  });
+
+  it('round-trips the published styled Markdown summary wire with a resolved wiki link', () => {
+    const source = `<details open>
+<summary data-block-background="#C8EAF4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>
+
+| Item | Quantity |
+| :--- | ---: |
+| Alpha | 3 |
+| Beta | 7 |
+
+Within the original details ^nested-table-anchor
+
+</details>
+
+Outside the section.
+`;
+    const options = { resolvePage: (target: string) => (target === 'Other' ? 'other-page' : null) };
+    const parsed = markdownToDoc(source, options);
+    const toggle = parsed.content![0]!;
+    const summary = toggle.content![0]!;
+    const body = toggle.content![1]!;
+
+    expect(toggle.attrs?.open).toBe(true);
+    expect(summary).toMatchObject({
+      type: 'detailsSummary',
+      attrs: { level: 2, backgroundColor: '#c8eaf4' },
+      content: [
+        text('Legacy '),
+        text('Folded', ['bold']),
+        text(' '),
+        { type: 'pageLink', attrs: { id: 'other-page', label: 'source note', alias: 'source note' } },
+      ],
+    });
+    expect(body.content?.map((node) => node.type)).toEqual(['table', 'paragraph']);
+    expect(body.content?.[1]?.attrs?.blockId).toBe('nested-table-anchor');
+    expect(parsed.content?.[1]?.content?.[0]?.text).toBe('Outside the section.');
+
+    const saved = docToMarkdown(parsed, { linkTarget: (id) => (id === 'other-page' ? 'Other' : null) });
+    expect(saved).toContain(
+      '<summary data-block-background="#c8eaf4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>',
+    );
+    expect(markdownToDoc(saved, options)).toEqual(parsed);
+
+    const singleAttribute = markdownToDoc(
+      source.replace(' data-morrow-summary-format="markdown"', ''),
+      options,
+    );
+    expect(singleAttribute.content?.[0]?.content?.[0]?.content?.[3]?.type).toBe('pageLink');
+    const savedSingleAttribute = docToMarkdown(singleAttribute, {
+      linkTarget: (id) => (id === 'other-page' ? 'Other' : null),
+    });
+    expect(savedSingleAttribute).toContain(
+      '<summary data-block-background="#c8eaf4" data-morrow-summary-format="markdown"><h2>Legacy **Folded** [[Other|source note]]</h2></summary>',
+    );
+    expect(markdownToDoc(savedSingleAttribute, options)).toEqual(singleAttribute);
+  });
+
+  it('keeps toggle delimiters inside inline code and escaped Markdown title text literal', () => {
+    const source = `<details open>
+<summary data-morrow-summary-format="markdown"><h2>Code \`</summary>\` \`</details>\` and escaped \\</summary> tail</h2></summary>
+
+Inside.
+
+</details>
+
+Outside.
+`;
+    const parsed = markdownToDoc(source);
+    const toggle = parsed.content?.[0];
+    const summary = toggle?.content?.[0];
+
+    expect(toggle?.attrs?.open).toBe(true);
+    expect(summary?.content).toEqual([
+      text('Code '),
+      text('</summary>', ['code']),
+      text(' '),
+      text('</details>', ['code']),
+      text(' and escaped </summary> tail'),
+    ]);
+    expect(toggle?.content?.[1]?.content?.[0]?.content?.[0]?.text).toBe('Inside.');
+    expect(parsed.content?.[1]?.content?.[0]?.text).toBe('Outside.');
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
+  });
+
+  it('round-trips a colored nested toggle without mistaking its close for the parent close', () => {
+    const source = `<details open>
+<summary><h2>Outer</h2></summary>
+
+Before nested section.
+
+<details open>
+<summary data-block-background="#112233" data-morrow-summary-format="markdown"><h3>Inner **fold**</h3></summary>
+
+| Key | Value |
+| --- | ---: |
+| A | 1 |
+
+</details>
+
+After nested section.
+
+</details>
+`;
+    const parsed = markdownToDoc(source);
+    const outer = parsed.content?.[0];
+    const inner = outer?.content?.[1]?.content?.[1];
+
+    expect(outer?.type).toBe('details');
+    expect(outer?.attrs?.open).toBe(true);
+    expect(outer?.content?.[1]?.content?.map((node) => node.type)).toEqual([
+      'paragraph',
+      'details',
+      'paragraph',
+    ]);
+    expect(inner).toMatchObject({ type: 'details', attrs: { open: true } });
+    expect(inner?.content?.[0]?.attrs).toMatchObject({ level: 3, backgroundColor: '#112233' });
+    expect(inner?.content?.[1]?.content?.map((node) => node.type)).toEqual(['table']);
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
+  });
+
+  it('round-trips a legacy HEX heading background through its owned block marker', () => {
+    const source = '<!-- morrow:block-background:#1A2B3C -->\n\n### Colored title\n';
+    const parsed = markdownToDoc(source);
+
+    expect(parsed.content?.[0]).toMatchObject({
+      type: 'heading',
+      attrs: { level: 3, backgroundColor: '#1a2b3c' },
+    });
+    expect(docToMarkdown(parsed)).toBe('<!-- morrow:block-background:#1a2b3c -->\n### Colored title\n');
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
+  });
+
   it('keeps the width of a resized picture the way obsidian writes it', () => {
     const doc: DocNode = {
       type: 'doc',
@@ -136,6 +355,180 @@ describe('markdown import', () => {
       width: 320,
     });
     expect(markdownToDoc('![2024 trip](trip.png)\n').content![0]!.attrs?.alt).toBe('2024 trip');
+  });
+
+  it('round trips a percentage image width with its pixel fallback', () => {
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'image',
+          attrs: { fileId: null, src: 'cat.png', alt: 'A cat', width: 320, widthPercent: 50 },
+        },
+      ],
+    };
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toBe('<!-- image-width: 50% -->\n![A cat|320](cat.png)\n');
+    expect(markdownToDoc(markdown).content![0]!.attrs).toEqual({
+      fileId: null,
+      src: 'cat.png',
+      alt: 'A cat',
+      width: 320,
+      widthPercent: 50,
+    });
+  });
+
+  it('round trips an image caption separately from alt text and sizing', () => {
+    const caption = 'Figure "one" & another -->';
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'image',
+          attrs: {
+            fileId: null,
+            src: 'cat.png',
+            alt: 'Accessible alt text',
+            caption,
+            align: 'right',
+            width: 320,
+            widthPercent: 50,
+          },
+        },
+      ],
+    };
+
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toBe(
+      '<!-- image-width: 50% -->\n' +
+        '<!-- morrow:image align="right" caption="Figure &quot;one&quot; &amp; another --&gt;" -->\n' +
+        '![Accessible alt text|320](cat.png)\n',
+    );
+    const restored = markdownToDoc(markdown);
+    expect(restored.content![0]!.attrs).toMatchObject({
+      alt: 'Accessible alt text',
+      caption,
+      align: 'right',
+      width: 320,
+      widthPercent: 50,
+    });
+    expect(docToMarkdown(restored)).toBe(markdown);
+  });
+
+  it('keeps opaque fields in a legacy image marker when its caption changes', () => {
+    const source =
+      '<!-- morrow:image align="left" caption="Old caption" crop="0.1,0.2,0.8,0.7" width="50%" custom="opaque" -->\n' +
+      '![Accessible alt text|240](cat.png)\n';
+    const imported = markdownToDoc(source);
+    const image = imported.content![0]!;
+    expect(image.attrs).toMatchObject({
+      align: 'left',
+      alt: 'Accessible alt text',
+      caption: 'Old caption',
+      widthPercent: 50,
+      width: 240,
+    });
+
+    const edited = {
+      ...imported,
+      content: [{ ...image, attrs: { ...image.attrs, caption: 'New "caption"' } }],
+    };
+    const saved = docToMarkdown(edited);
+    expect(saved).toContain('caption="New &quot;caption&quot;"');
+    expect(saved).toContain('crop="0.1,0.2,0.8,0.7"');
+    expect(saved).toContain('custom="opaque"');
+    expect(saved).toContain('![Accessible alt text|240](cat.png)');
+    expect(markdownToDoc(saved).content![0]!.attrs).toMatchObject({
+      align: 'left',
+      alt: 'Accessible alt text',
+      caption: 'New "caption"',
+      widthPercent: 50,
+      width: 240,
+    });
+  });
+
+  it('keeps the fork image percentage separate from the native pixel fallback', () => {
+    const source =
+      '<!-- morrow:image align="left" caption="Legacy caption" width="50%" -->\n' +
+      '![Accessible alt text|320](attachments/cat.png)\n';
+    const imported = markdownToDoc(source);
+    const image = imported.content![0]!;
+
+    expect(image.attrs).toMatchObject({
+      alt: 'Accessible alt text',
+      caption: 'Legacy caption',
+      align: 'left',
+      width: 320,
+      widthPercent: 50,
+    });
+    expect(docToMarkdown(imported)).toBe(
+      '<!-- morrow:image align="left" caption="Legacy caption" width="50%" -->\n' +
+        '![Accessible alt text|320](attachments/cat.png)\n',
+    );
+  });
+
+  it('does not parse attributes inside a quoted caption and preserves quote style on edits', () => {
+    const source =
+      "<!-- morrow:image caption='Mark align=\"right\"' align='left' width='50%' -->\n" +
+      '![Accessible alt text|320](attachments/cat.png)\n';
+    const imported = markdownToDoc(source);
+    expect(imported.content![0]!.attrs).toMatchObject({
+      align: 'left',
+      caption: 'Mark align="right"',
+      widthPercent: 50,
+    });
+
+    const image = imported.content![0]!;
+    const saved = docToMarkdown({
+      ...imported,
+      content: [{ ...image, attrs: { ...image.attrs, caption: 'Keep align="center" literal' } }],
+    });
+    expect(saved).toContain("caption='Keep align=&quot;center&quot; literal'");
+    expect(saved).toContain("align='left' width='50%'");
+    expect(saved).not.toContain('image-width:');
+    expect(markdownToDoc(saved).content![0]!.attrs).toMatchObject({
+      align: 'left',
+      caption: 'Keep align="center" literal',
+      widthPercent: 50,
+    });
+  });
+
+  it('keeps a percentage image aligned inside a shared column', () => {
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            {
+              type: 'column',
+              content: [
+                {
+                  type: 'image',
+                  attrs: {
+                    fileId: null,
+                    src: 'cat.png',
+                    alt: 'A cat',
+                    align: 'right',
+                    width: 320,
+                    widthPercent: 50,
+                  },
+                },
+                p(text('Caption below the image')),
+              ],
+            },
+            { type: 'column', content: [p(text('Other column'))] },
+          ],
+        },
+      ],
+    };
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toContain('<!-- align: right -->\n<!-- image-width: 50% -->\n![A cat|320](cat.png)');
+    const image = markdownToDoc(markdown).content![0]!.content![0]!.content![0]!;
+    expect(image).toMatchObject({
+      type: 'image',
+      attrs: { fileId: null, src: 'cat.png', alt: 'A cat', align: 'right', width: 320, widthPercent: 50 },
+    });
   });
 
   it('keeps a toggle open or closed through a save and load', () => {
@@ -208,6 +601,31 @@ describe('markdown import', () => {
     const wide = markdownToDoc('> [!note|wide]- Folded\n> Body').content![0]!;
     expect(wide.attrs).toMatchObject({ meta: 'wide', fold: '-', title: 'Folded' });
     expect(docToMarkdown({ type: 'doc', content: [wide] }).trimEnd()).toBe('> [!note|wide]- Folded\n> Body');
+  });
+
+  it('round trips a colored legacy Lucide icon without splitting callout metadata', () => {
+    const icon = encodeLucideIcon('BookOpen', '#3B82F6')!;
+    const original: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'callout',
+          attrs: { tone: 'note', kind: 'note', icon, meta: 'wide' },
+          content: [p(text('Body'))],
+        },
+      ],
+    };
+    const markdown = docToMarkdown(original).trimEnd();
+    expect(markdown).toContain('morrow-icon64:');
+    expect(markdown).not.toContain(`icon:${icon}`);
+    const reopened = markdownToDoc(markdown);
+    expect(reopened.content?.[0]?.attrs).toMatchObject({ icon, meta: 'wide' });
+    expect(docToMarkdown(reopened).trimEnd()).toBe(markdown);
+
+    const emoji = markdownToDoc('> [!note|icon:🔥]\n> Body');
+    expect(emoji.content?.[0]?.attrs?.icon).toBe('🔥');
+    const none = markdownToDoc('> [!note|icon:none]\n> Body');
+    expect(none.content?.[0]?.attrs?.icon).toBe('none');
   });
 
   it('keeps a table header column through a save and load', () => {
@@ -312,6 +730,33 @@ describe('markdown import', () => {
     const doc = markdownToDoc('- [ ] task\n- plain\n- [x] done\n- [ ]');
     expect(doc.content!.map((node) => node.type)).toEqual(['taskList', 'bulletList', 'taskList']);
     expect(doc.content![2]!.content).toHaveLength(2);
+  });
+
+  it('preserves list and item backgrounds when splitting mixed task groups', () => {
+    const source = [
+      '<!-- morrow:block-background:#124abc -->',
+      '- [ ] task <!-- background: #f0a5d2 -->',
+      '- plain <!-- background: green -->',
+      '- [x] done <!-- background: #c8eaf4 -->',
+    ].join('\n');
+    const parsed = markdownToDoc(source);
+
+    expect(parsed.content?.map((node) => node.type)).toEqual(['taskList', 'bulletList', 'taskList']);
+    expect(parsed.content?.map((node) => node.attrs?.backgroundColor)).toEqual([
+      '#124abc',
+      '#124abc',
+      '#124abc',
+    ]);
+    expect(parsed.content?.[0]?.content?.[0]?.attrs).toMatchObject({
+      checked: false,
+      backgroundColor: '#f0a5d2',
+    });
+    expect(parsed.content?.[1]?.content?.[0]?.attrs?.backgroundColor).toBe('green');
+    expect(parsed.content?.[2]?.content?.[0]?.attrs).toMatchObject({
+      checked: true,
+      backgroundColor: '#c8eaf4',
+    });
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
   });
 
   it('handles empty and hostile input', () => {
@@ -691,6 +1136,23 @@ describe('colours', () => {
     expect(markdownToDoc(out)).toEqual(doc);
   });
 
+  it('preserves exact custom HEX text and highlight colours through save and reopen', () => {
+    const source =
+      '<span style="color: #124ABC">custom text</span> and <mark style="background: #F0A5D2">custom highlight</mark>\n';
+    const parsed = markdownToDoc(source);
+
+    expect(parsed.content?.[0]?.content).toEqual([
+      { type: 'text', text: 'custom text', marks: [{ type: 'textColor', attrs: { color: '#124abc' } }] },
+      text(' and '),
+      { type: 'text', text: 'custom highlight', marks: [{ type: 'highlight', attrs: { color: '#f0a5d2' } }] },
+    ]);
+    const saved = docToMarkdown(parsed);
+    expect(saved).toBe(
+      '<span style="color: #124abc">custom text</span> and <mark style="background: #f0a5d2">custom highlight</mark>\n',
+    );
+    expect(markdownToDoc(saved)).toEqual(parsed);
+  });
+
   it('round trips a block background as a comment above the block', () => {
     const doc: DocNode = {
       type: 'doc',
@@ -703,6 +1165,40 @@ describe('colours', () => {
     const out = docToMarkdown(doc);
     expect(out).toBe('<!-- background: yellow -->\nShaded\n\n<!-- background: blue -->\n## Title\n\nPlain\n');
     expect(markdownToDoc(out)).toEqual(doc);
+  });
+
+  it('round trips custom block backgrounds on a heading and paragraph in a column', () => {
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'columns',
+          content: [
+            {
+              type: 'column',
+              content: [
+                {
+                  type: 'heading',
+                  attrs: { level: 2, backgroundColor: '#124abc', align: 'center' },
+                  content: [text('Custom heading')],
+                },
+                { ...p(text('Custom paragraph')), attrs: { backgroundColor: '#f0a5d2' } },
+              ],
+            },
+            { type: 'column', content: [p(text('Unchanged neighbor'))] },
+          ],
+        },
+      ],
+    };
+    const saved = docToMarkdown(doc);
+
+    expect(saved).toContain(
+      '<!-- morrow:block-background:#124abc -->\n<!-- align: center -->\n## Custom heading',
+    );
+    expect(saved).toContain('<!-- morrow:block-background:#f0a5d2 -->\nCustom paragraph');
+    const reopened = markdownToDoc(saved);
+    expect(reopened).toEqual(doc);
+    expect(reopened.content?.[0]?.content?.[1]?.content?.[0]?.attrs).toBeUndefined();
   });
 
   it('round trips a background on one item of a list at the end of its line', () => {
@@ -731,6 +1227,329 @@ describe('colours', () => {
     const out = docToMarkdown(doc);
     expect(out).toBe('- One <!-- background: red -->\n- Two\n\n- [ ] Do <!-- background: blue -->\n');
     expect(markdownToDoc(out)).toEqual(doc);
+  });
+
+  it('round trips custom backgrounds on ordered and simple list containers', () => {
+    const source = [
+      '<!-- morrow:block-background:#124abc -->',
+      '3. First <!-- background: #f0a5d2 -->',
+      '4. Second',
+      '',
+      '<!-- morrow:block-background:#c8eaf4 -->',
+      '- Plain <!-- background: #1a2b3c -->',
+      '- Next',
+    ].join('\n');
+    const parsed = markdownToDoc(source);
+    const [ordered, bullets] = parsed.content ?? [];
+
+    expect(ordered).toMatchObject({ type: 'orderedList', attrs: { start: 3, backgroundColor: '#124abc' } });
+    expect(ordered?.content?.[0]?.attrs?.backgroundColor).toBe('#f0a5d2');
+    expect(bullets).toMatchObject({ type: 'bulletList', attrs: { backgroundColor: '#c8eaf4' } });
+    expect(bullets?.content?.[0]?.attrs?.backgroundColor).toBe('#1a2b3c');
+    expect(markdownToDoc(docToMarkdown(parsed))).toEqual(parsed);
+  });
+
+  it('keeps custom list item and paragraph backgrounds on their own blocks', () => {
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        {
+          type: 'bulletList',
+          content: [
+            {
+              type: 'listItem',
+              attrs: { backgroundColor: '#124abc' },
+              content: [
+                { ...p(text('Item text')), attrs: { backgroundColor: '#f0a5d2' } },
+                { ...p(text('Second paragraph')), attrs: { backgroundColor: '#c8eaf4' } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const saved = docToMarkdown(doc);
+
+    expect(saved).toContain(
+      'Item text <!-- morrow:block-background:#f0a5d2 --> <!-- background: #124abc -->',
+    );
+    expect(saved).toContain('Second paragraph <!-- morrow:block-background:#c8eaf4 -->');
+    expect(markdownToDoc(saved)).toEqual(doc);
+  });
+
+  it('replays legacy named Morrow backgrounds without merging the list item colour', () => {
+    const source = [
+      '<!-- morrow:block-background:blue -->',
+      'Legacy palette paragraph',
+      '',
+      '- Target <!-- morrow:block-background:#124abc --> <!-- background: green -->',
+      '- Neighbor',
+      '- Named target <!-- morrow:block-background:blue --> <!-- background: green -->',
+      '- Named neighbor',
+      '',
+    ].join('\n');
+    const parsed = markdownToDoc(source);
+    const [legacy, list] = parsed.content ?? [];
+    const [target, neighbor] = list?.content ?? [];
+    const namedTarget = list?.content?.[2];
+    const namedNeighbor = list?.content?.[3];
+
+    expect(legacy?.attrs?.backgroundColor).toBe('blue');
+    expect(target?.attrs?.backgroundColor).toBe('green');
+    expect(target?.content?.[0]?.attrs?.backgroundColor).toBe('#124abc');
+    expect(neighbor?.attrs?.backgroundColor).toBeUndefined();
+    expect(namedTarget?.attrs?.backgroundColor).toBe('green');
+    expect(namedTarget?.content?.[0]?.attrs?.backgroundColor).toBe('blue');
+    expect(namedNeighbor?.attrs?.backgroundColor).toBeUndefined();
+
+    const saved = docToMarkdown(parsed);
+    expect(saved).toContain('<!-- background: blue -->\nLegacy palette paragraph');
+    expect(saved).toContain('- Target <!-- morrow:block-background:#124abc --> <!-- background: green -->');
+    expect(saved).toContain('- Named target <!-- morrow:block-background:blue --> <!-- background: green -->');
+    expect(markdownToDoc(saved)).toEqual(parsed);
+  });
+
+  it('round trips paragraph backgrounds across list shapes, item colors, and hard breaks', () => {
+    const coloredParagraph = (value: string, backgroundColor: string): DocNode => ({
+      type: 'paragraph',
+      attrs: { backgroundColor },
+      content: [text(value)],
+    });
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        coloredParagraph('Top HEX', '#124abc'),
+        coloredParagraph('Top palette', 'blue'),
+        {
+          type: 'bulletList',
+          content: [
+            {
+              type: 'listItem',
+              attrs: { backgroundColor: 'green' },
+              content: [coloredParagraph('Simple target', 'blue')],
+            },
+          ],
+        },
+        {
+          type: 'taskList',
+          content: [
+            {
+              type: 'taskItem',
+              attrs: { checked: false, backgroundColor: 'red' },
+              content: [
+                p(text('Task target')),
+                {
+                  type: 'paragraph',
+                  attrs: { backgroundColor: '#f0a5d2' },
+                  content: [text('Later text'), { type: 'hardBreak' }, text('Another line')],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'orderedList',
+          attrs: { start: 3 },
+          content: [
+            {
+              type: 'listItem',
+              attrs: { backgroundColor: 'yellow' },
+              content: [coloredParagraph('Ordered target', '#c8eaf4')],
+            },
+          ],
+        },
+        {
+          type: 'bulletList',
+          content: [
+            {
+              type: 'listItem',
+              content: [
+                p(text('Outer item')),
+                {
+                  type: 'bulletList',
+                  content: [
+                    {
+                      type: 'listItem',
+                      attrs: { backgroundColor: 'orange' },
+                      content: [coloredParagraph('Nested target', 'purple')],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const saved = docToMarkdown(doc);
+
+    expect(saved).toContain('- Simple target <!-- morrow:block-background:blue --> <!-- background: green -->');
+    expect(saved).toContain('- [ ] Task target <!-- background: red -->');
+    expect(saved).toContain('  <!-- morrow:block-background:#f0a5d2 -->\n\n  Later text\\\n  Another line');
+    expect(saved).toContain('3. Ordered target <!-- morrow:block-background:#c8eaf4 --> <!-- background: yellow -->');
+    expect(saved).toContain('- Nested target <!-- morrow:block-background:purple --> <!-- background: orange -->');
+    expect(markdownToDoc(saved)).toEqual(doc);
+  });
+
+  it('preserves colored empty paragraphs and empty list items through two codec cycles', () => {
+    const empty = (attrs?: Record<string, unknown>, content: DocNode[] = []): DocNode => ({
+      type: 'paragraph',
+      ...(attrs ? { attrs } : {}),
+      content,
+    });
+    const doc: DocNode = {
+      type: 'doc',
+      content: [
+        empty({ backgroundColor: '#124abc', blockId: 'empty-middle' }, [{ type: 'hardBreak' }]),
+        p(text('Between empty blocks.')),
+        empty({ backgroundColor: 'blue', align: 'center', embedTitle: false, blockId: 'empty-end' }),
+        {
+          type: 'bulletList',
+          attrs: { backgroundColor: '#112233' },
+          content: [
+            {
+              type: 'listItem',
+              attrs: { backgroundColor: 'green' },
+              content: [
+                empty({
+                  backgroundColor: '#f0a5d2',
+                  align: 'center',
+                  embedTitle: false,
+                  blockId: 'bullet-empty',
+                }),
+              ],
+            },
+            { type: 'listItem', content: [empty()] },
+          ],
+        },
+        {
+          type: 'orderedList',
+          attrs: { start: 3 },
+          content: [
+            {
+              type: 'listItem',
+              attrs: { backgroundColor: 'yellow' },
+              content: [
+                empty(
+                  {
+                    backgroundColor: 'purple',
+                    align: 'right',
+                    embedTitle: false,
+                    blockId: 'ordered-empty',
+                  },
+                  [{ type: 'hardBreak' }],
+                ),
+              ],
+            },
+          ],
+        },
+        {
+          type: 'taskList',
+          content: [
+            {
+              type: 'taskItem',
+              attrs: { checked: false, backgroundColor: 'orange' },
+              content: [empty({ backgroundColor: '#c8eaf4' })],
+            },
+          ],
+        },
+        {
+          type: 'bulletList',
+          content: [
+            {
+              type: 'listItem',
+              content: [
+                p(text('Outer item.')),
+                {
+                  type: 'bulletList',
+                  content: [
+                    {
+                      type: 'listItem',
+                      attrs: { backgroundColor: 'red' },
+                      content: [empty({ backgroundColor: '#1a2b3c' })],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        { type: 'paragraph', content: [] },
+      ],
+    };
+
+    const saved = docToMarkdown(doc);
+    expect(saved).toContain('<br> ^empty-middle <!-- morrow:block-background:#124abc -->');
+    expect(saved).toContain('<br> ^empty-end <!-- embed: no title --> <!-- align: center --> <!-- morrow:block-background:blue -->');
+    expect(saved).toContain(
+      '- <br> ^bullet-empty <!-- embed: no title --> <!-- align: center --> <!-- morrow:block-background:#f0a5d2 --> <!-- background: green -->',
+    );
+    expect(saved).toContain(
+      '3. <br> ^ordered-empty <!-- embed: no title --> <!-- align: right --> <!-- morrow:block-background:purple --> <!-- background: yellow -->',
+    );
+    expect(saved).toContain('- [ ] <br> <!-- morrow:block-background:#c8eaf4 --> <!-- background: orange -->');
+    expect(saved).toContain('  - <br> <!-- morrow:block-background:#1a2b3c --> <!-- background: red -->');
+    expect(saved).not.toMatch(/^<!-- morrow:block-background:(?:#124abc|blue|#f0a5d2|purple|#c8eaf4|#1a2b3c) -->$/m);
+
+    const reopened = markdownToDoc(saved);
+    const savedAgain = docToMarkdown(reopened);
+    expect(savedAgain).toBe(saved);
+    expect(markdownToDoc(savedAgain)).toEqual(reopened);
+    const nodes = (node: DocNode): DocNode[] => [node, ...(node.content ?? []).flatMap(nodes)];
+    const all = nodes(reopened);
+    expect(all.filter((node) => node.type === 'paragraph').map((node) => node.attrs?.backgroundColor).filter(Boolean))
+      .toEqual(['#124abc', 'blue', '#f0a5d2', 'purple', '#c8eaf4', '#1a2b3c']);
+    expect(all.filter((node) => node.type === 'listItem' || node.type === 'taskItem').map((node) => node.attrs?.backgroundColor).filter(Boolean))
+      .toEqual(['green', 'yellow', 'orange', 'red']);
+    expect(all.find((node) => node.type === 'bulletList')?.attrs?.backgroundColor).toBe('#112233');
+    expect(all.find((node) => node.attrs?.blockId === 'empty-end')?.attrs).toMatchObject({
+      backgroundColor: 'blue',
+      align: 'center',
+      embedTitle: false,
+    });
+    expect(all.find((node) => node.attrs?.blockId === 'bullet-empty')?.attrs).toMatchObject({
+      backgroundColor: '#f0a5d2',
+      align: 'center',
+      embedTitle: false,
+    });
+    expect(all.find((node) => node.attrs?.blockId === 'ordered-empty')?.attrs).toMatchObject({
+      backgroundColor: 'purple',
+      align: 'right',
+      embedTitle: false,
+    });
+  });
+
+  it('keeps meaningful empty paragraph attributes and rejects attributes it cannot encode', () => {
+    expect(docToMarkdown({ type: 'doc', content: [{ type: 'paragraph', content: [] }] })).toBe('');
+    expect(() =>
+      docToMarkdown({
+        type: 'doc',
+        content: [{ type: 'paragraph', attrs: { backgroundColor: 'beige' }, content: [] }],
+      }),
+    ).toThrow(/paragraph backgrounds/i);
+    expect(() =>
+      docToMarkdown({
+        type: 'doc',
+        content: [{ type: 'paragraph', attrs: { customState: 'kept?' }, content: [] }],
+      }),
+    ).toThrow(/cannot preserve/i);
+  });
+
+  it('refuses to serialize custom backgrounds on empty paragraphs with multiple or whitespace breaks', () => {
+    const unsupportedContents: DocNode[][] = [
+      [{ type: 'hardBreak' }, { type: 'hardBreak' }],
+      [{ type: 'hardBreak' }, { type: 'hardBreak' }, { type: 'hardBreak' }],
+      [text(' '), { type: 'hardBreak' }, text('  '), { type: 'hardBreak' }],
+      [text(' ')],
+    ];
+    for (const content of unsupportedContents) {
+      expect(() =>
+        docToMarkdown({
+          type: 'doc',
+          content: [{ type: 'paragraph', attrs: { backgroundColor: '#124abc' }, content }],
+        }),
+      ).toThrow(/empty paragraph/i);
+    }
   });
 
   it('round trips a picture set to one side as a comment above it', () => {
@@ -854,9 +1673,15 @@ describe('colours', () => {
     expect(doc.content!.some((node) => node.attrs?.backgroundColor)).toBe(false);
   });
 
-  it('snaps other colours to the nearest one in the palette', () => {
-    const doc = markdownToDoc('<span style="color: #ff0000">alarm</span>');
-    expect(doc.content![0]!.content![0]!.marks).toEqual([{ type: 'textColor', attrs: { color: 'red' } }]);
+  it('maps exact palette HEX to presets and still snaps legacy short HEX to the nearest preset', () => {
+    const doc = markdownToDoc(
+      '<span style="color: #d44c47">official</span> and <span style="color: #d44">legacy</span>',
+    );
+    expect(doc.content![0]!.content!.map((node) => node.marks?.[0]?.attrs?.color)).toEqual([
+      'red',
+      undefined,
+      'red',
+    ]);
   });
 });
 

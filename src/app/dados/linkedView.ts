@@ -1,3 +1,4 @@
+import { contactSearchableText, isContactPropType } from '../../core/contacts';
 import {
   formatCivilDate,
   formatDuration,
@@ -5,6 +6,7 @@ import {
 } from '../../core/dateTimeDuration';
 import { isVaultFilePropType, vaultFileLabel } from '../../core/vaultFiles';
 import { isRichTextPropType, richCellSearchableText } from '../../core/richCell';
+import { isCalculatedProperty } from '../../core/model';
 import {
   POLARIS_DADOS_DEFAULT_COLUMN_WIDTH,
   POLARIS_DADOS_DEFAULT_TITLE_WIDTH,
@@ -21,6 +23,7 @@ import type {
 import type { DataApiRow } from '../plugins/dataApi';
 import type { LinkedViewConfig } from '../plugins/linkedViewApi';
 import type { FormulaEvaluationScope, ProviderProperty, ReadySnapshot } from './formulas';
+import { evaluateCell } from './formulas';
 import { evaluateSavedFilterGroups } from './linkedViewFilters';
 
 export const ROW_TITLE_COLUMN_KEY = POLARIS_DADOS_ROW_TITLE_COLUMN;
@@ -79,11 +82,46 @@ function rowMatchesQuickSearch(
   row: DataApiRow,
   properties: readonly ProviderProperty[],
   query: string,
+  formulaScope?: FormulaEvaluationScope,
 ): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   if (row.title.toLowerCase().includes(needle)) return true;
   return properties.some((property) => {
+    if (isCalculatedProperty(property)) {
+      const evaluated = evaluateCell(row, properties, property, formulaScope);
+      if (evaluated.kind === 'error' || evaluated.kind === 'missing' || evaluated.kind === 'null') return false;
+      if (evaluated.kind === 'number') {
+        const display = property.type === 'duration' ? formatDuration(evaluated.value, property.durationUnit) : '';
+        return `${evaluated.value} ${display}`.toLowerCase().includes(needle);
+      }
+      if (evaluated.kind === 'boolean') return String(evaluated.value).includes(needle);
+      if (evaluated.kind === 'list') {
+        return evaluated.value.some((item) => String(item).toLowerCase().includes(needle));
+      }
+      if (property.type === 'select') {
+        const option = property.options.find((candidate) => candidate.id === evaluated.value);
+        return `${evaluated.value} ${option?.name ?? ''}`.toLowerCase().includes(needle);
+      }
+      if (property.type === 'date') {
+        return `${evaluated.value} ${formatCivilDate(evaluated.value, 'en')}`.toLowerCase().includes(needle);
+      }
+      if (property.type === 'datetime') {
+        return `${evaluated.value} ${formatTimestampDisplay(evaluated.value, 'en', property.timezone)}`
+          .toLowerCase()
+          .includes(needle);
+      }
+      if (isContactPropType(property.type)) {
+        return contactSearchableText(property.type, evaluated.value).toLowerCase().includes(needle);
+      }
+      if (isVaultFilePropType(property.type)) {
+        return `${evaluated.value} ${vaultFileLabel(evaluated.value)}`.toLowerCase().includes(needle);
+      }
+      if (isRichTextPropType(property.type)) {
+        return richCellSearchableText(evaluated.value).toLowerCase().includes(needle);
+      }
+      return evaluated.value.toLowerCase().includes(needle);
+    }
     if (property.type === 'createdTime' && typeof row.createdAt === 'number') {
       return formatTimestampDisplay(row.createdAt, 'en', property.timezone).toLowerCase().includes(needle);
     }
@@ -204,7 +242,7 @@ export function projectLinkedView(
 
   let rows = savedResult.rows;
   if (quickFilterActive) {
-    rows = rows.filter((row) => rowMatchesQuickSearch(row, schemaProperties, search));
+    rows = rows.filter((row) => rowMatchesQuickSearch(row, schemaProperties, search, options.formulaScope));
   }
   return {
     title: config.title,

@@ -1,5 +1,5 @@
 import { formulaResult, formatValue } from '../../core/database';
-import type { FormulaDependencyEvaluator } from '../../core/database';
+import type { DocumentFormulaEvaluationContext, FormulaDependencyEvaluator } from '../../core/database';
 import {
   isFormulaOutputValue,
   usesLegacyFormulaSyntax,
@@ -10,7 +10,13 @@ import type {
   FormulaRuntimeValue,
   FormulaTableRef,
 } from '../../core/legacyFormula';
+import { isCalculatedProperty } from '../../core/model';
 import type { DatabaseDef, PageMeta, PropDef, PropValue } from '../../core/model';
+import {
+  formulaBindingAt,
+  namedFormulaBindingKey,
+  type ResolvableNamedFormulaBinding,
+} from '../../core/namedReferenceNetwork';
 import {
   createFormulaRelationProjectionContext,
   type FormulaProjectionDatabaseSnapshot,
@@ -51,6 +57,16 @@ export interface FormulaEvaluationScope {
   readonly databaseSnapshotDependencies: Map<string, string>;
   /** Candidate IDs captured for each title-based table lookup, including empty matches. */
   readonly databaseTitleDependencies: Map<string, string>;
+  /** ID-bound controls/results read by formulas and their last observed dependency signature. */
+  readonly namedReferenceDependencies: Map<
+    string,
+    { readonly binding: ResolvableNamedFormulaBinding; readonly signature: string }
+  >;
+  resolveNamedReference?(
+    binding: ResolvableNamedFormulaBinding,
+    evaluationContext: DocumentFormulaEvaluationContext,
+  ): FormulaRuntimeValue;
+  namedReferenceSignature?(binding: ResolvableNamedFormulaBinding): string;
   snapshotFor(databaseId: string): FormulaProjectionDatabaseSnapshot;
   tableProjectionFor(databaseId: string): LegacyTableProjectionScope;
   readonly evaluatingFormulaCells: Set<string>;
@@ -59,6 +75,11 @@ export interface FormulaEvaluationScope {
 export interface FormulaEvaluationScopeOptions {
   readonly databasePages?: readonly FormulaDatabasePage[];
   readonly readDatabaseSnapshot?: (databaseId: string) => FormulaProjectionSnapshotResult;
+  readonly resolveNamedReference?: (
+    binding: ResolvableNamedFormulaBinding,
+    evaluationContext: DocumentFormulaEvaluationContext,
+  ) => FormulaRuntimeValue;
+  readonly namedReferenceSignature?: (binding: ResolvableNamedFormulaBinding) => string;
 }
 
 export function formulaDatabaseSnapshotSignature(result: FormulaProjectionSnapshotResult | undefined): string {
@@ -110,6 +131,10 @@ export function createFormulaEvaluationScope(
   const tableScopes = new Map<string, LegacyTableProjectionScope>();
   const databaseSnapshotDependencies = new Map<string, string>();
   const databaseTitleDependencies = new Map<string, string>();
+  const namedReferenceDependencies = new Map<
+    string,
+    { readonly binding: ResolvableNamedFormulaBinding; readonly signature: string }
+  >();
   const localScope = createLegacyTableProjectionScope(snapshot, databaseTitle);
   tableScopes.set(snapshot.databaseId, localScope);
   return {
@@ -119,6 +144,9 @@ export function createFormulaEvaluationScope(
     databasePages,
     databaseSnapshotDependencies,
     databaseTitleDependencies,
+    namedReferenceDependencies,
+    resolveNamedReference: options.resolveNamedReference,
+    namedReferenceSignature: options.namedReferenceSignature,
     evaluatingFormulaCells: new Set(),
     snapshotFor(databaseId) {
       const cached = snapshots.get(databaseId);
@@ -159,7 +187,7 @@ export function evaluateCell(
   property: ProviderProperty,
   scope?: FormulaEvaluationScope,
 ): EvaluatedCell {
-  if (property.type === 'formula') {
+  if (isCalculatedProperty(property as unknown as PropDef)) {
     return evaluateFormulaProperty(row, properties, property, scope);
   }
 
@@ -213,6 +241,7 @@ function evaluateFormulaProperty(
       kind: 'page',
       icon: null,
       cover: null,
+      coverPosition: 50,
       tags: [],
       createdAt: row.createdAt ?? 0,
       updatedAt: row.updatedAt ?? 0,
@@ -237,7 +266,7 @@ function evaluateFormulaProperty(
       ? `${pageMeta.parentId ?? scope.snapshot.databaseId}\u0000${row.id}\u0000${property.id}`
       : undefined;
     if (scope && evaluationKey && scope.evaluatingFormulaCells.has(evaluationKey)) {
-      return { kind: 'error', message: `Formula cycle detected at “${property.name}”.` };
+      return { kind: 'error', message: `Formula cycle at “${property.name}”.` };
     }
     if (scope && evaluationKey) scope.evaluatingFormulaCells.add(evaluationKey);
     try {
@@ -246,17 +275,26 @@ function evaluateFormulaProperty(
         property as unknown as PropDef,
         database,
         scope
-          ? (formulaPage, formulaProperty, formulaDatabase, evaluateDependency) =>
+          ? (formulaPage, formulaProperty, formulaDatabase, evaluateDependency, documentEvaluation) =>
               createLegacyFormulaContext(
                 scope,
                 formulaPage,
                 formulaProperty,
                 formulaDatabase,
                 evaluateDependency,
+                documentEvaluation,
               )
           : undefined,
       );
-      return formulaResultCell(result.value, result.error);
+      const cellValue =
+        property.type === 'relation' && property.fillMode === 'calculated'
+          ? result.value === null
+            ? []
+            : Array.isArray(result.value)
+              ? result.value
+              : [result.value]
+          : result.value;
+      return formulaResultCell(cellValue, result.error);
     } finally {
       if (scope && evaluationKey) scope.evaluatingFormulaCells.delete(evaluationKey);
     }
@@ -271,6 +309,7 @@ function createLegacyFormulaContext(
   property: PropDef,
   database: DatabaseDef,
   evaluateDependency: FormulaDependencyEvaluator,
+  documentEvaluationContext: DocumentFormulaEvaluationContext,
 ): FormulaEvaluationContext {
   const databaseId = page.parentId ?? scope.snapshot.databaseId;
   const snapshot = scope.snapshotFor(databaseId);
@@ -280,6 +319,7 @@ function createLegacyFormulaContext(
     bindings: property.formulaBindings ?? [],
     currentPage: page,
     currentDatabase: database,
+    currentFormulaProperty: property,
     currentSnapshot: snapshot,
     databasePages: scope.databasePages,
     trackDatabaseTitleLookup: (name) => {
@@ -293,10 +333,42 @@ function createLegacyFormulaContext(
     readFormulaCell: (targetSnapshot, row, targetProperty) =>
       readFormulaProjectionCell(scope, targetSnapshot, row, targetProperty, evaluateDependency),
   });
+  const tableScope = scope.tableProjectionFor(databaseId);
   const localTable = createLegacyTableProjectionContext(
-    scope.tableProjectionFor(databaseId),
+    tableScope,
     database.properties,
     source,
+    (row, projectedProperty) => {
+      const projectedSnapshot = scope.snapshotFor(tableScope.snapshot.databaseId);
+      const projectedRow = projectedSnapshot.rows.find((candidate) => candidate.id === row.id);
+      const propertyToRead = projectedSnapshot.schema.properties.find(
+        (candidate) => candidate.id === projectedProperty.id,
+      );
+      if (!projectedRow || !propertyToRead) {
+        throw new Error(`Calculated column “${projectedProperty.name}” is unavailable for row “${row.id}”.`);
+      }
+      return readFormulaProjectionCell(
+        scope,
+        projectedSnapshot,
+        projectedRow,
+        propertyToRead,
+        (pageToRead, propertyToReadFromPage, databaseToRead) =>
+          formulaResult(
+            pageToRead,
+            propertyToReadFromPage,
+            databaseToRead,
+            (formulaPage, formulaProperty, formulaDatabase, evaluateDependencyForFormula) =>
+              createLegacyFormulaContext(
+                scope,
+                formulaPage,
+                formulaProperty,
+                formulaDatabase,
+                evaluateDependencyForFormula,
+                documentEvaluationContext,
+              ),
+          ),
+      );
+    },
   );
   const relationalTables = new WeakSet<object>();
   const asRelationalTable = (value: FormulaRuntimeValue | undefined): FormulaRuntimeValue | undefined => {
@@ -305,6 +377,20 @@ function createLegacyFormulaContext(
   };
   return {
     resolveIdentifier(name, span, resolveDefault) {
+      const binding = formulaBindingAt(source, property.formulaBindings ?? [], span);
+      if (
+        binding &&
+        (binding.kind === 'control' || binding.kind === 'result' || binding.kind === 'ambiguous')
+      ) {
+        if (binding.kind !== 'ambiguous') {
+          const signature = scope.namedReferenceSignature?.(binding);
+          if (signature !== undefined) {
+            scope.namedReferenceDependencies.set(namedFormulaBindingKey(binding), { binding, signature });
+          }
+        }
+        const named = scope.resolveNamedReference?.(binding, documentEvaluationContext);
+        if (named !== undefined) return named;
+      }
       const resolved = relational.resolveIdentifier?.(name, span, resolveDefault);
       if (resolved !== undefined) return asRelationalTable(resolved);
       return localTable.resolveIdentifier?.(name, span, resolveDefault);
@@ -312,6 +398,9 @@ function createLegacyFormulaContext(
     resolveProperty(name, span) {
       const resolved = relational.resolveProperty?.(name, span);
       return resolved !== undefined ? resolved : localTable.resolveProperty?.(name, span);
+    },
+    resolveRelationProperty(name) {
+      return relational.resolveRelationProperty?.(name);
     },
     resolveMember(receiver, name, span, receiverExpression) {
       if (isFormulaTableRef(receiver) && !relationalTables.has(receiver)) {
@@ -333,6 +422,9 @@ function createLegacyFormulaContext(
         ? resolved
         : localTable.invokeMethod?.(receiver, name, arguments_, evaluate, span);
     },
+    resolveRelationResult(value, relation) {
+      return relational.resolveRelationResult?.(value, relation);
+    },
   };
 }
 
@@ -343,10 +435,10 @@ function readFormulaProjectionCell(
   property: PropDef,
   evaluateDependency: FormulaDependencyEvaluator,
 ): FormulaRuntimeValue {
-  if (property.type === 'formula') {
+  if (isCalculatedProperty(property)) {
     const key = `${snapshot.databaseId}\u0000${row.id}\u0000${property.id}`;
     if (scope.evaluatingFormulaCells.has(key)) {
-      throw new Error(`Formula cycle detected at “${property.name}”.`);
+      throw new Error(`Formula cycle at “${property.name}”.`);
     }
     scope.evaluatingFormulaCells.add(key);
     try {
@@ -357,6 +449,7 @@ function readFormulaProjectionCell(
         kind: 'page',
         icon: null,
         cover: null,
+        coverPosition: 50,
         tags: [],
         createdAt: row.createdAt ?? 0,
         updatedAt: row.updatedAt ?? 0,

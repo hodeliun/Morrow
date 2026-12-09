@@ -23,10 +23,10 @@ import type { Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { EditorView } from '@tiptap/pm/view';
 import { common, createLowlight } from 'lowlight';
-import { CALLOUT_TONES, calloutTone, COLORS } from '../../core/model';
-import type { CalloutTone, ColorName } from '../../core/model';
+import { CALLOUT_TONES, calloutTone, validEditorColor } from '../../core/model';
+import type { CalloutTone, EditorColorValue } from '../../core/model';
 import { tagClass } from '../../core/tags';
-import { emojiElement } from '../components/Emoji';
+import { mountEmojiGlyph } from '../components/Emoji';
 import { getPreferences, setPreferences } from '../platform/preferences';
 import { desktop, openExternal } from '../platform/desktop';
 import { openDialog } from '../ui';
@@ -38,10 +38,10 @@ declare module '@tiptap/core' {
   interface Commands<ReturnType> {
     highlight: {
       toggleHighlight: () => ReturnType;
-      setHighlightColor: (color: ColorName | null) => ReturnType;
+      setHighlightColor: (color: EditorColorValue | null) => ReturnType;
     };
     textColor: {
-      setTextColor: (color: ColorName | null) => ReturnType;
+      setTextColor: (color: EditorColorValue | null) => ReturnType;
     };
   }
 }
@@ -49,18 +49,29 @@ declare module '@tiptap/core' {
 const colorAttribute = (prefix: 'text' | 'bg') => ({
   color: {
     default: null,
-    parseHTML: (element: HTMLElement) => {
-      const value = element.getAttribute('data-color');
-      return COLORS.includes(value as ColorName) ? value : null;
+    parseHTML: (element: HTMLElement): EditorColorValue | null => {
+      const stored = validEditorColor(element.getAttribute('data-color'));
+      if (stored) return stored;
+      const property = prefix === 'text' ? 'color' : 'background(?:-color)?';
+      const styled = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*(#[\\da-f]{6}|[a-z]+)\\s*(?:;|$)`, 'i').exec(
+        element.getAttribute('style') ?? '',
+      );
+      return validEditorColor(styled?.[1]);
     },
-    renderHTML: (attributes: Record<string, unknown>) =>
-      attributes.color
-        ? { 'data-color': attributes.color, class: `${prefix}-${String(attributes.color)}` }
-        : {},
+    renderHTML: (attributes: Record<string, unknown>) => {
+      const color = validEditorColor(attributes.color);
+      if (!color) return {};
+      if (color.startsWith('#'))
+        return {
+          'data-color': color,
+          style: `${prefix === 'text' ? 'color' : 'background-color'}: ${color}`,
+        };
+      return { 'data-color': color, class: `${prefix}-${color}` };
+    },
   },
 });
 
-// ==text== in markdown, <mark> on the page, optionally in one of the nine colours
+// ==text== in markdown, <mark> on the page, optionally in a preset or validated custom colour
 export const Highlight = Mark.create({
   name: 'highlight',
   addAttributes() {
@@ -786,6 +797,8 @@ export function calloutNodeView(): NodeViewRenderer {
     main.append(header, body);
     dom.append(icon, main);
     let shown = '';
+    const glyph = mountEmojiGlyph('', 'callout-icon-glyph');
+    icon.append(glyph.element);
     const sync = () => {
       const tone = (CALLOUT_TONES as readonly string[]).includes(String(current.attrs.tone))
         ? (current.attrs.tone as CalloutTone)
@@ -798,7 +811,7 @@ export function calloutNodeView(): NodeViewRenderer {
         typeof own === 'string' && own !== 'none'
           ? own
           : calloutEmoji(String(current.attrs.kind ?? tone), tone);
-      icon.replaceChildren(emojiElement(shown));
+      glyph.update(shown);
       icon.title = t('editor.changeIcon');
       icon.setAttribute('aria-label', `${t(TONE_LABELS[tone])}, ${icon.title}`);
       const text = String(current.attrs.title ?? '');
@@ -854,6 +867,7 @@ export function calloutNodeView(): NodeViewRenderer {
       ignoreMutation: (mutation) =>
         header.contains(mutation.target as globalThis.Node) ||
         icon.contains(mutation.target as globalThis.Node),
+      destroy: () => glyph.destroy(),
     };
   };
 }

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PageId } from '../core/model';
+import type { DesktopBrowserTabsApi } from './platform/desktop';
+import { webTabIdFromHash } from './routeIds';
 
 const KEY = 'morrow.tabs';
 
@@ -424,6 +426,232 @@ describe('saved two-pane session restore', () => {
     expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeReopen);
   });
 
+  it.each(['site', 'pdf'] as const)(
+    'restores a mixed four-pane session and keeps the fifth %s instance suspended',
+    async (suspendedInstance) => {
+      const siteId = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+      const loopbackAddress = 'http://127.0.0.1:48123/first';
+      const noteHash = '#/page/welcome';
+      const databaseHash = '#/page/mixed-records';
+      const siteHash = `#/web/${siteId}`;
+      const { routeHash } = await import('./router');
+      const pdfHash = routeHash({
+        name: 'pdf',
+        path: 'Mixed Records/Research Source.pdf',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      const mediaHash = routeHash({
+        name: 'media',
+        path: 'Mixed Records/Clip.webm',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      const raw = JSON.stringify({
+        schemaVersion: 2,
+        paneLayout: {
+          version: 1,
+          id: 'mixed-session',
+          root: {
+            kind: 'split',
+            id: 'mixed-root',
+            axis: 'columns',
+            ratio: 0.5,
+            first: {
+              kind: 'split',
+              id: 'mixed-left',
+              axis: 'rows',
+              ratio: 0.5,
+              first: { kind: 'leaf', id: 'pane-note', tabId: 'note-instance' },
+              second: { kind: 'leaf', id: 'pane-database', tabId: 'database-instance' },
+            },
+            second: {
+              kind: 'split',
+              id: 'mixed-right',
+              axis: 'rows',
+              ratio: 0.5,
+              first: {
+                kind: 'leaf',
+                id: suspendedInstance === 'pdf' ? 'pane-site' : 'pane-pdf',
+                tabId: suspendedInstance === 'pdf' ? 'site-instance' : 'pdf-instance',
+              },
+              second: { kind: 'leaf', id: 'pane-media', tabId: 'media-instance' },
+            },
+          },
+          focusedPaneId: 'pane-media',
+        },
+        tabs: [
+          {
+            id: 'note-instance',
+            groupId: 'note-instance',
+            target: noteHash,
+            back: ['#/page/older-note'],
+            forward: ['#/page/newer-note'],
+          },
+          {
+            id: 'database-instance',
+            groupId: 'database-instance',
+            target: databaseHash,
+            back: ['#/files'],
+            forward: ['#/files'],
+          },
+          {
+            id: 'pdf-instance',
+            groupId: 'pdf-instance',
+            target: pdfHash,
+            back: ['#/page/mixed-records'],
+            forward: ['#/files'],
+          },
+          {
+            id: 'media-instance',
+            groupId: 'media-instance',
+            target: mediaHash,
+            back: ['#/page/mixed-records'],
+            forward: ['#/files'],
+          },
+          {
+            id: 'site-instance',
+            groupId: 'site-instance',
+            target: siteHash,
+            back: [noteHash],
+            forward: [],
+          },
+        ],
+        closed: [],
+      });
+      storage.values.set(KEY, raw);
+      storage.values.set(
+        'morrow.browser-tabs.v1',
+        JSON.stringify({ version: 1, tabs: { [siteId]: loopbackAddress } }),
+      );
+      setHash(noteHash);
+
+      let tabs = await loadTabs();
+      const { visiblePaneLeaves } = await import('./paneLayout');
+      const { parseRoute } = await import('./router');
+      const initial = tabs.getTabs();
+      expect(initial).toMatchObject({ layoutMode: true, active: 'media-instance', pane: 'pane-media' });
+      expect(visiblePaneLeaves(initial.layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }))).toEqual([
+        { id: 'pane-note', tabId: 'note-instance' },
+        { id: 'pane-database', tabId: 'database-instance' },
+        {
+          id: suspendedInstance === 'pdf' ? 'pane-site' : 'pane-pdf',
+          tabId: suspendedInstance === 'pdf' ? 'site-instance' : 'pdf-instance',
+        },
+        { id: 'pane-media', tabId: 'media-instance' },
+      ]);
+      expect(initial.layoutTemplate!.tabs).toEqual([
+        {
+          id: 'note-instance',
+          groupId: 'note-instance',
+          target: noteHash,
+          back: ['#/page/older-note'],
+          forward: ['#/page/newer-note'],
+        },
+        {
+          id: 'database-instance',
+          groupId: 'database-instance',
+          target: databaseHash,
+          back: ['#/files'],
+          forward: ['#/files'],
+        },
+        {
+          id: 'pdf-instance',
+          groupId: 'pdf-instance',
+          target: pdfHash,
+          back: ['#/page/mixed-records'],
+          forward: ['#/files'],
+        },
+        {
+          id: 'media-instance',
+          groupId: 'media-instance',
+          target: mediaHash,
+          back: ['#/page/mixed-records'],
+          forward: ['#/files'],
+        },
+        {
+          id: 'site-instance',
+          groupId: 'site-instance',
+          target: siteHash,
+          back: [noteHash],
+          forward: [],
+        },
+      ]);
+      expect(parseRoute(pdfHash)).toMatchObject({
+        name: 'pdf',
+        path: 'Mixed Records/Research Source.pdf',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      expect(parseRoute(mediaHash)).toMatchObject({
+        name: 'media',
+        path: 'Mixed Records/Clip.webm',
+        vaultId: 'synthetic-mixed-vault',
+        originTabId: 'database-instance',
+      });
+      expect(parseRoute(noteHash)).toMatchObject({ name: 'page', id: 'welcome' });
+      expect(parseRoute(databaseHash)).toMatchObject({ name: 'page', id: 'mixed-records' });
+      expect(storage.setItem).not.toHaveBeenCalled();
+
+      let browserState = await import('./browserTabState');
+      expect(browserState.getBrowserTabState(siteId)).toMatchObject({
+        address: loopbackAddress,
+        suspended: true,
+      });
+
+      const focusedPane = suspendedInstance === 'pdf' ? 'pane-site' : 'pane-pdf';
+      const focusedInstance = suspendedInstance === 'pdf' ? 'site-instance' : 'pdf-instance';
+      tabs.setActivePane(focusedPane);
+      const persistedFocus = JSON.parse(storage.values.get(KEY)!) as {
+        paneLayout: { focusedPaneId: string };
+      };
+      expect(persistedFocus.paneLayout.focusedPaneId).toBe(focusedPane);
+      vi.resetModules();
+      tabs = await import('./tabs');
+      browserState = await import('./browserTabState');
+      expect(tabs.getTabs()).toMatchObject({ layoutMode: true, active: focusedInstance, pane: focusedPane });
+      expect(tabs.getTabs().layoutTemplate!.tabs).toEqual(initial.layoutTemplate!.tabs);
+      expect(tabs.routeHashForPane('pane-note')).toBe(noteHash);
+      expect(tabs.routeHashForPane('pane-database')).toBe(databaseHash);
+      expect(tabs.routeHashForPane('pane-pdf')).toBe(suspendedInstance === 'pdf' ? '#/' : pdfHash);
+      expect(tabs.routeHashForPane('pane-media')).toBe(mediaHash);
+      expect(tabs.routeHashForPane('pane-site')).toBe(suspendedInstance === 'pdf' ? siteHash : '#/');
+      expect(window.location.hash).toBe(noteHash);
+
+      const { BrowserTabLifecycle } = await import('./browserTabLifecycle');
+      const browserApi = {
+        open: vi.fn(async (_id: string, address: string) => ({ url: address })),
+        navigate: vi.fn(async (_id: string, address: string) => ({ url: address })),
+        show: vi.fn(async (_id: string, _bounds: unknown) => undefined),
+        hide: vi.fn(async (_id: string) => undefined),
+        back: vi.fn(async (_id: string) => undefined),
+        forward: vi.fn(async (_id: string) => undefined),
+        reload: vi.fn(async (_id: string) => undefined),
+        close: vi.fn(async (_id: string) => undefined),
+        onEvent: vi.fn((_listener: unknown) => () => undefined),
+    } as unknown as DesktopBrowserTabsApi;
+      const lifecycle = new BrowserTabLifecycle();
+      const owner = {};
+      const initialBounds = { x: 10, y: 20, width: 480, height: 320 };
+      await lifecycle.show(browserApi, siteId, owner, loopbackAddress, initialBounds, {
+        suspended: browserState.getBrowserTabState(siteId).suspended,
+      });
+      expect(browserApi.open).not.toHaveBeenCalled();
+      expect(browserApi.show).not.toHaveBeenCalled();
+
+      browserState.updateBrowserTabState(siteId, { suspended: false });
+      await lifecycle.navigate(browserApi, siteId, owner, loopbackAddress, initialBounds);
+      expect(browserApi.open).toHaveBeenCalledWith(siteId, loopbackAddress, initialBounds);
+      expect(browserApi.show).toHaveBeenCalledWith(siteId, initialBounds);
+      await lifecycle.show(browserApi, siteId, owner, loopbackAddress, initialBounds, { blocked: true });
+      expect(browserApi.hide).toHaveBeenCalledWith(siteId);
+      const scaledBounds = { x: 20, y: 40, width: 960, height: 640 };
+      await lifecycle.show(browserApi, siteId, owner, loopbackAddress, scaledBounds);
+      expect(browserApi.show).toHaveBeenLastCalledWith(siteId, scaledBounds);
+      await lifecycle.closeAll(browserApi);
+    },
+  );
+
   it('uses live pane routes and history when presets suspend and restore instances', async () => {
     storage.values.set(KEY, fourPaneFixture());
     setHash('#/page/group-one');
@@ -480,6 +708,216 @@ describe('saved two-pane session restore', () => {
     const stored = JSON.parse(storage.values.get(KEY)!) as { tabs: Array<{ id: string; target: string }> };
     expect(stored.tabs.find((tab) => tab.id === assigned)?.target).toBe('#/page/new-empty-pane');
     expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves an existing instance between panes without changing its history', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      tabs: Array<{ id: string; back: string[]; forward: string[] }>;
+    };
+    for (const tab of snapshot.tabs) {
+      tab.back = [`#/page/${tab.id}-before`];
+      tab.forward = [`#/page/${tab.id}-after`];
+    }
+    storage.values.set(KEY, JSON.stringify(snapshot));
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+    const histories = tabs.getTabs().layoutTemplate!.tabs.map((tab) => ({
+      id: tab.id,
+      back: [...tab.back],
+      forward: [...tab.forward],
+    }));
+    const { visiblePaneLeaves } = await import('./paneLayout');
+
+    expect(tabs.moveTabToPane('group-one', 'three')).toBe(true);
+
+    const state = tabs.getTabs();
+    expect(state).toMatchObject({ active: 'group-one', pane: 'three' });
+    expect(visiblePaneLeaves(state.layoutTemplate!).map((leaf) => leaf.tabId)).toEqual([
+      'group-two',
+      'group-one:side',
+      'group-one',
+      'group-two:side',
+    ]);
+    expect(
+      state.layoutTemplate!.tabs.map((tab) => ({ id: tab.id, back: [...tab.back], forward: [...tab.forward] })),
+    ).toEqual(histories);
+    expect(tabs.routeHashForPane('one')).toBe('#/page/group-two');
+    expect(tabs.routeHashForPane('three')).toBe('#/page/group-one');
+    expect(window.location.hash).toBe('#/page/group-two');
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves a selector choice only into its exact pane while that pane remains empty', async () => {
+    storage.values.set(KEY, currentFixture());
+    const tabs = await loadTabs();
+    tabs.setPanePreset('two-by-two');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const leaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!);
+    const target = leaves.find((leaf) => leaf.tabId === null)!;
+    const histories = tabs.getTabs().layoutTemplate!.tabs.map((tab) => ({
+      id: tab.id,
+      back: [...tab.back],
+      forward: [...tab.forward],
+    }));
+    const writesBeforeMoves = storage.setItem.mock.calls.length;
+
+    expect(tabs.moveTabToEmptyPane('legacy-one', target.id)).toBe(true);
+    expect(visiblePaneLeaves(tabs.getTabs().layoutTemplate!).find((leaf) => leaf.id === target.id)?.tabId)
+      .toBe('legacy-one');
+    expect(tabs.routeHashForPane(target.id)).toBe('#/page/pane-test-alpha');
+    expect(tabs.moveTabToEmptyPane('legacy-one:side', target.id)).toBe(false);
+    expect(tabs.moveTabToEmptyPane('legacy-one:side', 'missing-target')).toBe(false);
+    expect(
+      tabs.getTabs().layoutTemplate!.tabs.map((tab) => ({
+        id: tab.id,
+        back: [...tab.back],
+        forward: [...tab.forward],
+      })),
+    ).toEqual(histories);
+    expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeMoves + 1);
+  });
+
+  it('splits an existing instance from its own pane without duplicating its history', async () => {
+    storage.values.set(KEY, currentFixture());
+    const tabs = await loadTabs();
+    tabs.setPanePreset('two-columns');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const source = visiblePaneLeaves(tabs.getTabs().layoutTemplate!)[0]!;
+    const before = tabs.getTabs().layoutTemplate!.tabs.map((tab) => ({
+      id: tab.id,
+      back: [...tab.back],
+      forward: [...tab.forward],
+    }));
+
+    expect(tabs.splitTabToPane('legacy-one', source.id, 'left')).toBe(true);
+
+    const state = tabs.getTabs();
+    const leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(leaves.map((leaf) => leaf.tabId)).toEqual(['legacy-one', null, 'legacy-one:side']);
+    expect(tabs.routeHashForPane(source.id)).toBe('#/');
+    expect(tabs.routeHashForPane(leaves[0]!.id)).toBe('#/page/pane-test-alpha');
+    expect(state.pane).toBe(leaves[0]!.id);
+    expect(
+      state.layoutTemplate!.tabs.map((tab) => ({ id: tab.id, back: [...tab.back], forward: [...tab.forward] })),
+    ).toEqual(before);
+  });
+
+  it('opens a new page or catalog resource in an edge split while preserving the original pane', async () => {
+    storage.values.set(KEY, currentFixture());
+    const tabs = await loadTabs();
+    tabs.setPanePreset('two-columns');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const originalLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map((leaf) => ({
+      id: leaf.id,
+      tabId: leaf.tabId,
+    }));
+
+    expect(tabs.openRouteInPane('#/page/dropped-note', originalLeaves[0]!.id, 'right')).toBe(true);
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(leaves.map((leaf) => leaf.tabId)).toEqual([
+      'legacy-one',
+      expect.any(String),
+      'legacy-one:side',
+    ]);
+    expect(tabs.routeHashForPane(leaves[0]!.id)).toBe('#/page/pane-test-alpha');
+    expect(tabs.routeHashForPane(leaves[1]!.id)).toBe('#/page/dropped-note');
+
+    storage.values.set(KEY, currentFixture());
+    const fileTabs = await loadTabs();
+    fileTabs.setPanePreset('two-columns');
+    const target = visiblePaneLeaves(fileTabs.getTabs().layoutTemplate!)[0]!;
+    const { parseRoute, routeHash } = await import('./router');
+    expect(
+      fileTabs.openImageResourceTab(
+        routeHash({ name: 'image', path: 'Media/Photo.png', vaultId: 'vault-a' }),
+        target.id,
+        'top',
+      ),
+    ).toBe('opened');
+    state = fileTabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(leaves).toHaveLength(3);
+    expect(fileTabs.routeHashForPane(target.id)).toBe('#/page/pane-test-alpha');
+    expect(parseRoute(fileTabs.routeHashForPane(leaves[0]!.id))).toMatchObject({
+      name: 'image',
+      path: 'Media/Photo.png',
+      vaultId: 'vault-a',
+    });
+  });
+
+  it('opens a dropped page in an occupied center without replacing its history and can return through an empty pane', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      paneLayout: { root: { second: { second: { tabId: string | null } } } };
+      tabs: Array<{ id: string; back: string[]; forward: string[] }>;
+    };
+    snapshot.paneLayout.root.second.second.tabId = null;
+    const occupant = snapshot.tabs.find((tab) => tab.id === 'group-one')!;
+    occupant.back = ['#/page/alpha-before'];
+    occupant.forward = ['#/page/alpha-after'];
+    storage.values.set(KEY, JSON.stringify(snapshot));
+    setHash('#/page/group-one');
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const before = tabs.getTabs().layoutTemplate!.tabs.find((tab) => tab.id === 'group-one')!;
+
+    expect(tabs.openRouteInPane('#/page/dropped-note', 'one')).toBe(true);
+
+    let state = tabs.getTabs();
+    const replacementId = visiblePaneLeaves(state.layoutTemplate!).find((leaf) => leaf.id === 'one')?.tabId;
+    expect(replacementId).toBeTruthy();
+    expect(replacementId).not.toBe('group-one');
+    expect(tabs.routeHashForPane('one')).toBe('#/page/dropped-note');
+    expect(state.layoutTemplate!.tabs.find((tab) => tab.id === 'group-one')).toEqual(before);
+
+    expect(tabs.moveTabToEmptyPane('group-one', 'four')).toBe(true);
+    state = tabs.getTabs();
+    expect(visiblePaneLeaves(state.layoutTemplate!).find((leaf) => leaf.id === 'four')?.tabId).toBe('group-one');
+    expect(tabs.routeHashForPane('four')).toBe('#/page/group-one');
+    expect(state.layoutTemplate!.tabs.find((tab) => tab.id === 'group-one')).toEqual(before);
+
+    tabs.goBack('four');
+    expect(tabs.routeHashForPane('four')).toBe('#/page/alpha-before');
+    tabs.goForward('four');
+    expect(tabs.routeHashForPane('four')).toBe('#/page/group-one');
+    expect(tabs.getTabs().layoutTemplate!.tabs.find((tab) => tab.id === 'group-one')).toMatchObject({
+      back: ['#/page/alpha-before'],
+      forward: ['#/page/alpha-after'],
+    });
+  });
+
+  it('splits at an edge into a new pane and rejects a fifth visible leaf', async () => {
+    storage.values.set(KEY, currentFixture());
+    const tabs = await loadTabs();
+    tabs.setPanePreset('two-columns');
+    const previousHistory = tabs.getTabs().layoutTemplate!.tabs.find((tab) => tab.id === 'legacy-one:side');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const firstPane = visiblePaneLeaves(tabs.getTabs().layoutTemplate!)[0]!.id;
+    const writesBeforeSplit = storage.setItem.mock.calls.length;
+
+    expect(tabs.splitTabToPane('legacy-one:side', firstPane, 'right')).toBe(true);
+    const splitState = tabs.getTabs();
+    const leaves = visiblePaneLeaves(splitState.layoutTemplate!);
+    expect(leaves).toHaveLength(3);
+    expect(leaves.map((leaf) => leaf.tabId)).toEqual(['legacy-one', 'legacy-one:side', null]);
+    expect(splitState.layoutTemplate!.tabs.find((tab) => tab.id === 'legacy-one:side')).toEqual(previousHistory);
+    expect(splitState.pane).toBe(leaves[1]!.id);
+    expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeSplit + 1);
+
+    tabs.setPanePreset('single');
+    tabs.setPanePreset('two-by-two');
+    const restored = tabs.getTabs().layoutTemplate!;
+    expect(restored.tabs).toEqual(splitState.layoutTemplate!.tabs);
+    expect(
+      new Set(visiblePaneLeaves(restored).flatMap((leaf) => (leaf.tabId ? [leaf.tabId] : []))),
+    ).toEqual(new Set(['legacy-one', 'legacy-one:side']));
+
+    storage.values.set(KEY, fourPaneFixture());
+    const fourPaneTabs = await loadTabs();
+    const writesBeforeRejectedDrop = storage.setItem.mock.calls.length;
+    expect(fourPaneTabs.splitTabToPane('group-two:side', 'one', 'left')).toBe(false);
+    expect(storage.setItem).toHaveBeenCalledTimes(writesBeforeRejectedDrop);
+    expect(visiblePaneLeaves(fourPaneTabs.getTabs().layoutTemplate!)).toHaveLength(4);
   });
 
   it('creates a new instance in an empty pane after a v0 session opts into four panes', async () => {
@@ -550,6 +988,243 @@ describe('saved two-pane session restore', () => {
     expect(window.location.hash).toBe('#/page/pane-test-alpha');
     expect(storage.values.get(KEY)).toBe(raw);
     expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('opens and closes an image tab in its selected v2 pane while restoring that pane source', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const beforeLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }));
+    const firstRoute = tabs.routeHashForPane('first');
+    const exactLongPath = `${'界'.repeat(1364)}.png`;
+    const { parseRoute, routeHash } = await import('./router');
+    const result = tabs.openImageResourceTab(
+      routeHash({ name: 'image', path: exactLongPath, vaultId: 'image-vault' }),
+      'second',
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const image = state.tabs.find((tab) => tab.hash.startsWith('#/image?'))!;
+    expect(leaves.map(({ id }) => id)).toEqual(beforeLeaves.map(({ id }) => id));
+    expect(leaves.find((leaf) => leaf.id === 'first')?.tabId).toBe('legacy-one');
+    expect(tabs.routeHashForPane('first')).toBe(firstRoute);
+    expect(tabs.routeHashForPane('second')).toBe(image.hash);
+    expect(parseRoute(image.hash)).toMatchObject({
+      name: 'image',
+      path: exactLongPath,
+      vaultId: 'image-vault',
+      originTabId: 'legacy-two',
+    });
+    expect(state.layoutTemplate?.tabs.find((tab) => tab.id === image.id)?.groupId).not.toBe('legacy-two');
+    expect(JSON.parse(storage.values.get(KEY)!).tabs.some((tab: { target: string }) => tab.target === image.hash)).toBe(true);
+
+    tabs.closeTab(image.id);
+    state = tabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(leaves.map(({ id, tabId }) => ({ id, tabId }))).toEqual(beforeLeaves);
+    expect(state.tabs.some((tab) => tab.id === image.id)).toBe(false);
+    expect(state.closed.at(-1)).toBe(image.hash);
+    expect(JSON.parse(storage.values.get(KEY)!).tabs.some((tab: { target: string }) => tab.target === image.hash)).toBe(false);
+  });
+
+  it('opens and closes a PDF tab in its selected v2 pane while restoring that pane source', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    tabs.activateTab('legacy-one');
+    expect(tabs.getTabs().active).toBe('legacy-one');
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const beforeLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }));
+    const { parseRoute, routeHash } = await import('./router');
+    const result = tabs.openPdfResourceTab(
+      routeHash({ name: 'pdf', path: 'Manuals/Guide 1.pdf', vaultId: 'pdf-vault' }),
+      'second',
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const pdf = state.tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    expect(leaves.map(({ id }) => id)).toEqual(beforeLeaves.map(({ id }) => id));
+    expect(leaves.find((leaf) => leaf.id === 'first')?.tabId).toBe('legacy-one');
+    expect(tabs.routeHashForPane('first')).toBe('#/page/pane-test-alpha');
+    expect(tabs.routeHashForPane('second')).toBe(pdf.hash);
+    expect(parseRoute(pdf.hash)).toMatchObject({
+      name: 'pdf',
+      path: 'Manuals/Guide 1.pdf',
+      vaultId: 'pdf-vault',
+      originTabId: 'legacy-two',
+    });
+
+    tabs.closeTab(pdf.id);
+    state = tabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(leaves.map(({ id, tabId }) => ({ id, tabId }))).toEqual(beforeLeaves);
+    expect(state.tabs.some((tab) => tab.id === pdf.id)).toBe(false);
+    expect(state.closed.at(-1)).toBe(pdf.hash);
+  });
+
+  it('opens and closes a media tab in its selected v2 pane while restoring that pane source', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { visiblePaneLeaves } = await import('./paneLayout');
+    const beforeLeaves = visiblePaneLeaves(tabs.getTabs().layoutTemplate!).map(({ id, tabId }) => ({ id, tabId }));
+    const { parseRoute, routeHash } = await import('./router');
+    const result = tabs.openMediaResourceTab(
+      routeHash({ name: 'media', path: 'Media/Review.webm', vaultId: 'media-vault' }),
+      'second',
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    let leaves = visiblePaneLeaves(state.layoutTemplate!);
+    const media = state.tabs.find((tab) => tab.hash.startsWith('#/media?'))!;
+    expect(leaves.find(({ id }) => id === 'first')?.tabId).toBe('legacy-one');
+    expect(tabs.routeHashForPane('second')).toBe(media.hash);
+    expect(parseRoute(media.hash)).toMatchObject({
+      name: 'media',
+      path: 'Media/Review.webm',
+      vaultId: 'media-vault',
+      originTabId: 'legacy-two',
+    });
+
+    tabs.closeTab(media.id);
+    state = tabs.getTabs();
+    leaves = visiblePaneLeaves(state.layoutTemplate!);
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(leaves.map(({ id, tabId }) => ({ id, tabId }))).toEqual(beforeLeaves);
+    expect(state.tabs.some((tab) => tab.id === media.id)).toBe(false);
+    expect(state.closed.at(-1)).toBe(media.hash);
+  });
+
+  it('restores a V1 PDF origin when closing even if another tab is to its right', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { parseRoute, routeHash } = await import('./router');
+    const sourceHash = tabs.getTabs().tabs.find((tab) => tab.id === 'tab-one')!.hash;
+    const result = tabs.openPdfResourceTab(
+      routeHash({ name: 'pdf', path: 'Manuals/Guide.pdf', vaultId: 'pdf-vault' }),
+    );
+
+    expect(result).toBe('opened');
+    let state = tabs.getTabs();
+    const pdf = state.tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    expect(parseRoute(pdf.hash)).toMatchObject({ name: 'pdf', originTabId: 'tab-one' });
+    expect(state.tabs.map((tab) => tab.id)).toContain('tab-two');
+
+    tabs.closeTab(pdf.id);
+    state = tabs.getTabs();
+    expect(state.active).toBe('tab-one');
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.hash).toBe(sourceHash);
+    expect(state.tabs.some((tab) => tab.id === 'tab-two')).toBe(true);
+  });
+
+  it('keeps a pinned V1 source through restart and restores it when the PDF resource closes', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    let tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.setTabPinned('tab-one', true);
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Pinned.pdf', vaultId: 'pdf-vault' }));
+    const resourceHash = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!.hash;
+
+    tabs = await loadTabs();
+    let state = tabs.getTabs();
+    const pdf = state.tabs.find((tab) => tab.hash === resourceHash)!;
+    expect(pdf).toBeDefined();
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.pinned).toBe(true);
+
+    tabs.closeTab(pdf.id);
+    state = tabs.getTabs();
+    expect(state.active).toBe('tab-one');
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.pinned).toBe(true);
+    expect(state.closed.at(-1)).toBe(resourceHash);
+  });
+
+  it('discards a stale V1 PDF route without keeping its path in closed tabs', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Same Name.pdf', vaultId: 'old-vault' }));
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+
+    expect(tabs.discardPdfResourceTabForPane('main')).toBe(true);
+    const state = tabs.getTabs();
+    expect(state.tabs.some((tab) => tab.id === pdf.id)).toBe(false);
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.hash).toBe('#/page/pane-test-alpha');
+    expect(state.active).toBe('tab-one');
+    expect(state.closed).not.toContain(pdf.hash);
+    expect(JSON.stringify(state)).not.toContain('Same Name.pdf');
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.pdf');
+  });
+
+  it('discards a stale media route without keeping its path in closed tabs', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openMediaResourceTab(routeHash({ name: 'media', path: 'Media/Same Name.webm', vaultId: 'old-vault' }));
+    const media = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/media?'))!;
+
+    expect(tabs.discardMediaResourceTabForPane('main')).toBe(true);
+    const state = tabs.getTabs();
+    expect(state.tabs.some((tab) => tab.id === media.id)).toBe(false);
+    expect(state.tabs.find((tab) => tab.id === 'tab-one')?.hash).toBe('#/page/pane-test-alpha');
+    expect(state.closed).not.toContain(media.hash);
+    expect(JSON.stringify(state)).not.toContain('Same Name.webm');
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.webm');
+  });
+
+  it('hides a pinned stale V1 PDF path while keeping the pinned tab shell', async () => {
+    storage.values.set(KEY, JSON.stringify(legacyFixture()));
+    const tabs = await loadTabs();
+    const { routeHash, parseRoute } = await import('./router');
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Pinned Old.pdf', vaultId: 'old-vault' }));
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    tabs.setTabPinned(pdf.id, true);
+
+    expect(tabs.discardPdfResourceTabForPane('main')).toBe(true);
+    const state = tabs.getTabs();
+    const hidden = state.tabs.find((tab) => tab.id === pdf.id)!;
+    expect(hidden.pinned).toBe(true);
+    expect(parseRoute(hidden.hash).name).toBe('home');
+    expect(hidden.hash).toBe('#/');
+    expect(state.closed).not.toContain(pdf.hash);
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Pinned Old.pdf');
+  });
+
+  it('discards a stale PDF path from its v2 pane and restores the pane origin', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openPdfResourceTab(
+      routeHash({ name: 'pdf', path: 'Manuals/Same Name.pdf', vaultId: 'old-vault' }),
+      'second',
+    );
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+
+    expect(tabs.discardPdfResourceTabForPane('second')).toBe(true);
+    const state = tabs.getTabs();
+    expect(tabs.routeHashForPane('second')).toBe('#/page/pane-test-beta');
+    expect(state.tabs.some((tab) => tab.id === pdf.id)).toBe(false);
+    expect(state.closed).not.toContain(pdf.hash);
+    expect(JSON.stringify(JSON.parse(storage.values.get(KEY)!))).not.toContain('Same Name.pdf');
+  });
+
+  it('keeps a pinned V2 PDF resource open when its pane close shortcut runs', async () => {
+    storage.values.set(KEY, ambiguousTwoPaneFixture());
+    const tabs = await loadTabs();
+    const { routeHash } = await import('./router');
+    tabs.openPdfResourceTab(routeHash({ name: 'pdf', path: 'Manuals/Pinned V2.pdf', vaultId: 'pdf-vault' }), 'second');
+    const pdf = tabs.getTabs().tabs.find((tab) => tab.hash.startsWith('#/pdf?'))!;
+    tabs.setTabPinned(pdf.id, true);
+
+    tabs.closeTab(pdf.id);
+    const state = tabs.getTabs();
+    expect(state.tabs.find((tab) => tab.id === pdf.id)).toMatchObject({ hash: pdf.hash, pinned: true });
+    expect(tabs.routeHashForPane('second')).toBe(pdf.hash);
+    expect(state.closed).not.toContain(pdf.hash);
   });
 
   it('reopens a v0 single-tab two-column layout with an empty pane, then persists a new group in it', async () => {
@@ -1327,6 +2002,7 @@ describe('saved two-pane session restore', () => {
 
   it('accepts official local routes including Files, the catalog, and agent deep links', async () => {
     const tabs = await loadTabs();
+    const imageRoute = '#/image?path=Media%2FPhoto.png&vault=vault-test-1';
     for (const route of [
       '#/page/a%20b',
       '#/tags/one/two',
@@ -1334,6 +2010,7 @@ describe('saved two-pane session restore', () => {
       '#/files',
       '#/catalog',
       '#/agent/session%20id',
+      imageRoute,
     ])
       tabs.openTab(route);
 
@@ -1345,6 +2022,7 @@ describe('saved two-pane session restore', () => {
       '#/files',
       '#/catalog',
       '#/agent/session%20id',
+      imageRoute,
     ]);
   });
 
@@ -1763,5 +2441,150 @@ describe('saved two-pane session restore', () => {
     expect(readingPlaces.readingPlace('A' as PageId, context(movedOwner))?.scroll).toBe(99);
     expect(readingPlaces.readingPlace('A' as PageId, context(movedDuplicate))?.scroll).toBe(74);
     expect(readingPlaces.readingPlace('A' as PageId)?.scroll).toBe(74);
+  });
+
+  it('restores repeated web handles as distinct pane identities while preserving each history', async () => {
+    const identity = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const webHash = `#/web/${identity}`;
+    const encodedHash = `#/web/%30${identity.slice(1)}`;
+    const emptyQueryHash = `${webHash}?`;
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [
+          {
+            id: 'tab-one',
+            hash: webHash,
+            back: ['#/page/before-main', encodedHash],
+            forward: ['#/page/after-main'],
+            side: { hash: emptyQueryHash, back: [webHash], forward: ['#/page/after-side'] },
+          },
+          { id: 'tab-two', hash: emptyQueryHash, back: ['#/page/before-other'], forward: [], side: null },
+        ],
+        active: 'tab-one',
+        pane: 'main',
+        closed: [webHash],
+      }),
+    );
+
+    const tabs = await loadTabs();
+    const restored = tabs.getTabs().tabs;
+    const main = restored.find((tab) => tab.id === 'tab-one')!;
+    const sideId = main.side!.hash.slice('#/web/'.length);
+    const otherId = restored.find((tab) => tab.id === 'tab-two')!.hash.slice('#/web/'.length);
+
+    expect(main.hash).toBe(webHash);
+    expect(main.back).toEqual(['#/page/before-main', webHash]);
+    expect(main.forward).toEqual(['#/page/after-main']);
+    expect(main.side).toEqual({
+      hash: `#/web/${sideId}`,
+      back: [`#/web/${sideId}`],
+      forward: ['#/page/after-side'],
+    });
+    expect(sideId).not.toBe(identity);
+    expect(sideId).not.toContain('?');
+    expect(otherId).not.toBe(identity);
+    expect(otherId).not.toContain('?');
+    expect(otherId).not.toBe(sideId);
+    expect(new Set([main.hash, ...main.back].map(webTabIdFromHash).filter(Boolean)).size).toBe(1);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('canonicalizes encoded web handles in v1 and v2 histories without changing non-web routes', async () => {
+    const identity = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const webHash = `#/web/${identity}`;
+    const emptyQueryHash = `${webHash}?`;
+
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [{ id: 'v1-tab', hash: emptyQueryHash, back: [webHash], forward: ['#/page/v1-kept'], side: null }],
+        active: 'v1-tab',
+        pane: 'main',
+        closed: [],
+      }),
+    );
+    let tabs = await loadTabs();
+    let restored = tabs.getTabs().tabs[0]!;
+    expect(restored.hash).toBe(webHash);
+    expect(restored.back).toEqual([webHash]);
+    expect(restored.forward).toEqual(['#/page/v1-kept']);
+    expect(new Set([restored.hash, ...restored.back].map(webTabIdFromHash).filter(Boolean)).size).toBe(1);
+
+    const v2 = JSON.parse(singlePaneV2Fixture()) as {
+      tabs: Array<{ target: string; back: string[] }>;
+    };
+    v2.tabs[0]!.target = emptyQueryHash;
+    v2.tabs[0]!.back = [webHash, '#/page/v2-kept'];
+    storage.values.set(KEY, JSON.stringify(v2));
+    tabs = await loadTabs();
+    restored = tabs.getTabs().tabs[0]!;
+    expect(restored.hash).toBe(webHash);
+    expect(restored.back).toEqual([webHash, '#/page/v2-kept']);
+    expect(tabs.getTabs().layoutTemplate?.tabs[0]?.target).toBe(webHash);
+    expect(new Set([restored.hash, ...restored.back].map(webTabIdFromHash).filter(Boolean)).size).toBe(1);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('refuses duplicate and split requests that would share a web child, including history handles', async () => {
+    const tabs = await loadTabs();
+    const stop = tabs.startTabs();
+    const webHash = '#/web/0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+
+    expect(tabs.openTab(webHash)).toBe(true);
+    const active = tabs.getTabs().tabs.find((tab) => tab.id === tabs.getTabs().active)!;
+    expect(active.hash).toBe(webHash);
+    expect(tabs.openTab(webHash)).toBe(false);
+    expect(tabs.openSide()).toBe(false);
+    expect(active.side).toBeNull();
+
+    tabs.showInMain('#/page/after-web');
+    expect(tabs.getTabs().tabs.find((tab) => tab.id === tabs.getTabs().active)?.back).toContain(webHash);
+    expect(tabs.openTab(webHash)).toBe(false);
+
+    expect(tabs.openTab('#/page/normal-page')).toBe(true);
+    expect(tabs.openSide('#/page/normal-side')).toBe(true);
+    stop();
+  });
+
+  it('reopens a closed web handle with a fresh identity when its old history is still live', async () => {
+    const identity = '0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    const webHash = `#/web/${identity}`;
+    storage.values.set(
+      KEY,
+      JSON.stringify({
+        tabs: [{ id: 'active', hash: '#/page/current', back: [webHash], forward: [], side: null }],
+        active: 'active',
+        pane: 'main',
+        closed: [webHash],
+      }),
+    );
+
+    const tabs = await loadTabs();
+    tabs.reopenClosedTab();
+    const reopened = tabs.getTabs().tabs.find((tab) => tab.id === tabs.getTabs().active)!;
+    expect(reopened.hash.startsWith('#/web/')).toBe(true);
+    expect(reopened.hash).not.toBe(webHash);
+    expect(tabs.getTabs().tabs.find((tab) => tab.id === 'active')?.back).toContain(webHash);
+    expect(tabs.getTabs().closed).toEqual([]);
+  });
+
+  it('normalizes repeated web handles across a restored multi-pane tree', async () => {
+    const snapshot = JSON.parse(fourPaneFixture()) as {
+      tabs: Array<{ id: string; target: string }>;
+    };
+    const webHash = '#/web/0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1';
+    snapshot.tabs[0]!.target = webHash;
+    snapshot.tabs[1]!.target = webHash.replace('/web/0', '/web/%30');
+    snapshot.tabs[2]!.target = webHash;
+    storage.values.set(KEY, JSON.stringify(snapshot));
+
+    const tabs = await loadTabs();
+    const identities = tabs.getTabs().layoutTemplate!.tabs.map((tab) =>
+      tab.target.slice('#/web/'.length),
+    );
+    expect(new Set(identities).size).toBe(4);
+    expect(identities[0]).toBe('0f6e37d9-8a5b-4f32-9b1e-74f53735c1a1');
+    expect(storage.setItem).not.toHaveBeenCalled();
   });
 });

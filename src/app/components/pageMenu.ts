@@ -33,7 +33,7 @@ import {
 import { cardsInDeck, collectCards } from '../../core/flashcards';
 import type { PageId } from '../../core/model';
 import {
-  createPage,
+  createPageAsync,
   duplicatePage,
   exportPageDocx,
   exportPageHtml,
@@ -69,7 +69,7 @@ export function pageMenuEntries(pageId: PageId, rename: () => void): MenuEntry[]
   const page = getState().pages[pageId];
   if (!page) return [];
   return [
-    { label: t('pageMenu.addSubpage'), icon: Plus, onSelect: () => createPage({ parentId: pageId }) },
+    { label: t('pageMenu.addSubpage'), icon: Plus, onSelect: () => void createPageAsync({ parentId: pageId }) },
     { label: t('pageMenu.rename'), icon: Pencil, shortcut: 'F2', onSelect: rename },
     {
       label: page.icon ? t('pageMenu.changeIcon') : t('pageMenu.addIcon'),

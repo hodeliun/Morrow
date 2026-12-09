@@ -1,4 +1,6 @@
 import { tauriBridge } from './tauri';
+import type { OpenApplication } from './fileOpening';
+import type { VaultCatalogFileVersion, VaultFileRenameResult } from '../../storage/vaultBridge';
 
 export interface CloudFolder {
   provider: string;
@@ -11,6 +13,7 @@ export interface VaultFileMetadata {
   kind: 'file' | 'folder';
   size: number | null;
   modified: number | null;
+  identity?: string | null;
 }
 
 export type VaultFilePageStatus =
@@ -48,6 +51,46 @@ export interface VaultFileActionResult {
   status: VaultFileActionStatus;
 }
 
+export type VaultImageReadStatus =
+  | 'ready'
+  | 'notFound'
+  | 'blocked'
+  | 'invalidResource'
+  | 'stale'
+  | 'tooLarge'
+  | 'unavailable'
+  | 'failed';
+
+export interface VaultImageReadResult {
+  generation: number;
+  status: VaultImageReadStatus;
+  data: Uint8Array | null;
+}
+
+export type VaultPdfReadStatus = VaultImageReadStatus;
+
+export type VaultMediaReadStatus =
+  | 'ready'
+  | 'notFound'
+  | 'blocked'
+  | 'invalidResource'
+  | 'stale'
+  | 'offlinePlaceholder'
+  | 'unavailable'
+  | 'failed';
+
+export interface VaultMediaReadResult {
+  generation: number;
+  status: VaultMediaReadStatus;
+  size: number | null;
+}
+
+export interface VaultPdfReadResult {
+  generation: number;
+  status: VaultPdfReadStatus;
+  data: Uint8Array | null;
+}
+
 export interface DesktopVaultApi {
   state(): Promise<{
     current: string | null;
@@ -75,10 +118,34 @@ export interface DesktopVaultApi {
   list(path: string): Promise<Array<{ path: string; size: number; mtime: number }>>;
   // One bounded page of immediate metadata entries in the active vault session.
   listFilesPage(directory: string, cursor?: string | null, limit?: number): Promise<VaultFilePage>;
-  // Opens or reveals one regular DOCX/PSD file from the active vault generation.
-  actOnFile(path: string, generation: number, action: VaultFileAction): Promise<VaultFileActionResult>;
+  // Renames one file from the exact catalog entry without reading or copying its contents.
+  renameCatalogFile?(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+  ): Promise<VaultFileRenameResult>;
+  // Opens a supported vault file or reveals one regular DOCX/PSD file from the active generation.
+  actOnFile(
+    path: string,
+    generation: number,
+    action: VaultFileAction,
+    applicationId?: string,
+  ): Promise<VaultFileActionResult>;
+  // Reads one supported image from the catalog capability bound to the listed generation.
+  readCatalogImage?(path: string, generation: number): Promise<VaultImageReadResult>;
+  // Reads one bounded PDF from a pinned target bound to the listed native vault generation.
+  readCatalogPdf?(path: string, generation: number): Promise<VaultPdfReadResult>;
+  // Checks one audio/video file without reading its data, identifying offline cloud placeholders without hydrating them.
+  readCatalogMedia?(path: string, generation: number): Promise<VaultMediaReadResult>;
+  // Linux issues a short-lived, revocable URL for the catalogued media transport.
+  createCatalogMediaUrl?(path: string, generation: number): Promise<{ capability: string; url: string }>;
+  revokeCatalogMediaUrl?(capability: string): Promise<void>;
+  subscribeGeneration?(listener: () => void): () => void;
+  listOpenApplications?(extension: string): Promise<OpenApplication[]>;
   reveal(path?: string): Promise<void>;
-  openFile(path: string): Promise<boolean>;
+  currentGeneration?(): number | null;
+  openFile(path: string, applicationId?: string, generation?: number | null): Promise<VaultFileActionResult>;
   openLink?(href: string, pagePath: string | null): Promise<boolean>;
   copyImage(path: string): Promise<boolean>;
   onChanges(listener: (changes: unknown) => void): () => void;
@@ -378,9 +445,42 @@ export interface DesktopAcpApi {
   onEvent(listener: (event: AcpEvent) => void): () => void;
 }
 
+export interface BrowserTabBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserTabEvent {
+  tabId: string;
+  url: string | null;
+  title: string | null;
+  restriction?:
+    | 'popupBlocked'
+    | 'permissionDenied'
+    | 'downloadBlocked'
+    | 'downloadBlockedSession'
+    | null;
+}
+
+export interface DesktopBrowserTabsApi {
+  open(tabId: string, address: string, bounds: BrowserTabBounds): Promise<{ url: string }>;
+  navigate(tabId: string, address: string): Promise<{ url: string }>;
+  show(tabId: string, bounds: BrowserTabBounds): Promise<void>;
+  hide(tabId: string): Promise<void>;
+  back(tabId: string): Promise<void>;
+  forward(tabId: string): Promise<void>;
+  reload(tabId: string): Promise<void>;
+  close(tabId: string): Promise<void>;
+  clearData(tabId: string): Promise<void>;
+  onEvent(listener: (event: BrowserTabEvent) => void): () => void;
+}
+
 export interface DesktopBridge {
   assistant?: DesktopAssistantApi;
   acp?: DesktopAcpApi;
+  browserTabs?: DesktopBrowserTabsApi;
   updates?: DesktopUpdatesApi;
   mcp?: DesktopMcpApi;
   vault?: DesktopVaultApi;
@@ -388,7 +488,8 @@ export interface DesktopBridge {
   platform: string;
   version: string;
   dataPath: string;
-  onCommand(listener: (id: string) => void): () => void;
+  onCommand(listener: (id: string, attempt?: number) => void | boolean | Promise<void | boolean>): () => void;
+  vetoClose?(attempt: number): Promise<void>;
   onZoom?(listener: (percent: number) => void): () => void;
   // the colour of the page, for the window behind it
   setTheme(theme: 'light' | 'dark', color?: string): void;
@@ -591,6 +692,6 @@ export async function copyText(text: string): Promise<boolean> {
 
 export function openExternal(url: string): void {
   if (!/^(https?:|mailto:|tel:)/i.test(url)) return;
-  if (desktop) void desktop.openExternal(url);
+  if (desktop) void desktop.openExternal(url).catch(() => undefined);
   else window.open(url, '_blank', 'noopener,noreferrer');
 }

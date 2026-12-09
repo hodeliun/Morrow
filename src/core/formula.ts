@@ -254,14 +254,42 @@ export function isNativeFormulaFunction(name: string): boolean {
 // what rollup("Relation", "Property", "sum") works out from the rows a relation points at
 export type Rollup = (relation: string, prop: string, how: string) => FormulaValue;
 
+export interface FormulaRelationReference<Reference> {
+  readonly kind: 'relation-reference';
+  readonly value: FormulaValue;
+  readonly reference: Reference;
+}
+
+export interface FormulaEvaluationResult<Reference> {
+  readonly value: FormulaValue;
+  readonly relationReference?: Reference;
+}
+
+function isFormulaRelationReference<Reference>(
+  value: FormulaValue | FormulaRelationReference<Reference>,
+): value is FormulaRelationReference<Reference> {
+  return value !== null && typeof value === 'object' && 'kind' in value && value.kind === 'relation-reference';
+}
+
 export function evaluateFormula(
   expr: Expr,
   prop: (name: string) => FormulaValue,
   now = new Date(),
   rollup?: Rollup,
 ): FormulaValue {
+  return evaluateFormulaWithRelationReference(expr, prop, now, rollup).value;
+}
+
+function evaluateFormulaWithRelationReference<Reference>(
+  expr: Expr,
+  prop: (name: string) => FormulaValue | FormulaRelationReference<Reference>,
+  now = new Date(),
+  rollup?: Rollup,
+): FormulaEvaluationResult<Reference> {
   let steps = 0;
-  const run = (node: Expr): FormulaValue => {
+  let relationReference: Reference | undefined;
+  let hasRelationReference = false;
+  const run = (node: Expr, propagateRelationReference = false): FormulaValue => {
     if (++steps > 10_000) throw new Error('This formula takes too long');
     switch (node.kind) {
       case 'literal':
@@ -312,7 +340,15 @@ export function evaluateFormula(
       case 'call': {
         if (node.name === 'prop') {
           const name = node.args[0] ? toText(run(node.args[0])) : '';
-          return prop(name);
+          const resolved = prop(name);
+          if (isFormulaRelationReference(resolved)) {
+            if (propagateRelationReference) {
+              relationReference = resolved.reference;
+              hasRelationReference = true;
+            }
+            return resolved.value;
+          }
+          return resolved;
         }
         if (node.name === 'rollup') {
           const [relation, target, how] = node.args.map((arg) => toText(run(arg)));
@@ -324,14 +360,17 @@ export function evaluateFormula(
         if (node.name === 'if') {
           const test = node.args[0] ? run(node.args[0]) : null;
           const branch = truthy(test) ? node.args[1] : node.args[2];
-          return branch ? run(branch) : null;
+          return branch ? run(branch, propagateRelationReference) : null;
         }
-        return fn(node.args.map(run), now);
+        return fn(node.args.map((argument) => run(argument)), now);
       }
     }
   };
-  const result = run(expr);
-  return typeof result === 'number' && !Number.isFinite(result) ? null : result;
+  const result = run(expr, true);
+  return {
+    value: typeof result === 'number' && !Number.isFinite(result) ? null : result,
+    ...(hasRelationReference ? { relationReference } : {}),
+  };
 }
 
 const cache = new Map<string, Expr | Error>();
@@ -343,6 +382,16 @@ export function computeFormula(
   now = new Date(),
   rollup?: Rollup,
 ): { value: FormulaValue; error: string | null } {
+  const result = computeFormulaWithRelationReference(source, prop, now, rollup);
+  return { value: result.value, error: result.error };
+}
+
+export function computeFormulaWithRelationReference<Reference>(
+  source: string,
+  prop: (name: string) => FormulaValue | FormulaRelationReference<Reference>,
+  now = new Date(),
+  rollup?: Rollup,
+): FormulaEvaluationResult<Reference> & { readonly error: string | null } {
   if (!source.trim()) return { value: null, error: null };
   let parsed = cache.get(source);
   if (!parsed) {
@@ -356,7 +405,7 @@ export function computeFormula(
   }
   if (parsed instanceof Error) return { value: null, error: parsed.message };
   try {
-    return { value: evaluateFormula(parsed, prop, now, rollup), error: null };
+    return { ...evaluateFormulaWithRelationReference(parsed, prop, now, rollup), error: null };
   } catch (error) {
     return { value: null, error: error instanceof Error ? error.message : String(error) };
   }

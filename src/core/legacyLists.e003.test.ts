@@ -34,6 +34,7 @@ function page(id: string, databaseId: string, properties: PageMeta['properties']
     extra: {},
     database: null,
     cover: null,
+    coverPosition: 50,
     tags: [],
     encrypted: false,
   };

@@ -1,13 +1,30 @@
 // Detect Markdown data the 2.3.0 model cannot represent before pageFile normalizes it.
-import MarkdownIt from 'markdown-it';
+import MarkdownIt, { type Token } from 'markdown-it';
 import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { isTimeZoneEligiblePropType } from '../dateTimeDuration';
 import { isRecord, validateDoc, walk } from '../doc';
-import { markdownToDoc } from '../markdown/parse';
-import { toggleLevel } from '../markdown/serialize';
+import { validPageIcon } from '../icons';
+import { markdownHrefPath, markdownToDoc, parseToggleSummaryInline } from '../markdown/parse';
+import { imageMarkerFromMetadata, isRepresentableLegacyImageMarker } from '../markdown/imageMarker';
+import { parseBlockBackgroundMarker } from '../markdown/blockBackground';
+import { inspectEmptyPlaceholderShape, parseEmptyPlaceholderInline } from '../markdown/emptyParagraphMarkers';
+import {
+  formatToggleBoundaryMarker,
+  parseToggleBoundaryMarker,
+} from '../markdown/toggleBoundary';
+import {
+  classifyDetailsHtmlBlock,
+  inspectToggleMarkup,
+  isSupportedDetailsTag,
+  isSupportedSummaryTag,
+  readToggleSummaryHeader,
+  toggleExtensionAttributeNames,
+} from '../markdown/toggleSummary';
+import type { ToggleHtmlTag } from '../markdown/toggleSummary';
 import {
   COLORS,
   DURATION_UNITS,
+  FOOTER_CALCULATIONS,
   FORMULA_RESULT_TYPES,
   isValidCurrencyCode,
   isValidLocaleTag,
@@ -17,13 +34,20 @@ import {
   MAX_PROP_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
   PROP_TYPES,
+  SUMMARY_OPERATIONS,
+  canStoreFormulaForProperty,
+  validEditorColor,
   validCover,
   VIEW_TYPES,
   WIDGET_KINDS,
 } from '../model';
-import type { DocNode, DurationUnit, PropType } from '../model';
+import type { DocNode, DurationUnit, PropDef, PropType } from '../model';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
+import { normalizeNamedControls } from '../controls';
 import { parseColumnLayoutTag, parseLegacyColumnWidths } from '../columnWidths';
+import { tableActionsIssue } from '../tableActionSchema';
+import { dirname, isImagePath, resolveRelative } from './paths';
+import { validateVaultFilePath } from '../vaultFiles';
 import {
   isUnambiguousFrontmatter,
   MANAGED_KEYS,
@@ -32,8 +56,158 @@ import {
   splitFrontmatter,
 } from './frontmatter';
 import { reservedPropertyName } from './pageFile';
+import {
+  decodeInlineFormulaAttrs,
+  inlineFormulaMarkerFromHtml,
+  preserveInlineFormulaSourceFromTokens,
+} from '../inlineFormula';
+import type { ActiveInlineFormulaMarker } from '../inlineFormula';
 
 const markerMarkdown = new MarkdownIt('commonmark', { html: true }).enable(['table', 'strikethrough']);
+
+interface FormulaMarkerEvent {
+  kind: 'active' | 'literal' | 'textCandidate';
+  tag: string;
+  marker?: { attrs: ActiveInlineFormulaMarker['attrs']; closeTag?: string };
+}
+
+/** Scans only active Markdown HTML tokens, retaining source ranges for accepted scalar spans. */
+export function scanInlineFormulaMarkers(source: string): {
+  spans: ActiveInlineFormulaMarker[];
+  count: number;
+} {
+  const lines = source.split('\n');
+  const lineOffsets: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineOffsets.push(offset);
+    offset += line.length + 1;
+  }
+
+  const spans: ActiveInlineFormulaMarker[] = [];
+  let count = 0;
+  for (const block of markerMarkdown.parse(source, {})) {
+    if (block.type !== 'inline' || !block.map) continue;
+    const segmentStart = lineOffsets[block.map[0]];
+    const segmentEnd = lineOffsets[block.map[1]] ?? source.length;
+    if (segmentStart === undefined) continue;
+    const segment = source.slice(segmentStart, segmentEnd);
+    const events: FormulaMarkerEvent[] = [];
+    let pending: FormulaMarkerEvent['marker'] | null = null;
+
+    for (const child of block.children ?? []) {
+      if (child.type === 'html_inline') {
+        const isComment = child.content.trimStart().startsWith('<!--');
+        if (isComment) {
+          for (const tag of formulaMarkerTagsInComments(child.content)) events.push({ kind: 'literal', tag });
+          continue;
+        }
+
+        const attrs = inlineFormulaMarkerFromHtml(child.content);
+        if (attrs) {
+          count++;
+          pending = { attrs };
+          events.push({ kind: 'active', tag: child.content, marker: pending });
+        } else if (pending && /^<\s*\/span\s*>$/i.test(child.content.trim())) {
+          pending.closeTag = child.content;
+          pending = null;
+        } else {
+          for (const tag of formulaMarkerTags(child.content)) events.push({ kind: 'literal', tag });
+        }
+      } else if (child.type === 'text' && child.content) {
+        for (const tag of formulaMarkerTags(child.content)) events.push({ kind: 'textCandidate', tag });
+      } else if (child.type === 'code_inline' && child.content) {
+        for (const tag of formulaMarkerTags(child.content)) events.push({ kind: 'literal', tag });
+      }
+    }
+
+    const literalBudget = new Map<string, number>();
+    for (const tag of formulaMarkerTags(segment)) literalBudget.set(tag, (literalBudget.get(tag) ?? 0) + 1);
+    for (const event of events) {
+      if (event.kind === 'textCandidate') continue;
+      literalBudget.set(event.tag, (literalBudget.get(event.tag) ?? 0) - 1);
+    }
+    const mappedEvents = events.filter((event) => {
+      if (event.kind !== 'textCandidate') return true;
+      const remaining = literalBudget.get(event.tag) ?? 0;
+      if (remaining <= 0) return false;
+      literalBudget.set(event.tag, remaining - 1);
+      return true;
+    });
+
+    let cursor = 0;
+    for (const event of mappedEvents) {
+      const start = findNextUnescapedTag(segment, event.tag, cursor);
+      if (start === -1) continue;
+      cursor = start + event.tag.length;
+      if (event.kind !== 'active' || !event.marker?.closeTag) continue;
+      const closeStart = segment.indexOf(event.marker.closeTag, cursor);
+      if (closeStart === -1) continue;
+      const end = closeStart + event.marker.closeTag.length;
+      const openTag = segment.slice(start, cursor);
+      const closeTag = segment.slice(closeStart, end);
+      const raw = segment.slice(start, end);
+      spans.push({
+        start: segmentStart + start,
+        end: segmentStart + end,
+        raw,
+        openTag,
+        fallback: segment.slice(cursor, closeStart),
+        closeTag,
+        attrs: event.marker.attrs,
+      });
+      cursor = end;
+    }
+  }
+  return { spans, count };
+}
+
+function findNextUnescapedTag(source: string, tag: string, from: number): number {
+  let cursor = from;
+  while (cursor < source.length) {
+    const start = source.indexOf(tag, cursor);
+    if (start === -1) return -1;
+    let backslashes = 0;
+    for (let index = start - 1; index >= 0 && source[index] === '\\'; index--) backslashes++;
+    if (backslashes % 2 === 0) return start;
+    cursor = start + tag.length;
+  }
+  return -1;
+}
+
+function formulaMarkerTags(markup: string): string[] {
+  const tags: string[] = [];
+  let cursor = 0;
+  while (cursor < markup.length) {
+    const start = markup.indexOf('<', cursor);
+    if (start === -1) break;
+    const end = markup.indexOf('>', start + 1);
+    if (end === -1) break;
+    const tag = markup.slice(start, end + 1);
+    if (inlineFormulaMarkerFromHtml(tag)) tags.push(tag);
+    cursor = end + 1;
+  }
+  return tags;
+}
+
+function formulaMarkerTagsInComments(markup: string): string[] {
+  const tags: string[] = [];
+  let cursor = 0;
+  while (cursor < markup.length) {
+    const start = markup.indexOf('<!--', cursor);
+    if (start === -1) break;
+    const end = markup.indexOf('-->', start + 4);
+    if (end === -1) break;
+    tags.push(...formulaMarkerTags(markup.slice(start + 4, end)));
+    cursor = end + 3;
+  }
+  return tags;
+}
+
+/** Keeps raw spelling/fallback for scalar markers while the editor updates representable attrs. */
+export function preserveInlineFormulaSource(sourceBody: string, serializedBody: string): string {
+  return preserveInlineFormulaSourceFromTokens(sourceBody, serializedBody, scanInlineFormulaMarkers);
+}
 
 const PAGE_KINDS = new Set(['page', 'journal', 'templates', 'database']);
 const FILTER_OPS = new Set([
@@ -49,7 +223,7 @@ const FILTER_OPS = new Set([
   'unchecked',
 ]);
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
-const DATABASE_KEYS = new Set(['properties', 'views', 'automations', 'titleLabel', 'displayPropertyId']);
+const DATABASE_KEYS = new Set(['properties', 'views', 'automations', 'actions', 'titleLabel', 'displayPropertyId']);
 const PROPERTY_KEYS = new Set([
   'id',
   'name',
@@ -59,6 +233,7 @@ const PROPERTY_KEYS = new Set([
   'options',
   'fillMode',
   'defaultValue',
+  'defaultRelationRowIds',
   'defaultSequence',
   'sequenceNext',
   'defaultFormula',
@@ -97,15 +272,20 @@ const VIEW_KEYS = new Set([
   'hidden',
   'widths',
   'columns',
+  'order',
   'groupOrder',
   'hiddenGroups',
   'collapsedGroups',
   'hideEmptyGroups',
   'limit',
   'frozen',
+  'frozenThrough',
   'rowHeight',
   'search',
+  'footerCalculations',
+  'summaries',
   'widgets',
+  'conditionalFormats',
 ]);
 const WIDGET_KEYS = new Set(['id', 'kind', 'prop', 'title', 'wide']);
 const FILTER_KEYS = new Set(['id', 'prop', 'op', 'value']);
@@ -130,8 +310,25 @@ const MAX_ACTIVITY_DAYS = 400;
 const MAX_COLUMNS_IN_GROUP = 7;
 
 export interface PageContentSafetyOptions {
-  /** Reserved hook for attachment-aware representability checks. */
+  /** Confirms that a Markdown image href resolves to an existing safe vault image. */
   resolveAttachmentHref?: (href: string) => boolean;
+}
+
+/** Resolves only existing image files inside the vault, using the Markdown href's path semantics. */
+export function localImageAttachmentResolver(
+  pagePath: string,
+  availablePaths: Iterable<string>,
+): (href: string) => boolean {
+  const available = new Set([...availablePaths].map((path) => path.toLowerCase()));
+  const pageDirectory = dirname(pagePath);
+  return (href) => {
+    const parsed = markdownHrefPath(href);
+    if (!parsed || parsed.path.startsWith('/')) return false;
+    const resolved = resolveRelative(pageDirectory, parsed.path);
+    if (resolved === null) return false;
+    const validated = validateVaultFilePath(resolved);
+    return validated.ok && isImagePath(validated.value) && available.has(validated.value.toLowerCase());
+  };
 }
 
 /**
@@ -140,7 +337,7 @@ export interface PageContentSafetyOptions {
  */
 export function findUnrepresentablePageContent(
   text: string,
-  _options: PageContentSafetyOptions = {},
+  options: PageContentSafetyOptions = {},
 ): string | null {
   const split = splitFrontmatter(text);
   if (split.error) return null; // The normal loader already protects malformed YAML.
@@ -153,7 +350,90 @@ export function findUnrepresentablePageContent(
     if (extraIssue) return extraIssue;
   }
 
-  return unsupportedMarkerIssue(split.body);
+  const controls = normalizeNamedControls(data?.morrowControls);
+  return unsupportedMarkerIssue(split.body, options, new Set((controls ?? []).map((control) => control.id)));
+}
+
+/** Protects active markers that the parsed page model could not keep as inline result nodes. */
+export function findUnrepresentableInlineFormulaContext(body: string, doc: DocNode): string | null {
+  const inlineMarkers = scanInlineFormulaMarkers(body);
+  const activeMarkers = inlineMarkers.count + activeHtmlBlockFormulaMarkerCount(body);
+  const identities = new Set<string>();
+  let duplicateIdentity = false;
+  for (const marker of inlineMarkers.spans) {
+    const identity = JSON.stringify([marker.attrs.pageId, marker.attrs.resultId]);
+    if (identities.has(identity)) duplicateIdentity = true;
+    identities.add(identity);
+  }
+  let parsedMarkers = 0;
+  walk(doc, (node) => {
+    if (node.type === 'calculatedResult') parsedMarkers++;
+  });
+  return !duplicateIdentity &&
+    !activeFormulaInsideMarkdownTableCell(body) &&
+    activeMarkers === parsedMarkers &&
+    inlineMarkers.spans.length === inlineMarkers.count
+    ? null
+    : 'A calculated result appears in a Markdown context this version cannot safely preserve.';
+}
+
+function activeFormulaInsideMarkdownTableCell(body: string): boolean {
+  let cellDepth = 0;
+  for (const token of markerMarkdown.parse(body, {})) {
+    if (token.type === 'th_open' || token.type === 'td_open') cellDepth++;
+    if (
+      cellDepth > 0 &&
+      token.type === 'inline' &&
+      (token.children ?? []).some(
+        (child) => child.type === 'html_inline' && inlineFormulaMarkerFromHtml(child.content),
+      )
+    )
+      return true;
+    if (token.type === 'th_close' || token.type === 'td_close') cellDepth--;
+  }
+  return false;
+}
+
+function activeHtmlBlockFormulaMarkerCount(body: string): number {
+  let count = 0;
+  for (const token of markerMarkdown.parse(body, {})) {
+    if (token.type !== 'html_block') continue;
+    count += formulaMarkerOpenTagsOutsideComments(token.content);
+  }
+  return count;
+}
+
+function formulaMarkerOpenTagsOutsideComments(markup: string): number {
+  let cursor = 0;
+  let count = 0;
+  let rawTextTag: string | null = null;
+  while (cursor < markup.length) {
+    if (rawTextTag) {
+      const closing = markup.toLowerCase().indexOf(`</${rawTextTag}`, cursor);
+      if (closing === -1) break;
+      const closeEnd = markup.indexOf('>', closing + rawTextTag.length + 2);
+      if (closeEnd === -1) break;
+      cursor = closeEnd + 1;
+      rawTextTag = null;
+      continue;
+    }
+    const start = markup.indexOf('<', cursor);
+    if (start === -1) break;
+    if (markup.startsWith('<!--', start)) {
+      const commentEnd = markup.indexOf('-->', start + 4);
+      if (commentEnd === -1) break;
+      cursor = commentEnd + 3;
+      continue;
+    }
+    const end = markup.indexOf('>', start + 1);
+    if (end === -1) break;
+    const tag = markup.slice(start, end + 1).trim();
+    if (inlineFormulaMarkerFromHtml(tag)) count++;
+    const rawText = /^<\s*(script|style|textarea|title)\b/i.exec(tag);
+    if (rawText && !/^<\s*\//.test(tag)) rawTextTag = rawText[1]!.toLowerCase();
+    cursor = end + 1;
+  }
+  return count;
 }
 
 export function hasUnrepresentableDatabaseSchema(text: string): boolean {
@@ -207,7 +487,7 @@ export function findUnrepresentableVaultMetadata(raw: unknown, kind: 'workspace'
       }
       if (
         entry.icon !== undefined &&
-        (typeof entry.icon !== 'string' || [...entry.icon].length > MAX_ICON_LENGTH)
+        (typeof entry.icon !== 'string' || !validPageIcon(entry.icon))
       ) {
         return 'The Morrow workspace registry contains an icon this version cannot preserve.';
       }
@@ -247,6 +527,15 @@ export function findUnrepresentableVaultMetadata(raw: unknown, kind: 'workspace'
 }
 
 function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string | null {
+  if (Object.hasOwn(data, 'morrowCalculatedResultBackground')) {
+    if (typeof data.morrowCalculatedResultBackground !== 'boolean') {
+      return 'Calculated result background metadata is not supported by this version.';
+    }
+    if (!isUnambiguousFrontmatter(yaml, data)) {
+      return 'Calculated result background metadata has ambiguous YAML frontmatter.';
+    }
+  }
+
   if (Object.hasOwn(data, 'title')) {
     const title = data.title;
     if (
@@ -260,7 +549,7 @@ function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string 
 
   if (Object.hasOwn(data, 'icon')) {
     const icon = data.icon;
-    if (icon !== null && icon !== '' && (typeof icon !== 'string' || [...icon].length > MAX_ICON_LENGTH)) {
+    if (icon !== null && icon !== '' && (typeof icon !== 'string' || !validPageIcon(icon))) {
       return 'The page icon uses a format this version cannot preserve.';
     }
   }
@@ -293,6 +582,13 @@ function pageMetadataIssue(data: Record<string, unknown>, yaml: string): string 
   const databaseReason = databaseMetadataIssue(data, yaml);
   if (databaseReason) return databaseReason;
 
+  if (Object.hasOwn(data, 'morrowControls')) {
+    if (!normalizeNamedControls(data.morrowControls))
+      return 'The named control metadata is not supported by this version.';
+    if (!isUnambiguousFrontmatter(yaml, data))
+      return 'The named control metadata has ambiguous YAML frontmatter.';
+  }
+
   return null;
 }
 
@@ -302,6 +598,7 @@ function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): str
   const kind = data.kind;
   const formulaMetadata = hasPolarisFormulaMetadata(data.database);
   const hasFormulaProperty = hasFormulaPropertySchema(data.database);
+  const conditionalFormatMetadata = hasConditionalFormatMetadata(data.database);
   const markerValid =
     isRecord(data.polarisDados) &&
     !unknownKey(data.polarisDados, new Set(['version', 'provider'])) &&
@@ -321,8 +618,8 @@ function databaseMetadataIssue(data: Record<string, unknown>, yaml: string): str
     if (!isUnambiguousFrontmatter(yaml, data)) {
       return 'The database schema has ambiguous YAML frontmatter.';
     }
-    if ((formulaMetadata || hasMarker) && hasUnsafePolarisFormulaYaml(yaml)) {
-      return 'Typed formula metadata uses aliases, anchors, or merges, or YAML tags this version cannot safely preserve.';
+    if ((formulaMetadata || hasMarker || conditionalFormatMetadata) && hasUnsafePolarisFormulaYaml(yaml)) {
+      return 'Database metadata uses aliases, anchors, or merges, or YAML tags this version cannot safely preserve.';
     }
     if (hasMarker && markerValid && !hasFormulaProperty) {
       return 'The Polaris Dados database metadata is not supported by this version.';
@@ -346,7 +643,21 @@ function hasFormulaPropertySchema(raw: unknown): boolean {
   return (
     isRecord(raw) &&
     Array.isArray(raw.properties) &&
-    raw.properties.some((property) => isRecord(property) && property.type === 'formula')
+    raw.properties.some(
+      (property) =>
+        isRecord(property) &&
+        (property.type === 'formula' ||
+          (canStoreFormulaForProperty({ type: property.type as PropType }) &&
+            typeof property.formula === 'string')),
+    )
+  );
+}
+
+function hasConditionalFormatMetadata(raw: unknown): boolean {
+  return (
+    isRecord(raw) &&
+    Array.isArray(raw.views) &&
+    raw.views.some((view) => isRecord(view) && Object.hasOwn(view, 'conditionalFormats'))
   );
 }
 
@@ -431,6 +742,9 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
     return 'The database automations are not in a supported format.';
   }
+  if (raw.actions !== undefined && !Array.isArray(raw.actions)) {
+    return 'The database actions are not in a supported format.';
+  }
 
   for (const property of raw.properties ?? []) {
     const reason = propertyIssue(property, polarisDadosFormulaMetadata);
@@ -482,7 +796,7 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   for (const view of raw.views ?? []) {
-    const reason = viewIssue(view);
+    const reason = viewIssue(view, raw.properties ?? []);
     if (reason) return reason;
   }
   if (raw.automations !== undefined) {
@@ -493,6 +807,11 @@ function databaseIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
       const reason = automationIssue(automation);
       if (reason) return reason;
     }
+  }
+  if (raw.actions !== undefined) {
+    const properties = (Array.isArray(raw.properties) ? raw.properties.filter(isRecord) : []) as unknown as PropDef[];
+    const actionIssue = tableActionsIssue(raw.actions, properties);
+    if (actionIssue) return actionIssue;
   }
   return null;
 }
@@ -536,6 +855,17 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   if (Object.hasOwn(raw, 'defaultValue')) {
     if (raw.type === 'button' || !representablePropertyValue(raw.defaultValue)) {
       return 'A database property default value uses a format this version cannot preserve.';
+    }
+  }
+  if (Object.hasOwn(raw, 'defaultRelationRowIds')) {
+    const ids = raw.defaultRelationRowIds;
+    if (
+      raw.type !== 'relation' || raw.fillMode !== 'default' || !Array.isArray(ids) || ids.length > 200 ||
+      ids.some((id) => typeof id !== 'string' || !ID.test(id)) ||
+      new Set(ids).size !== ids.length || (raw.relationLimit === 'single' && ids.length > 1) ||
+      Object.hasOwn(raw, 'defaultValue') || Object.hasOwn(raw, 'defaultFormula')
+    ) {
+      return 'A relation default row selection uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'defaultFormula')) {
@@ -633,13 +963,14 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
     }
   }
   if (Object.hasOwn(raw, 'formula')) {
-    if (raw.type !== 'formula' || typeof raw.formula !== 'string' || raw.formula.length > 2000) {
+    if (!canStoreFormulaForProperty({ type: raw.type as PropType }) ||
+        typeof raw.formula !== 'string' || raw.formula.length > 2000) {
       return 'A database property formula uses a format this version cannot preserve.';
     }
   }
   if (Object.hasOwn(raw, 'formulaBindings')) {
     if (
-      raw.type !== 'formula' ||
+      !canStoreFormulaForProperty({ type: raw.type as PropType }) ||
       typeof raw.formula !== 'string' ||
       !Array.isArray(raw.formulaBindings) ||
       raw.formulaBindings.length > 500
@@ -701,9 +1032,6 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
         bindingFields.add('pageId');
       } else {
         return 'A database formula binding target uses a format this version cannot preserve.';
-      }
-      if (kind === 'control' || kind === 'result' || kind === 'ambiguous') {
-        return 'A database formula binding targets a control, result, or ambiguous reference this version cannot safely edit.';
       }
       if (unknownKey(binding, bindingFields)) {
         return 'A database formula binding contains fields this version cannot preserve.';
@@ -966,7 +1294,7 @@ function propertyIssue(raw: unknown, polarisDadosFormulaMetadata = false): strin
   return null;
 }
 
-function viewIssue(raw: unknown): string | null {
+function viewIssue(raw: unknown, properties: readonly unknown[] = []): string | null {
   if (!isRecord(raw)) return 'A database view is not a supported object.';
   if (unknownKey(raw, VIEW_KEYS)) return 'A database view has fields this version cannot preserve.';
   if (
@@ -1040,6 +1368,28 @@ function viewIssue(raw: unknown): string | null {
       seen.add(id);
     }
   }
+  if (Object.hasOwn(raw, 'order')) {
+    if (!Array.isArray(raw.order) || raw.order.length > 200) {
+      return 'A published database view column order is not supported.';
+    }
+    const seen = new Set<string>();
+    for (const id of raw.order) {
+      if (typeof id !== 'string' || id.length === 0 || id.length > 64 || seen.has(id)) {
+        return 'A published database view column order contains values this version cannot preserve.';
+      }
+      seen.add(id);
+    }
+  }
+  if (Object.hasOwn(raw, 'order') && Object.hasOwn(raw, 'columns')) {
+    const publishedOrder = raw.order;
+    const currentOrder = raw.columns;
+    const sameOrder = Array.isArray(publishedOrder) && Array.isArray(currentOrder) &&
+      publishedOrder.length === currentOrder.length &&
+      publishedOrder.every((id, index) => id === currentOrder[index]);
+    if (!sameOrder) {
+      return 'A database view has conflicting published and current column orders.';
+    }
+  }
   if (Object.hasOwn(raw, 'widths')) {
     if (!isRecord(raw.widths) || Object.keys(raw.widths).length > 200) {
       return 'A database view width map is not supported.';
@@ -1085,6 +1435,34 @@ function viewIssue(raw: unknown): string | null {
     return 'A database view frozen-column count is not supported.';
   }
   if (
+    Object.hasOwn(raw, 'frozenThrough') &&
+    (typeof raw.frozenThrough !== 'string' || !ID.test(raw.frozenThrough))
+  ) {
+    return 'A published database view frozen-column anchor is not supported.';
+  }
+  if (Object.hasOwn(raw, 'frozenThrough') && Object.hasOwn(raw, 'frozen')) {
+    const propertyIds = properties.flatMap((property) =>
+      isRecord(property) && typeof property.id === 'string' ? [property.id] : [],
+    );
+    const allColumnIds = ['title', ...propertyIds];
+    const order = Array.isArray(raw.order)
+      ? raw.order as string[]
+      : Array.isArray(raw.columns)
+        ? raw.columns as string[]
+        : [];
+    const explicitlyOrdered = order.filter((id) => allColumnIds.includes(id));
+    const fullOrder = [
+      ...explicitlyOrdered,
+      ...allColumnIds.filter((id) => !explicitlyOrdered.includes(id)),
+    ];
+    const hidden = new Set(Array.isArray(raw.hidden) ? raw.hidden.filter((id): id is string => typeof id === 'string') : []);
+    const visibleOrder = fullOrder.filter((id) => id === 'title' || !hidden.has(id));
+    const anchorIndex = visibleOrder.indexOf(String(raw.frozenThrough));
+    if (anchorIndex < 0 || anchorIndex + 1 !== raw.frozen) {
+      return 'A database view has conflicting published and current frozen-column settings.';
+    }
+  }
+  if (
     Object.hasOwn(raw, 'rowHeight') &&
     raw.rowHeight !== 'compact' &&
     raw.rowHeight !== 'normal' &&
@@ -1094,6 +1472,26 @@ function viewIssue(raw: unknown): string | null {
   }
   if (Object.hasOwn(raw, 'search') && (typeof raw.search !== 'string' || raw.search.length > 500)) {
     return 'A database view quick-search value is not supported.';
+  }
+  if (Object.hasOwn(raw, 'footerCalculations')) {
+    if (!isRecord(raw.footerCalculations) || Object.keys(raw.footerCalculations).length > 200) {
+      return 'A database view footer calculation map is not supported.';
+    }
+    for (const [propId, calculation] of Object.entries(raw.footerCalculations)) {
+      if (!ID.test(propId) || !FOOTER_CALCULATIONS.includes(calculation as (typeof FOOTER_CALCULATIONS)[number])) {
+        return 'A database view footer calculation uses values this version cannot preserve.';
+      }
+    }
+  }
+  if (Object.hasOwn(raw, 'summaries')) {
+    if (!isRecord(raw.summaries) || Object.keys(raw.summaries).length > 200) {
+      return 'A database view summary map is not supported.';
+    }
+    for (const [propId, operation] of Object.entries(raw.summaries)) {
+      if (!ID.test(propId) || !SUMMARY_OPERATIONS.includes(operation as (typeof SUMMARY_OPERATIONS)[number])) {
+        return 'A database view summary uses values this version cannot preserve.';
+      }
+    }
   }
   if (Object.hasOwn(raw, 'widgets')) {
     if (!Array.isArray(raw.widgets) || raw.widgets.length > 40) {
@@ -1149,13 +1547,23 @@ function unknownKey(raw: Record<string, unknown>, accepted: ReadonlySet<string>)
   return Object.keys(raw).some((key) => !accepted.has(key));
 }
 
-function unsupportedMarkerIssue(body: string): string | null {
+function unsupportedMarkerIssue(body: string, options: PageContentSafetyOptions, controlIds: ReadonlySet<string>): string | null {
   if (hasOverdeepPolarisDadosView(body)) {
     return 'The page contains a Morrow block marker beyond the supported wrapper depth.';
   }
   const viewIds = new Set<string>();
   const allowedViewMarkers = new Map<string, number>();
+  const allowedImageMarkers = new Map<string, number>();
+  const allowedBlockBackgroundMarkers = new Map<string, number>();
+  const expectedBlockBackgrounds = new Map<string, number>();
+  const seenBlockBackgroundOwners = new Set<string>();
+  const allowedToggleBoundaryMarkers = new Map<string, number>();
+  const expectedToggleBoundaries = new Map<string, number>();
   for (const token of markerTokens(body)) {
+    if (token.unrepresentableEmptyPlaceholder) {
+      return 'The page contains an empty paragraph placeholder with multiple line breaks this version cannot safely edit.';
+    }
+    const standaloneComments = token.type === 'html_block' ? standaloneHtmlComments(token.content) : null;
     const markers = /<!--[ \t\r\n]*morrow:([a-z][\w-]*)/gi;
     let match: RegExpExecArray | null;
     while ((match = markers.exec(token.content))) {
@@ -1166,10 +1574,87 @@ function unsupportedMarkerIssue(body: string): string | null {
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       const comment = token.content.slice(commentStart, commentEnd + 3).trim();
-      if (markerName !== 'polaris-dados-view') {
+      const standaloneMorrowMarker =
+        token.type === 'html_block' &&
+        standaloneComments !== null &&
+        standaloneComments.includes(comment) &&
+        !token.invalidListPosition;
+      if (markerName === 'image') {
+        if (
+          !standaloneMorrowMarker ||
+          standaloneComments!.some((candidate) => !/<!--[ \t\r\n]*morrow:/i.test(candidate)) ||
+          !token.standaloneImage ||
+          !isRepresentableLegacyImageMarker(comment)
+        ) {
+          return 'The page contains a Morrow block marker this version cannot safely edit.';
+        }
+        allowedImageMarkers.set(comment, (allowedImageMarkers.get(comment) ?? 0) + 1);
+        continue;
+      }
+      if (markerName === 'block-background') {
+        const color = parseBlockBackgroundMarker(comment);
+        const standaloneStackAllowed =
+          standaloneMorrowMarker &&
+          standaloneComments!.every(
+            (candidate) =>
+              /<!--[ \t\r\n]*morrow:(?:block-background|toggle-boundary)\b/i.test(candidate) ||
+              /^<!--[ \t\r\n]*align:\s*(?:left|right|center|justify)\s*-->$/.test(candidate),
+          );
+        const owner =
+          token.type === 'html_inline'
+            ? (token.inlineListParagraph || token.inlineEmptyPlaceholder) && !token.invalidListPosition
+              ? 'paragraph'
+              : null
+            : standaloneStackAllowed
+              ? token.followingOwner
+              : null;
+        const ownerKey =
+          token.type === 'html_inline'
+            ? (token.inlineListParagraph || token.inlineEmptyPlaceholder) && !token.invalidListPosition
+              ? token.followingOwnerKey
+              : null
+            : standaloneStackAllowed
+              ? token.followingOwnerKey
+              : null;
+        if (
+          !color ||
+          !owner ||
+          !ownerKey ||
+          seenBlockBackgroundOwners.has(ownerKey) ||
+          !['heading', 'paragraph', 'blockquote', 'list'].includes(owner)
+        ) {
+          return 'The page contains a Morrow block marker this version cannot safely edit.';
+        }
+        seenBlockBackgroundOwners.add(ownerKey);
+        allowedBlockBackgroundMarkers.set(
+          comment,
+          (allowedBlockBackgroundMarkers.get(comment) ?? 0) + 1,
+        );
+        const key = `${owner}\u0000${color}`;
+        expectedBlockBackgrounds.set(key, (expectedBlockBackgrounds.get(key) ?? 0) + 1);
+        continue;
+      }
+      if (
+        !standaloneMorrowMarker ||
+        standaloneComments!.some((candidate) => !/<!--[ \t\r\n]*morrow:/i.test(candidate))
+      ) {
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
-      if (token.type !== 'html_block' || token.content.trim() !== comment || token.invalidListPosition) {
+      if (markerName === 'toggle-boundary') {
+        const boundary = parseToggleBoundaryMarker(comment);
+        const stackAllowed = standaloneComments!.every(
+          (candidate) =>
+            /<!--[ \t\r\n]*morrow:(?:block-background|toggle-boundary)\b/i.test(candidate) ||
+            /^<!--[ \t\r\n]*align:\s*(?:left|right|center|justify)\s*-->$/.test(candidate),
+        );
+        if (!boundary || !stackAllowed || token.followingOwner !== 'heading') {
+          return 'The page contains a Morrow block marker this version cannot safely edit.';
+        }
+        allowedToggleBoundaryMarkers.set(comment, (allowedToggleBoundaryMarkers.get(comment) ?? 0) + 1);
+        expectedToggleBoundaries.set(comment, (expectedToggleBoundaries.get(comment) ?? 0) + 1);
+        continue;
+      }
+      if (markerName !== 'polaris-dados-view') {
         return 'The page contains a Morrow block marker this version cannot safely edit.';
       }
       const view = decodePolarisDadosViewMarker(comment);
@@ -1180,15 +1665,37 @@ function unsupportedMarkerIssue(body: string): string | null {
       allowedViewMarkers.set(comment, (allowedViewMarkers.get(comment) ?? 0) + 1);
     }
   }
+  const expectedImageMarkers = new Map(allowedImageMarkers);
   for (const marker of rawMorrowComments(body)) {
-    if (marker.name !== 'polaris-dados-view' || !marker.closed) {
+    if (!marker.closed) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
-    const remaining = allowedViewMarkers.get(marker.comment) ?? 0;
+    const allowedMarkers =
+      marker.name === 'image'
+        ? allowedImageMarkers
+        : marker.name === 'block-background'
+          ? allowedBlockBackgroundMarkers
+          : marker.name === 'toggle-boundary'
+            ? allowedToggleBoundaryMarkers
+          : allowedViewMarkers;
+    if (
+      marker.name !== 'image' &&
+      marker.name !== 'polaris-dados-view' &&
+      marker.name !== 'block-background' &&
+      marker.name !== 'toggle-boundary'
+    ) {
+      return 'The page contains a Morrow block marker this version cannot safely edit.';
+    }
+    const remaining = allowedMarkers.get(marker.comment) ?? 0;
     if (remaining === 0) return 'The page contains a Morrow block marker this version cannot safely edit.';
-    allowedViewMarkers.set(marker.comment, remaining - 1);
+    allowedMarkers.set(marker.comment, remaining - 1);
   }
-  if (viewIds.size > 0) {
+  if (
+    viewIds.size > 0 ||
+    allowedImageMarkers.size > 0 ||
+    allowedBlockBackgroundMarkers.size > 0 ||
+    allowedToggleBoundaryMarkers.size > 0
+  ) {
     let parsed: DocNode;
     try {
       parsed = markdownToDoc(body);
@@ -1199,12 +1706,89 @@ function unsupportedMarkerIssue(body: string): string | null {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
     const parsedViewIds: string[] = [];
+    const remainingImageMarkers = new Map(expectedImageMarkers);
+    const parsedBlockBackgrounds = new Map<string, number>();
+    const parsedToggleBoundaries = new Map<string, number>();
+    let invalidImageMarker = false;
     walk(parsed, (node) => {
       if (node.type === 'polarisDadosView' && typeof node.attrs?.viewId === 'string') {
         parsedViewIds.push(node.attrs.viewId);
       }
+      const backgroundOwner =
+        node.type === 'heading'
+          ? 'heading'
+          : node.type === 'paragraph'
+            ? 'paragraph'
+            : node.type === 'blockquote'
+              ? 'blockquote'
+              : ['bulletList', 'orderedList', 'taskList'].includes(node.type)
+                ? 'list'
+                : null;
+      const blockColor = validEditorColor(node.attrs?.backgroundColor);
+      if (
+        backgroundOwner &&
+        blockColor &&
+        (blockColor.startsWith('#') || expectedBlockBackgrounds.has(`${backgroundOwner}\u0000${blockColor}`))
+      ) {
+        const key = `${backgroundOwner}\u0000${blockColor}`;
+        parsedBlockBackgrounds.set(key, (parsedBlockBackgrounds.get(key) ?? 0) + 1);
+      }
+      if (node.type === 'heading' && node.attrs?.toggleBoundary !== undefined && node.attrs.toggleBoundary !== null) {
+        const marker = formatToggleBoundaryMarker(node.attrs.toggleBoundary);
+        if (!marker) {
+          invalidImageMarker = true;
+          return;
+        }
+        parsedToggleBoundaries.set(marker, (parsedToggleBoundaries.get(marker) ?? 0) + 1);
+      }
+      if (node.type !== 'image' || !isRecord(node.attrs?.markerMetadata)) return;
+      const metadata = node.attrs.markerMetadata;
+      const raw = metadata.raw;
+      if (
+        typeof raw !== 'string' ||
+        !remainingImageMarkers.has(raw) ||
+        !isRepresentableLegacyImageMarker(raw) ||
+        imageMarkerFromMetadata(metadata, node.attrs ?? {}) !== raw
+      ) {
+        invalidImageMarker = true;
+        return;
+      }
+      const count = remainingImageMarkers.get(raw)!;
+      if (count <= 0) {
+        invalidImageMarker = true;
+        return;
+      }
+      const href = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
+      if (!href || !markdownHrefPath(href) || !options.resolveAttachmentHref?.(href)) {
+        invalidImageMarker = true;
+        return;
+      }
+      remainingImageMarkers.set(raw, count - 1);
     });
-    if (parsedViewIds.length !== viewIds.size || parsedViewIds.some((viewId) => !viewIds.has(viewId))) {
+    if (
+      parsedViewIds.length !== viewIds.size ||
+      parsedViewIds.some((viewId) => !viewIds.has(viewId)) ||
+      invalidImageMarker ||
+      [...remainingImageMarkers.values()].some((count) => count !== 0) ||
+      [...expectedBlockBackgrounds].some(([ownerColor, count]) => {
+        const parsedCount = parsedBlockBackgrounds.get(ownerColor) ?? 0;
+        const color = ownerColor.slice(ownerColor.indexOf('\u0000') + 1);
+        const paletteColor = (COLORS as readonly string[]).includes(color);
+        return ownerColor.startsWith('list\u0000') || paletteColor
+          ? parsedCount < count
+          : parsedCount !== count;
+      }) ||
+      [...parsedBlockBackgrounds].some(([ownerColor, parsedCount]) => {
+        const expectedCount = expectedBlockBackgrounds.get(ownerColor) ?? 0;
+        const color = ownerColor.slice(ownerColor.indexOf('\u0000') + 1);
+        const paletteColor = (COLORS as readonly string[]).includes(color);
+        return ownerColor.startsWith('list\u0000') || paletteColor
+          ? expectedCount === 0
+          : expectedCount !== parsedCount;
+      }) ||
+      [...expectedToggleBoundaries].some(([marker, count]) => parsedToggleBoundaries.get(marker) !== count) ||
+      [...parsedToggleBoundaries].some(([marker, count]) => expectedToggleBoundaries.get(marker) !== count)
+    ) {
       return 'The page contains a Morrow block marker this version cannot safely edit.';
     }
   }
@@ -1212,16 +1796,41 @@ function unsupportedMarkerIssue(body: string): string | null {
   const columnLayout = columnLayoutIssue(body);
   if (columnLayout.issue) return columnLayout.issue;
 
-  const toggleIssue = toggleMarkupIssue(body);
+  let supportedToggleSummaryBackgrounds = 0;
+  let supportedToggleSummaryFormats = 0;
+  const toggleIssue = toggleMarkupIssue(body, (name) => {
+    if (name === 'data-block-background') supportedToggleSummaryBackgrounds++;
+    if (name === 'data-morrow-summary-format') supportedToggleSummaryFormats++;
+  });
   if (toggleIssue) return toggleIssue;
 
-  const outsideCode = markdownOutsideFences(body);
-  const widthAttributeCount = [...outsideCode.matchAll(/\bdata-widths\b/gi)].length;
+  const activeMarkup = htmlMarkupFromMarkdown(body);
+  const withoutKnownInlineMarkers = activeMarkup.replace(
+    /<span\s+data-morrow-control=["']([A-Za-z0-9_-]{1,64})["']\s*>[^<>]*<\/span\s*>/gi,
+    (markup, id: string) => (controlIds.has(id) ? ' '.repeat(markup.length) : markup),
+  ).replace(
+    /<span\s+data-morrow-result=["']([^"']*)["']\s*>[^<>]*<\/span\s*>/gi,
+    (markup, encoded: string) => (decodeInlineFormulaAttrs(encoded) ? ' '.repeat(markup.length) : markup),
+  );
+  const widthAttributeCount = countHtmlAttributes(withoutKnownInlineMarkers, /\sdata-widths\b/i);
+  const blockBackgroundAttributeCount = countHtmlAttributes(
+    withoutKnownInlineMarkers,
+    /\sdata-block-background\b/i,
+  );
+  const summaryFormatAttributeCount = countHtmlAttributes(
+    withoutKnownInlineMarkers,
+    /\sdata-morrow-summary-format\b/i,
+  );
+  const withoutSupportedSummaryFormats = withoutKnownInlineMarkers.replace(
+    /\sdata-morrow-summary-format\s*=\s*(?:(["'])markdown\1|markdown(?=[\s/>]))/gi,
+    (markup) => ' '.repeat(markup.length),
+  );
   if (
-    /\bdata-morrow-[\w-]+\b/i.test(outsideCode) ||
-    /\bdata-block-background\b/i.test(outsideCode) ||
+    hasHtmlAttribute(withoutSupportedSummaryFormats, /\sdata-morrow-[\w-]+\b/i) ||
+    blockBackgroundAttributeCount !== supportedToggleSummaryBackgrounds ||
+    summaryFormatAttributeCount !== supportedToggleSummaryFormats ||
     widthAttributeCount !== columnLayout.widthsAttributeCount ||
-    /\bdata-block-id\b/i.test(outsideCode)
+    hasHtmlAttribute(withoutKnownInlineMarkers, /\sdata-block-id\b/i)
   ) {
     return 'The page contains a layout, formula, or block attribute this version cannot safely edit.';
   }
@@ -1229,7 +1838,14 @@ function unsupportedMarkerIssue(body: string): string | null {
   return null;
 }
 
-function toggleMarkupIssue(body: string): string | null {
+function standaloneHtmlComments(source: string): string[] | null {
+  const comments = [...source.matchAll(/<!--[\s\S]*?-->/g)].map((match) => match[0]);
+  if (comments.length === 0) return null;
+  const remainder = source.replace(/<!--[\s\S]*?-->/g, '').trim();
+  return remainder ? null : comments;
+}
+
+function toggleMarkupIssue(body: string, onSupportedSummaryAttribute?: (name: string) => void): string | null {
   const tokens = markerMarkdown.parse(body, {});
   let openToggles = 0;
 
@@ -1246,43 +1862,124 @@ function toggleMarkupIssue(body: string): string | null {
     if (token.type !== 'html_block') continue;
 
     const html = token.content.trim();
-    if (openToggles === 0 && isSelfContainedOrdinaryDivTree(html)) continue;
-
-    const detailsOpen = /^<details\b([^>]*)>/i.exec(html);
-    if (detailsOpen) {
-      const attrs = detailsOpen[1]!.trim();
-      if (attrs !== '' && !/^open$/i.test(attrs)) {
-        return 'A details block uses attributes this version cannot safely preserve.';
-      }
-      const summary = /<summary\b([^>]*)>([\s\S]*?)<\/summary>/i.exec(html);
-      if (summary) {
-        if (summary[1]!.trim() !== '') {
-          return 'A toggle summary uses attributes this version cannot safely preserve.';
-        }
-        const inner = summary[2]!;
-        const heading = /^\s*<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>\s*$/i.exec(inner);
-        if (heading) {
-          if (heading[2]!.trim() !== '' || !toggleLevel(Number(heading[1]))) {
-            return 'A toggle heading uses attributes this version cannot safely preserve.';
-          }
-          if (/<[^>]+>/.test(heading[3]!)) {
-            return 'A toggle summary uses inline HTML this version cannot safely preserve.';
-          }
-        } else if (/<[^>]+>/.test(inner)) {
-          return 'A toggle summary uses inline HTML this version cannot safely preserve.';
-        }
-      }
-      const after = html.slice(summary ? summary.index + summary[0].length : detailsOpen[0].length);
-      const closed = /<\/details>\s*$/i.test(after);
-      if (!closed) openToggles++;
+    const inspected = inspectToggleMarkup(html);
+    if (
+      openToggles === 0 &&
+      inspected.detailsTags.length === 0 &&
+      inspected.summaryTags.length === 0 &&
+      isSelfContainedOrdinaryDivTree(html)
+    ) {
       continue;
     }
 
-    if (/^<\/details>/i.test(html)) {
-      if (openToggles > 0) openToggles--;
-      if (html.replace(/^<\/details\s*>/i, '').trim() !== '') {
+    const directStructure = classifyDetailsHtmlBlock(html, false);
+    const structure =
+      directStructure.kind !== 'raw'
+        ? directStructure
+        : openToggles > 0 && inspected.detailsTags.length === 0
+          ? classifyDetailsHtmlBlock(html, true)
+          : directStructure;
+
+    if (structure.kind === 'raw') {
+      if (inspected.detailsTags.length > 0 || inspected.summaryTags.length > 0) {
+        return 'Toggle HTML must be a direct details block this version can safely preserve.';
+      }
+      continue;
+    }
+
+    if (structure.kind === 'close') {
+      if (openToggles === 0) continue;
+      if (html.slice(structure.close.end).trim()) {
         return 'A toggle close tag has trailing HTML this version cannot safely preserve.';
       }
+      openToggles--;
+      continue;
+    }
+
+    const header = readToggleSummaryHeader(html);
+    if (inspected.summaryTags.length > 0 && !header) {
+      return 'A toggle summary is not in a structure this version can safely preserve.';
+    }
+    if (structure.close && html.slice(structure.close.end).trim()) {
+      return 'A toggle close tag has trailing HTML this version cannot safely preserve.';
+    }
+    for (const details of inspected.detailsTags) {
+      if (!isSupportedDetailsTag(details)) {
+        return 'A details block uses attributes this version cannot safely preserve.';
+      }
+    }
+    const representedSummaries = new Set<number>();
+    for (const candidate of inspected.headers) {
+      representedSummaries.add(candidate.summary.start);
+      if (!candidate.supported || !isSupportedSummaryTag(candidate.summary)) {
+        return 'A toggle summary uses attributes this version cannot safely preserve.';
+      }
+      for (const name of toggleExtensionAttributeNames(candidate.summary)) {
+        onSupportedSummaryAttribute?.(name);
+      }
+      const title = html.slice(candidate.titleStart, candidate.titleEnd);
+      if (!parseToggleSummaryInline(title)) {
+        return 'A toggle summary uses inline HTML or content this version cannot safely preserve.';
+      }
+    }
+    for (const summary of inspected.summaryTags) {
+      if (!representedSummaries.has(summary.start)) {
+        return 'A toggle summary is not in a structure this version can safely preserve.';
+      }
+    }
+    if (!structure.close) openToggles++;
+  }
+
+  if (openToggles !== 0) {
+    return 'A details block is incomplete and cannot be safely preserved.';
+  }
+
+  const sourceMarkup = htmlMarkupFromMarkdown(body);
+  const inspection = inspectToggleMarkup(sourceMarkup);
+  const structureTags = [...inspection.detailsTags, ...inspection.detailsCloseTags].sort(
+    (left, right) => left.start - right.start,
+  );
+  const detailsStack: ToggleHtmlTag[] = [];
+  for (const tag of structureTags) {
+    if (tag.selfClosing || tag.malformed) {
+      return 'A details block uses markup this version cannot safely preserve.';
+    }
+    if (tag.closing) {
+      if (detailsStack.length === 0) return 'A details close tag has no matching opening tag.';
+      detailsStack.pop();
+    } else {
+      detailsStack.push(tag);
+    }
+  }
+  if (detailsStack.length > 0) return 'A details block is incomplete and cannot be safely preserved.';
+
+  if (inspection.detailsTags.length > 0 || inspection.summaryTags.length > 0) {
+    let parsed: DocNode;
+    try {
+      parsed = markdownToDoc(body);
+    } catch {
+      return 'Toggle HTML could not be represented by this version.';
+    }
+    let parsedDetails = 0;
+    let parsedSummaries = 0;
+    let invalidParsedDetails = false;
+    walk(parsed, (node) => {
+      if (node.type !== 'details') return;
+      parsedDetails++;
+      const summary = node.content?.[0];
+      const content = node.content?.[1];
+      if (summary?.type !== 'detailsSummary' || content?.type !== 'detailsContent' || node.content?.length !== 2) {
+        invalidParsedDetails = true;
+        return;
+      }
+      parsedSummaries++;
+    });
+    if (
+      invalidParsedDetails ||
+      parsedDetails !== inspection.detailsTags.length ||
+      parsedSummaries !== inspection.summaryTags.length
+    ) {
+      return 'Toggle HTML is not fully consumed by a representable details structure.';
     }
   }
   return null;
@@ -1548,6 +2245,67 @@ function markdownOutsideFences(markdown: string): string {
   return output.join('\n');
 }
 
+function htmlMarkupFromMarkdown(source: string): string {
+  const markup: string[] = [];
+  for (const token of markerMarkdown.parse(source, {})) {
+    if (token.type === 'html_block') markup.push(withoutHtmlComments(token.content));
+    if (token.type === 'inline') {
+      for (const child of token.children ?? []) {
+        if (child.type === 'html_inline' && !child.content.trimStart().startsWith('<!--'))
+          markup.push(child.content);
+      }
+    }
+  }
+  return markup.join('\n');
+}
+
+function withoutHtmlComments(markup: string): string {
+  let output = '';
+  let cursor = 0;
+  while (cursor < markup.length) {
+    const start = markup.indexOf('<!--', cursor);
+    if (start === -1) return output + markup.slice(cursor);
+    output += markup.slice(cursor, start);
+    const end = markup.indexOf('-->', start + 4);
+    if (end === -1) return output;
+    cursor = end + 3;
+  }
+  return output;
+}
+
+function hasHtmlAttribute(markup: string, attribute: RegExp): boolean {
+  return countHtmlAttributes(markup, attribute) > 0;
+}
+
+function countHtmlAttributes(markup: string, attribute: RegExp): number {
+  const source = markup.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  const tags = /<\/?[A-Za-z][\w:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'"<>])*)?>/g;
+  let count = 0;
+  for (const match of source.matchAll(tags)) {
+    let markup = match[0].replace(/^<\/?[A-Za-z][\w:-]*/, '').replace(/>$/, '');
+    while (markup) {
+      markup = markup.replace(/^\s+/, '');
+      if (!markup) break;
+      if (markup.startsWith('/')) break;
+      const name = /^[^\s=/>]+/.exec(markup)?.[0];
+      if (!name) break;
+      if (attribute.test(` ${name} `)) count++;
+      markup = markup.slice(name.length).replace(/^\s+/, '');
+      if (!markup.startsWith('=')) continue;
+      markup = markup.slice(1).replace(/^\s+/, '');
+      const quote = markup[0];
+      if (quote === '"' || quote === "'") {
+        const end = markup.indexOf(quote, 1);
+        if (end < 0) break;
+        markup = markup.slice(end + 1);
+      } else {
+        markup = markup.replace(/^[^\s>]*/, '');
+      }
+    }
+  }
+  return count;
+}
+
 function stripContainerMarkers(line: string): string {
   let content = line;
   for (let depth = 0; depth < MAX_DOC_DEPTH; depth++) {
@@ -1624,11 +2382,19 @@ interface MarkerToken {
   type: string;
   content: string;
   invalidListPosition: boolean;
+  standaloneImage: boolean;
+  followingOwner: 'heading' | 'paragraph' | 'blockquote' | 'list' | null;
+  followingOwnerKey: string | null;
+  inlineListParagraph: boolean;
+  inlineEmptyPlaceholder: boolean;
+  unrepresentableEmptyPlaceholder?: boolean;
 }
 
 function markerTokens(body: string, depth = 0, invalidListAncestor = false): MarkerToken[] {
   const found: MarkerToken[] = [];
   const listItems: Array<{ level: number; hasBlock: boolean; leadingParagraph: boolean }> = [];
+  let tableDepth = 0;
+  const tokens = markerMarkdown.parse(body, {});
   const blockTokens = new Set([
     'blockquote_open',
     'bullet_list_open',
@@ -1640,7 +2406,10 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
     'table_open',
     'html_block',
   ]);
-  for (const token of markerMarkdown.parse(body, {})) {
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.type === 'table_open') tableDepth++;
+    if (token.type === 'table_close') tableDepth = Math.max(0, tableDepth - 1);
     if (token.type === 'list_item_open') {
       listItems.push({ level: token.level, hasBlock: false, leadingParagraph: false });
       continue;
@@ -1661,14 +2430,41 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
       }
       if (directListBlock) listItem!.hasBlock = true;
       const nested = depth < MAX_DOC_DEPTH ? nestedHtmlMarkdown(token.content) : null;
+      const following = tokens.slice(index + 1, index + 4);
+      const standaloneImage =
+        following.length === 3 &&
+        following[0]!.type === 'paragraph_open' &&
+        following[1]!.type === 'inline' &&
+        following[1]!.children?.length === 1 &&
+        following[1]!.children[0]!.type === 'image' &&
+        following[2]!.type === 'paragraph_close';
       if (nested) {
         if (/<!--[ \t\r\n]*morrow:/i.test(nested.outside)) {
-          found.push({ type: token.type, content: token.content, invalidListPosition });
+          found.push({
+            type: token.type,
+            content: token.content,
+            invalidListPosition,
+            standaloneImage: false,
+            followingOwner: null,
+            followingOwnerKey: null,
+            inlineListParagraph: false,
+            inlineEmptyPlaceholder: false,
+          });
         } else {
           found.push(...markerTokens(nested.body, depth + 1, invalidListPosition));
         }
       } else {
-        found.push({ type: token.type, content: token.content, invalidListPosition });
+        const following = followingTokenOwner(tokens, index + 1, token.level);
+        found.push({
+          type: token.type,
+          content: token.content,
+          invalidListPosition,
+          standaloneImage,
+          followingOwner: following?.owner ?? null,
+          followingOwnerKey: following?.key ?? null,
+          inlineListParagraph: false,
+          inlineEmptyPlaceholder: false,
+        });
       }
     }
     if (
@@ -1680,18 +2476,168 @@ function markerTokens(body: string, depth = 0, invalidListAncestor = false): Mar
       listItem!.hasBlock = true;
     }
     if (token.type === 'inline') {
-      for (const child of token.children ?? []) {
+      const children = token.children ?? [];
+      const emptyShape = inspectEmptyPlaceholderShape(children, { allowTaskPrefix: listItem !== undefined });
+      if (emptyShape && emptyShape.breakCount > 1) {
+        found.push({
+          type: 'html_inline',
+          content: '',
+          invalidListPosition: false,
+          standaloneImage: false,
+          followingOwner: null,
+          followingOwnerKey: null,
+          inlineListParagraph: false,
+          inlineEmptyPlaceholder: false,
+          unrepresentableEmptyPlaceholder: true,
+        });
+      }
+      for (const child of children) {
         if (child.type === 'html_inline') {
+          const emptyPlaceholderMarkerSupported =
+            emptyShape === null ||
+            (emptyShape.breakCount === 1 &&
+              (emptyShape.taskPrefix
+                ? taskEmptyPlaceholderBackgroundMarker(children, child)
+                : emptyPlaceholderBackgroundMarker(children, child, true)));
+          const inlineListParagraph =
+            tableDepth === 0 &&
+            listItem !== undefined &&
+            listItem.leadingParagraph &&
+            token.level === listItem.level + 2 &&
+            trailingInlineBackgroundMarker(token.children ?? [], child) &&
+            emptyPlaceholderMarkerSupported;
+          const inlineEmptyPlaceholder =
+            tableDepth === 0 &&
+            emptyPlaceholderBackgroundMarker(
+              token.children ?? [],
+              child,
+              listItem !== undefined && listItem.leadingParagraph && token.level === listItem.level + 2,
+            );
+          const inlineOwner = inlineListParagraph || inlineEmptyPlaceholder;
           found.push({
             type: child.type,
             content: child.content,
             invalidListPosition: invalidListAncestor || listItems.some((item) => !item.leadingParagraph),
+            standaloneImage: false,
+            followingOwnerKey: inlineOwner ? `inline:${index}` : null,
+            followingOwner: inlineEmptyPlaceholder ? 'paragraph' : null,
+            inlineListParagraph,
+            inlineEmptyPlaceholder,
           });
         }
       }
     }
   }
   return found;
+}
+
+function emptyPlaceholderBackgroundMarker(children: Token[], marker: Token, allowItemBackground: boolean): boolean {
+  const metadata = parseEmptyPlaceholderInline(children, { allowOfficialBackground: allowItemBackground });
+  return Boolean(
+    metadata &&
+      metadata.paragraphBackgroundIndex === children.indexOf(marker) &&
+      metadata.paragraphBackground === parseBlockBackgroundMarker(marker.content),
+  );
+}
+
+function taskEmptyPlaceholderBackgroundMarker(children: Token[], marker: Token): boolean {
+  const shape = inspectEmptyPlaceholderShape(children, { allowTaskPrefix: true });
+  if (!parseBlockBackgroundMarker(marker.content) || shape?.taskPrefix !== true || shape.breakCount !== 1) return false;
+  let taskPrefix = false;
+  let markerIndex = -1;
+  let officialBackgroundIndex = -1;
+  for (const [index, child] of children.entries()) {
+    if (child.type === 'text') {
+      if (!child.content.trim()) continue;
+      if (!taskPrefix && /^\[([ \u00a0xX]?)\](?:\s+|$)$/.test(child.content)) {
+        taskPrefix = true;
+        continue;
+      }
+      return false;
+    }
+    if (child.type !== 'html_inline') return false;
+    const comment = child.content.trim();
+    if (/^<br\s*\/?>$/i.test(comment)) continue;
+    if (child === marker) {
+      if (markerIndex !== -1) return false;
+      markerIndex = index;
+      continue;
+    }
+    if (parseBlockBackgroundMarker(comment)) return false;
+    if (isSupportedTrailingItemBackground(comment)) {
+      if (officialBackgroundIndex !== -1) return false;
+      officialBackgroundIndex = index;
+      continue;
+    }
+    return false;
+  }
+  return markerIndex >= 0 && (officialBackgroundIndex === -1 || markerIndex < officialBackgroundIndex);
+}
+
+function followingTokenOwner(
+  tokens: Array<{ type: string; content: string; level?: number; map?: [number, number] | null }>,
+  start: number,
+  ownerLevel: number,
+): { owner: NonNullable<MarkerToken['followingOwner']>; key: string } | null {
+  for (let index = start; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.level !== ownerLevel) return null;
+    const owner =
+      token.type === 'heading_open'
+        ? 'heading'
+        : token.type === 'paragraph_open'
+          ? 'paragraph'
+          : token.type === 'blockquote_open'
+            ? 'blockquote'
+            : token.type === 'bullet_list_open' || token.type === 'ordered_list_open'
+              ? 'list'
+              : null;
+    if (owner) {
+      return {
+        owner,
+        key: `${token.type}:${token.level ?? 0}:${token.map?.join(':') ?? index}`,
+      };
+    }
+    if (
+      token.type === 'html_block' &&
+      standaloneHtmlComments(token.content)?.every(
+        (comment) =>
+          /<!--[ \t\r\n]*morrow:(?:block-background|toggle-boundary)\b/i.test(comment) ||
+          /^<!--[ \t\r\n]*align:\s*(?:left|right|center|justify)\s*-->$/.test(comment),
+      )
+    ) {
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function trailingInlineBackgroundMarker(children: Token[], marker: Token): boolean {
+  const index = children.indexOf(marker);
+  if (index < 0 || !parseBlockBackgroundMarker(marker.content)) return false;
+  let itemBackgroundMarker = false;
+  const trailingHardBreakIndex = children.at(-1)?.type === 'hardbreak' ? children.length - 1 : -1;
+  return children.slice(index + 1).every((child, offset) => {
+    if (child.type === 'text' && !child.content.trim()) return true;
+    if (child.type === 'hardbreak') return index + 1 + offset === trailingHardBreakIndex;
+    if (
+      !itemBackgroundMarker &&
+      child.type === 'html_inline' &&
+      isSupportedTrailingItemBackground(child.content)
+    ) {
+      itemBackgroundMarker = true;
+      return true;
+    }
+    return false;
+  });
+}
+
+function isSupportedTrailingItemBackground(source: string): boolean {
+  const comment = source.trim();
+  if (/^<!--[ \t\r\n]*background:\s*#[\da-f]{6}\s*-->$/i.test(comment)) return true;
+  const palette = /^<!--[ \t\r\n]*background:\s*([a-z]+)\s*-->$/i.exec(comment)?.[1];
+  return Boolean(palette && (COLORS as readonly string[]).includes(palette));
 }
 
 function nestedHtmlMarkdown(source: string): { body: string; outside: string } | null {

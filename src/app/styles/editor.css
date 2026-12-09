@@ -700,11 +700,27 @@
   max-height: none;
 }
 
+.prose .image-caption {
+  margin-top: 0.35em;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+}
+
+.prose .image-caption-input {
+  max-width: 100%;
+  min-width: min(14rem, 100%);
+  font: inherit;
+  color: var(--text);
+}
+
 /* bars on each side of a picture to drag it smaller or larger */
 .prose .image-resize {
   position: absolute;
   top: 50%;
-  width: 6px;
+  z-index: 1;
+  width: 12px;
   height: min(48px, 40%);
   transform: translateY(-50%);
   border-radius: 3px;
@@ -712,17 +728,23 @@
   border: 1px solid rgba(255, 255, 255, 0.8);
   cursor: ew-resize;
   opacity: 0;
+  touch-action: none;
   transition: opacity 120ms;
 }
 .prose .image-resize.is-left {
-  left: 8px;
+  left: -6px;
 }
 .prose .image-resize.is-right {
-  right: 8px;
+  right: -6px;
 }
 .prose .image-block:hover .image-resize,
-.prose .image-block.ProseMirror-selectednode .image-resize {
+.prose .image-block.ProseMirror-selectednode .image-resize,
+.prose .image-resize:focus-visible {
   opacity: 1;
+}
+.prose .image-resize:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .prose .image-block.is-loading {
@@ -1092,11 +1114,13 @@ html.is-dragging-blocks * {
   background: var(--hover);
   color: var(--text-muted);
 }
-.prose .column.is-column-drop-before {
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.prose .column.is-column-drop-after {
-  box-shadow: inset -3px 0 0 var(--accent);
+.column-drop-indicator {
+  position: fixed;
+  z-index: 200;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
 }
 @media (pointer: coarse) {
   .column-grip {

@@ -18,7 +18,7 @@ import {
   E003_PILOT_22_ROW_PATH,
 } from '../../storage/fixtures/e003-fork-compatibility';
 import { DatabaseView } from '../components/database/DatabaseView';
-import { setFocusedEditor } from '../editor/commits';
+import { setFocusedEditor, undoRedo } from '../editor/commits';
 import { PageEditor } from '../editor/PageEditor';
 import { listPlugins } from '../plugins';
 import { openBuiltinLinkedViewPicker } from './builtinDados';
@@ -320,6 +320,31 @@ ${viewMarker(lv2Data)}
         ?.textContent,
     ).toContain('Edited on Linked View 1');
 
+    // Shared database history follows focus across the linked view and its origin database.
+    const originDoneTarget = originHost.querySelector<HTMLInputElement>('input[aria-label="Done of Alpha"]')!;
+    await act(async () => {
+      originDoneTarget.focus();
+      undoRedo('undo', originDoneTarget);
+    });
+    await flushTicks(4);
+    expect(
+      originHost.querySelector<HTMLInputElement>('input[aria-label="Notes of Alpha"]')?.value,
+    ).toBe('Edited on Origin');
+
+    const linkedRedoTarget = lv1Root.querySelector<HTMLButtonElement>(
+      `tr[data-row-id="${rowAlphaId}"] td[data-field="notes"] button`,
+    )!;
+    await act(async () => {
+      linkedRedoTarget.focus();
+      linkedRedoTarget.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true }),
+      );
+    });
+    await flushTicks(4);
+    expect(
+      originHost.querySelector<HTMLInputElement>('input[aria-label="Notes of Alpha"]')?.value,
+    ).toBe('Edited on Linked View 1');
+
     // 3) Edit checkbox on LINKED VIEW 1 (uncheck true -> false) -> verify immediate propagation to Origin, LV2, official embed
     const lv1DoneBtn = lv1Root.querySelector<HTMLButtonElement>(
       `tr[data-row-id="${rowAlphaId}"] td[data-field="done"] button`,
@@ -378,6 +403,31 @@ ${viewMarker(lv2Data)}
       'Timeline',
       'Form',
     ]);
+
+    // The linked view keeps its own configuration history even when newer database data edits exist.
+    await act(async () => {
+      lv1Root.querySelector<HTMLButtonElement>('button[data-action="view-settings-toggle"]')!.click();
+    });
+    const viewHistoryTarget = lv1Root.querySelector<HTMLButtonElement>(
+      `tr[data-row-id="${rowAlphaId}"] td[data-field="notes"] button`,
+    )!;
+    await act(async () => {
+      viewHistoryTarget.focus();
+      viewHistoryTarget.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }));
+    });
+    await flushTicks(4);
+    expect(lv1Root.querySelector('caption')?.textContent).toBe('High Score Focus');
+    const viewRedoTarget = lv1Root.querySelector<HTMLButtonElement>(
+      `tr[data-row-id="${rowAlphaId}"] td[data-field="notes"] button`,
+    )!;
+    await act(async () => {
+      viewRedoTarget.focus();
+      viewRedoTarget.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true }),
+      );
+    });
+    await flushTicks(4);
+    expect(lv1Root.querySelector('caption')?.textContent).toBe('Renamed Focus View 1');
 
     // 5) Coexist cleanly with official 2.3.0 Timeline and Form views on the same source database
     const tabs = [...originHost.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
@@ -756,6 +806,24 @@ database:
     expect(session.getState().pages[rowId]!.properties.notes).toBe('Second');
     expect(await session.flush()).toBe(true);
 
+    // Inject an in-memory external change at the storage seam so the retained entry must revalidate it.
+    const row = session.getState().pages[rowId]!;
+    Object.assign(row, { properties: { ...row.properties, notes: 'External edit' } });
+    const staleRevision = session.pilotDataRevision(dbId);
+    expect(session.pilotDataHistoryChange({
+      databaseId: dbId,
+      direction: 'undo',
+      expectedRevision: staleRevision,
+    })).toMatchObject({ ok: false, code: 'stale-revision' });
+    expect(session.getState().pages[rowId]!.properties.notes).toBe('External edit');
+    expect(session.pilotDataHistorySnapshot(dbId).canUndo).toBe(false);
+    expect(session.pilotDataHistorySequence(dbId, 'undo')).not.toBeNull();
+    expect(session.pilotDataHistoryChange({
+      databaseId: dbId,
+      direction: 'undo',
+      expectedRevision: session.pilotDataRevision(dbId),
+    })).toMatchObject({ ok: false, code: 'stale-revision' });
+
     // 2. LinkedViewApi config undo/redo
     const viewApi = createLinkedViewApi({
       session,
@@ -780,6 +848,30 @@ database:
       config: { title: 'Sync View' },
     });
     expect(await viewApi.flush()).toMatchObject({ status: 'persisted' });
+
+    // Linked-view config has the same ten-action per-context limit as data and page history.
+    for (let i = 1; i <= 11; i++) {
+      const current = viewApi.snapshot();
+      if (current.status !== 'ready') throw new Error('expected ready');
+      const changed = viewApi.patchConfig({
+        patch: { title: `Cycle ${i}` },
+        expectedRevision: current.revision,
+      });
+      expect(changed.status).toBe('staged');
+      expect(await viewApi.flush()).toMatchObject({ status: 'persisted' });
+    }
+    for (let i = 0; i < 10; i++) {
+      const current = viewApi.snapshot();
+      if (current.status !== 'ready') throw new Error('expected ready');
+      const undone = viewApi.history({ direction: 'undo', expectedRevision: current.revision });
+      expect(undone).toMatchObject({ status: 'staged', direction: 'undo' });
+      expect(await viewApi.flush()).toMatchObject({ status: 'persisted' });
+    }
+    expect(viewApi.snapshot()).toMatchObject({
+      status: 'ready',
+      config: { title: 'Cycle 1' },
+      history: { canUndo: false },
+    });
 
     // 3. External source database change on disk triggers non-retryable save-conflict on row flush
     const beforeConflictRow = vault.text('Source/Item.md')!;

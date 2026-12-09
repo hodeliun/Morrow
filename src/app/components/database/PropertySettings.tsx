@@ -2,15 +2,25 @@ import { computePosition, flip, offset, shift } from '@floating-ui/dom';
 import { ArrowDownAZ, ArrowUpAZ, Copy, Eye, EyeOff, Filter, Info, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { filterOpsFor, rowsOf } from '../../../core/database';
+import { filterOpsFor, rowsOf, withViewHiddenColumns } from '../../../core/database';
 import { inspectPropertyDeletionImpact } from '../../../core/databaseDependencies';
 import {
   formatDateTimeForInput,
+  formatDurationInput,
   isTimeZoneEligiblePropType,
   isValidCivilDate,
   parseDateTimeInput,
+  parseDurationInput,
+  validateDurationValue,
 } from '../../../core/dateTimeDuration';
-import { COLORS, displayTitle, DURATION_UNITS, MAX_PROP_DESCRIPTION_LENGTH } from '../../../core/model';
+import {
+  COLORS,
+  displayTitle,
+  DURATION_UNITS,
+  isCalculatedProperty,
+  isCalculatedScalarType,
+  MAX_PROP_DESCRIPTION_LENGTH,
+} from '../../../core/model';
 import type {
   ColorName,
   DatabaseDef,
@@ -29,10 +39,19 @@ import type {
 import { planPropertyConversion, previewPropertyConversion } from '../../../core/propertyConversion';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { inspectInverseRelation } from '../../../core/relations';
+import { isEffectivelyTrashed, livePages } from '../../../core/tree';
+import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath, vaultFileLabel } from '../../../core/vaultFiles';
 import { reservedPropertyName } from '../../../core/vault/pageFile';
 import { newId } from '../../platform/files';
 import { confirmAction, toast } from '../../ui';
-import { getSession, runAll, useWorkspace } from '../../workspace';
+import {
+  getSession,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  runAll,
+  subscribeWorkspaceSession,
+  useWorkspace,
+} from '../../workspace';
 import { Popover } from '../Popover';
 import { Select } from '../Select';
 import { Switch } from '../primitives';
@@ -55,7 +74,8 @@ import {
   withCurrentCatalogOption,
 } from './formatCatalogs';
 import { PropertyIconPicker } from './PropertyIconPicker';
-import { DraftInput } from './PropertyValue';
+import { DraftInput, VaultFilePicker } from './PropertyValue';
+import { FooterCalculationSettings } from './FooterCalculationSettings';
 import { FormulaEditor, MAX_FORMULA_LENGTH } from './FormulaEditor';
 import { bindFormulaReferences } from '../../../core/formulaBindings';
 import { adjustFormulaBindings } from './formulaEditorModel';
@@ -322,6 +342,7 @@ export function PropertySettings({
   view,
   anchor,
   onInsertColumn,
+  onRequestFormat,
   onClose,
 }: {
   dbId: PageId;
@@ -330,6 +351,7 @@ export function PropertySettings({
   view?: ViewDef;
   anchor: HTMLElement;
   onInsertColumn?: (position: 'before' | 'after') => void;
+  onRequestFormat?: (propId: string) => void;
   onClose: () => void;
 }) {
   const state = useWorkspace();
@@ -406,7 +428,7 @@ export function PropertySettings({
       anchor={anchor}
       onClose={onClose}
       label={t('database.propertyAria', { name: prop.name })}
-      className={`db-panel${prop.type === 'formula' ? ' is-wide' : ''}`}
+      className={`db-panel${prop.type === 'formula' || prop.fillMode === 'calculated' ? ' is-wide' : ''}`}
     >
       <label className="field">
         <span>{t('database.name')}</span>
@@ -416,6 +438,7 @@ export function PropertySettings({
           className="text-input small"
           value={prop.name}
           editable
+          historyContext={{ kind: 'database', databaseId: dbId }}
           onCommit={(name) => {
             const clean = name.trim();
             if (
@@ -746,6 +769,7 @@ export function PropertySettings({
                   prop.display === 'bar' ? '0' : prop.display === 'scale' ? '1' : t('database.none')
                 }
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(text) => {
                   const trimmed = text.trim();
                   if (!trimmed) {
@@ -778,6 +802,7 @@ export function PropertySettings({
                   prop.display === 'bar' ? '100' : prop.display === 'scale' ? '5' : t('database.none')
                 }
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(text) => {
                   const trimmed = text.trim();
                   if (!trimmed) {
@@ -812,6 +837,7 @@ export function PropertySettings({
                 value={prop.step === undefined ? '' : String(prop.step)}
                 placeholder={prop.display === 'scale' ? '1' : t('database.none')}
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(text) => {
                   const trimmed = text.trim();
                   if (!trimmed) {
@@ -905,7 +931,10 @@ export function PropertySettings({
           />
         </label>
       )}
-      {prop.type === 'formula' && <FormulaEditor dbId={dbId} prop={prop} database={database} />}
+      {(prop.type === 'formula' ||
+        ((isCalculatedScalarType(prop.type) || prop.type === 'relation') && prop.fillMode === 'calculated')) && (
+        <FormulaEditor dbId={dbId} prop={prop} database={database} />
+      )}
       {prop.type === 'formula' && (
         <>
           <label className="field-inline">
@@ -935,6 +964,7 @@ export function PropertySettings({
                 label={t('database.notifyWhen')}
                 value={prop.notifyWhen ?? ''}
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 placeholder={t('database.notifyWhenPlaceholder')}
                 onCommit={(text) =>
                   updateProp(dbId, prop.id, (current) => {
@@ -958,6 +988,7 @@ export function PropertySettings({
                 className="text-input small"
                 value={option.name}
                 editable
+                historyContext={{ kind: 'database', databaseId: dbId }}
                 onCommit={(name) =>
                   name.trim() &&
                   updateProp(dbId, prop.id, (current) => ({
@@ -1016,6 +1047,17 @@ export function PropertySettings({
           options={prop.options}
         />
       )}
+      {view?.type === 'table' && (
+        <FooterCalculationSettings
+          dbId={dbId}
+          view={view}
+          columnId={prop.id}
+          columnName={prop.name}
+          columnType={prop.type}
+          formulaResultType={prop.formulaResultType}
+          calculated={prop.fillMode === 'calculated'}
+        />
+      )}
       <div className="popover-actions">
         {database.displayPropertyId === prop.id ? (
           <button
@@ -1042,6 +1084,16 @@ export function PropertySettings({
         )}
         {view && (
           <>
+            {view.type === 'table' && onRequestFormat && (
+              <button
+                type="button"
+                className="button small"
+                data-action="col-conditional-format"
+                onClick={() => onRequestFormat(prop.id)}
+              >
+                {t('database.conditionalFormatting')}
+              </button>
+            )}
             <button
               type="button"
               className="button small"
@@ -1095,10 +1147,9 @@ export function PropertySettings({
               className="button small"
               data-action="col-hide"
               onClick={() => {
-                updateView(dbId, view!.id, (current) => ({
-                  ...current,
-                  hidden: [...current.hidden, prop.id],
-                }));
+                updateView(dbId, view!.id, (current) =>
+                  withViewHiddenColumns(current, [...current.hidden, prop.id], database.properties),
+                );
                 onClose();
               }}
             >
@@ -1116,7 +1167,7 @@ export function PropertySettings({
         >
           <Copy size={13} /> {t('database.duplicateColumnEmpty')}
         </button>
-        {prop.type !== 'formula' && (
+        {!isCalculatedProperty(prop) && (
           <button
             type="button"
             className="button small"
@@ -1170,42 +1221,80 @@ const ROW_DEFAULT_TYPES = new Set<PropType>([
   'checkbox',
   'date',
   'datetime',
+  'duration',
   'select',
   'multiSelect',
+  'file',
+  'image',
+  'relation',
 ]);
 
 function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
-  if (!ROW_DEFAULT_TYPES.has(prop.type)) return null;
-  const mode = prop.fillMode === 'default' ? 'default' : 'manual';
-  const source = prop.defaultSequence ? 'sequence' : prop.defaultFormula !== undefined ? 'formula' : 'literal';
+  const supportsDefault = ROW_DEFAULT_TYPES.has(prop.type);
+  const supportsCalculated = isCalculatedScalarType(prop.type) || prop.type === 'relation';
+  if (!supportsDefault && !supportsCalculated) return null;
+  const mode = prop.fillMode === 'calculated' ? 'calculated' : prop.fillMode === 'default' ? 'default' : 'manual';
+  const source = prop.defaultRelationRowIds !== undefined
+    ? 'relation'
+    : prop.defaultSequence ? 'sequence'
+      : prop.defaultFormula !== undefined ? 'formula'
+        : prop.type === 'relation' && prop.defaultValue === undefined ? 'relation' : 'literal';
+  const defaultSources = prop.type === 'relation'
+    ? [
+        ...(prop.defaultValue !== undefined ? ['literal' as const] : []),
+        ...(prop.defaultFormula !== undefined ? ['formula' as const] : []),
+        'relation' as const,
+      ]
+    : [
+        'literal' as const,
+        ...(supportsCalculated ? ['formula' as const] : []),
+        ...(prop.type === 'number' ? ['sequence' as const] : []),
+      ];
+  const modes = [
+    'manual',
+    ...(supportsDefault ? ['default'] : []),
+    ...(supportsCalculated ? ['calculated'] : []),
+  ] as const;
   return (
     <section className="field" data-row-default-settings={prop.id}>
       <span>{t('database.fillMode')}</span>
       <div className="segmented" role="radiogroup" aria-label={t('database.fillMode')}>
-        {(['manual', 'default'] as const).map((next) => (
+        {modes.map((next) => (
           <button
             key={next}
             type="button"
             role="radio"
             data-action={`prop-fill-mode-${next}`}
+            disabled={next === 'calculated' && prop.type === 'relation' && Boolean(prop.inversePropertyId)}
             aria-checked={mode === next}
             className={mode === next ? 'is-active' : ''}
-            onClick={() =>
+            onClick={() => {
+              if (next === 'calculated' && prop.type === 'relation' && prop.inversePropertyId) return;
               updateProp(dbId, prop.id, (current) => {
                 if (next === 'default') return { ...current, fillMode: 'default' };
+                if (next === 'calculated') {
+                  const { defaultRelationRowIds: _defaultRelationRowIds, ...rest } = current;
+                  return {
+                    ...rest,
+                    fillMode: 'calculated',
+                    formula: current.formula ?? '',
+                    formulaBindings: current.formulaBindings ?? [],
+                  };
+                }
                 const {
                   fillMode: _fillMode,
                   defaultValue: _defaultValue,
                   defaultFormula: _defaultFormula,
                   defaultFormulaBindings: _defaultFormulaBindings,
                   defaultSequence: _defaultSequence,
+                  defaultRelationRowIds: _defaultRelationRowIds,
                   ...rest
                 } = current;
                 return rest;
-              })
-            }
+              });
+            }}
           >
-            {t(next === 'default' ? 'database.defaultMode' : 'database.manual')}
+            {t(next === 'default' ? 'database.defaultMode' : next === 'calculated' ? 'database.calculatedMode' : 'database.manual')}
           </button>
         ))}
       </div>
@@ -1213,7 +1302,7 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         <>
           <span>{t('database.defaultSource')}</span>
           <div className="segmented" role="radiogroup" aria-label={t('database.defaultSource')}>
-            {(['literal', 'formula', ...(prop.type === 'number' ? ['sequence' as const] : [])] as const).map((next) => (
+            {defaultSources.map((next) => (
               <button
                 key={next}
                 type="button"
@@ -1225,7 +1314,8 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                   updateProp(dbId, prop.id, (current) => {
                     if (next === 'sequence') {
                       const { defaultValue: _defaultValue, defaultFormula: _defaultFormula,
-                        defaultFormulaBindings: _defaultFormulaBindings, ...rest } = current;
+                        defaultFormulaBindings: _defaultFormulaBindings,
+                        defaultRelationRowIds: _defaultRelationRowIds, ...rest } = current;
                       return {
                         ...rest,
                         fillMode: 'default',
@@ -1235,8 +1325,23 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                         },
                       };
                     }
+                    if (next === 'relation') {
+                      const {
+                        defaultValue: _defaultValue,
+                        defaultFormula: _defaultFormula,
+                        defaultFormulaBindings: _defaultFormulaBindings,
+                        defaultSequence: _defaultSequence,
+                        ...rest
+                      } = current;
+                      return {
+                        ...rest,
+                        fillMode: 'default',
+                        defaultRelationRowIds: current.defaultRelationRowIds ?? [],
+                      };
+                    }
                     if (next === 'formula') {
-                      const { defaultValue: _defaultValue, defaultSequence: _defaultSequence, ...rest } = current;
+                      const { defaultValue: _defaultValue, defaultSequence: _defaultSequence,
+                        defaultRelationRowIds: _defaultRelationRowIds, ...rest } = current;
                       return {
                         ...rest,
                         fillMode: 'default',
@@ -1248,18 +1353,29 @@ function RowDefaultSettings({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
                       defaultFormula: _defaultFormula,
                       defaultFormulaBindings: _defaultFormulaBindings,
                       defaultSequence: _defaultSequence,
+                      defaultRelationRowIds: _defaultRelationRowIds,
                       ...rest
                     } = current;
                     return { ...rest, fillMode: 'default' };
                   })
                 }
               >
-                {t(next === 'formula' ? 'database.typeFormula' : next === 'sequence' ? 'database.sequence' : 'database.literal')}
+                {t(
+                  next === 'formula'
+                    ? 'database.typeFormula'
+                    : next === 'sequence'
+                      ? 'database.sequence'
+                      : next === 'relation'
+                        ? 'database.relation'
+                        : 'database.literal',
+                )}
               </button>
             ))}
           </div>
           {source === 'sequence' ? (
             <RowDefaultSequence dbId={dbId} prop={prop} />
+          ) : source === 'relation' ? (
+            <RowDefaultRelation dbId={dbId} prop={prop} />
           ) : source === 'literal' ? (
             <RowDefaultLiteral dbId={dbId} prop={prop} />
           ) : (
@@ -1297,6 +1413,7 @@ function RowDefaultSequence({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         className="text-input small"
         value={String(sequence.start)}
         editable
+        historyContext={{ kind: 'database', databaseId: dbId }}
         onCommit={(text) => set('start', text)}
       />
       <DraftInput
@@ -1306,6 +1423,7 @@ function RowDefaultSequence({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         className="text-input small"
         value={String(sequence.increment)}
         editable
+        historyContext={{ kind: 'database', databaseId: dbId }}
         onCommit={(text) => set('increment', text)}
       />
       <small className="muted">{t('database.sequenceHelp')}</small>
@@ -1324,6 +1442,10 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
       return { ...current, defaultValue: next };
     });
   const label = t('database.defaultValue');
+
+  if (isVaultFilePropType(prop.type)) {
+    return <RowDefaultFile dbId={dbId} prop={prop} label={label} />;
+  }
 
   if (prop.type === 'checkbox') {
     return (
@@ -1432,6 +1554,55 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
       </label>
     );
   }
+  if (prop.type === 'duration') {
+    return (
+      <label className="field">
+        <span>{label}</span>
+        <DraftInput
+          type="text"
+          label={label}
+          dataAction="prop-default-value"
+          className="text-input small"
+          value={typeof value === 'number' ? formatDurationInput(value, prop.durationUnit) : ''}
+          editable
+          historyContext={{ kind: 'database', databaseId: dbId }}
+          rejectableCommit
+          recordLocalHistory={false}
+          placeholder={t('database.durationPlaceholder')}
+          onCommit={(raw) => {
+            const clean = raw.trim();
+            if (!clean) {
+              setValue(undefined);
+              return;
+            }
+            const parsed = parseDurationInput(clean, prop.durationUnit);
+            if (!parsed.ok) {
+              const message =
+                parsed.kind === 'max'
+                  ? t('database.durationTooLarge', { name: prop.name })
+                  : t('database.invalidDuration', { name: prop.name });
+              toast(message, { tone: 'error' });
+              return false;
+            }
+            if (parsed.value === null) {
+              setValue(undefined);
+              return;
+            }
+            const check = validateDurationValue(parsed.value, prop);
+            if (!check.ok) {
+              const message =
+                check.kind === 'max'
+                  ? t('database.durationTooLarge', { name: prop.name })
+                  : t('database.invalidDuration', { name: prop.name });
+              toast(message, { tone: 'error' });
+              return false;
+            }
+            setValue(parsed.value);
+          }}
+        />
+      </label>
+    );
+  }
   if (prop.type === 'number') {
     return (
       <label className="field">
@@ -1443,6 +1614,7 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
           className="text-input small"
           value={typeof value === 'number' ? String(value) : ''}
           editable
+          historyContext={{ kind: 'database', databaseId: dbId }}
           onCommit={(raw) => {
             const clean = raw.trim();
             if (!clean) setValue(undefined);
@@ -1469,9 +1641,254 @@ function RowDefaultLiteral({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
         className="text-input small"
         value={typeof value === 'string' ? value : ''}
         editable
+        historyContext={{ kind: 'database', databaseId: dbId }}
         onCommit={(raw) => setValue(raw === '' ? undefined : raw)}
       />
     </label>
+  );
+}
+
+function RowDefaultRelation({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
+  const state = useWorkspace();
+  const session = getSession();
+  const protectedIds = new Set<PageId>([
+    ...session.unreadable,
+    ...session.protectedReasons.keys(),
+  ]);
+  const selected = prop.defaultRelationRowIds ?? [];
+  const isMultiple = prop.relationLimit !== 'single';
+  const targetDatabase = prop.relation ? state.pages[prop.relation] : undefined;
+  const targetAvailable = !prop.relation || (
+    targetDatabase?.kind === 'database' && !targetDatabase.encrypted && !protectedIds.has(targetDatabase.id) &&
+    !isEffectivelyTrashed(state.pages, targetDatabase.id)
+  );
+  const baseRows = prop.relation
+    ? targetAvailable ? rowsOf(state, prop.relation) : []
+    : livePages(state.pages);
+  const selectable = baseRows.filter((row) => !row.encrypted && !protectedIds.has(row.id));
+  const visibleById = new Map(selectable.map((row) => [row.id, row]));
+  for (const id of selected) {
+    if (visibleById.has(id)) continue;
+    const existing = state.pages[id];
+    if (existing) visibleById.set(id, existing);
+  }
+  const options = [...visibleById.values()].sort((a, b) =>
+    displayTitle(a).localeCompare(displayTitle(b)) || a.id.localeCompare(b.id),
+  );
+
+  return (
+    <label className="field">
+      <span>{t('database.defaultRelationRows')}</span>
+      <select
+        className="text-input small"
+        data-action="prop-default-relation-rows"
+        aria-label={t('database.defaultRelationRows')}
+        multiple={isMultiple}
+        size={isMultiple ? 7 : undefined}
+        value={isMultiple ? selected : selected[0] ?? ''}
+        onChange={(event) => {
+          const next = isMultiple
+            ? [...event.currentTarget.selectedOptions].map((option) => option.value).filter(Boolean)
+            : event.currentTarget.value ? [event.currentTarget.value] : [];
+          if (next.length > 200) {
+            toast(t('database.defaultRelationLimit'), { tone: 'error' });
+            return;
+          }
+          updateProp(dbId, prop.id, (current) => ({
+            ...current,
+            defaultRelationRowIds: [...new Set(next)],
+          }));
+        }}
+      >
+        {!isMultiple && <option value="">{t('database.empty')}</option>}
+        {selected.filter((id) => !visibleById.has(id)).map((id) => (
+          <option key={id} value={id}>{t('database.unavailable')} · {id}</option>
+        ))}
+        {options.map((row) => {
+          const unavailable = !targetAvailable || (prop.relation !== undefined && row.parentId !== prop.relation) ||
+            row.encrypted || protectedIds.has(row.id) || isEffectivelyTrashed(state.pages, row.id);
+          const context = row.parentId ? displayTitle(state.pages[row.parentId]) : t('database.page');
+          return (
+            <option key={row.id} value={row.id}>
+              {unavailable ? `${t('database.unavailable')} · ` : ''}{displayTitle(row)} — {context} · {row.id}
+            </option>
+          );
+        })}
+      </select>
+      <small className="muted">{t('database.defaultRelationHelp')}</small>
+    </label>
+  );
+}
+
+function RowDefaultFile({
+  dbId,
+  prop,
+  label,
+}: {
+  dbId: PageId;
+  prop: PropDef;
+  label: string;
+}) {
+  const state = useWorkspace();
+  const databasePage = state.pages[dbId];
+  const path = typeof prop.defaultValue === 'string' && prop.defaultValue ? prop.defaultValue : null;
+  const [picker, setPicker] = useState<{
+    anchor: HTMLElement;
+    session: ReturnType<typeof getSession>;
+    generation: number;
+    instance: number;
+    databaseSnapshot: string;
+  } | null>(null);
+  const pickerInstance = useRef(0);
+  const choiceAttempt = useRef(0);
+
+  const closePicker = () => {
+    pickerInstance.current += 1;
+    choiceAttempt.current += 1;
+    setPicker(null);
+  };
+
+  useEffect(() => () => {
+    pickerInstance.current += 1;
+    choiceAttempt.current += 1;
+  }, []);
+
+  useEffect(() => {
+    if (!picker) return;
+    const invalidateIfChanged = () => {
+      const currentDatabase = picker.session.getState().pages[dbId]?.database ?? null;
+      if (
+        pickerInstance.current === picker.instance &&
+        isCurrentWorkspaceSession(picker.session, picker.generation) && !picker.session.isClosed &&
+        JSON.stringify(currentDatabase) === picker.databaseSnapshot
+      ) return;
+      pickerInstance.current += 1;
+      choiceAttempt.current += 1;
+      setPicker(null);
+    };
+    const unsubscribeSession = picker.session.subscribe(invalidateIfChanged);
+    const unsubscribeClose = picker.session.onClose(invalidateIfChanged);
+    const unsubscribeWorkspace = subscribeWorkspaceSession(invalidateIfChanged);
+    invalidateIfChanged();
+    return () => {
+      unsubscribeSession();
+      unsubscribeClose();
+      unsubscribeWorkspace();
+    };
+  }, [dbId, picker]);
+
+  const chooseDefault = async (nextPath: string | null): Promise<boolean> => {
+    const openPicker = picker;
+    if (!openPicker) return false;
+    const attempt = ++choiceAttempt.current;
+    const { session, generation } = openPicker;
+    const isPickerCurrent = () =>
+      pickerInstance.current === openPicker.instance && choiceAttempt.current === attempt &&
+      isCurrentWorkspaceSession(session, generation) && !session.isClosed && openPicker.anchor.isConnected;
+    const isCurrent = () => isCurrentWorkspaceSession(session, generation) && !session.isClosed;
+    const databaseAvailable = () => {
+      const currentState = session.getState();
+      const currentPage = currentState.pages[dbId];
+      return Boolean(
+        currentPage && currentPage.kind === 'database' && currentPage.database &&
+          !currentPage.encrypted && !session.unreadable.has(dbId) &&
+          !session.protectedReasons.has(dbId) && !isEffectivelyTrashed(currentState.pages, dbId) &&
+          JSON.stringify(currentPage.database) === openPicker.databaseSnapshot,
+      );
+    };
+
+    if (!isPickerCurrent()) return false;
+    if (!databaseAvailable()) {
+      toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+      return false;
+    }
+
+    let checkedPath: string | null = null;
+    if (nextPath !== null) {
+      const checked = validateVaultFilePath(nextPath);
+      if (!checked.ok || checked.value !== nextPath) {
+        toast(t('database.invalidVaultFilePath', { name: prop.name }), { tone: 'error' });
+        return false;
+      }
+      checkedPath = checked.value;
+      const regularFiles = await session.listRegularVaultFiles([checked.value]);
+      if (!isPickerCurrent()) return false;
+      if (!isCurrent() || !databaseAvailable()) {
+        toast(t('database.defaultFileChanged'), { tone: 'error' });
+        return false;
+      }
+      if (!regularFiles.has(checked.value)) {
+        toast(t('database.defaultFileMissing', { name: prop.name, path: checkedPath }), { tone: 'error' });
+        return false;
+      }
+      if (prop.type === 'image' && !isVaultImageFile(checked.value)) {
+        toast(t('database.invalidVaultImage', { name: prop.name }), { tone: 'error' });
+        return false;
+      }
+    }
+
+    if (!isPickerCurrent()) return false;
+    const currentProperty = session.getState().pages[dbId]?.database?.properties.find(
+      (candidate) => candidate.id === prop.id,
+    );
+    if (!currentProperty || currentProperty.type !== prop.type || !databaseAvailable()) {
+      toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+      return false;
+    }
+    const saved = updateProp(dbId, prop.id, (current) => {
+      if (checkedPath === null) {
+        const { defaultValue: _defaultValue, ...rest } = current;
+        return rest;
+      }
+      return { ...current, fillMode: 'default', defaultValue: checkedPath };
+    });
+    if (!saved) {
+      toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+      return false;
+    }
+    return true;
+  };
+
+  return (
+    <div className="field">
+      <span>{label}</span>
+      <button
+        type="button"
+        className="prop-select"
+        data-action="prop-default-file"
+        data-file-path={path ?? ''}
+        aria-label={`${label}: ${path ?? t('database.empty')}`}
+        title={path ?? label}
+        onClick={(event) => {
+          const session = getSession();
+          const instance = ++pickerInstance.current;
+          choiceAttempt.current += 1;
+          setPicker({
+            anchor: event.currentTarget,
+            session,
+            generation: getWorkspaceSessionGeneration(),
+            instance,
+            databaseSnapshot: JSON.stringify(session.getState().pages[dbId]?.database ?? null),
+          });
+        }}
+      >
+        {path ? vaultFileLabel(path) : t('database.empty')}
+      </button>
+      {picker && databasePage && (
+        <VaultFilePicker
+          prop={prop}
+          row={databasePage}
+          value={path}
+          anchor={picker.anchor}
+          targetSession={picker.session}
+          targetGeneration={picker.generation}
+          allowUpload={false}
+          showThumbnails={false}
+          onChoose={chooseDefault}
+          onClose={closePicker}
+        />
+      )}
+    </div>
   );
 }
 
@@ -1539,6 +1956,7 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
     targetDatabase?.properties.filter(
       (candidate) =>
         candidate.type === 'relation' &&
+        !isCalculatedProperty(candidate) &&
         candidate.id !== prop.id &&
         (!candidate.relation || candidate.relation === dbId) &&
         (!candidate.inversePropertyId || candidate.inversePropertyId === prop.id),
@@ -1625,7 +2043,8 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
           </button>
         </div>
       ) : prop.relation && targetDatabase ? (
-        <div className="field db-relation-inverse" data-inverse-status="none">
+        isCalculatedProperty(prop) ? null : (
+          <div className="field db-relation-inverse" data-inverse-status="none">
           <span>{t('database.inverseRelation')}</span>
           <label>
             <span className="sr-only">{t('database.inverseRelationAction')}</span>
@@ -1715,7 +2134,8 @@ function RelationTarget({ dbId, prop }: { dbId: PageId; prop: PropDef }) {
               </button>
             </>
           )}
-        </div>
+          </div>
+        )
       ) : (
         <p className="muted small">{t('database.inverseNeedsTarget')}</p>
       )}

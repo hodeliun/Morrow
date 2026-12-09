@@ -1,6 +1,11 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
-import { areaForRatio, dragArea } from './CropDialog';
+import {
+  imageMarkerFromMetadata,
+  parseLegacyImageMarker,
+  removeLegacyImageCrop,
+} from '../../core/markdown/imageMarker';
+import { areaForRatio, dragArea, imageSizeAfterCrop } from './CropDialog';
 
 describe('cropping a picture', () => {
   it('starts a shape as large as fits, in the middle', () => {
@@ -20,5 +25,29 @@ describe('cropping a picture', () => {
     const square = dragArea({ x: 0, y: 0, w: 0.5, h: 0.5 }, 'se', 0.2, 0, 1, 1);
     expect(square.w).toBeCloseTo(0.7);
     expect(square.h).toBeCloseTo(0.7);
+  });
+});
+
+describe('image size after crop', () => {
+  it('scales percentage and pixel fallback with the kept width', () => {
+    expect(imageSizeAfterCrop(160, 50, 0.5)).toEqual({ width: 80, widthPercent: 25 });
+  });
+
+  it('keeps pixel-only widths compatible and keeps percentage widths in range', () => {
+    expect(imageSizeAfterCrop(160, null, 0.5)).toEqual({ width: 80, widthPercent: null });
+    expect(imageSizeAfterCrop(40, 1, 0.5)).toEqual({ width: 60, widthPercent: 1 });
+  });
+
+  it('does not carry a legacy crop operation onto the new crop copy', () => {
+    const marker = parseLegacyImageMarker(
+      '<!-- morrow:image align="right" caption="A caption" crop="0.1,0.2,0.5,0.6" custom="opaque" -->',
+    )!;
+    const metadata = removeLegacyImageCrop(marker.markerMetadata);
+    const serialized = imageMarkerFromMetadata(metadata, { align: 'right', caption: 'A caption' });
+
+    expect(serialized).toContain('align="right"');
+    expect(serialized).toContain('caption="A caption"');
+    expect(serialized).toContain('custom="opaque"');
+    expect(serialized).not.toContain('crop=');
   });
 });

@@ -667,6 +667,7 @@ database:
       extra: {},
       database: null,
       cover: null,
+      coverPosition: 50,
       encrypted: false,
     });
 

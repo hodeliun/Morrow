@@ -20,10 +20,12 @@ import {
   parseDurationInput,
   validateDurationValue,
 } from './dateTimeDuration';
-import { COLORS, displayTitle } from './model';
+import { COLORS, displayTitle, isCalculatedProperty, isCalculatedScalarType } from './model';
 import type {
   ColorName,
+  ConditionalFormatRule,
   DatabaseDef,
+  FormulaReferenceBinding,
   FilterOp,
   FilterRule,
   PageId,
@@ -38,8 +40,9 @@ import type {
   Widget,
   WorkspaceState,
 } from './model';
-import { computeFormula } from './formula';
-import type { FormulaValue } from './formula';
+import { computeFormulaWithRelationReference } from './formula';
+import { bindPageFormulaReferences } from './namedReferenceNetwork';
+import type { FormulaRelationReference, FormulaValue } from './formula';
 import {
   computeRuntimeFormula,
   formulaOutputValidationError,
@@ -56,7 +59,8 @@ import {
   resolveDisplayLocale,
   validateNumericConstraint,
 } from './numberFormatting';
-import { childrenOf } from './tree';
+import { childrenOf, isEffectivelyTrashed } from './tree';
+import { documentResults } from './namedReferenceNetwork';
 import {
   isVaultFilePropType,
   isVaultImageFile,
@@ -149,10 +153,10 @@ function defaultWidgets(database: DatabaseDef, newId: () => string): Widget[] {
 }
 
 // what a number tile shows for the rows, null when there is nothing to work it out from
-export function widgetNumber(widget: Widget, rows: PageMeta[]): number | null {
+export function widgetNumber(widget: Widget, rows: PageMeta[], database?: DatabaseDef): number | null {
   if (widget.kind === 'count') return rows.length;
   const values = rows
-    .map((row) => (widget.prop ? row.properties[widget.prop] : null))
+    .map((row) => (widget.prop ? valueOf(row, widget.prop, database) : null))
     .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
   if (values.length === 0) return widget.kind === 'sum' ? 0 : null;
   switch (widget.kind) {
@@ -174,6 +178,7 @@ export function rowsByMonth(
   rows: PageMeta[],
   prop: string | null,
   today = new Date(),
+  database?: DatabaseDef,
 ): Array<{ month: string; count: number }> {
   const months: Array<{ month: string; count: number }> = [];
   for (let back = 11; back >= 0; back--) {
@@ -181,7 +186,7 @@ export function rowsByMonth(
     months.push({ month: `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}`, count: 0 });
   }
   for (const row of rows) {
-    const value = prop ? row.properties[prop] : null;
+    const value = prop ? valueOf(row, prop, database) : null;
     const key =
       typeof value === 'string' && /^\d{4}-\d{2}/.test(value)
         ? value.slice(0, 7)
@@ -232,7 +237,7 @@ export function valueOf(page: PageMeta, propId: string, database?: DatabaseDef):
   if (propId === CREATED_PROP) return page.createdAt;
   if (propId === UPDATED_PROP) return page.updatedAt;
   const prop = database?.properties.find((candidate) => candidate.id === propId);
-  if (prop?.type === 'formula') {
+  if (prop && isCalculatedProperty(prop)) {
     const value = formulaResult(page, prop, database!).value;
     return Array.isArray(value) ? value.map((item) => String(item)) : value;
   }
@@ -255,6 +260,25 @@ export function setRelatedLookup(lookup: RelatedLookup | null): void {
   relatedLookup = lookup;
 }
 
+const MAX_LEGACY_FORMULA_REFERENCES = 64;
+const MAX_DOCUMENT_FORMULA_EVALUATIONS = MAX_LEGACY_FORMULA_REFERENCES;
+const MAX_DOCUMENT_FORMULA_NESTING = MAX_LEGACY_FORMULA_REFERENCES;
+
+export interface DocumentFormulaEvaluationContext {
+  /** A single immutable workspace snapshot; contexts are never shared across snapshots. */
+  workspace: WorkspaceState | null;
+  /** One invocation timestamp shared by every referenced result in this evaluation. */
+  readonly now: Date;
+  readonly completed: Map<string, { value: FormulaOutputValue; error: string | null }>;
+  /** Active formula stack is deliberately separate from the completed-result memo. */
+  readonly active: Map<string, string>;
+  evaluatedResults: number;
+}
+
+export function createDocumentFormulaEvaluationContext(now = new Date()): DocumentFormulaEvaluationContext {
+  return { workspace: null, now, completed: new Map(), active: new Map(), evaluatedResults: 0 };
+}
+
 export interface FormulaResultOptions {
   /** Use the command timestamp when a formula is materialized as a row default. */
   now?: Date;
@@ -262,6 +286,81 @@ export interface FormulaResultOptions {
   relatedLookup?: RelatedLookup | null;
   /** Evaluate this formula with the bounded legacy interpreter so ID bindings are honored. */
   forceLegacy?: boolean;
+  /** Share named-result work only within this top-level formula invocation. */
+  documentFormulaEvaluationContext?: DocumentFormulaEvaluationContext;
+}
+
+/** Evaluate one persisted or in-progress inline result through the integrated formula runtime. */
+export function documentFormulaResult(
+  pageId: PageId,
+  resultId: string,
+  workspace: WorkspaceState,
+  sourceOverride?: string,
+  bindingsOverride?: FormulaReferenceBinding[],
+  nameOverride?: string,
+  evaluationContext?: DocumentFormulaEvaluationContext,
+): { value: FormulaOutputValue; error: string | null } {
+  const context =
+    !evaluationContext || evaluationContext.workspace === null || evaluationContext.workspace === workspace
+      ? (evaluationContext ?? createDocumentFormulaEvaluationContext())
+      : createDocumentFormulaEvaluationContext(evaluationContext.now);
+  context.workspace = workspace;
+  const storedResult =
+    sourceOverride === undefined && bindingsOverride === undefined && nameOverride === undefined;
+  const key = storedResult
+    ? JSON.stringify([pageId, resultId, 'stored'])
+    : JSON.stringify([pageId, resultId, 'override', nameOverride, sourceOverride, bindingsOverride]);
+  const activeKey = JSON.stringify([pageId, resultId]);
+  if (context.active.has(activeKey))
+    return { value: null, error: `Formula cycle detected at “${context.active.get(activeKey) ?? resultId}”` };
+  const cached = context.completed.get(key);
+  if (cached) return cached;
+
+  const page = workspace.pages[pageId];
+  const unavailable = `Bound calculated result “${nameOverride || resultId}” is unavailable.`;
+  if (!page || isEffectivelyTrashed(workspace.pages, pageId)) return { value: null, error: unavailable };
+  const matches = documentResults(workspace.docs[pageId]).filter(
+    (candidate) => candidate.attrs?.resultId === resultId,
+  );
+  if (matches.length > 1) return { value: null, error: `Calculated result ID “${resultId}” is ambiguous.` };
+  const node = matches[0];
+  const source = sourceOverride ?? (typeof node?.attrs?.formula === 'string' ? node.attrs.formula : undefined);
+  if (source === undefined) return { value: null, error: unavailable };
+  const storedBindings =
+    bindingsOverride ??
+    (Array.isArray(node?.attrs?.bindings) ? (node.attrs.bindings as FormulaReferenceBinding[]) : []);
+  const bindings = bindPageFormulaReferences(source, pageId, workspace, storedBindings);
+  const name = nameOverride ?? (typeof node?.attrs?.name === 'string' ? node.attrs.name : resultId);
+  if (context.active.size >= MAX_DOCUMENT_FORMULA_NESTING)
+    return { value: null, error: `Formula nesting is limited to ${MAX_DOCUMENT_FORMULA_NESTING} levels` };
+  if (context.evaluatedResults >= MAX_DOCUMENT_FORMULA_EVALUATIONS)
+    return { value: null, error: 'This formula references too many calculated results.' };
+
+  context.evaluatedResults += 1;
+  context.active.set(activeKey, name);
+  try {
+    const parent = page.parentId ? workspace.pages[page.parentId] : undefined;
+    const database = parent?.kind === 'database' && parent.database
+      ? parent.database
+      : { properties: [], views: [] };
+    const property: PropDef = {
+      id: `document-result:${pageId}:${resultId}`,
+      name,
+      type: 'formula',
+      options: [],
+      formula: source,
+      formulaBindings: bindings,
+    };
+    const result = formulaResult(page, property, database, undefined, {
+      forceLegacy: true,
+      now: context.now,
+      documentFormulaEvaluationContext: context,
+    });
+    context.completed.set(key, result);
+    return result;
+  } finally {
+    context.active.delete(activeKey);
+  }
 }
 
 // one number from the rows a relation points at: how many, or the sum, average, smallest or largest of a
@@ -319,8 +418,9 @@ export function formulaResult(
       cache: new Map(),
       visiting: new Set(),
       evaluatedLegacy: new Set(),
-      now: options?.now ?? new Date(),
+      now: options?.documentFormulaEvaluationContext?.now ?? options?.now ?? new Date(),
       forceLegacyPropertyIds: options?.forceLegacy ? new Set([prop.id]) : new Set(),
+      documentFormulaEvaluationContext: options?.documentFormulaEvaluationContext,
       relatedLookup:
         options && Object.hasOwn(options, 'relatedLookup') ? (options.relatedLookup ?? null) : relatedLookup,
     },
@@ -334,10 +434,9 @@ interface FormulaResultEvaluationState {
   readonly evaluatedLegacy: Set<string>;
   readonly now: Date;
   readonly forceLegacyPropertyIds: ReadonlySet<string>;
+  documentFormulaEvaluationContext?: DocumentFormulaEvaluationContext;
   readonly relatedLookup: RelatedLookup | null;
 }
-
-const MAX_LEGACY_FORMULA_REFERENCES = 64;
 
 export type FormulaDependencyEvaluator = (
   page: PageMeta,
@@ -350,7 +449,12 @@ export type LegacyFormulaContextFactory = (
   property: PropDef,
   database: DatabaseDef,
   evaluateDependency: FormulaDependencyEvaluator,
+  documentFormulaEvaluationContext: DocumentFormulaEvaluationContext,
 ) => FormulaEvaluationContext | undefined;
+
+function documentFormulaEvaluationContextFor(state: FormulaResultEvaluationState): DocumentFormulaEvaluationContext {
+  return (state.documentFormulaEvaluationContext ??= createDocumentFormulaEvaluationContext(state.now));
+}
 
 let activeLegacyFormulaContextFactory: LegacyFormulaContextFactory | null = null;
 
@@ -369,18 +473,23 @@ function formulaResultWithState(
 ): { value: FormulaOutputValue; error: string | null } {
   if (depth > 8) return { value: null, error: 'Formulas refer to each other in a loop' };
   const source = prop.formula ?? '';
+  const hasNamedReferenceBinding = (prop.formulaBindings ?? []).some(
+    (binding) => binding.kind === 'control' || binding.kind === 'result' || binding.kind === 'ambiguous',
+  );
   const legacy =
     state.forceLegacyPropertyIds.has(prop.id) ||
+    hasNamedReferenceBinding ||
     shouldUseLegacyFormula(source, {
       hasResultMetadata: prop.formulaResultType !== undefined || prop.format !== undefined,
       optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
     });
+  const useProjectionRuntime = legacy;
   const key = `${page.id}\u0000${prop.id}`;
   const cacheKey = `${key}\u0000${depth}`;
   const cached = state.cache.get(cacheKey);
   if (cached) return cached;
   if (state.visiting.has(key)) return { value: null, error: `Formula cycle at “${prop.name}”.` };
-  if (legacy && !state.evaluatedLegacy.has(key)) {
+  if (useProjectionRuntime && !state.evaluatedLegacy.has(key)) {
     if (state.evaluatedLegacy.size >= MAX_LEGACY_FORMULA_REFERENCES) {
       return { value: null, error: 'This formula references too many calculated properties.' };
     }
@@ -398,7 +507,7 @@ function formulaResultWithState(
     );
   let result: { value: FormulaOutputValue; error: string | null };
   try {
-    result = legacy
+    result = useProjectionRuntime
       ? evaluateLegacyFormula(page, prop, database, depth, state, legacyContextForProperty, evaluateDependency)
       : evaluateNativeFormula(page, prop, database, depth, state, legacyContextForProperty);
   } finally {
@@ -416,6 +525,31 @@ function evaluateNativeFormula(
   state: FormulaResultEvaluationState,
   legacyContextForProperty?: LegacyFormulaContextFactory,
 ): { value: FormulaOutputValue; error: string | null } {
+  const isCalculatedRelation = prop.type === 'relation' && prop.fillMode === 'calculated';
+  const evaluateDependency: FormulaDependencyEvaluator = (dependencyPage, dependencyProperty, dependencyDatabase) =>
+    formulaResultWithState(dependencyPage, dependencyProperty, dependencyDatabase, 0, state, legacyContextForProperty);
+  const extensions = isCalculatedRelation
+    ? legacyContextForProperty?.(
+        page,
+        prop,
+        database,
+        evaluateDependency,
+        documentFormulaEvaluationContextFor(state),
+      )
+    : undefined;
+  const relationAwareValue = (
+    property: PropDef,
+    value: FormulaValue,
+  ): FormulaValue | FormulaRelationReference<() => FormulaRuntimeValue | undefined> => {
+    const resolveRelationProperty = extensions?.resolveRelationProperty;
+    return isCalculatedRelation && property.type === 'relation' && resolveRelationProperty
+      ? {
+          kind: 'relation-reference',
+          value,
+          reference: () => resolveRelationProperty(property.name),
+        }
+      : value;
+  };
   const rollup = (relationName: string, targetName: string, how: string): FormulaValue => {
     const relation = database.properties.find(
       (candidate) =>
@@ -430,7 +564,7 @@ function evaluateNativeFormula(
       if (!wanted || ['title', 'name'].includes(wanted)) return displayTitle(other);
       const target = otherDatabase?.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!target) return null;
-      if (target.type === 'formula') {
+      if (isCalculatedProperty(target)) {
         // A rollup target belongs to a different database. It must not inherit the
         // mounted source table's projection context.
         const sameDatabase =
@@ -468,9 +602,9 @@ function evaluateNativeFormula(
     });
     return rollupOf(values, how);
   };
-  const result = computeFormula(
+  const result = computeFormulaWithRelationReference<() => FormulaRuntimeValue | undefined>(
     prop.formula ?? '',
-    (name) => {
+    (name): FormulaValue | FormulaRelationReference<() => FormulaRuntimeValue | undefined> => {
       const wanted = name.trim().toLowerCase();
       const other = database.properties.find((candidate) => candidate.name.toLowerCase() === wanted);
       if (!other) {
@@ -479,7 +613,7 @@ function evaluateNativeFormula(
         if (wanted === 'updated' || wanted === 'edited') return page.updatedAt;
         return null;
       }
-      if (other.type === 'formula') {
+      if (isCalculatedProperty(other)) {
         const result = formulaResultWithState(
           page,
           other,
@@ -490,30 +624,73 @@ function evaluateNativeFormula(
         );
         if (result.error && isLegacyOrTypedFormulaProperty(other, database))
           throw new Error(result.error);
-        return requireScalarFormulaResult(result.value, 'prop()');
+        if (
+          isCalculatedRelation &&
+          other.type === 'relation' &&
+          other.fillMode === 'calculated' &&
+          Array.isArray(result.value)
+        ) {
+          return relationAwareValue(other, formatValue(other, result.value as PropValue));
+        }
+        return relationAwareValue(other, requireScalarFormulaResult(result.value, 'prop()'));
       }
-      if (other.type === 'createdTime') return page.createdAt;
-      if (other.type === 'updatedTime') return page.updatedAt;
+      if (other.type === 'createdTime') return relationAwareValue(other, page.createdAt);
+      if (other.type === 'updatedTime') return relationAwareValue(other, page.updatedAt);
       const value = page.properties[other.id] ?? null;
-      if (other.type === 'checkbox') return value === true;
+      if (other.type === 'checkbox') return relationAwareValue(other, value === true);
       if (
         other.type === 'number' ||
         other.type === 'duration' ||
         other.type === 'datetime' ||
         typeof value === 'boolean'
       )
-        return value as FormulaValue;
+        return relationAwareValue(other, value as FormulaValue);
       const text = formatValue(other, value);
-      return text === '' ? null : text;
+      return relationAwareValue(other, text === '' ? null : text);
     },
     state.now,
     rollup,
   );
-  return validateFormulaResult(prop, result.value, result.error);
+  if (result.error || prop.type !== 'relation' || prop.fillMode !== 'calculated') {
+    return validateFormulaResult(prop, result.value, result.error);
+  }
+  if (!extensions?.resolveRelationResult) {
+    return validateFormulaResult(
+      prop,
+      null,
+      `Calculated relation “${prop.name}” requires an available relation target context.`,
+    );
+  }
+  try {
+    const relationReference = result.relationReference?.();
+    const resolved = extensions.resolveRelationResult(
+      relationReference !== undefined ? relationReference : result.value,
+      {
+        name: prop.name,
+        targetDatabaseId: prop.relation,
+        relationLimit: prop.relationLimit,
+      },
+    );
+    if (resolved === undefined) {
+      return validateFormulaResult(
+        prop,
+        null,
+        `Calculated relation “${prop.name}” requires an available relation target context.`,
+      );
+    }
+    return validateFormulaResult(prop, resolved, null);
+  } catch (error) {
+    return validateFormulaResult(prop, null, error instanceof Error ? error.message : String(error));
+  }
 }
 
 function isLegacyOrTypedFormulaProperty(property: PropDef, database: DatabaseDef): boolean {
-  if (property.formulaResultType !== undefined || property.format !== undefined) return true;
+  if (
+    property.formulaResultType !== undefined ||
+    property.format !== undefined ||
+    property.type === 'relation' && property.fillMode === 'calculated' ||
+    isCalculatedScalarType(property.type) && property.fillMode === 'calculated'
+  ) return true;
   return shouldUseLegacyFormula(property.formula ?? '', {
     hasResultMetadata: property.formulaResultType !== undefined || property.format !== undefined,
     optedIn: database.legacyFormulaDialect === 'polaris-dados-v1',
@@ -553,7 +730,7 @@ function evaluateLegacyFormula(
       if (['updated', 'edited'].includes(wanted)) return page.updatedAt;
       throw new Error(`There is no property called “${name}”.`);
     }
-    if (referenced.type === 'formula') {
+    if (isCalculatedProperty(referenced)) {
       const result = formulaResultWithState(
         page,
         referenced,
@@ -571,7 +748,13 @@ function evaluateLegacyFormula(
     return toFormulaRuntimeValue(page.properties[referenced.id] ?? null);
   };
 
-  const extensions = legacyContextForProperty?.(page, property, database, evaluateDependency);
+  const extensions = legacyContextForProperty?.(
+    page,
+    property,
+    database,
+    evaluateDependency,
+    documentFormulaEvaluationContextFor(state),
+  );
   const result = computeRuntimeFormula(property.formula ?? '', {
     resolveIdentifier(name, span) {
       if (name.trim().toLowerCase() === 'thisrow') return currentRow;
@@ -594,7 +777,33 @@ function evaluateLegacyFormula(
       return extensions?.invokeMethod?.(receiver, name, arguments_, evaluateArgument, span);
     },
   }, state.now);
-  return validateFormulaResult(property, result.value, result.error);
+  if (result.error || property.type !== 'relation' || property.fillMode !== 'calculated') {
+    return validateFormulaResult(property, result.value, result.error);
+  }
+  if (!extensions?.resolveRelationResult) {
+    return validateFormulaResult(
+      property,
+      null,
+      `Calculated relation “${property.name}” requires an available relation target context.`,
+    );
+  }
+  try {
+    const resolved = extensions.resolveRelationResult(result.value, {
+      name: property.name,
+      targetDatabaseId: property.relation,
+      relationLimit: property.relationLimit,
+    });
+    if (resolved === undefined) {
+      return validateFormulaResult(
+        property,
+        null,
+        `Calculated relation “${property.name}” requires an available relation target context.`,
+      );
+    }
+    return validateFormulaResult(property, resolved, null);
+  } catch (error) {
+    return validateFormulaResult(property, null, error instanceof Error ? error.message : String(error));
+  }
 }
 
 function validateFormulaResult(
@@ -603,6 +812,78 @@ function validateFormulaResult(
   error: string | null,
 ): { value: FormulaOutputValue; error: string | null } {
   if (error) return { value: null, error };
+  if (property.type === 'relation' && property.fillMode === 'calculated') {
+    if (!property.relation?.trim()) {
+      return { value: null, error: `Relation “${property.name}” has no target table.` };
+    }
+    if (value === null) {
+      return { value: property.relationLimit === 'single' ? null : [], error: null };
+    }
+    const values = typeof value === 'string' ? [value] : Array.isArray(value) ? value : null;
+    if (!values || values.some((item) => typeof item !== 'string' || !item.trim())) {
+      return {
+        value: null,
+        error: `Calculated relation “${property.name}” must return valid rows or an empty value.`,
+      };
+    }
+    if (property.relationLimit === 'single') {
+      if (values.length > 1) {
+        return { value: null, error: `Relation “${property.name}” allows one related row.` };
+      }
+      return { value: values[0] ?? null, error: null };
+    }
+    return { value: values as string[], error: null };
+  }
+  if (property.type !== 'formula' && property.fillMode === 'calculated' && isCalculatedScalarType(property.type)) {
+    if (value === null) return { value: null, error: null };
+    switch (property.type) {
+      case 'number':
+        if (typeof value !== 'number' || !Number.isFinite(value))
+          return { value: null, error: `Calculated “${property.name}” must return a finite number or null.` };
+        {
+          const constraint = validateNumericConstraint(property, value);
+          return constraint ? { value: null, error: constraint.message } : { value, error: null };
+        }
+      case 'duration':
+        if (typeof value !== 'number' || !validateDurationValue(value).ok)
+          return { value: null, error: `Calculated “${property.name}” must return a valid duration or null.` };
+        return { value, error: null };
+      case 'checkbox':
+        return typeof value === 'boolean'
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return true, false, or null.` };
+      case 'date':
+        return typeof value === 'string' && isValidFormulaDateKey(value)
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return a valid ISO date or null.` };
+      case 'datetime':
+        return typeof value === 'string' && isValidIsoDateTime(value)
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return a valid date and time or null.` };
+      case 'text':
+      case 'richText':
+      case 'url':
+      case 'email':
+      case 'phone':
+        return typeof value === 'string' && value.length <= 10_000
+          ? { value, error: null }
+          : { value: null, error: `Calculated “${property.name}” must return text of at most 10000 UTF-16 code units or null.` };
+      case 'select': {
+        if (typeof value !== 'string' || value.length > 10_000) {
+          return {
+            value: null,
+            error: `Calculated “${property.name}” must return a select option ID or unique label, or null.`,
+          };
+        }
+        const resolved = resolveCalculatedSelectLabel(property, value);
+        return resolved.error
+          ? { value: null, error: resolved.error }
+          : { value: resolved.optionId ?? null, error: null };
+      }
+      default:
+        return { value: null, error: `Calculated “${property.name}” has an unsupported scalar type.` };
+    }
+  }
   const resultType = property.formulaResultType;
   if (resultType === 'number' || resultType === 'percent' || resultType === 'currency') {
     if (value === null) return { value: null, error: null };
@@ -672,6 +953,36 @@ function validateFormulaResult(
   return { value: null, error: 'Formula dependencies must return a scalar value.' };
 }
 
+/** Select formulas use IDs when a value matches an ID; otherwise a unique option label is accepted. */
+export function resolveCalculatedSelectLabel(
+  property: {
+    readonly name: string;
+    readonly options: readonly { readonly id: string; readonly name: string }[];
+  },
+  value: unknown,
+): { readonly label: string; readonly optionId?: string; readonly error: string | null } {
+  if (typeof value !== 'string') {
+    return {
+      label: '',
+      error: `Calculated “${property.name}” must return a select option ID or unique label, or null.`,
+    };
+  }
+  if (value === '') return { label: '', error: null };
+
+  const byId = property.options.find((option) => option.id === value);
+  if (byId) return { label: byId.name, optionId: byId.id, error: null };
+
+  const byLabel = property.options.filter((option) => option.name === value);
+  if (byLabel.length === 1) return { label: byLabel[0]!.name, optionId: byLabel[0]!.id, error: null };
+  return {
+    label: '',
+    error:
+      byLabel.length > 1
+        ? `Calculated “${property.name}” must return an option ID or an unambiguous option label.`
+        : `Calculated “${property.name}” must return a valid select option ID or unique label.`,
+  };
+}
+
 function toFormulaRuntimeValue(value: PropValue): FormulaRuntimeValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
@@ -689,6 +1000,110 @@ export function propType(database: DatabaseDef, propId: string): PropType | 'tit
   if (propId === TITLE_PROP) return 'title';
   if (propId === CREATED_PROP || propId === UPDATED_PROP) return 'number';
   return database.properties.find((prop) => prop.id === propId)?.type ?? null;
+}
+
+const NUMERIC_FILTER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function finiteNumericFilterValue(value: PropValue): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed !== '' && NUMERIC_FILTER_PATTERN.test(trimmed) && Number.isFinite(Number(trimmed));
+}
+
+function emptyFilterValue(value: PropValue): boolean {
+  return value === null || value === '';
+}
+
+/** Validates declarative conditions before writes and before evaluating negative matches. */
+export function conditionalFormatRuleConfigurationProblem(
+  rule: ConditionalFormatRule,
+  database: DatabaseDef,
+  state?: WorkspaceState,
+): string | null {
+  const mode = rule.mode ?? (rule.formula?.trim() ? 'formula' : 'simple');
+  if (mode === 'formula') return null;
+
+  const rawType = propType(database, rule.prop);
+  if (!rawType) return `Property “${rule.prop}” is unavailable for this rule.`;
+  const property = database.properties.find((candidate) => candidate.id === rule.prop);
+  const formulaResultType = property?.formulaResultType;
+  const effectiveType: PropType | 'title' = rawType === 'formula'
+    ? formulaResultType === 'date'
+      ? 'date'
+      : formulaResultType === 'checkbox'
+        ? 'checkbox'
+        : formulaResultType === 'number' || formulaResultType === 'percent' || formulaResultType === 'currency'
+          ? 'number'
+          : 'text'
+    : rawType;
+  const label = property?.name ?? (rule.prop === TITLE_PROP ? 'Title' : rule.prop);
+  if (!filterOpsFor(effectiveType).includes(rule.op))
+    return `Operator “${rule.op}” is not supported for property “${label}”.`;
+
+  let target = rule.value;
+  if (rule.controlRef) {
+    if (!state) return 'The referenced control cannot be resolved without workspace state.';
+    const control = state.pages[rule.controlRef.pageId]?.controls?.find(
+      (candidate) => candidate.id === rule.controlRef!.controlId,
+    );
+    if (!control) return 'The referenced control is unavailable.';
+    target = control.value;
+  }
+
+  if (rule.op === 'empty' || rule.op === 'notEmpty' || rule.op === 'checked' || rule.op === 'unchecked')
+    return null;
+  if (rule.op === 'gt' || rule.op === 'lt') {
+    if (effectiveType === 'number' || effectiveType === 'duration' ||
+      effectiveType === 'createdTime' || effectiveType === 'updatedTime')
+      return finiteNumericFilterValue(target)
+        ? null
+        : `Comparison value for “${label}” must be a finite number.`;
+    if (effectiveType === 'date')
+      return typeof target === 'string' && isValidCivilDate(target)
+        ? null
+        : `Comparison value for “${label}” must be a valid date.`;
+    if (effectiveType === 'datetime')
+      return typeof target === 'string' && isValidIsoDateTime(target)
+        ? null
+        : `Comparison value for “${label}” must be a valid date and time.`;
+  }
+  if (effectiveType === 'number' || effectiveType === 'duration' ||
+    effectiveType === 'createdTime' || effectiveType === 'updatedTime')
+    return emptyFilterValue(target) || finiteNumericFilterValue(target)
+      ? null
+      : `Comparison value for “${label}” must be a finite number or empty.`;
+  if (effectiveType === 'date' || effectiveType === 'datetime') {
+    if (emptyFilterValue(target)) return null;
+    return (effectiveType === 'date'
+      ? typeof target === 'string' && isValidCivilDate(target)
+      : typeof target === 'string' && isValidIsoDateTime(target))
+      ? null
+      : `Comparison value for “${label}” is invalid for its property type.`;
+  }
+  if (rule.op === 'contains' || rule.op === 'notContains')
+    return typeof target === 'string' ? null : `Comparison value for “${label}” must be text.`;
+  if (effectiveType === 'select')
+    return emptyFilterValue(target) ||
+      (typeof target === 'string' && property?.options.some((option) => option.id === target))
+      ? null
+      : `Comparison value for “${label}” must be a configured option.`;
+  if (effectiveType === 'multiSelect') {
+    const validOption = (id: string) => property?.options.some((option) => option.id === id) === true;
+    return emptyFilterValue(target) ||
+      (typeof target === 'string' && validOption(target)) ||
+      (Array.isArray(target) && target.every((id) => typeof id === 'string' && validOption(id)))
+      ? null
+      : `Comparison value for “${label}” must be a configured option or option list.`;
+  }
+  if (effectiveType === 'relation')
+    return emptyFilterValue(target) || typeof target === 'string' ||
+      (Array.isArray(target) && target.every((id) => typeof id === 'string'))
+      ? null
+      : `Comparison value for “${label}” must be a relation ID or ID list.`;
+  return emptyFilterValue(target) || typeof target === 'string'
+    ? null
+    : `Comparison value for “${label}” must be text or empty.`;
 }
 
 // plain text for searching, sorting and exporting
@@ -1051,18 +1466,19 @@ export function groupRows(rows: PageMeta[], propId: string | null, database: Dat
   const prop = database.properties.find((candidate) => candidate.id === propId);
   if (!prop) return [{ key: null, label: 'All', color: 'gray', rows }];
   if (prop.type === 'checkbox') {
+    const checkedValue = (row: PageMeta) => valueOf(row, prop.id, database);
     return [
       {
         key: 'false',
         label: 'Not checked',
         color: 'gray',
-        rows: rows.filter((row) => row.properties[prop.id] !== true),
+        rows: rows.filter((row) => checkedValue(row) !== true),
       },
       {
         key: 'true',
         label: 'Checked',
         color: 'green',
-        rows: rows.filter((row) => row.properties[prop.id] === true),
+        rows: rows.filter((row) => checkedValue(row) === true),
       },
     ];
   }
@@ -1076,7 +1492,7 @@ export function groupRows(rows: PageMeta[], propId: string | null, database: Dat
     })),
   ];
   for (const row of rows) {
-    const value = row.properties[prop.id];
+    const value = valueOf(row, prop.id, database);
     const keys = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
     const matched = groups.filter((group) => group.key !== null && keys.includes(group.key));
     if (matched.length === 0) groups[0]!.rows.push(row);
@@ -1321,9 +1737,89 @@ export function databaseFromTable(header: string[], rows: string[][], newId: () 
 export function viewColumns(view: ViewDef, props: PropDef[]): Array<typeof TITLE_PROP | PropDef> {
   const all: Array<typeof TITLE_PROP | PropDef> = [TITLE_PROP, ...props];
   const keyOf = (column: typeof TITLE_PROP | PropDef) => (column === TITLE_PROP ? TITLE_PROP : column.id);
-  const order = view.columns ?? [];
+  const order = view.order ?? view.columns ?? [];
   const placed = order.flatMap((key) => all.filter((column) => keyOf(column) === key));
   return [...placed, ...all.filter((column) => !order.includes(keyOf(column)))];
+}
+
+/** The number of currently visible columns kept sticky by either published wire format. */
+export function viewFrozenColumnCount(
+  view: ViewDef,
+  columns: Array<typeof TITLE_PROP | PropDef>,
+): number {
+  if (view.frozenThrough !== undefined) {
+    const index = columns.findIndex((column) => (column === TITLE_PROP ? TITLE_PROP : column.id) === view.frozenThrough);
+    return index < 0 ? 0 : index + 1;
+  }
+  return view.frozen ?? 0;
+}
+
+/** Change column order while retaining whichever persisted wire keys the view already uses. */
+export function withViewColumnOrder(view: ViewDef, order: string[]): ViewDef {
+  const savedOrder = view.order ?? view.columns ?? [];
+  const requested = new Set(order);
+  let knownBefore = 0;
+  const futureColumns: Array<{ key: string; knownBefore: number }> = [];
+  for (const key of savedOrder) {
+    if (requested.has(key)) knownBefore += 1;
+    else futureColumns.push({ key, knownBefore });
+  }
+  const nextOrder = [...order];
+  let insertedFutureColumns = 0;
+  for (const { key, knownBefore: index } of futureColumns) {
+    nextOrder.splice(Math.min(index + insertedFutureColumns, nextOrder.length), 0, key);
+    insertedFutureColumns += 1;
+  }
+  const visibleOrder = order.filter((key) => key === TITLE_PROP || !view.hidden.includes(key));
+  const updated = {
+    ...view,
+    ...(view.order !== undefined ? { order: [...nextOrder] } : {}),
+    ...(view.columns !== undefined || view.order === undefined ? { columns: [...nextOrder] } : {}),
+  };
+  return withEquivalentFrozenFields(updated, visibleOrder);
+}
+
+/** Change hidden columns and keep a coexisting count equivalent to its published anchor. */
+export function withViewHiddenColumns(view: ViewDef, hidden: string[], props: PropDef[]): ViewDef {
+  const updated = { ...view, hidden: [...hidden] };
+  const visibleColumns = viewColumns(updated, props).filter(
+    (column) => column === TITLE_PROP || !updated.hidden.includes(column.id),
+  );
+  return withEquivalentFrozenFields(
+    updated,
+    visibleColumns.map((column) => (column === TITLE_PROP ? TITLE_PROP : column.id)),
+  );
+}
+
+function withEquivalentFrozenFields(view: ViewDef, visibleColumnIds: string[]): ViewDef {
+  if (view.frozenThrough === undefined || view.frozen === undefined) return view;
+  const anchorIndex = visibleColumnIds.indexOf(view.frozenThrough);
+  if (anchorIndex < 0) {
+    const { frozen: _frozen, ...rest } = view;
+    return rest;
+  }
+  return { ...view, frozen: anchorIndex + 1 };
+}
+
+/** Change the frozen prefix while retaining the view's published wire spelling. */
+export function withViewFrozenColumnCount(
+  view: ViewDef,
+  count: number,
+  columns: Array<typeof TITLE_PROP | PropDef>,
+): ViewDef {
+  const hadLegacy = view.frozenThrough !== undefined;
+  const hadModern = view.frozen !== undefined;
+  const { frozen: _frozen, frozenThrough: _frozenThrough, ...rest } = view;
+  if (count <= 0) return rest;
+  const effectiveCount = hadLegacy ? Math.min(count, columns.length) : count;
+  const column = columns[Math.min(effectiveCount, columns.length) - 1];
+  if (!column) return rest;
+  const frozenThrough = column === TITLE_PROP ? TITLE_PROP : column.id;
+  return {
+    ...rest,
+    ...(hadLegacy ? { frozenThrough } : {}),
+    ...(hadModern || !hadLegacy ? { frozen: effectiveCount } : {}),
+  };
 }
 
 // moves one key before another in a list of keys, for dragging columns and views
@@ -1382,7 +1878,7 @@ function insertColumnOrder(
   newPropertyId: string,
   forceOrder: boolean,
 ): ViewDef {
-  if (!view.columns && !forceOrder) return view;
+  if (!view.columns && !view.order && !forceOrder) return view;
   const baseOrder = viewColumns(view, beforeProps).map((column) =>
     column === TITLE_PROP ? TITLE_PROP : column.id,
   );
@@ -1390,7 +1886,7 @@ function insertColumnOrder(
   if (anchorIndex < 0) return view;
   const nextOrder = [...baseOrder];
   nextOrder.splice(position === 'before' ? anchorIndex : anchorIndex + 1, 0, newPropertyId);
-  return { ...view, columns: nextOrder };
+  return withViewColumnOrder(view, nextOrder);
 }
 
 /** Insert a new property left or right of an existing column in the database and matching views. */
@@ -1461,7 +1957,7 @@ export function planDuplicateProperty(
   const commands: Command[] = [
     { type: 'database.set', id: databaseId, database: nextDatabase, now },
   ];
-  if (includeValues && source.type !== 'formula' && !isReadOnlyTimestampPropType(source.type)) {
+  if (includeValues && !isCalculatedProperty(source) && !isReadOnlyTimestampPropType(source.type)) {
     for (const row of rowsOf(state, databaseId)) {
       if (!Object.hasOwn(row.properties, propertyId)) continue;
       const value = row.properties[propertyId];

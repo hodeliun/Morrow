@@ -258,41 +258,59 @@ describe('frozen columns (1-4), row height, expansion, focus, and zoom layout (#
     expect(originTable.dataset.rowHeight).toBe('tall');
     expect(originTable.classList.contains('is-row-tall')).toBe(true);
 
-    // Check sticky offsets & distinct header vs cell z-index:
-    // select (34px, left 0) + __title (220px, left 34) + notes (200px, left 254) + score (140px, left 454)
-    const headerCells = [...originTable.querySelectorAll<HTMLTableCellElement>('thead th')];
-    expect(headerCells[0]!.classList.contains('is-frozen')).toBe(true);
-    expect(headerCells[0]!.style.position).toBe('sticky');
-    expect(headerCells[0]!.style.left).toBe('0px');
-    expect(headerCells[0]!.style.zIndex).toBe('3');
+    // Check sticky offsets & distinct header vs cell z-index by semantic column id.
+    // The 24px reorder gutter precedes the 34px selection column and the frozen data columns.
+    const reorderHeader = originTable.querySelector<HTMLTableCellElement>('thead th.db-col-reorder')!;
+    const selectHeader = originTable.querySelector<HTMLTableCellElement>('thead th.db-col-select')!;
+    const headerFor = (id: string) => originTable.querySelector<HTMLTableCellElement>(`thead th[data-col-id="${id}"]`)!;
+    expect(reorderHeader.classList.contains('is-frozen')).toBe(true);
+    expect(reorderHeader.style.position).toBe('sticky');
+    expect(reorderHeader.style.left).toBe('0px');
+    expect(reorderHeader.style.zIndex).toBe('3');
+    expect(selectHeader.classList.contains('is-frozen')).toBe(true);
+    expect(selectHeader.style.position).toBe('sticky');
+    expect(selectHeader.style.left).toBe('24px');
+    expect(selectHeader.style.zIndex).toBe('3');
 
-    expect(headerCells[1]!.classList.contains('is-frozen')).toBe(true);
-    expect(headerCells[1]!.style.position).toBe('sticky');
-    expect(headerCells[1]!.style.left).toBe('34px');
-    expect(headerCells[1]!.style.zIndex).toBe('3');
-
-    expect(headerCells[2]!.classList.contains('is-frozen')).toBe(true);
-    expect(headerCells[2]!.style.left).toBe('254px');
-    expect(headerCells[2]!.style.zIndex).toBe('3');
-
-    expect(headerCells[3]!.classList.contains('is-frozen')).toBe(true);
-    expect(headerCells[3]!.classList.contains('is-frozen-last')).toBe(true);
-    expect(headerCells[3]!.style.left).toBe('454px');
-    expect(headerCells[3]!.style.zIndex).toBe('3');
-
-    // 4th data column (index 4 including select col) must NOT be frozen
-    expect(headerCells[4]!.classList.contains('is-frozen')).toBe(false);
-    expect(headerCells[4]!.style.position).not.toBe('sticky');
+    const titleHeader = headerFor('title');
+    const notesHeader = headerFor('notes');
+    const scoreHeader = headerFor('score');
+    expect(titleHeader.classList.contains('is-frozen')).toBe(true);
+    expect(titleHeader.style.left).toBe('58px');
+    expect(titleHeader.style.zIndex).toBe('3');
+    expect(notesHeader.classList.contains('is-frozen')).toBe(true);
+    expect(notesHeader.style.left).toBe('278px');
+    expect(notesHeader.style.zIndex).toBe('3');
+    expect(scoreHeader.classList.contains('is-frozen')).toBe(true);
+    expect(scoreHeader.classList.contains('is-frozen-last')).toBe(true);
+    expect(scoreHeader.style.left).toBe('478px');
+    expect(scoreHeader.style.zIndex).toBe('3');
+    expect(headerFor('done').classList.contains('is-frozen')).toBe(false);
+    expect(headerFor('done').style.position).not.toBe('sticky');
 
     const firstBodyRow = originTable.querySelector<HTMLTableRowElement>(`tbody tr[data-row-id="${rowIds.alpha}"]`)!;
-    const bodyCells = [...firstBodyRow.querySelectorAll<HTMLTableCellElement>('td')];
-    expect(bodyCells[1]!.classList.contains('is-frozen')).toBe(true);
-    expect(bodyCells[1]!.style.position).toBe('sticky');
-    expect(bodyCells[1]!.style.left).toBe('34px');
-    expect(bodyCells[1]!.style.zIndex).toBe('2');
-    expect(bodyCells[3]!.classList.contains('is-frozen-last')).toBe(true);
-    expect(bodyCells[4]!.classList.contains('is-frozen')).toBe(false);
+    const reorderCell = firstBodyRow.querySelector<HTMLTableCellElement>('td.db-col-reorder')!;
+    const selectCell = firstBodyRow.querySelector<HTMLTableCellElement>('td.db-col-select')!;
+    const bodyCellFor = (id: string) => firstBodyRow.querySelector<HTMLTableCellElement>(`td[data-col-id="${id}"]`)!;
+    expect(reorderCell.classList.contains('is-frozen')).toBe(true);
+    expect(reorderCell.style.left).toBe('0px');
+    expect(reorderCell.style.zIndex).toBe('2');
+    expect(selectCell.classList.contains('is-frozen')).toBe(true);
+    expect(selectCell.style.left).toBe('24px');
+    expect(selectCell.style.zIndex).toBe('2');
+    expect(bodyCellFor('title').classList.contains('is-frozen')).toBe(true);
+    expect(bodyCellFor('title').style.left).toBe('58px');
+    expect(bodyCellFor('title').style.zIndex).toBe('2');
+    expect(bodyCellFor('notes').style.left).toBe('278px');
+    expect(bodyCellFor('score').classList.contains('is-frozen-last')).toBe(true);
+    expect(bodyCellFor('score').style.left).toBe('478px');
+    expect(bodyCellFor('done').classList.contains('is-frozen')).toBe(false);
 
+    const newRow = originTable.querySelector<HTMLTableRowElement>('tr[data-footer-new-row]')!;
+    const newReorderCell = newRow.querySelector<HTMLTableCellElement>('td.db-col-reorder')!;
+    expect(newReorderCell.classList.contains('is-frozen')).toBe(true);
+    expect(newReorderCell.style.left).toBe('0px');
+    expect(newReorderCell.style.zIndex).toBe('2');
     // Close layout popover before interacting with table focus
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -309,7 +327,7 @@ describe('frozen columns (1-4), row height, expansion, focus, and zoom layout (#
     expect(firstBodyRow.classList.contains('is-row-expanded')).toBe(true);
     expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
     expect(firstBodyRow.querySelector('textarea.prop-wrap')).not.toBeNull();
-    expect(firstBodyRow.querySelectorAll('td.is-frozen')).toHaveLength(4);
+    expect(firstBodyRow.querySelectorAll('td.is-frozen')).toHaveLength(5);
 
     // Keyboard Shift+Enter toggles row expansion back off while keeping focus inside the row
     const titleInput = firstBodyRow.querySelector<HTMLInputElement>('input.db-title-input')!;

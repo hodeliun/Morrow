@@ -5,6 +5,7 @@ import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/stat
 import { dropPoint } from '@tiptap/pm/transform';
 import type { EditorState, Transaction } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { selectedBlocks } from './BlockSelect';
 
 const MOVABLE_ITEMS = new Set(['listItem', 'taskItem']);
@@ -195,8 +196,31 @@ export function selectedTextBlocks(state: EditorState): { from: number; to: numb
 }
 
 function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
-  return new Plugin({
-    key: new PluginKey('blockHandle'),
+  const dragSourceKey = new PluginKey<{ from: number; to: number } | null>('blockHandleDragSource');
+  return new Plugin<{ from: number; to: number } | null>({
+    key: dragSourceKey,
+    state: {
+      init: () => null,
+      apply(transaction, source, oldState, newState) {
+        const update = transaction.getMeta(dragSourceKey) as { from: number; to: number } | null | undefined;
+        if (update !== undefined) return update;
+        if (transaction.docChanged || !oldState.selection.eq(newState.selection)) return null;
+        return source;
+      },
+    },
+    props: {
+      decorations(state) {
+        const source = dragSourceKey.getState(state);
+        if (!source) return null;
+        const decorations: Decoration[] = [];
+        state.doc.nodesBetween(source.from, source.to, (node, pos) => {
+          if (pos < source.from || pos + node.nodeSize > source.to) return true;
+          decorations.push(Decoration.node(pos, pos + node.nodeSize, { class: 'is-drag-source' }));
+          return false;
+        });
+        return DecorationSet.create(state.doc, decorations);
+      },
+    },
     view(view) {
       const handle = document.createElement('button');
       handle.type = 'button';
@@ -297,7 +321,9 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
         line: HTMLElement | null;
         frame: number;
         target: { view: EditorView; pos: number } | null;
-        sources: HTMLElement[];
+        pointerId: number;
+        sourceDoc: EditorState['doc'];
+        sourceSelection: EditorState['selection'];
       } | null = null;
       // the click that ends a drag is not a click on the handle
       let dragged = false;
@@ -387,21 +413,18 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
         drag.started = true;
         dragged = true;
         hide();
-        // the blocks being moved fade where they are
-        view.state.doc.nodesBetween(drag.from, drag.to, (node, pos) => {
-          if (pos < drag!.from || pos + node.nodeSize > drag!.to) return true;
-          const dom = view.nodeDOM(pos);
-          if (dom instanceof HTMLElement) {
-            dom.classList.add('is-drag-source');
-            drag!.sources.push(dom);
-          }
-          return false;
-        });
+        // Keep the fade outside document DOM mutations so the editor observer does not reparse content.
+        view.dispatch(view.state.tr.setMeta(dragSourceKey, { from: drag.from, to: drag.to }));
         const ghost = document.createElement('div');
         ghost.className = 'block-drag-ghost';
         const text = view.state.doc.textBetween(drag.from, drag.to, ' ', ' ').trim();
         ghost.textContent = text.length > 90 ? `${text.slice(0, 90)}…` : text || '…';
-        const count = drag.sources.length;
+        let count = 0;
+        view.state.doc.nodesBetween(drag.from, drag.to, (node, pos) => {
+          if (pos < drag!.from || pos + node.nodeSize > drag!.to) return true;
+          count++;
+          return false;
+        });
         if (count > 1) ghost.dataset.count = String(count);
         const line = document.createElement('div');
         line.className = 'block-drop-line';
@@ -411,20 +434,20 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
         document.documentElement.classList.add('is-dragging-blocks');
       };
 
-      const endDrag = (drop: boolean) => {
+      const endDrag = (drop: boolean, clearDecoration = true) => {
         if (!drag) return;
         const state = drag;
-        const target = drop && state.started ? dropTarget(state.x, state.y) : null;
+        const target = drop && view.editable && state.started ? dropTarget(state.x, state.y) : null;
         drag = null;
         if (state.frame) cancelAnimationFrame(state.frame);
         state.ghost?.remove();
         state.line?.remove();
-        state.sources.forEach((dom) => dom.classList.remove('is-drag-source'));
         document.documentElement.classList.remove('is-dragging-blocks');
         window.removeEventListener('pointermove', onPointerMove, true);
         window.removeEventListener('pointerup', onPointerUp, true);
         window.removeEventListener('pointercancel', onPointerCancel, true);
         window.removeEventListener('keydown', onDragKey, true);
+        if (state.started && clearDecoration) view.dispatch(view.state.tr.setMeta(dragSourceKey, null));
         if (!target) return;
         const slice = view.state.doc.slice(state.from, state.to);
         if (target.view === view) {
@@ -449,7 +472,7 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
       };
 
       const onPointerMove = (event: PointerEvent) => {
-        if (!drag) return;
+        if (!drag || event.pointerId !== drag.pointerId) return;
         drag.x = event.clientX;
         drag.y = event.clientY;
         if (!drag.started) {
@@ -459,8 +482,15 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
         event.preventDefault();
         if (!drag.frame) drag.frame = requestAnimationFrame(frame);
       };
-      const onPointerUp = () => endDrag(true);
-      const onPointerCancel = () => endDrag(false);
+      const onPointerUp = (event: PointerEvent) => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+        endDrag(true);
+      };
+      const onPointerCancel = (event: PointerEvent) => {
+        if (drag?.pointerId === event.pointerId) endDrag(false);
+      };
       const onDragKey = (event: KeyboardEvent) => {
         if (event.key !== 'Escape') return;
         event.preventDefault();
@@ -469,7 +499,7 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
       };
 
       const onPointerDown = (event: PointerEvent) => {
-        if (event.button !== 0 || !current || !view.editable) return;
+        if (event.button !== 0 || !current || !view.editable || drag) return;
         dragged = false;
         const range = dragRange(current.pos) ?? {
           from: current.pos,
@@ -489,7 +519,9 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
           line: null,
           frame: 0,
           target: null,
-          sources: [],
+          pointerId: event.pointerId,
+          sourceDoc: view.state.doc,
+          sourceSelection: view.state.selection,
         };
         window.addEventListener('pointermove', onPointerMove, true);
         window.addEventListener('pointerup', onPointerUp, true);
@@ -523,11 +555,16 @@ function handlePlugin(onMenu: (request: BlockMenuRequest) => void) {
 
       return {
         update() {
-          if (drag) return;
+          if (drag) {
+            if (!view.editable) endDrag(false);
+            else if (view.state.doc !== drag.sourceDoc || !view.state.selection.eq(drag.sourceSelection))
+              endDrag(false, false);
+            return;
+          }
           if (current && !current.element.isConnected) hide();
         },
         destroy() {
-          endDrag(false);
+          endDrag(false, false);
           host?.removeEventListener('mousemove', onMove);
           host?.removeEventListener('mouseleave', onLeave);
           handle.remove();

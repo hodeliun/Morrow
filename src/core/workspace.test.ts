@@ -6,6 +6,8 @@ import { backlinksTo } from './links';
 import { readWorkspace } from './migrations';
 import { emptyWorkspace, SCHEMA_VERSION } from './model';
 import type { DocNode, PageMeta, WorkspaceState } from './model';
+import { encodeFileIcon } from './icons';
+import { readRegistry } from './vault/load';
 import {
   createBackup,
   pageMarkdown,
@@ -208,6 +210,22 @@ describe('backup and restore', () => {
 });
 
 describe('reading stored data', () => {
+  it('keeps long legacy file icons while dropping unrelated oversized icon strings', () => {
+    const fileIcon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
+    const result = readWorkspace(SCHEMA_VERSION, {
+      pages: [
+        { id: 'legacy-file-icon', icon: fileIcon },
+        { id: 'oversized-icon', icon: `x${'a'.repeat(82)}` },
+      ],
+      docs: {},
+    });
+    if (!result.ok) throw new Error(result.error);
+    expect(result.value.pages.find((page) => page.id === 'legacy-file-icon')?.icon).toBe(fileIcon);
+    expect(result.value.pages.find((page) => page.id === 'oversized-icon')?.icon).toBeNull();
+    const registry = readRegistry({ pages: { 'Legacy.md': { id: 'legacy-registry', icon: fileIcon } } });
+    expect(registry.get('Legacy.md')?.icon).toBe(fileIcon);
+  });
+
   it('skips unreadable records and flags unreadable content without dropping the page', () => {
     const result = readWorkspace(1, {
       pages: [

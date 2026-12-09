@@ -1,9 +1,16 @@
 import { REPEAT_MARK } from '../repeat';
-import { BACKGROUND_HEX, COLORS, TEXT_HEX } from '../model';
-import type { ColorName, DocMark, DocNode, PageId } from '../model';
+import { BACKGROUND_HEX, TEXT_HEX, validEditorColor } from '../model';
+import type { ColorName, DocMark, DocNode, EditorColorValue, PageId } from '../model';
 import { encodePolarisDadosViewMarker, polarisDadosViewDocIssue } from '../polarisDadosView';
 import { scanMarkdownDestination } from './markdownLinkDestination';
 import { parseLegacyColumnWidths } from '../columnWidths';
+import { imageWidthPercent } from '../imageSizing';
+import { imageMarkerComment, imageMarkerFromMetadata, legacyImageMarkerHasWidth } from './imageMarker';
+import { encodeInlineFormulaAttrs } from '../inlineFormula';
+import { validPageIcon } from '../icons';
+import { formatBlockBackgroundMarker, formatHexHeadingBackgroundMarker } from './blockBackground';
+import { formatToggleBoundaryMarker } from './toggleBoundary';
+import { hasUnrepresentableEmptyParagraph } from './emptyParagraphRepresentability';
 
 export interface SerializeOptions {
   // current title for a linked page, null keeps the stored label
@@ -16,9 +23,18 @@ export interface SerializeOptions {
   filePath?: (fileId: string) => string | null;
 }
 
+export class UnrepresentableMarkdownError extends TypeError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnrepresentableMarkdownError';
+  }
+}
+
 const MARK_ORDER = ['link', 'bold', 'italic', 'strike', 'underline', 'highlight', 'textColor'];
-const hexOf = (palette: Record<ColorName, string>, mark: DocMark) =>
-  typeof mark.attrs?.color === 'string' ? (palette[mark.attrs.color as ColorName] ?? null) : null;
+const hexOf = (palette: Record<ColorName, string>, mark: DocMark): string | null => {
+  const color = validEditorColor(mark.attrs?.color);
+  return color ? (color.startsWith('#') ? color : palette[color as ColorName]) : null;
+};
 const MARK_OPEN: Record<string, (mark: DocMark) => string> = {
   link: () => '[',
   bold: () => '**',
@@ -56,7 +72,58 @@ export function pageToMarkdown(title: string, doc: DocNode, options: SerializeOp
 }
 
 const isEmptyParagraph = (node: DocNode | undefined) =>
-  node?.type === 'paragraph' && !(node.content ?? []).length;
+  node?.type === 'paragraph' &&
+  ((node.content ?? []).length === 0 ||
+    ((node.content ?? []).length === 1 &&
+      (node.content![0]!.type === 'hardBreak' ||
+        (node.content![0]!.type === 'text' && !(node.content![0]!.text ?? '')))));
+
+function isBareEmptyParagraph(node: DocNode | undefined): boolean {
+  if (!isEmptyParagraph(node)) return false;
+  return !Object.entries(node?.attrs ?? {}).some(([key, value]) => {
+    if (value === undefined || value === null) return false;
+    if (key === 'align' && value === 'left') return false;
+    if (key === 'embedTitle' && value === true) return false;
+    return true;
+  });
+}
+
+function emptyParagraphComments(node: DocNode): string[] {
+  if (!isEmptyParagraph(node)) return [];
+  const attrs = node.attrs ?? {};
+  const background = attrs.backgroundColor == null ? null : blockBackground(node);
+  if (attrs.backgroundColor != null && !background) {
+    throw new TypeError('Paragraph backgrounds require a palette color or six-digit HEX value.');
+  }
+  if (attrs.align != null && !['left', 'center', 'right', 'justify'].includes(String(attrs.align))) {
+    throw new TypeError('Paragraph alignment is invalid.');
+  }
+  if (attrs.embedTitle != null && typeof attrs.embedTitle !== 'boolean') {
+    throw new TypeError('Paragraph embed title state is invalid.');
+  }
+  if (
+    attrs.blockId != null &&
+    (typeof attrs.blockId !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(attrs.blockId))
+  ) {
+    throw new TypeError('Paragraph anchors require a valid block id.');
+  }
+  for (const [key, value] of Object.entries(attrs)) {
+    if (
+      !['backgroundColor', 'align', 'blockId', 'embedTitle'].includes(key) &&
+      value !== undefined &&
+      value !== null
+    ) {
+      throw new TypeError(`Empty paragraphs cannot preserve the ${key} attribute.`);
+    }
+  }
+  return [
+    ...(attrs.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
+    ...(attrs.align === 'center' || attrs.align === 'right' || attrs.align === 'justify'
+      ? [ALIGN_COMMENT(String(attrs.align))]
+      : []),
+    ...(background ? [formatBlockBackgroundMarker(background)!] : []),
+  ];
+}
 
 const isEmptyListParagraph = (node: DocNode | undefined) =>
   node?.type === 'paragraph' &&
@@ -68,19 +135,56 @@ const isEmptyListParagraph = (node: DocNode | undefined) =>
 // blank lines would all fold into one. empty lines at the very end are left out
 function blocks(nodes: DocNode[], options: SerializeOptions): string {
   let last = nodes.length - 1;
-  while (last >= 0 && isEmptyParagraph(nodes[last])) last--;
+  while (last >= 0 && isBareEmptyParagraph(nodes[last])) last--;
   const parts: string[] = [];
   for (const node of nodes.slice(0, last + 1)) {
-    const text = isEmptyParagraph(node) ? '<br>' : block(node, options);
+    const text = block(node, options);
     if (text === null) continue;
+    if (node.type === 'paragraph' && isEmptyParagraph(node)) {
+      parts.push(appendTrailingInlineComments(text, emptyParagraphComments(node)));
+      continue;
+    }
     const background = blockBackground(node);
+    const headingBackgroundMarker =
+      node.type === 'heading' ? formatHexHeadingBackgroundMarker(node.attrs?.backgroundColor) : null;
+    const blockBackgroundMarker =
+      node.type !== 'heading' && background?.startsWith('#')
+        ? formatHexHeadingBackgroundMarker(background)
+        : null;
+    const toggleBoundaryMarker =
+      node.type === 'heading' ? formatToggleBoundaryMarker(node.attrs?.toggleBoundary) : null;
+    if (node.type === 'heading' && node.attrs?.backgroundColor != null && !background && !headingBackgroundMarker) {
+      throw new TypeError('Heading backgrounds require a palette color or six-digit HEX value.');
+    }
+    if (node.type === 'heading' && node.attrs?.toggleBoundary != null && !toggleBoundaryMarker) {
+      throw new TypeError('Toggle restoration boundaries require valid state, block count, and fingerprint data.');
+    }
+    const imageMarker =
+      node.type === 'image'
+        ? imageMarkerFromMetadata(node.attrs?.markerMetadata, node.attrs ?? {})
+        : undefined;
+    const caption = typeof node.attrs?.caption === 'string' ? node.attrs.caption.trim() : '';
     const notes = [
-      ...(background ? [BACKGROUND_COMMENT(background)] : []),
+      ...(background && !background.startsWith('#') ? [BACKGROUND_COMMENT(background as ColorName)] : []),
+      ...(headingBackgroundMarker ? [headingBackgroundMarker] : []),
+      ...(blockBackgroundMarker ? [blockBackgroundMarker] : []),
+      ...(toggleBoundaryMarker ? [toggleBoundaryMarker] : []),
       ...(node.type === 'orderedList' && node.attrs?.type === 'a' ? [LETTERS_COMMENT] : []),
       ...(node.type === 'paragraph' && node.attrs?.embedTitle === false ? [EMBED_TITLE_COMMENT] : []),
       ...(node.type === 'codeBlock' && node.attrs?.preview === true ? [PREVIEW_COMMENT] : []),
-      ...(node.type === 'image' && (node.attrs?.align === 'left' || node.attrs?.align === 'right')
+      ...(node.type === 'image' &&
+      imageMarker === undefined &&
+      !caption &&
+      (node.attrs?.align === 'left' || node.attrs?.align === 'right')
         ? [ALIGN_COMMENT(String(node.attrs.align))]
+        : []),
+      ...(node.type === 'image' &&
+      imageWidthPercent(node.attrs?.widthPercent) !== null &&
+      !(imageMarker !== undefined && imageMarker !== null && legacyImageMarkerHasWidth({ raw: imageMarker }))
+        ? [IMAGE_WIDTH_COMMENT(imageWidthPercent(node.attrs?.widthPercent)!)]
+        : []),
+      ...(node.type === 'image' && imageMarker === undefined && caption
+        ? [imageMarkerComment({ align: node.attrs?.align, caption })!]
         : []),
       // words put in the middle, to the right or spread across the line, which markdown has no way to say
       ...((node.type === 'paragraph' || node.type === 'heading') &&
@@ -96,7 +200,13 @@ function blocks(nodes: DocNode[], options: SerializeOptions): string {
 function block(node: DocNode, options: SerializeOptions): string | null {
   switch (node.type) {
     case 'paragraph': {
-      const text = escapeLineStart(inline(node.content ?? [], options));
+      if (hasUnrepresentableEmptyParagraph(node)) {
+        throw new UnrepresentableMarkdownError(
+          'Empty paragraphs with multiple line breaks or whitespace cannot be safely serialized.',
+        );
+      }
+      if (isEmptyParagraph(node)) emptyParagraphComments(node);
+      const text = isEmptyParagraph(node) ? '<br>' : escapeLineStart(inline(node.content ?? [], options));
       const id = node.attrs?.blockId;
       return typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id) && text ? `${text} ^${id}` : text;
     }
@@ -150,10 +260,12 @@ function block(node: DocNode, options: SerializeOptions): string | null {
       const target =
         typeof node.attrs?.fileId === 'string' ? options.filePath?.(node.attrs.fileId) : undefined;
       const src = target ?? (typeof node.attrs?.src === 'string' ? node.attrs.src : null);
-      // a resized picture keeps its width the way obsidian writes it, ![alt|300](path)
+      // keep the official pixel syntax as the fallback; the comment above carries Morrow's percentage
       const width = imageWidth(node.attrs?.width);
       const label = width ? `${alt}|${width}` : alt;
-      return src ? `![${label}](${formatHref(src)})` : `*[image${alt ? `: ${alt}` : ''}]*`;
+      const markdown = src ? `![${label}](${formatHref(src)})` : `*[image${alt ? `: ${alt}` : ''}]*`;
+      const marker = imageMarkerFromMetadata(node.attrs?.markerMetadata, node.attrs ?? {});
+      return marker === undefined ? markdown : marker === null ? markdown : `${marker}\n${markdown}`;
     }
     case 'fileAttachment': {
       const name = escapeText(String(node.attrs?.name ?? 'file'));
@@ -170,7 +282,7 @@ function block(node: DocNode, options: SerializeOptions): string | null {
       const icon = calloutIcon(node.attrs?.icon);
       const meta = [
         ...(typeof node.attrs?.meta === 'string' && node.attrs.meta ? [node.attrs.meta] : []),
-        ...(icon ? [`icon:${icon}`] : []),
+        ...(icon ? [calloutIconMetadata(icon)] : []),
       ];
       const metadata = meta.length ? `|${meta.join('|')}` : '';
       const title = typeof node.attrs?.title === 'string' && node.attrs.title ? ` ${node.attrs.title}` : '';
@@ -203,14 +315,34 @@ function block(node: DocNode, options: SerializeOptions): string | null {
     }
     case 'details': {
       const [summary, content] = node.content ?? [];
-      const text = summary ? escapeHtml(inline(summary.content ?? [], options)) : '';
+      const text = summary ? inline(summary.content ?? [], options) : '';
       // a toggle heading wraps its title in a heading tag, which browsers and other apps show as one
       const level = toggleLevel(summary?.attrs?.level);
       const title = level ? `<h${level}>${text}</h${level}>` : text;
+      if (
+        summary?.content?.some(
+          (child) =>
+            (child.type !== 'text' && child.type !== 'pageLink') ||
+            (child.type === 'pageLink' && child.attrs?.embed === true),
+        )
+      ) {
+        throw new TypeError('Toggle summaries can contain only text and non-embedded page links.');
+      }
+      const summaryBackground = toggleSummaryHexBackground(summary?.attrs?.backgroundColor);
+      if (summary?.attrs?.backgroundColor != null && !summaryBackground) {
+        throw new TypeError('Toggle summary backgrounds require a six-digit HEX color.');
+      }
+      const summaryBackgroundAttribute = summaryBackground
+        ? ` data-block-background="${summaryBackground}"`
+        : '';
+      const summaryFormatAttribute =
+        summary && (!level || summary.content?.some((child) => child.type !== 'text'))
+          ? ' data-morrow-summary-format="markdown"'
+          : '';
       const body = content ? blocks(content.content ?? [], options) : '';
       // an open toggle is written open, so it is still open when the page comes back
       return `<details${node.attrs?.open === true ? ' open' : ''}>
-<summary>${title}</summary>
+<summary${summaryBackgroundAttribute}${summaryFormatAttribute}>${title}</summary>
 
 ${body}
 
@@ -229,33 +361,76 @@ function listItems(
   marker: (index: number, item: DocNode) => string,
   options: SerializeOptions,
 ): string {
+  const listHasBackground = list.attrs?.backgroundColor != null;
   return (list.content ?? [])
     .map((item, index) => {
       const bullet = marker(index, item);
       let children = item.content ?? [];
       const parts: string[] = [];
+      const background = blockBackground(item);
+      if (hasUnrepresentableEmptyParagraph(item, listHasBackground)) {
+        throw new UnrepresentableMarkdownError(
+          'List backgrounds cannot be saved with empty paragraphs containing multiple line breaks or whitespace.',
+        );
+      }
+      let firstItemBackgroundOwned = false;
+      const itemBackgroundMarker = background
+        ? background.startsWith('#')
+          ? BACKGROUND_HEX_COMMENT(background)
+          : BACKGROUND_COMMENT(background as ColorName)
+        : null;
       if (children[0]?.type === 'polarisDadosView') {
         throw new TypeError('A Polaris Dados view cannot be the first block in a list item.');
       }
-      if (isEmptyListParagraph(children[0]) && children[1]?.type === 'polarisDadosView') {
-        parts.push('<br>');
+      if (
+        isEmptyListParagraph(children[0]) &&
+        isBareEmptyParagraph(children[0]) &&
+        children[1]?.type === 'polarisDadosView'
+      ) {
+        parts.push(appendTrailingInlineComments('<br>', itemBackgroundMarker ? [itemBackgroundMarker] : []));
+        firstItemBackgroundOwned = true;
         children = children.slice(1);
       }
       // an item that starts empty never leaves a bare - on its line, under text that reads as a heading
       // underline. a picture moves up onto the line, anything else waits under a <br>
-      if (isEmptyParagraph(children[0]) && bullet.trim() === '-') {
+      if (isBareEmptyParagraph(children[0]) && bullet.trim() === '-') {
         if (children[1]?.type === 'image') children = children.slice(1);
         else {
-          parts.push('<br>');
+          parts.push(appendTrailingInlineComments('<br>', itemBackgroundMarker ? [itemBackgroundMarker] : []));
+          firstItemBackgroundOwned = true;
           children = children.slice(1);
         }
       }
-      // an item's own background is a comment at the end of its first line, other apps hide it
-      const background = blockBackground(item);
+      // an item's own background comment follows its first paragraph, separate from paragraph color
+      if (children.length === 0 && parts.length === 0) {
+        parts.push(appendTrailingInlineComments('<br>', itemBackgroundMarker ? [itemBackgroundMarker] : []));
+        firstItemBackgroundOwned = true;
+      }
       children.forEach((child, childIndex) => {
         let text = block(child, options) ?? '';
-        if (childIndex === 0 && background && !text.includes('\n'))
-          text = `${text} ${BACKGROUND_COMMENT(background)}`;
+        const childBackground = child.type === 'paragraph' ? blockBackground(child) : null;
+        const childBackgroundMarker = childBackground ? formatBlockBackgroundMarker(childBackground) : null;
+        const paragraphComments =
+          child.type === 'paragraph'
+            ? isEmptyParagraph(child)
+              ? emptyParagraphComments(child)
+              : childBackgroundMarker
+                ? [childBackgroundMarker]
+                : []
+            : [];
+        const childItemBackgroundMarker = childIndex === 0 && !firstItemBackgroundOwned ? itemBackgroundMarker : null;
+        if (child.type === 'paragraph') {
+          if (childBackgroundMarker && !isEmptyParagraph(child) && childIndex > 0 && text.includes('\n')) {
+            text = `${childBackgroundMarker}\n\n${text}`;
+          } else {
+            const markers = [...paragraphComments, childItemBackgroundMarker].filter(
+              (value): value is string => value !== null,
+            );
+            text = appendTrailingInlineComments(text, markers);
+          }
+        } else if (childItemBackgroundMarker && !text.includes('\n')) {
+          text = appendTrailingInlineComments(text, [childItemBackgroundMarker]);
+        }
         if (childIndex === 0 && parts.length === 0) parts.push(text);
         else parts.push((isList(child) ? '\n' : '\n\n') + text);
       });
@@ -272,6 +447,14 @@ function listItems(
     .join('\n');
 }
 
+function appendTrailingInlineComments(text: string, comments: string[]): string {
+  if (comments.length === 0) return text;
+  const hardBreak = text.endsWith('\\\n');
+  const content = hardBreak ? text.slice(0, -2) : text;
+  const separator = content && !/\s$/.test(content) ? ' ' : '';
+  return `${content}${separator}${comments.join(' ')}${hardBreak ? '\\\n' : ''}`;
+}
+
 function isList(node: DocNode): boolean {
   return node.type === 'bulletList' || node.type === 'orderedList' || node.type === 'taskList';
 }
@@ -280,7 +463,42 @@ function isList(node: DocNode): boolean {
 export function calloutIcon(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const icon = value.trim();
-  return icon && icon.length <= 16 && !/[|\]\n]/.test(icon) ? icon : null;
+  return icon && !/[\r\n\t]/.test(icon) && validPageIcon(icon) ? icon : null;
+}
+
+const CALLOUT_ICON_ENCODING = 'morrow-icon64:';
+
+export function calloutIconMetadata(value: string): string {
+  if (
+    value.startsWith('morrow-icon:') ||
+    value.includes('|') ||
+    value.includes('[') ||
+    value.includes(']')
+  ) {
+    const bytes = new TextEncoder().encode(value);
+    const binary = String.fromCharCode(...bytes);
+    const encoded = btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+    return `${CALLOUT_ICON_ENCODING}${encoded}`;
+  }
+  return `icon:${value}`;
+}
+
+export function parseCalloutIconMetadata(value: string): string | null {
+  if (value.startsWith(CALLOUT_ICON_ENCODING)) {
+    const encoded = value.slice(CALLOUT_ICON_ENCODING.length);
+    if (!/^[A-Za-z0-9_-]{2,700}$/.test(encoded) || encoded.length % 4 === 1) return null;
+    try {
+      const base64 = encoded.replaceAll('-', '+').replaceAll('_', '/');
+      const binary = atob(base64 + '='.repeat((4 - (base64.length % 4)) % 4));
+      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      const icon = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return calloutIcon(icon);
+    } catch {
+      return null;
+    }
+  }
+  if (!value.startsWith('icon:')) return null;
+  return calloutIcon(value.slice(5));
 }
 
 export function imageWidth(value: unknown): number | null {
@@ -295,6 +513,10 @@ export function toggleLevel(value: unknown): 1 | 2 | 3 | 4 | 5 | 6 | null {
     : null;
 }
 
+function toggleSummaryHexBackground(value: unknown): string | null {
+  return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+}
+
 export const HEADER_COLUMN = '<!-- header-column -->';
 // a table's column widths in pixels, a comment above it like the header column, other apps leave it out
 export const COLUMN_WIDTHS = (widths: number[]) => `<!-- column-widths: ${widths.join(' ')} -->`;
@@ -303,9 +525,14 @@ export const COLUMN_WIDTHS_PATTERN = /^<!--\s*column-widths:\s*([\d ]+?)\s*-->$/
 // a block's background colour is a comment on the line above it, other apps hide it and show the block as is
 export const BACKGROUND_COMMENT = (color: ColorName) => `<!-- background: ${color} -->`;
 export const BACKGROUND_PATTERN = /^<!--\s*background:\s*([a-z]+)\s*-->$/;
+export const BACKGROUND_HEX_COMMENT = (color: string) => `<!-- background: ${color.toLowerCase()} -->`;
+export const BACKGROUND_HEX_PATTERN = /^<!--\s*background:\s*(#[\da-f]{6})\s*-->$/i;
 // a picture set to one side of the page, a comment above it like the background
 export const ALIGN_COMMENT = (side: string) => `<!-- align: ${side} -->`;
 export const ALIGN_PATTERN = /^<!--\s*align:\s*(left|right|center|justify)\s*-->$/;
+// a percentage alongside the official pixel width preserves rendering in older/shared Markdown readers
+export const IMAGE_WIDTH_COMMENT = (percent: number) => `<!-- image-width: ${percent}% -->`;
+export const IMAGE_WIDTH_PATTERN = /^<!--\s*image-width:\s*(\d{1,3})%\s*-->$/;
 // a link on a line of its own shown as a card with its title and description
 export const BOOKMARK_COMMENT = (description: string) =>
   description ? `<!-- bookmark: ${description} -->` : '<!-- bookmark -->';
@@ -319,11 +546,8 @@ export const PREVIEW_COMMENT = '<!-- preview -->';
 // a numbered list counted a, b, c. markdown only has numbers, so other apps show it numbered
 export const LETTERS_COMMENT = '<!-- letters -->';
 
-export function blockBackground(node: DocNode): ColorName | null {
-  const color = node.attrs?.backgroundColor;
-  return typeof color === 'string' && (COLORS as readonly string[]).includes(color)
-    ? (color as ColorName)
-    : null;
+export function blockBackground(node: DocNode): EditorColorValue | null {
+  return validEditorColor(node.attrs?.backgroundColor);
 }
 
 // a table row is one line of markdown, so what sits in a cell is written on that line: text, pictures as
@@ -467,6 +691,47 @@ function inline(nodes: DocNode[], options: SerializeOptions, inTable = false): s
       pendingSpace = '';
       continue;
     }
+    if (node.type === 'namedControl') {
+      closeTo(0);
+      const id = String(node.attrs?.controlId ?? '');
+      const label = String(node.attrs?.label ?? 'Control');
+      if (node.attrs?.provisional === true) out += `${pendingSpace}${escapeText(label)}`;
+      else if (/^[A-Za-z0-9_-]{1,64}$/.test(id))
+        out += `${pendingSpace}<span data-morrow-control="${id}">${escapeHtmlText(label)}</span>`;
+      else out += `${pendingSpace}${escapeText(label)}`;
+      pendingSpace = '';
+      continue;
+    }
+    if (node.type === 'calculatedResult') {
+      const marks = sortMarks(node.marks ?? []);
+      if (marks.some((mark) => mark.type === 'code'))
+        throw new TypeError('An inline formula cannot be serialized inside a code mark.');
+      const wrapping = marks.filter((mark) => mark.type !== 'code');
+      let keep = 0;
+      while (keep < open.length && keep < wrapping.length && sameMark(open[keep]!, wrapping[keep]!)) keep++;
+      closeTo(keep);
+      out += pendingSpace;
+      pendingSpace = '';
+      for (const mark of wrapping.slice(keep)) {
+        out += MARK_OPEN[mark.type]!(mark);
+        open.push(mark);
+      }
+      const attrs = {
+        resultId: node.attrs?.resultId,
+        pageId: node.attrs?.pageId,
+        name: node.attrs?.name,
+        formula: node.attrs?.formula,
+        bindings: node.attrs?.bindings,
+        outputType: node.attrs?.outputType,
+        format: node.attrs?.format,
+      };
+      const encoded = node.attrs?.provisional === true ? null : encodeInlineFormulaAttrs(attrs);
+      const label = String(node.attrs?.name ?? '');
+      out += encoded
+        ? `<span data-morrow-result="${encoded}">${escapeHtmlText(label)}</span>`
+        : escapeText(label);
+      continue;
+    }
     if (node.type !== 'text' || !node.text) continue;
 
     const marks = sortMarks(node.marks ?? []);
@@ -513,8 +778,8 @@ function codeSpan(text: string): string {
   return `${fence}${padded}${fence}`;
 }
 
-function escapeHtml(text: string): string {
-  return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 // escapes only what would turn into formatting, so files stay pleasant to read in other editors

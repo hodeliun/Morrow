@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assignPaneTab,
   applyPanePresetPreservingAssignments,
   beginPaneResize,
   cancelPaneResize,
@@ -7,9 +8,12 @@ import {
   paneSplitRatioForKey,
   paneSplitRatioAfterPointerDelta,
   panePresetOf,
+  paneDropPositionFromPoint,
   previewPaneResize,
   resetPaneSplit,
+  splitPaneWithTab,
   updatePaneSplitRatio,
+  validatePaneLayout,
 } from './paneLayout';
 import type { PaneLayout, PanePreset, PaneTabInstance } from './paneLayout';
 
@@ -146,6 +150,79 @@ describe('pane layout presets', () => {
       ['#/note-d-before'],
     ]);
     expect(first?.tabId).toBe('note-a');
+  });
+
+  it('moves a registered instance into another pane while swapping its previous occupant', () => {
+    const base = layoutWithTabs(['note-a', 'note-b', 'note-c']);
+    const layout = {
+      ...base,
+      tabs: base.tabs.map((tab) => ({ ...tab, back: [`#/${tab.id}-before`] })),
+    };
+    const leaves = getLeaves(layout);
+    const moved = assignPaneTab(layout, leaves[1]!.id, 'note-a');
+
+    expect(moved).not.toBeNull();
+    expect(getLeaves(moved!).map((leaf) => leaf.tabId)).toEqual(['note-b', 'note-a', 'note-c', null]);
+    expect(moved?.focusedPaneId).toBe(leaves[1]!.id);
+    expect(moved?.tabs).toBe(layout.tabs);
+    expect(moved?.tabs.map((tab) => tab.back)).toEqual([
+      ['#/note-a-before'],
+      ['#/note-b-before'],
+      ['#/note-c-before'],
+    ]);
+    expect(validatePaneLayout(moved!)).toEqual([]);
+  });
+
+  it.each([
+    ['left', 'columns', true],
+    ['right', 'columns', false],
+    ['top', 'rows', true],
+    ['bottom', 'rows', false],
+  ] as const)('splits a target pane on its %s edge', (edge, axis, newLeafFirst) => {
+    const base = layoutWithTabs(['note-a', 'note-b']);
+    const leaves = getLeaves(base);
+    const splitLayout = splitPaneWithTab(base, leaves[0]!.id, 'note-b', edge);
+
+    expect(splitLayout).not.toBeNull();
+    expect(getLeaves(splitLayout!)).toHaveLength(3);
+    expect(splitLayout?.root.kind).toBe('split');
+    const splitNode = findPaneSplit(splitLayout!.root, `drop:${base.topologyRevision + 1}:split`);
+    expect(splitNode?.axis).toBe(axis);
+    if (splitNode) {
+      expect(splitNode.first.kind === 'leaf' && splitNode.first.tabId === 'note-b').toBe(newLeafFirst);
+      expect(splitNode.second.kind === 'leaf' && splitNode.second.tabId === 'note-b').toBe(!newLeafFirst);
+    }
+    expect(getLeaves(splitLayout!).map((leaf) => leaf.tabId).sort()).toEqual(
+      ['note-a', null, 'note-b'].sort(),
+    );
+    expect(splitLayout?.tabs).toBe(base.tabs);
+    expect(validatePaneLayout(splitLayout!)).toEqual([]);
+  });
+
+  it('splits the pane that already owns the dragged instance and leaves that pane empty', () => {
+    const base = layoutWithTabs(['note-a', 'note-b']);
+    const first = getLeaves(base)[0]!;
+    const splitLayout = splitPaneWithTab(base, first.id, 'note-a', 'right');
+
+    expect(splitLayout).not.toBeNull();
+    expect(getLeaves(splitLayout!).map((leaf) => leaf.tabId)).toEqual([null, 'note-a', 'note-b']);
+    const children = findPaneSplit(splitLayout!.root, `drop:${base.topologyRevision + 1}:split`);
+    expect(children?.first).toMatchObject({ kind: 'leaf', id: first.id, tabId: null });
+    expect(children?.second).toMatchObject({ kind: 'leaf', tabId: 'note-a' });
+    expect(splitLayout?.focusedPaneId).toBe(children?.second.id);
+    expect(validatePaneLayout(splitLayout!)).toEqual([]);
+  });
+
+  it('rejects a fifth visible pane and classifies center versus edge drop points', () => {
+    const four = layoutWithTabs(['note-a', 'note-b', 'note-c', 'note-d']);
+    const first = getLeaves(four)[0]!;
+    expect(splitPaneWithTab(four, first.id, 'note-d', 'left')).toBeNull();
+    expect(paneDropPositionFromPoint(0.5, 0.5)).toBe('center');
+    expect(paneDropPositionFromPoint(0.05, 0.48)).toBe('left');
+    expect(paneDropPositionFromPoint(0.95, 0.48)).toBe('right');
+    expect(paneDropPositionFromPoint(0.48, 0.05)).toBe('top');
+    expect(paneDropPositionFromPoint(0.48, 0.95)).toBe('bottom');
+    expect(paneDropPositionFromPoint(Number.NaN, 0.5)).toBe('center');
   });
 });
 

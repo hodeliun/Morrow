@@ -5,11 +5,17 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   BackgroundSettings,
+  BrowserTabBounds,
+  BrowserTabEvent,
   DesktopBridge,
   VaultFileActionResult,
   VaultFilePage,
+  VaultImageReadStatus,
+  VaultPdfReadStatus,
 } from './desktop';
-import { createVaultFilePageSession } from './vaultCatalogBridge';
+import type { OpenApplication } from './fileOpening';
+import type { VaultFileRenameResult } from '../../storage/vaultBridge';
+import { createVaultFilePageSession, usesLegacyMobileSystemOpen } from './vaultCatalogBridge';
 
 interface NativeInfo {
   version: string;
@@ -25,7 +31,7 @@ declare global {
   }
 }
 
-type Listener = (id: string) => void | Promise<void>;
+type Listener = (id: string, attempt?: number) => void | boolean | Promise<void | boolean>;
 
 // a listener that can be removed straight away, though tauri hands back its remover a moment later
 function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
@@ -69,6 +75,26 @@ const MIME: Record<string, string> = {
 const mimeOfName = (name: string) =>
   MIME[name.split('.').pop()?.toLowerCase() ?? ''] ?? 'application/octet-stream';
 
+function imageReadStatus(error: unknown): VaultImageReadStatus {
+  const message = String(error).toLowerCase();
+  for (const status of ['notfound', 'blocked', 'invalidresource', 'stale', 'toolarge', 'unavailable'] as const) {
+    if (message.includes(`morrow-image:${status}`))
+      return status === 'notfound' ? 'notFound' : status === 'invalidresource' ? 'invalidResource' :
+        status === 'toolarge' ? 'tooLarge' : status;
+  }
+  return 'failed';
+}
+
+function pdfReadStatus(error: unknown): VaultPdfReadStatus {
+  const message = String(error).toLowerCase();
+  for (const status of ['notfound', 'blocked', 'invalidresource', 'stale', 'toolarge', 'unavailable'] as const) {
+    if (message.includes(`morrow-pdf:${status}`))
+      return status === 'notfound' ? 'notFound' : status === 'invalidresource' ? 'invalidResource' :
+        status === 'toolarge' ? 'tooLarge' : status;
+  }
+  return 'failed';
+}
+
 async function bytesOrNull(command: string, args: Record<string, unknown>): Promise<Uint8Array | null> {
   try {
     return new Uint8Array(await invoke<ArrayBuffer>(command, args));
@@ -100,20 +126,55 @@ export function tauriBridge(): DesktopBridge | null {
         limit: request.limit,
       }),
     (request) =>
-      invoke<VaultFileActionResult>('vault_catalog_file_action', {
-        path: request.path,
-        generation: request.generation,
-        action: request.action,
-      }),
+      usesLegacyMobileSystemOpen(info.platform, request.action, request.applicationId)
+        ? invoke<VaultFileActionResult>('vault_open_file', {
+            path: request.path,
+            generation: request.generation,
+          })
+        : invoke<VaultFileActionResult>('vault_catalog_file_action', {
+            path: request.path,
+            generation: request.generation,
+            action: request.action,
+            applicationId: request.applicationId,
+          }),
+    async (request) => {
+      try {
+        const data = await invoke<ArrayBuffer>('vault_catalog_read_image', {
+          path: request.path,
+          generation: request.generation,
+        });
+        return { status: 'ready', data: new Uint8Array(data) };
+      } catch (error) {
+        return { status: imageReadStatus(error), data: null };
+      }
+    },
+    async (request) => {
+      try {
+        const data = await invoke<ArrayBuffer>('vault_catalog_read_pdf', {
+          path: request.path,
+          generation: request.generation,
+        });
+        return { status: 'ready', data: new Uint8Array(data) };
+      } catch (error) {
+        return { status: pdfReadStatus(error), data: null };
+      }
+    },
   );
-  const run = (id: string) =>
-    Promise.all([...listeners].map((listener) => Promise.resolve(listener(id)).catch(() => undefined)));
+  const run = async (id: string, attempt?: number) => {
+    const results = await Promise.all(
+      [...listeners].map((listener) => Promise.resolve(listener(id, attempt)).catch(() => undefined)),
+    );
+    return results.every((result) => result !== false);
+  };
 
   subscribe<string>('morrow:command', (id) => {
     if (typeof id !== 'string') return;
-    const done = run(id);
-    // the native side waits for this before closing the window
-    if (id === 'app.prepareToClose') void done.finally(() => invoke('close_ready'));
+    void run(id);
+  });
+
+  subscribe<number>('morrow:prepare-to-close', (attempt) => {
+    const done = run('app.prepareToClose', attempt);
+    void done.then((ready) => invoke('close_ready', { attempt, ready })).catch(() => {});
   });
 
   // the quick capture box is a window of its own without the main window's buttons
@@ -159,9 +220,25 @@ export function tauriBridge(): DesktopBridge | null {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    vetoClose: (attempt) => invoke('close_ready', { attempt, ready: false }),
     onZoom(listener) {
       zoomListeners.add(listener);
       return () => zoomListeners.delete(listener);
+    },
+    browserTabs: {
+      open: (tabId: string, address: string, bounds: BrowserTabBounds) =>
+        invoke<{ url: string }>('browser_tab_open', { tabId, address, bounds }),
+      navigate: (tabId: string, address: string) =>
+        invoke<{ url: string }>('browser_tab_navigate', { tabId, address }),
+      show: (tabId: string, bounds: BrowserTabBounds) =>
+        invoke('browser_tab_show', { tabId, bounds }),
+      hide: (tabId: string) => invoke('browser_tab_hide', { tabId }),
+      back: (tabId: string) => invoke('browser_tab_back', { tabId }),
+      forward: (tabId: string) => invoke('browser_tab_forward', { tabId }),
+      reload: (tabId: string) => invoke('browser_tab_reload', { tabId }),
+      close: (tabId: string) => invoke('browser_tab_close', { tabId }),
+      clearData: (tabId: string) => invoke('browser_tab_clear_data', { tabId }),
+      onEvent: (listener: (event: BrowserTabEvent) => void) => subscribe('browser-tab:update', listener),
     },
     setTheme: (theme, color) => void invoke('set_theme', { theme, color: color ?? null }),
     openExternal: (url) => invoke('open_external', { url }),
@@ -321,14 +398,41 @@ export function tauriBridge(): DesktopBridge | null {
       list: (path) => invoke('vault_list', { path }),
       listFilesPage: (directory, cursor = null, limit = 100) =>
         vaultFilePages.listFilesPage(directory, cursor, limit),
-      actOnFile: (path, generation, action) => vaultFilePages.actOnFile(path, generation, action),
+      renameCatalogFile: (path, name, generation, expected) =>
+        invoke<VaultFileRenameResult>('vault_rename_catalog_file', {
+          path,
+          name,
+          generation,
+          expectedSize: expected.size,
+          expectedModified: expected.modified,
+          expectedIdentity: expected.identity,
+        }),
+      actOnFile: (path, generation, action, applicationId) =>
+        vaultFilePages.actOnFile(path, generation, action, applicationId),
+      readCatalogImage: (path, generation) => vaultFilePages.readImageAtGeneration(path, generation),
+      readCatalogPdf: (path, generation) => vaultFilePages.readPdfAtGeneration(path, generation),
+      readCatalogMedia: (path, generation) => invoke('vault_catalog_media_info', { path, generation }),
+      ...(info.platform === 'linux'
+        ? {
+          createCatalogMediaUrl: (path: string, generation: number) =>
+            invoke<{ capability: string; url: string }>('vault_catalog_media_url', { path, generation }),
+          revokeCatalogMediaUrl: (capability: string) =>
+            invoke<void>('vault_revoke_catalog_media_url', { capability }),
+        }
+        : {}),
+      subscribeGeneration: (listener) => vaultFilePages.subscribeGeneration(listener),
+      listOpenApplications: (extension) => invoke<OpenApplication[]>('vault_open_applications', { extension }),
       // a folder that can't be shown, such as a phone's own storage, says why rather than doing nothing
       reveal: (path) =>
         invoke<void>('vault_reveal', { path: path ?? null }).catch(async (error: unknown) => {
           const { toast } = await import('../ui');
           toast(String(error), { tone: 'error' });
         }),
-      openFile: (path) => invoke('vault_open_file', { path }),
+      currentGeneration: () => vaultFilePages.currentGeneration(),
+      openFile: (path, applicationId, generation) =>
+        generation === undefined
+          ? vaultFilePages.openFile(path, applicationId)
+          : vaultFilePages.openFileAtGeneration(path, generation, applicationId),
       openLink: (href, pagePath) => invoke('vault_open_link', { href, pagePath }),
       copyImage: (path) => invoke('vault_copy_image', { path }),
       manifest: () => invoke('vault_manifest'),
@@ -376,7 +480,7 @@ function setupWindow(platform: string, run: (id: string) => Promise<unknown>): v
       const href = link?.getAttribute('href') ?? '';
       if (!link || link.getAttribute('target') !== '_blank' || !/^(https?:|mailto:|tel:)/i.test(href)) return;
       event.preventDefault();
-      void invoke('open_external', { url: href });
+      void invoke('open_external', { url: href }).catch(() => undefined);
     },
     true,
   );
@@ -384,7 +488,7 @@ function setupWindow(platform: string, run: (id: string) => Promise<unknown>): v
   window.open = (url?: string | URL, ...rest) => {
     const href = String(url ?? '');
     if (/^(https?:|mailto:|tel:)/i.test(href)) {
-      void invoke('open_external', { url: href });
+      void invoke('open_external', { url: href }).catch(() => undefined);
       return null;
     }
     return open(url, ...rest);

@@ -70,6 +70,8 @@ export function inlineText(node: DocNode): string {
   if (node.type === 'dateMention')
     return `${readableDate(String(node.attrs?.date ?? ''))}${node.attrs?.time ? ` ${String(node.attrs.time)}` : ''}`;
   if (node.type === 'inlineMath') return String(node.attrs?.latex ?? '');
+  if (node.type === 'namedControl') return String(node.attrs?.label ?? 'Control');
+  if (node.type === 'calculatedResult') return String(node.attrs?.name ?? 'Formula result');
   if (node.type === 'linkMention') return String(node.attrs?.title || node.attrs?.href || '');
   return (node.content ?? []).map(inlineText).join('');
 }
@@ -129,6 +131,22 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function cloneDoc(doc: DocNode): DocNode {
   return JSON.parse(JSON.stringify(doc)) as DocNode;
+}
+
+/** Keep untrusted named-control markers visible without carrying their page-scoped behavior. */
+export function literalizeNamedControls(doc: DocNode): DocNode {
+  const visit = (node: DocNode): DocNode[] => {
+    if (node.type === 'namedControl') {
+      return [{
+        type: 'text',
+        text: String(node.attrs?.label ?? 'Control'),
+        ...(node.marks ? { marks: node.marks } : {}),
+      }];
+    }
+    const content = node.content?.flatMap(visit);
+    return [{ ...node, ...(content ? { content } : {}) }];
+  };
+  return visit(doc)[0] ?? doc;
 }
 
 // every stored file a document points at, through images and attachments

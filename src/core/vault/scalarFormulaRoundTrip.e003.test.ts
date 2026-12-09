@@ -71,6 +71,7 @@ describe('scalar formula schema persistence (#382)', () => {
       extra: read.extra,
       database: read.database,
       cover: null,
+      coverPosition: 50,
       tags: [],
       encrypted: false,
     };

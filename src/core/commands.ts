@@ -7,20 +7,48 @@ import {
 } from './dateTimeDuration';
 import { isVaultFilePropType, validateVaultFilePath } from './vaultFiles';
 import { isRichTextPropType, validateRichCellMarkdown } from './richCell';
-import { validateDoc } from './doc';
+import { sameValue } from './vault/pageFile';
+import { isRecord, validateDoc } from './doc';
 import { normalizeExtra, normalizeTag } from './vault/frontmatter';
-import { normalizeDatabase } from './migrations';
+import { conditionalFormatRulesProblem, normalizeDatabase } from './migrations';
+import { tableActionsIssue } from './tableActionSchema';
 import { bindFormulaReferences } from './formulaBindings';
 import type { FormulaBindingDatabase } from './formulaBindings';
-import { isValidNoteStyleInput, mergeNoteStyleExtra } from './noteStyle';
-import type { NoteStyle } from './noteStyle';
-import { formulaResult } from './database';
+import { bindPageFormulaReferences, documentResults } from './namedReferenceNetwork';
+import { encodeInlineFormulaAttrs } from './inlineFormula';
+import { isValidNoteStyleInput, mergeNoteStyleExtra, restoreNoteStyleExtra } from './noteStyle';
+import type { NoteStyle, StoredNoteStyle } from './noteStyle';
+import { conditionalFormatRuleConfigurationProblem, formulaResult } from './database';
 import type { LegacyFormulaContextFactory } from './database';
+import {
+  inspectInverseRelation,
+  planRelationBatchUpdate,
+  relationTargets,
+  relationTitleResolvesUniquelyToRow,
+} from './relations';
 import { parseFormula } from './legacyFormula';
 import type { Expr, FormulaEvaluationContext, FormulaRuntimeValue, FormulaSpan } from './legacyFormula';
-import { displayTitle, emptyDoc, MAX_ICON_LENGTH, MAX_TITLE_LENGTH, newPageMeta, PAGE_KINDS, validCover } from './model';
-import type { DatabaseDef, DocNode, FormulaReferenceBinding, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import {
+  DEFAULT_COVER_POSITION,
+  displayTitle,
+  emptyDoc,
+  isCalculatedProperty,
+  MAX_TITLE_LENGTH,
+  newPageMeta,
+  normalizeCoverPosition,
+  PAGE_KINDS,
+  validCover,
+  validCoverPosition,
+} from './model';
+import type { DatabaseDef, DocNode, FormulaReferenceBinding, NamedControlDef, NamedControlValue, PageId, PageKind, PageMeta, PropDef, PropValue, WorkspaceState } from './model';
+import { validPageIcon } from './icons';
 import { validateNumericConstraint } from './numberFormatting';
+import {
+  namedControlValueError,
+  namedControlValueErrorInState,
+  namedControlValuesEqual,
+  normalizeNamedControls,
+} from './controls';
 import { errorMessage, fail, ok } from './result';
 import type { Result } from './result';
 import { setTaskChecked } from './tasks';
@@ -42,9 +70,11 @@ export type Command =
       hideTasks?: boolean;
       extra?: Record<string, unknown>;
       cover?: string | null;
+      coverPosition?: number;
       properties?: Record<string, PropValue>;
       database?: DatabaseDef | null;
       noteStyle?: NoteStyle;
+      calculatedResultBackground?: boolean;
     }
   | { type: 'page.rename'; id: PageId; title: string; now: number }
   | { type: 'page.setIcon'; id: PageId; icon: string | null; now: number }
@@ -62,8 +92,9 @@ export type Command =
   | { type: 'trash.empty' }
   | { type: 'task.setChecked'; pageId: PageId; index: number; checked: boolean; now: number }
   | { type: 'page.setTags'; id: PageId; tags: string[]; now: number }
-  | { type: 'page.setCover'; id: PageId; cover: string | null; now: number }
+  | { type: 'page.setCover'; id: PageId; cover: string | null; coverPosition?: number; now: number }
   | { type: 'page.setNoteStyle'; id: PageId; style: NoteStyle; now: number }
+  | { type: 'page.restoreNoteStyle'; id: PageId; style: StoredNoteStyle | null; now: number }
   | { type: 'page.setEncrypted'; id: PageId; encrypted: boolean; now: number }
   | { type: 'page.setKind'; id: PageId; kind: PageKind; now: number }
   // merges values into a database row, null clears a value
@@ -74,10 +105,46 @@ export type Command =
       id: PageId;
       properties?: Record<string, PropValue>;
       extra?: Record<string, unknown>;
+      controls?: NamedControlDef[];
       now: number;
     }
+  | { type: 'page.control.configure'; id: PageId; control: NamedControlDef; includeValue?: boolean; now: number }
+  | { type: 'page.control.setValue'; id: PageId; controlId: string; value: NamedControlValue; now: number }
+  | { type: 'page.control.reset'; id: PageId; controlId: string; now: number }
+  | { type: 'page.control.delete'; id: PageId; controlId: string; now: number }
   | { type: 'database.set'; id: PageId; database: DatabaseDef; now: number }
   | { type: 'pages.insert'; pages: PageMeta[]; docs: Record<PageId, DocNode> };
+
+interface NamedControlHistoryReplayMetadata {
+  pageId: PageId;
+  controlId: string;
+  schemaSignature: string;
+  expectedValue: NamedControlValue;
+  targetValue: NamedControlValue;
+}
+
+const namedControlHistoryReplayCommands = new WeakMap<object, NamedControlHistoryReplayMetadata>();
+
+/** Creates an unforgeable value command for replaying one accepted workspace-history step. */
+export function createNamedControlHistoryReplayCommand(
+  command: Extract<Command, { type: 'page.control.setValue' }>,
+  expectedControl: NamedControlDef,
+  expectedValue: NamedControlValue,
+): Command {
+  const replay = Object.freeze({
+    ...command,
+    value: Array.isArray(command.value) ? [...command.value] : command.value,
+  });
+  const { value: _value, ...configuration } = expectedControl;
+  namedControlHistoryReplayCommands.set(replay, {
+    pageId: command.id,
+    controlId: command.controlId,
+    schemaSignature: JSON.stringify(configuration),
+    expectedValue: Array.isArray(expectedValue) ? [...expectedValue] : expectedValue,
+    targetValue: Array.isArray(command.value) ? [...command.value] : command.value,
+  });
+  return replay;
+}
 
 // records touched by a command, storage writes exactly these
 export interface Changes {
@@ -211,15 +278,37 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!page.ok) return page;
       const cover = command.cover === null ? null : validCover(command.cover);
       if (command.cover !== null && cover === null) return fail('Invalid cover.');
-      if (cover === page.value.cover) return unchanged(state);
-      return updatePage(state, { ...page.value, cover, updatedAt: command.now });
+      if (command.coverPosition !== undefined && !validCoverPosition(command.coverPosition))
+        return fail('Invalid cover position.');
+      const coverPosition =
+        cover === null || cover.startsWith('gradient-')
+          ? DEFAULT_COVER_POSITION
+          : command.coverPosition === undefined
+            ? cover === page.value.cover
+              ? page.value.coverPosition
+              : DEFAULT_COVER_POSITION
+            : normalizeCoverPosition(command.coverPosition);
+      if (cover === page.value.cover && coverPosition === page.value.coverPosition) return unchanged(state);
+      return updatePage(state, { ...page.value, cover, coverPosition, updatedAt: command.now });
     }
     case 'page.setNoteStyle': {
       const page = requirePage(state, command.id);
       if (!page.ok) return page;
-      if (page.value.kind !== 'page') return fail('Note styles can only be saved on ordinary pages.');
+      if (page.value.kind !== 'page' && page.value.kind !== 'journal' && page.value.kind !== 'templates')
+        return fail('Note styles can only be saved on physical Markdown pages.');
       if (!isValidNoteStyleInput(command.style)) return fail('Invalid note style.');
       const extra = mergeNoteStyleExtra(page.value.extra, command.style);
+      if (!extra) return fail('This note style uses an unsupported format and was left unchanged.');
+      if (JSON.stringify(extra) === JSON.stringify(page.value.extra)) return unchanged(state);
+      return updatePage(state, { ...page.value, extra, updatedAt: command.now });
+    }
+    case 'page.restoreNoteStyle': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind !== 'page' && page.value.kind !== 'journal' && page.value.kind !== 'templates')
+        return fail('Note styles can only be restored on physical Markdown pages.');
+      if (command.style !== null && !isValidNoteStyleInput(command.style)) return fail('Invalid note style.');
+      const extra = restoreNoteStyleExtra(page.value.extra, command.style);
       if (!extra) return fail('This note style uses an unsupported format and was left unchanged.');
       if (JSON.stringify(extra) === JSON.stringify(page.value.extra)) return unchanged(state);
       return updatePage(state, { ...page.value, extra, updatedAt: command.now });
@@ -252,6 +341,10 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       for (const [key, value] of Object.entries(command.values ?? {})) {
         if (!ID_PATTERN.test(key)) return fail('Invalid property.');
         const prop = parentDb?.properties.find((candidate) => candidate.id === key);
+        if (prop && isCalculatedProperty(prop)) {
+          if (JSON.stringify(value) === JSON.stringify(page.value.properties[key])) continue;
+          return fail(`${prop.name} is calculated and cannot be edited.`);
+        }
         if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) {
           delete properties[key];
         } else if (validValue(value)) {
@@ -267,24 +360,188 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       if (!page.ok) return page;
       const next = { ...page.value, updatedAt: command.now };
       if (command.properties !== undefined) {
+        const parentDb = page.value.parentId ? state.pages[page.value.parentId]?.database : null;
         const properties: Record<string, PropValue> = {};
         for (const [key, value] of Object.entries(command.properties ?? {})) {
           if (!ID_PATTERN.test(key)) return fail('Invalid property.');
           if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) continue;
           if (!validValue(value)) return fail('Invalid property value.');
+          const prop = parentDb?.properties.find((candidate) => candidate.id === key);
+          if (
+            prop &&
+            isCalculatedProperty(prop) &&
+            JSON.stringify(value) !== JSON.stringify(page.value.properties[key])
+          ) return fail(`${prop.name} is calculated and cannot be edited.`);
           properties[key] = value;
+        }
+        for (const prop of parentDb?.properties ?? []) {
+          if (
+            isCalculatedProperty(prop) &&
+            Object.hasOwn(page.value.properties, prop.id) &&
+            !Object.hasOwn(properties, prop.id)
+          ) properties[prop.id] = page.value.properties[prop.id]!;
         }
         next.properties = properties;
       }
       if (command.extra !== undefined) next.extra = normalizeExtra(command.extra);
+      if (command.controls !== undefined) {
+        const controls = normalizeNamedControls(command.controls);
+        if (!controls) return fail('Invalid named controls.');
+        next.controls = controls;
+      }
       return updatePage(state, next);
+    }
+    case 'page.control.configure': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind === 'canvas' || page.value.kind === 'database')
+        return fail('Named controls can only be stored in a normal note.');
+      const controls = page.value.controls ?? [];
+      const currentIndex = controls.findIndex((item) => item.id === command.control.id);
+      const current = currentIndex >= 0 ? controls[currentIndex] : undefined;
+      const [normalized] = normalizeNamedControls([command.control]) ?? [];
+      if (!normalized) return fail('Invalid named control.');
+      if (controls.some((item) => item.id !== normalized.id && item.name.toLocaleLowerCase() === normalized.name.toLocaleLowerCase()))
+        return fail('A named control with that name already exists.');
+      const control = current && !command.includeValue
+        ? { ...normalized, value: current.value }
+        : normalized;
+      const currentValueChanged = Boolean(
+        current && command.includeValue && !namedControlValuesEqual(current.value, control.value),
+      );
+      const valueError = namedControlValueError(control, control.value);
+      if (valueError) return fail(`The current value is incompatible: ${valueError}`);
+      const defaultError = namedControlValueError(control, control.defaultValue);
+      if (defaultError) return fail(`The default value is incompatible: ${defaultError}`);
+      if (control.type === 'relation') {
+        const targetId = control.relation?.targetDatabaseId ?? null;
+        const currentTargetId = current?.type === 'relation' ? current.relation?.targetDatabaseId ?? null : null;
+        const targetChanged = current?.type !== 'relation' || currentTargetId !== targetId;
+        const target = targetId ? state.pages[targetId] : undefined;
+        const targetAvailable = Boolean(
+          target &&
+          target.kind === 'database' &&
+          target.database &&
+          !isEffectivelyTrashed(state.pages, target.id),
+        );
+        if ((targetChanged || !targetId) && !targetAvailable)
+          return fail('Choose an available database for this relation control.');
+        if (targetChanged || currentValueChanged) {
+          const currentRelationError = namedControlValueErrorInState(control, control.value, state);
+          if (currentRelationError)
+            return fail(`The current relation value is incompatible: ${currentRelationError}`);
+        }
+        if (
+          targetChanged ||
+          !current ||
+          !namedControlValuesEqual(current.defaultValue, control.defaultValue)
+        ) {
+          const defaultRelationError = namedControlValueErrorInState(control, control.defaultValue, state);
+          if (defaultRelationError)
+            return fail(`The default relation value is incompatible: ${defaultRelationError}`);
+        }
+      }
+      const controlsNext = [...controls];
+      if (currentIndex >= 0) controlsNext[currentIndex] = control;
+      else {
+        if (controls.length >= 100) return fail('This page already has the maximum number of named controls.');
+        controlsNext.push(control);
+      }
+      return updatePage(state, { ...page.value, controls: controlsNext, updatedAt: command.now });
+    }
+    case 'page.control.setValue': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind === 'canvas' || page.value.kind === 'database')
+        return fail('Named controls can only be used in a normal note.');
+      const controlsBefore = page.value.controls ?? [];
+      const index = controlsBefore.findIndex((item) => item.id === command.controlId);
+      if (index < 0) return fail('That named control no longer exists.');
+      const current = controlsBefore[index]!;
+      const historyReplay = namedControlHistoryReplayCommands.get(command);
+      const replayAllowed = Boolean(
+        historyReplay &&
+        historyReplay.pageId === command.id &&
+        historyReplay.controlId === command.controlId &&
+        namedControlValuesEqual(historyReplay.targetValue, command.value) &&
+        namedControlValuesEqual(current.value, historyReplay.expectedValue) &&
+        namedControlSchemaSignature(current) === historyReplay.schemaSignature,
+      );
+      if (historyReplay && !replayAllowed)
+        return fail('The named control changed before its history step could be replayed.');
+      const structuralError = namedControlValueError(current, command.value);
+      if (structuralError) return fail(structuralError);
+      const error = namedControlValueErrorInState(current, command.value, state);
+      if (error && (!replayAllowed || historicalRelationReplayError(current, command.value, state)))
+        return fail(error);
+      if (namedControlValuesEqual(current.value, command.value)) return unchanged(state);
+      const controls = [...controlsBefore];
+      controls[index] = {
+        ...current,
+        value: Array.isArray(command.value) ? [...command.value] : command.value,
+      };
+      return updatePage(state, { ...page.value, controls, updatedAt: command.now });
+    }
+    case 'page.control.reset': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      const control = (page.value.controls ?? []).find((item) => item.id === command.controlId);
+      if (!control) return fail('That named control no longer exists.');
+      return dispatch(state, {
+        type: 'page.control.setValue', id: command.id, controlId: command.controlId,
+        value: control.defaultValue, now: command.now,
+      });
+    }
+    case 'page.control.delete': {
+      const page = requirePage(state, command.id);
+      if (!page.ok) return page;
+      if (page.value.kind === 'canvas' || page.value.kind === 'database')
+        return fail('Named controls can only be used in a normal note.');
+      const controlsBefore = page.value.controls ?? [];
+      const controls = controlsBefore.filter((item) => item.id !== command.controlId);
+      if (controls.length === controlsBefore.length) return unchanged(state);
+      return updatePage(state, { ...page.value, controls, updatedAt: command.now });
     }
     case 'database.set': {
       const page = requirePage(state, command.id);
       if (!page.ok) return page;
       if (page.value.kind !== 'database') return fail('That page is not a database.');
+      const previousViews = new Map((page.value.database?.views ?? []).map((view) => [view.id, view] as const));
+      for (const view of command.database.views) {
+        const conditionalFormatProblem = conditionalFormatRulesProblem(view.conditionalFormats);
+        if (conditionalFormatProblem) return fail(conditionalFormatProblem);
+        const previous = previousViews.get(view.id);
+        const previousRules = previous?.conditionalFormats ?? [];
+        const nextRules = view.conditionalFormats ?? [];
+        if (previous?.unsupportedConditionalFormats?.some((entry) => entry.wholeList) &&
+          !sameValue(previousRules, nextRules)) {
+          return fail('This view has an unsupported conditional formatting list and cannot accept rule edits.');
+        }
+        if (view.unsupportedConditionalFormats !== undefined &&
+          !sameValue(previous?.unsupportedConditionalFormats ?? [], view.unsupportedConditionalFormats)) {
+          return fail('Opaque conditional formatting entries cannot be added or changed by this version.');
+        }
+        const previousById = new Map(previousRules.map((rule) => [rule.id, rule] as const));
+        for (const rule of nextRules) {
+          if (sameValue(previousById.get(rule.id), rule)) continue;
+          const problem = conditionalFormatRuleConfigurationProblem(rule, command.database, state);
+          if (problem) return fail(problem);
+        }
+      }
       if (hasInvalidSequenceDefinition(command.database)) return fail('Invalid numeric sequence configuration.');
-      const database = normalizeDatabase(command.database);
+      if (hasInvalidRelationDefaultDefinition(command.database)) return fail('Invalid relation row default configuration.');
+      if (hasInvalidTableActions(command.database)) {
+        return fail('Remove or reconfigure unsupported table actions before changing the table columns.');
+      }
+      const databaseInput = {
+        ...command.database,
+        views: command.database.views.map((view) => {
+          const previous = previousViews.get(view.id);
+          if (!previous?.unsupportedConditionalFormats?.length) return view;
+          return { ...view, unsupportedConditionalFormats: previous.unsupportedConditionalFormats };
+        }),
+      };
+      const database = normalizeDatabase(databaseInput);
       if (!database) return fail('Invalid database.');
       return updatePage(state, {
         ...page.value,
@@ -297,6 +554,38 @@ function dispatch(state: WorkspaceState, command: Command): Result<Applied> {
       return fail(`Unknown command: ${describe(unknown)}`);
     }
   }
+}
+
+function namedControlSchemaSignature(control: NamedControlDef): string {
+  const { value: _value, ...configuration } = control;
+  return JSON.stringify(configuration);
+}
+
+/** History may restore the same row ID after trashing; normal writes still use full state validation. */
+function historicalRelationReplayError(
+  control: NamedControlDef,
+  value: NamedControlValue,
+  state: WorkspaceState,
+): string | null {
+  if (
+    control.type !== 'relation' || value === null ||
+    (!Array.isArray(value) && typeof value !== 'string')
+  ) return 'Not a historical relation value.';
+  const tableId = control.relation?.targetDatabaseId;
+  const table = tableId ? state.pages[tableId] : undefined;
+  if (
+    !tableId || !table || table.kind !== 'database' || !table.database ||
+    isEffectivelyTrashed(state.pages, tableId)
+  ) return 'The relation table is unavailable.';
+  const ids = Array.isArray(value) ? value : [value];
+  const rowsMatchTable = ids.every((id) => {
+    const row = state.pages[id];
+    return Boolean(row && row.parentId === tableId);
+  });
+  const includesTrashedRow = ids.some((id) => isEffectivelyTrashed(state.pages, id));
+  return rowsMatchTable && includesTrashedRow
+    ? null
+    : 'The historical relation value no longer matches its table.';
 }
 
 function hasInvalidSequenceDefinition(database: unknown): boolean {
@@ -326,6 +615,37 @@ function hasInvalidSequenceDefinition(database: unknown): boolean {
       !Number.isFinite(start + increment) || start + increment <= start
     );
   });
+}
+
+function hasInvalidRelationDefaultDefinition(database: unknown): boolean {
+  if (typeof database !== 'object' || database === null || !('properties' in database)) return false;
+  const properties = (database as { properties?: unknown }).properties;
+  if (!Array.isArray(properties)) return false;
+  return properties.some((raw) => {
+    if (typeof raw !== 'object' || raw === null) return false;
+    const property = raw as Record<string, unknown>;
+    if (!Object.hasOwn(property, 'defaultRelationRowIds')) return false;
+    const rowIds = property.defaultRelationRowIds;
+    return (
+      property.type !== 'relation' ||
+      (property.fillMode !== undefined && property.fillMode !== 'default') ||
+      !Array.isArray(rowIds) ||
+      rowIds.length > 200 ||
+      rowIds.some((id) => typeof id !== 'string' || !ID_PATTERN.test(id)) ||
+      new Set(rowIds).size !== rowIds.length ||
+      (property.relationLimit === 'single' && rowIds.length > 1) ||
+      property.defaultValue !== undefined ||
+      property.defaultFormula !== undefined
+    );
+  });
+}
+
+function hasInvalidTableActions(database: unknown): boolean {
+  if (!isRecord(database)) return false;
+  const properties = Array.isArray(database.properties)
+    ? database.properties.filter(isRecord) as unknown as PropDef[]
+    : [];
+  return tableActionsIssue(database.actions, properties) !== null;
 }
 
 function preserveSequenceHighWater(current: DatabaseDef | null, next: DatabaseDef): DatabaseDef {
@@ -515,7 +835,7 @@ function defaultFormulaContext(databaseId: PageId, rowId: PageId): LegacyFormula
     const valueForProperty = (propertyId: string): FormulaRuntimeValue => {
       const referenced = database.properties.find((candidate) => candidate.id === propertyId);
       if (!referenced) throw new Error('A default formula refers to a property that is no longer available.');
-      if (referenced.type === 'formula') {
+      if (isCalculatedProperty(referenced)) {
         const calculated = evaluateDependency(page, referenced, database);
         if (calculated.error) throw new Error(calculated.error);
         return calculated.value as FormulaRuntimeValue;
@@ -566,11 +886,26 @@ function createPage(
   const icon = normalizeIcon(command.icon ?? null);
   if (!icon.ok) return icon;
   if (command.dailyDate != null && !DATE_PATTERN.test(command.dailyDate)) return fail('Invalid daily date.');
+  if (
+    command.calculatedResultBackground !== undefined &&
+    typeof command.calculatedResultBackground !== 'boolean'
+  )
+    return fail('Invalid calculated result background setting.');
   const cover = command.cover == null ? null : validCover(command.cover);
   if (command.cover != null && cover === null) return fail('Invalid cover.');
+  const extraResultBackground = Object.entries(command.extra ?? {}).find(
+    ([key]) => key.toLowerCase() === 'morrowcalculatedresultbackground',
+  )?.[1];
+  if (extraResultBackground !== undefined && typeof extraResultBackground !== 'boolean')
+    return fail('Invalid calculated result background setting.');
+  if (command.coverPosition !== undefined && !validCoverPosition(command.coverPosition))
+    return fail('Invalid cover position.');
   const doc = validateDoc(command.doc ?? emptyDoc());
   if (!doc.ok) return doc;
   const kind = command.kind && PAGE_KINDS.includes(command.kind) ? command.kind : 'page';
+  if (kind === 'database' && hasInvalidRelationDefaultDefinition(command.database)) {
+    return fail('Invalid relation row default configuration.');
+  }
   let extra = normalizeExtra(command.extra ?? {});
   if (command.noteStyle !== undefined) {
     if (kind !== 'page') return fail('Note styles can only be saved on ordinary pages.');
@@ -603,10 +938,20 @@ function createPage(
     hideTasks: command.hideTasks === true,
     extra,
     cover,
+    ...(typeof command.calculatedResultBackground === 'boolean'
+      ? { calculatedResultBackground: command.calculatedResultBackground }
+      : typeof extraResultBackground === 'boolean'
+        ? { calculatedResultBackground: extraResultBackground }
+        : {}),
+    coverPosition:
+      cover === null || cover.startsWith('gradient-')
+        ? DEFAULT_COVER_POSITION
+        : normalizeCoverPosition(command.coverPosition),
     properties,
     database:
       kind === 'database' ? (normalizeDatabase(command.database) ?? { properties: [], views: [] }) : null,
   });
+  const relationDefaults: Array<{ property: PropDef; rowIds: PageId[] }> = [];
   if (parentDb && command.parentId) {
     const database = parentDb;
     const defaults = new Map<string, { property: PropDef; bindings: ReturnType<typeof bindFormulaReferences> }>();
@@ -625,7 +970,46 @@ function createPage(
 
     for (const prop of parentDb.properties) {
       if (Object.hasOwn(properties, prop.id) || prop.fillMode !== 'default') continue;
+      if (prop.type === 'relation' && prop.defaultRelationRowIds !== undefined) {
+        const rowIds = prop.defaultRelationRowIds;
+        if (
+          prop.defaultValue !== undefined || prop.defaultFormula !== undefined ||
+          !Array.isArray(rowIds) || rowIds.some((id) => typeof id !== 'string' || !ID_PATTERN.test(id)) ||
+          new Set(rowIds).size !== rowIds.length || rowIds.length > 200 ||
+          (prop.relationLimit === 'single' && rowIds.length > 1)
+        ) {
+          return fail(`Default for ${prop.name}: the selected relation rows are invalid for this column.`);
+        }
+        if (rowIds.length > 0 && prop.inversePropertyId && inspectInverseRelation(state, command.parentId, prop.id).status !== 'valid') {
+          return fail(`Default for ${prop.name}: its configured inverse relation is broken. Repair or unlink the inverse before creating rows.`);
+        }
+        const titles: string[] = [];
+        for (const rowId of rowIds) {
+          const target = state.pages[rowId];
+          if (!target || isEffectivelyTrashed(state.pages, rowId)) {
+            return fail(`Default for ${prop.name}: selected row ${rowId} is missing or trashed.`);
+          }
+          if (target.encrypted) return fail(`Default for ${prop.name}: selected row ${rowId} is protected.`);
+          if (prop.relation && target.parentId !== prop.relation) {
+            return fail(`Default for ${prop.name}: selected row ${rowId} is no longer in the target table.`);
+          }
+          titles.push(displayTitle(target));
+        }
+        if (titles.length > 0) {
+          properties[prop.id] = prop.relationLimit === 'single' ? titles[0]! : titles;
+        }
+        relationDefaults.push({ property: prop, rowIds: [...rowIds] });
+        continue;
+      }
       const hasFormula = Boolean(prop.defaultFormula);
+      if (
+        isVaultFilePropType(prop.type) &&
+        (hasFormula || (Object.hasOwn(prop, 'defaultValue') && !isBlankDefaultValue(prop.defaultValue)))
+      ) {
+        return fail(
+          `Default for ${prop.name}: file and image references must be checked against vault metadata before creating rows.`,
+        );
+      }
       if (
         prop.type === 'relation' && prop.inversePropertyId &&
         (hasFormula || (Object.hasOwn(prop, 'defaultValue') && !isBlankDefaultValue(prop.defaultValue)))
@@ -677,7 +1061,7 @@ function createPage(
         return fail(`Default for ${requestedDefault.name}: a referenced property is no longer available.`);
       }
       if (defaults.has(propertyId)) return evaluateDefault(propertyId);
-      if (property.type !== 'formula' || !property.formula) return ok(null);
+      if (!isCalculatedProperty(property) || !property.formula) return ok(null);
       if (active.has(propertyId)) {
         return fail(`Default for ${requestedDefault.name}: formula dependency cycle at ${property.name}.`);
       }
@@ -756,7 +1140,97 @@ function createPage(
   }
   const siblings = childrenOf(state.pages, command.parentId);
   const placed = placeAmong(siblings, page, command.index);
-  return setDocs(withChanges(state, { pages: placed }), { [page.id]: doc.value });
+  const created = setDocs(withChanges(state, { pages: placed }), { [page.id]: doc.value });
+  if (!created.ok || relationDefaults.length === 0) return created;
+
+  let currentState = created.value.state;
+  const updates: Array<{ rowId: PageId; propId: string; value: PropValue }> = [];
+  for (const { property, rowIds } of relationDefaults) {
+    if (!rowIds.length) continue;
+    const targetDb = property.relation ? currentState.pages[property.relation] : undefined;
+    if (property.relation && (!targetDb || targetDb.kind !== 'database' || isEffectivelyTrashed(currentState.pages, targetDb.id))) {
+      return fail(`Default for ${property.name}: the target table is missing or unavailable.`);
+    }
+    const titles: string[] = [];
+    for (const rowId of rowIds) {
+      const target = currentState.pages[rowId];
+      if (!target || isEffectivelyTrashed(currentState.pages, rowId)) {
+        return fail(`Default for ${property.name}: selected row ${rowId} is missing or trashed.`);
+      }
+      if (target.encrypted) return fail(`Default for ${property.name}: selected row ${rowId} is protected.`);
+      if (property.relation && target.parentId !== property.relation) {
+        return fail(`Default for ${property.name}: selected row ${rowId} is no longer in the target table.`);
+      }
+      const title = displayTitle(target);
+      if (!relationTitleResolvesUniquelyToRow(currentState, property.relation, title, rowId)) {
+        return fail(
+          `Default for ${property.name}: “${title}” is not unique or cannot be represented as a relation link to that row. Rename the row or change the selection before creating this relation.`,
+        );
+      }
+      const inverse = inspectInverseRelation(currentState, page.parentId!, property.id);
+      if (property.inversePropertyId && inverse.status !== 'valid') {
+        return fail(`Default for ${property.name}: its configured inverse relation is broken. Repair or unlink the inverse before creating rows.`);
+      }
+      if (inverse.status === 'valid' && inverse.targetProp?.relationLimit === 'single') {
+        const currentBacklinks = relationTargets(target.properties[inverse.targetProp.id] ?? null);
+        if (currentBacklinks.length > 0) {
+          return fail(
+            `Default for ${property.name}: the selected row's single inverse relation is already occupied. Unlink it or create the relation explicitly.`,
+          );
+        }
+      }
+      if (
+        inverse.status === 'valid' &&
+        !relationTitleResolvesUniquelyToRow(currentState, page.parentId!, displayTitle(page), page.id)
+      ) {
+        return fail(
+          `Default for ${property.name}: “${displayTitle(page)}” cannot be represented as a unique inverse relation link to the new row. Rename it before creating this relation.`,
+        );
+      }
+      titles.push(title);
+    }
+    updates.push({
+      rowId: page.id,
+      propId: property.id,
+      value: property.relationLimit === 'single' ? (titles[0] ?? null) : titles,
+    });
+  }
+
+  const relationPropertyIds = new Set(
+    relationDefaults.filter((item) => item.rowIds.length > 0).map((item) => item.property.id),
+  );
+  const sourcePage = currentState.pages[page.id]!;
+  const relationPlanState = {
+    ...currentState,
+    pages: {
+      ...currentState.pages,
+      [page.id]: {
+        ...sourcePage,
+        properties: Object.fromEntries(
+          Object.entries(sourcePage.properties).filter(([propertyId]) => !relationPropertyIds.has(propertyId)),
+        ),
+      },
+    },
+  };
+  const plan = planRelationBatchUpdate(relationPlanState, updates, { now: command.now });
+  if (!plan.ok) {
+    const name = relationDefaults[0]?.property.name ?? 'relation';
+    return fail(`Default for ${name}: ${plan.reason}`);
+  }
+  const changes: Changes = {
+    pages: new Set(created.value.changes.pages),
+    docs: new Set(created.value.changes.docs),
+    removed: new Set(created.value.changes.removed),
+  };
+  for (const relationCommand of plan.commands) {
+    const applied = applyCommand(currentState, relationCommand);
+    if (!applied.ok) return applied;
+    currentState = applied.value.state;
+    for (const id of applied.value.changes.pages) changes.pages.add(id);
+    for (const id of applied.value.changes.docs) changes.docs.add(id);
+    for (const id of applied.value.changes.removed) changes.removed.add(id);
+  }
+  return ok({ state: currentState, changes });
 }
 
 function movePage(
@@ -786,8 +1260,38 @@ function duplicatePage(
   if (!ID_PATTERN.test(command.newId) || state.pages[command.newId]) return fail('Invalid id for the copy.');
   const source = page.value;
   const siblings = childrenOf(state.pages, source.parentId);
+  const sourceDoc = state.docs[source.id] ?? emptyDoc();
+  const usedIds = new Set<string>([
+    ...Object.keys(state.pages),
+    ...Object.values(state.pages).flatMap((candidate) => candidate.controls?.map((control) => control.id) ?? []),
+    ...Object.values(state.docs).flatMap((document) =>
+      documentResults(document).flatMap((result) =>
+        typeof result.attrs?.resultId === 'string' ? [result.attrs.resultId] : [],
+      ),
+    ),
+  ]);
+  const uniqueId = (kind: string, ordinal: number): string => {
+    for (let attempt = ordinal; ; attempt++) {
+      const suffix = `_${kind}${attempt.toString(36)}`;
+      const candidate = `${command.newId.slice(0, 64 - suffix.length)}${suffix}`;
+      if (!usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+    }
+  };
+  const controlIds = new Map((source.controls ?? []).map((control, index) => [control.id, uniqueId('c', index + 1)]));
+  const resultIds = new Map<string, string>();
+  for (const result of documentResults(sourceDoc)) {
+    const id = result.attrs?.resultId;
+    if (typeof id === 'string' && id) {
+      if (resultIds.has(id)) return fail(`Calculated result ID “${id}” is ambiguous; the page cannot be duplicated safely.`);
+      resultIds.set(id, uniqueId('r', resultIds.size + 1));
+    }
+  }
   const copy: PageMeta = {
     ...source,
+    controls: (source.controls ?? []).map((control) => ({ ...control, id: controlIds.get(control.id)! })),
     id: command.newId,
     title: normalizeTitle(source.title ? `${source.title} (copy)` : ''),
     kind: 'page',
@@ -799,10 +1303,88 @@ function duplicatePage(
     trashedAt: null,
   };
   const index = siblings.findIndex((sibling) => sibling.id === source.id) + 1;
-  const doc = state.docs[source.id] ?? emptyDoc();
+  const doc = cloneNamedReferenceDocument(sourceDoc, source.id, copy.id, state, controlIds, resultIds);
+  for (const result of documentResults(doc)) {
+    const attrs = result.attrs;
+    if (
+      !encodeInlineFormulaAttrs({
+        resultId: attrs?.resultId,
+        pageId: attrs?.pageId,
+        name: attrs?.name,
+        formula: attrs?.formula,
+        bindings: attrs?.bindings,
+        outputType: attrs?.outputType,
+        format: attrs?.format,
+      })
+    )
+      return fail('The copied calculated result cannot be represented by the formula marker codec.');
+  }
   return setDocs(withChanges(state, { pages: placeAmong(siblings, copy, index) }), {
-    [copy.id]: JSON.parse(JSON.stringify(doc)) as DocNode,
+    [copy.id]: doc,
   });
+}
+
+function cloneNamedReferenceDocument(
+  document: DocNode,
+  sourcePageId: PageId,
+  copyPageId: PageId,
+  state: WorkspaceState,
+  controlIds: ReadonlyMap<string, string>,
+  resultIds: ReadonlyMap<string, string>,
+): DocNode {
+  const cloneValue = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(cloneValue);
+    if (!value || typeof value !== 'object') return value;
+    const record = value as Record<string, unknown>;
+    const kind = record.kind;
+    const boundPageId = record.pageId;
+    if (boundPageId === sourcePageId && kind === 'control' && typeof record.controlId === 'string') {
+      const mapped = controlIds.get(record.controlId);
+      if (mapped) return { ...record, pageId: copyPageId, controlId: mapped };
+    }
+    if (boundPageId === sourcePageId && kind === 'result' && typeof record.resultId === 'string') {
+      const mapped = resultIds.get(record.resultId);
+      if (mapped) return { ...record, pageId: copyPageId, resultId: mapped };
+    }
+    return Object.fromEntries(Object.entries(record).map(([key, nested]) => [key, cloneValue(nested)]));
+  };
+  const visit = (node: DocNode): DocNode => {
+    const attrs = node.attrs ? (cloneValue(node.attrs) as Record<string, unknown>) : undefined;
+    if (node.type === 'namedControl' && attrs) {
+      const controlId = attrs.controlId;
+      if (
+        typeof controlId === 'string' && controlIds.has(controlId) &&
+        (attrs.pageId === undefined || attrs.pageId === sourcePageId)
+      ) {
+        attrs.controlId = controlIds.get(controlId)!;
+        attrs.pageId = copyPageId;
+      }
+    }
+    if (node.type === 'calculatedResult' && attrs) {
+      const resultId = attrs.resultId;
+      if (typeof resultId === 'string' && resultIds.has(resultId)) attrs.resultId = resultIds.get(resultId)!;
+      attrs.pageId = copyPageId;
+      if (typeof attrs.formula === 'string') {
+        const existing = Array.isArray(attrs.bindings)
+          ? (attrs.bindings as FormulaReferenceBinding[])
+          : [];
+        attrs.bindings = bindPageFormulaReferences(
+          attrs.formula,
+          sourcePageId,
+          state,
+          existing,
+          { [sourcePageId]: document },
+        ).map((binding) => cloneValue(binding) as FormulaReferenceBinding);
+      }
+    }
+    return {
+      ...node,
+      ...(attrs ? { attrs } : {}),
+      ...(node.content ? { content: node.content.map(visit) } : {}),
+      ...(node.marks ? { marks: node.marks.map((mark) => ({ ...mark, attrs: mark.attrs ? cloneValue(mark.attrs) as Record<string, unknown> : undefined })) } : {}),
+    };
+  };
+  return visit(document);
 }
 
 function restorePage(state: WorkspaceState, id: PageId): Result<Applied> {
@@ -919,6 +1501,9 @@ function normalizeTags(tags: unknown): string[] {
 }
 
 function validatePropWriteValue(prop: PropDef, value: PropValue): string | null {
+  if (isCalculatedProperty(prop)) {
+    return `${prop.name} is calculated and cannot be edited.`;
+  }
   if (isReadOnlyTimestampPropType(prop.type)) {
     return `${prop.name} is read-only and cannot be edited.`;
   }
@@ -972,7 +1557,7 @@ export function normalizeTitle(title: unknown): string {
 
 function normalizeIcon(icon: unknown): Result<string | null> {
   if (icon === null || icon === undefined || icon === '') return ok(null);
-  if (typeof icon !== 'string' || [...icon].length > MAX_ICON_LENGTH) return fail('Invalid page icon.');
+  if (!validPageIcon(icon)) return fail('Invalid page icon.');
   return ok(icon);
 }
 

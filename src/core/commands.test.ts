@@ -4,6 +4,7 @@ import { applyCommand } from './commands';
 import type { Command } from './commands';
 import { emptyWorkspace } from './model';
 import type { DatabaseDef, DocNode, PropDef, WorkspaceState } from './model';
+import { encodeFileIcon } from './icons';
 import { archivedPages, childrenOf, isEffectivelyTrashed, livePages } from './tree';
 
 function run(state: WorkspaceState, ...commands: Command[]): WorkspaceState {
@@ -66,6 +67,125 @@ describe('page creation and hierarchy', () => {
     });
     expect(state.pages.a!.title).toBe('Line one');
     expect(state.pages.a!.updatedAt).toBe(2);
+  });
+});
+
+describe('conditional formatting command validation', () => {
+  it('rejects numeric negative-match junk and syntactically incomplete formulas before writing', () => {
+    const view = {
+      id: 'view', name: 'Main', type: 'table' as const, filters: [], sorts: [],
+      groupBy: null, dateProp: null, hidden: [],
+    };
+    const database: DatabaseDef = {
+      properties: [{ id: 'score', name: 'Score', type: 'number', options: [] }],
+      views: [view],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('db', null, { kind: 'database', database } as Partial<Command>),
+    );
+    const invalidSimple: DatabaseDef = {
+      ...database,
+      views: [{ ...view, conditionalFormats: [{
+        id: 'bad-number', prop: 'score', op: 'isNot', value: 'oops', scope: 'row', color: '#000000',
+      }] }],
+    };
+    const invalidFormula: DatabaseDef = {
+      ...database,
+      views: [{ ...view, conditionalFormats: [{
+        id: 'bad-formula', prop: 'score', op: 'is', value: null, scope: 'row',
+        mode: 'formula', formula: 'thisRow.Score >', color: '#000000',
+      }] }],
+    };
+
+    const simpleResult = applyCommand(state, { type: 'database.set', id: 'db', database: invalidSimple, now: 2 });
+    const formulaResult = applyCommand(state, { type: 'database.set', id: 'db', database: invalidFormula, now: 3 });
+    expect(simpleResult.ok).toBe(false);
+    expect(formulaResult.ok).toBe(false);
+    expect(state.pages.db?.database?.views[0]?.conditionalFormats).toBeUndefined();
+  });
+});
+
+describe('page cover focal points', () => {
+  it('keeps an image position, resets changed or removed covers, and rejects invalid values', () => {
+    const state = run(
+      emptyWorkspace(),
+      create('cover', null, { cover: 'attachments/cover.webp', coverPosition: 31 } as Partial<Command>),
+    );
+    expect(state.pages.cover?.coverPosition).toBe(31);
+
+    const same = applyCommand(state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'attachments/cover.webp',
+      now: 2,
+    });
+    expect(same.ok && same.value.state.pages.cover?.coverPosition).toBe(31);
+
+    const replaced = applyCommand(state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'attachments/other.webp',
+      now: 3,
+    });
+    expect(replaced.ok && replaced.value.state.pages.cover?.coverPosition).toBe(50);
+    if (!replaced.ok) return;
+
+    const adjusted = applyCommand(replaced.value.state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'attachments/other.webp',
+      coverPosition: 64,
+      now: 4,
+    });
+    expect(adjusted.ok && adjusted.value.state.pages.cover?.coverPosition).toBe(64);
+    if (!adjusted.ok) return;
+
+    const gradient = applyCommand(adjusted.value.state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: 'gradient-1',
+      coverPosition: 82,
+      now: 5,
+    });
+    expect(gradient.ok && gradient.value.state.pages.cover?.coverPosition).toBe(50);
+    if (!gradient.ok) return;
+
+    const removed = applyCommand(gradient.value.state, {
+      type: 'page.setCover',
+      id: 'cover',
+      cover: null,
+      now: 6,
+    });
+    expect(removed.ok && removed.value.state.pages.cover?.coverPosition).toBe(50);
+    expect(
+      applyCommand(adjusted.value.state, {
+        type: 'page.setCover',
+        id: 'cover',
+        cover: 'attachments/other.webp',
+        coverPosition: 101,
+        now: 7,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it('keeps an image override when a page is duplicated or moved', () => {
+    const state = run(
+      emptyWorkspace(),
+      create('parent'),
+      create('image', null, { cover: 'attachments/cover.webp', coverPosition: 42 } as Partial<Command>),
+    );
+    const duplicated = applyCommand(state, {
+      type: 'page.duplicate',
+      id: 'image',
+      newId: 'image-copy',
+      now: 2,
+    });
+    expect(duplicated.ok && duplicated.value.state.pages['image-copy']?.coverPosition).toBe(42);
+    if (!duplicated.ok) return;
+
+    const moved = applyCommand(duplicated.value.state, { type: 'page.move', id: 'image-copy', parentId: 'parent' });
+    expect(moved.ok && moved.value.state.pages['image-copy']?.coverPosition).toBe(42);
   });
 });
 
@@ -155,6 +275,381 @@ describe('database row defaults', () => {
     const restored = run(made.value.state, { type: 'page.trash', id: 'row', now: 2 }, { type: 'page.restore', id: 'row' });
     expect(restored.pages.row?.properties).toEqual(row.properties);
     expect(restored.pages.row?.id).toBe('row');
+  });
+
+  it('materializes relation defaults from stable row IDs, current unique titles, and existing inverses', () => {
+    const targetDatabase: DatabaseDef = {
+      properties: [{
+        id: 'back', name: 'Sources', type: 'relation', options: [], relation: 'source', inversePropertyId: 'linked',
+      }],
+      views: [],
+    };
+    const sourceDatabase: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Target', type: 'relation', options: [], relation: 'targets',
+        inversePropertyId: 'back', fillMode: 'default', defaultRelationRowIds: ['target'], relationLimit: 'single',
+      }],
+      views: [],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: targetDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: sourceDatabase } as Partial<Command>),
+      create('target', 'targets', { title: 'Before rename' } as Partial<Command>),
+      { type: 'page.rename', id: 'target', title: 'After rename', now: 2 },
+    );
+
+    const made = applyCommand(state, create('row', 'source', { title: 'Created source' } as Partial<Command>));
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    expect(made.value.state.pages.row?.properties.linked).toEqual(['After rename']);
+    expect(made.value.state.pages.target?.properties.back).toEqual(['Created source']);
+
+    const explicitClear = applyCommand(
+      made.value.state,
+      create('cleared', 'source', { properties: { linked: null } } as Partial<Command>),
+    );
+    expect(explicitClear.ok).toBe(true);
+    if (explicitClear.ok) {
+      expect(Object.hasOwn(explicitClear.value.state.pages.cleared!.properties, 'linked')).toBe(true);
+      expect(explicitClear.value.state.pages.cleared?.properties.linked).toBeNull();
+      expect(explicitClear.value.state.pages.target?.properties.back).toEqual(['Created source']);
+    }
+    const explicitEmpty = applyCommand(
+      made.value.state,
+      create('empty', 'source', { properties: { linked: [] } } as Partial<Command>),
+    );
+    expect(explicitEmpty.ok).toBe(true);
+    if (explicitEmpty.ok) {
+      expect(explicitEmpty.value.state.pages.empty?.properties.linked).toEqual([]);
+      expect(explicitEmpty.value.state.pages.target?.properties.back).toEqual(['Created source']);
+    }
+
+    const duplicate = applyCommand(
+      made.value.state,
+      create('homonym', 'targets', { title: 'After rename' } as Partial<Command>),
+    );
+    expect(duplicate.ok).toBe(true);
+    if (!duplicate.ok) return;
+    const rejected = applyCommand(duplicate.value.state, create('ambiguous', 'source'));
+    expect(rejected.ok).toBe(false);
+    expect(rejected.ok ? '' : rejected.error).toMatch(/not unique/i);
+    expect(duplicate.value.state.pages.ambiguous).toBeUndefined();
+    const { inversePropertyId: _inversePropertyId, ...withoutInverse } = sourceDatabase.properties[0]!;
+    const nonReciprocal = {
+      ...duplicate.value.state,
+      pages: {
+        ...duplicate.value.state.pages,
+        source: {
+          ...duplicate.value.state.pages.source!,
+          database: { ...duplicate.value.state.pages.source!.database!, properties: [withoutInverse] },
+        },
+      },
+    };
+    const noInverseRejected = applyCommand(nonReciprocal, create('ambiguous-no-inverse', 'source'));
+    expect(noInverseRejected.ok).toBe(false);
+    expect(noInverseRejected.ok ? '' : noInverseRejected.error).toMatch(/not unique/i);
+  });
+
+  it('rejects missing, trashed, protected, or multiple single-relation default targets atomically', () => {
+    const targetDatabase: DatabaseDef = { properties: [], views: [] };
+    const sourceDatabase: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Target', type: 'relation', options: [], relation: 'targets',
+        fillMode: 'default', defaultRelationRowIds: ['target'], relationLimit: 'single',
+      }],
+      views: [],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: targetDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: sourceDatabase } as Partial<Command>),
+      create('target', 'targets', { title: 'Target' } as Partial<Command>),
+    );
+    const missing: WorkspaceState = { ...state, pages: { ...state.pages, source: {
+      ...state.pages.source!, database: { ...state.pages.source!.database!, properties: [
+        { ...sourceDatabase.properties[0]!, defaultRelationRowIds: ['missing'] },
+      ] },
+    } } };
+    const missingResult = applyCommand(missing, create('missing-row', 'source'));
+    expect(missingResult.ok).toBe(false);
+    expect(missingResult.ok ? '' : missingResult.error).toMatch(/missing|unavailable/i);
+    expect(missing.pages['missing-row']).toBeUndefined();
+
+    const protectedState: WorkspaceState = {
+      ...state,
+      pages: { ...state.pages, target: { ...state.pages.target!, encrypted: true } },
+    };
+    const protectedResult = applyCommand(protectedState, create('protected-row', 'source'));
+    expect(protectedResult.ok).toBe(false);
+    expect(protectedResult.ok ? '' : protectedResult.error).toMatch(/protected/i);
+    expect(protectedState.pages['protected-row']).toBeUndefined();
+
+    const protectedTableState: WorkspaceState = {
+      ...state,
+      pages: { ...state.pages, targets: { ...state.pages.targets!, encrypted: true } },
+    };
+    const protectedTableResult = applyCommand(protectedTableState, create('protected-table-row', 'source'));
+    expect(protectedTableResult.ok).toBe(false);
+    expect(protectedTableResult.ok ? '' : protectedTableResult.error).toMatch(/protected/i);
+    expect(protectedTableState.pages['protected-table-row']).toBeUndefined();
+
+    const trashedState = run(state, { type: 'page.trash', id: 'target', now: 5 });
+    const trashedResult = applyCommand(trashedState, create('trashed-row', 'source'));
+    expect(trashedResult.ok).toBe(false);
+    expect(trashedResult.ok ? '' : trashedResult.error).toMatch(/missing|trashed/i);
+    expect(trashedState.pages['trashed-row']).toBeUndefined();
+
+    const cardinality: WorkspaceState = { ...state, pages: { ...state.pages, source: {
+      ...state.pages.source!, database: { ...state.pages.source!.database!, properties: [
+        { ...sourceDatabase.properties[0]!, defaultRelationRowIds: ['target', 'target2'] },
+      ] },
+    } } };
+    const cardinalityResult = applyCommand(cardinality, create('multiple-row', 'source'));
+    expect(cardinalityResult.ok).toBe(false);
+    expect(cardinalityResult.ok ? '' : cardinalityResult.error).toMatch(/invalid|single/i);
+    expect(cardinality.pages['multiple-row']).toBeUndefined();
+  });
+
+  it('rejects an invalid database.set relation default without dropping the column', () => {
+    const relation: PropDef = {
+      id: 'linked', name: 'Linked', type: 'relation', options: [], relation: 'targets',
+      fillMode: 'default', defaultRelationRowIds: ['target'],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('source', null, { kind: 'database', database: { properties: [relation], views: [] } } as Partial<Command>),
+    );
+    const rejected = applyCommand(state, {
+      type: 'database.set',
+      id: 'source',
+      now: 2,
+      database: {
+        properties: [{ ...relation, relationLimit: 'single', defaultRelationRowIds: ['target', 'other'] }],
+        views: [],
+      },
+    });
+
+    expect(rejected.ok).toBe(false);
+    expect(rejected.ok ? '' : rejected.error).toMatch(/relation row default/i);
+    expect(state.pages.source?.database?.properties).toEqual([relation]);
+  });
+
+  it('rejects broken inverse defaults and preserves occupied single inverses', () => {
+    const targetDatabase: DatabaseDef = {
+      properties: [],
+      views: [],
+    };
+    const sourceDatabase: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Linked', type: 'relation', options: [], relation: 'targets',
+        inversePropertyId: 'missing-back', fillMode: 'default', defaultRelationRowIds: ['target'],
+      }],
+      views: [],
+    };
+    const broken = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: targetDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: sourceDatabase } as Partial<Command>),
+      create('target', 'targets', { title: 'Target' } as Partial<Command>),
+    );
+    const brokenResult = applyCommand(broken, create('broken-row', 'source'));
+    expect(brokenResult.ok).toBe(false);
+    expect(brokenResult.ok ? '' : brokenResult.error).toMatch(/inverse.*broken/i);
+    expect(broken.pages['broken-row']).toBeUndefined();
+
+    const inverseDatabase: DatabaseDef = {
+      properties: [{
+        id: 'back', name: 'Back', type: 'relation', options: [], relation: 'source',
+        inversePropertyId: 'linked', relationLimit: 'single',
+      }],
+      views: [],
+    };
+    const inverseSource: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Linked', type: 'relation', options: [], relation: 'targets',
+        inversePropertyId: 'back', fillMode: 'default', defaultRelationRowIds: ['target'],
+      }],
+      views: [],
+    };
+    const occupied = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: inverseDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: inverseSource } as Partial<Command>),
+      create('target', 'targets', { title: 'Target', properties: { back: ['Old row'] } } as Partial<Command>),
+      create('old-row', 'source', { title: 'Old row', properties: { linked: ['Target'] } } as Partial<Command>),
+    );
+    const occupiedResult = applyCommand(occupied, create('new-row', 'source', { title: 'New row' } as Partial<Command>));
+    expect(occupiedResult.ok).toBe(false);
+    expect(occupiedResult.ok ? '' : occupiedResult.error).toMatch(/single inverse relation is already occupied/i);
+    expect(occupied.pages['new-row']).toBeUndefined();
+    expect(occupied.pages['old-row']?.properties.linked).toEqual(['Target']);
+    expect(occupied.pages.target?.properties.back).toEqual(['Old row']);
+  });
+
+  it('rejects relation defaults whose stored wikilink resolves to another row or is ambiguous', () => {
+    const relationDatabase = (targetId?: string): DatabaseDef => ({
+      properties: [{
+        id: 'linked', name: 'Linked', type: 'relation', options: [],
+        ...(targetId ? { relation: targetId } : {}),
+        fillMode: 'default', defaultRelationRowIds: ['target'],
+      }],
+      views: [],
+    });
+    const untargeted = (title: string, otherTitle: string) => run(
+      emptyWorkspace(),
+      create('source', null, { kind: 'database', database: relationDatabase() } as Partial<Command>),
+      create('other', null, { title: otherTitle } as Partial<Command>),
+      create('target', null, { title } as Partial<Command>),
+    );
+
+    for (const [title, otherTitle] of [['Café', 'Cafe'], ['Alpha.md', 'Alpha']] as const) {
+      const state = untargeted(title, otherTitle);
+      const rejected = applyCommand(state, create('new-row', 'source'));
+      expect(rejected.ok).toBe(false);
+      expect(rejected.ok ? '' : rejected.error).toMatch(/not unique|represented as a relation link/i);
+      expect(state.pages['new-row']).toBeUndefined();
+    }
+
+    const targetedState = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: { properties: [], views: [] } } as Partial<Command>),
+      create('source', null, { kind: 'database', database: relationDatabase('targets') } as Partial<Command>),
+      create('other', 'targets', { title: 'Alpha' } as Partial<Command>),
+      create('target', 'targets', { title: 'Alpha|Beta' } as Partial<Command>),
+    );
+    const targetedResult = applyCommand(targetedState, create('targeted-new', 'source'));
+    expect(targetedResult.ok).toBe(false);
+    expect(targetedResult.ok ? '' : targetedResult.error).toMatch(/not unique|represented as a relation link/i);
+    expect(targetedState.pages['targeted-new']).toBeUndefined();
+
+    const inverseTargetDatabase: DatabaseDef = {
+      properties: [{
+        id: 'back', name: 'Back', type: 'relation', options: [], relation: 'inverse-source',
+        inversePropertyId: 'linked',
+      }],
+      views: [],
+    };
+    const inverseSourceDatabase: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Linked', type: 'relation', options: [], relation: 'inverse-targets',
+        inversePropertyId: 'back', fillMode: 'default', defaultRelationRowIds: ['safe-target'],
+      }],
+      views: [],
+    };
+    const inverseState = run(
+      emptyWorkspace(),
+      create('inverse-targets', null, { kind: 'database', database: inverseTargetDatabase } as Partial<Command>),
+      create('inverse-source', null, { kind: 'database', database: inverseSourceDatabase } as Partial<Command>),
+      create('safe-target', 'inverse-targets', { title: 'Safe target' } as Partial<Command>),
+    );
+    const inverseResult = applyCommand(
+      inverseState,
+      create('pipe-source', 'inverse-source', { title: 'Alpha|Beta' } as Partial<Command>),
+    );
+    expect(inverseResult.ok).toBe(false);
+    expect(inverseResult.ok ? '' : inverseResult.error).toMatch(/unique inverse relation link/i);
+    expect(inverseState.pages['pipe-source']).toBeUndefined();
+    expect(inverseState.pages['safe-target']?.properties.back).toBeUndefined();
+  });
+
+  it('materializes ID relation defaults before formulas and preserves the inverse diff', () => {
+    const targetDatabase: DatabaseDef = {
+      properties: [{
+        id: 'back', name: 'Back', type: 'relation', options: [], relation: 'source', inversePropertyId: 'linked',
+      }],
+      views: [],
+    };
+    const sourceDatabase: DatabaseDef = {
+      properties: [
+        {
+          id: 'linked', name: 'Linked', type: 'relation', options: [], relation: 'targets', inversePropertyId: 'back',
+          fillMode: 'default', defaultRelationRowIds: ['target'],
+        },
+        {
+          id: 'derived', name: 'Derived marker', type: 'text', options: [], fillMode: 'default',
+          defaultFormula: 'if(prop("Linked"), "present", "missing")',
+        },
+      ],
+      views: [],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: targetDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: sourceDatabase } as Partial<Command>),
+      create('target', 'targets', { title: 'Target' } as Partial<Command>),
+    );
+    const made = applyCommand(state, create('new-row', 'source', { title: 'New row' } as Partial<Command>));
+    expect(made.ok).toBe(true);
+    if (made.ok) {
+      expect(made.value.state.pages['new-row']?.properties).toMatchObject({ linked: ['Target'], derived: 'present' });
+      expect(made.value.state.pages.target?.properties.back).toEqual(['New row']);
+    }
+
+    const explicitlySet = applyCommand(
+      state,
+      create('explicit-row', 'source', {
+        title: 'Explicit row',
+        properties: { linked: ['Target'] },
+      } as Partial<Command>),
+    );
+    expect(explicitlySet.ok).toBe(true);
+    if (explicitlySet.ok) {
+      expect(explicitlySet.value.state.pages['explicit-row']?.properties).toMatchObject({
+        linked: ['Target'],
+        derived: 'present',
+      });
+      expect(explicitlySet.value.state.pages.target?.properties.back).toBeUndefined();
+    }
+  });
+
+  it('applies multiple relation defaults to every selected target and inverse', () => {
+    const targetDatabase: DatabaseDef = {
+      properties: [{
+        id: 'back', name: 'Sources', type: 'relation', options: [], relation: 'source', inversePropertyId: 'linked',
+      }],
+      views: [],
+    };
+    const sourceDatabase: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Targets', type: 'relation', options: [], relation: 'targets', inversePropertyId: 'back',
+        fillMode: 'default', defaultRelationRowIds: ['first', 'second'],
+      }],
+      views: [],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: targetDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: sourceDatabase } as Partial<Command>),
+      create('first', 'targets', { title: 'First target' } as Partial<Command>),
+      create('second', 'targets', { title: 'Second target' } as Partial<Command>),
+    );
+    const made = applyCommand(state, create('row', 'source', { title: 'Multiple source' } as Partial<Command>));
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    expect(made.value.state.pages.row?.properties.linked).toEqual(['First target', 'Second target']);
+    expect(made.value.state.pages.first?.properties.back).toEqual(['Multiple source']);
+    expect(made.value.state.pages.second?.properties.back).toEqual(['Multiple source']);
+  });
+
+  it('keeps legacy title-based relation defaults readable and materialized', () => {
+    const targetDatabase: DatabaseDef = { properties: [], views: [] };
+    const sourceDatabase: DatabaseDef = {
+      properties: [{
+        id: 'linked', name: 'Target', type: 'relation', options: [], relation: 'targets', relationLimit: 'single',
+        fillMode: 'default', defaultValue: ['Target row'],
+      }],
+      views: [],
+    };
+    const state = run(
+      emptyWorkspace(),
+      create('targets', null, { kind: 'database', database: targetDatabase } as Partial<Command>),
+      create('source', null, { kind: 'database', database: sourceDatabase } as Partial<Command>),
+      create('target-row', 'targets', { title: 'Target row' } as Partial<Command>),
+    );
+    const made = applyCommand(state, create('legacy-default', 'source'));
+    expect(made.ok).toBe(true);
+    if (made.ok) expect(made.value.state.pages['legacy-default']?.properties.linked).toEqual(['Target row']);
   });
 
   it('evaluates local calculated defaults against the creation snapshot and stable property IDs', () => {
@@ -603,5 +1098,21 @@ describe('page icons', () => {
       const set = applyCommand(made.value.state, { type: 'page.setIcon', id: 'p', icon, now: 2 });
       expect(set.ok).toBe(true);
     }
+  });
+
+  it('accepts legacy file icons beyond the general limit without widening other formats', () => {
+    const made = applyCommand(emptyWorkspace(), { type: 'page.create', id: 'p', parentId: null, now: 1 });
+    if (!made.ok) throw new Error(made.error);
+    const icon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
+    const set = applyCommand(made.value.state, { type: 'page.setIcon', id: 'p', icon, now: 2 });
+    expect(set.ok && set.value.state.pages.p?.icon).toBe(icon);
+
+    const unsupported = applyCommand(made.value.state, {
+      type: 'page.setIcon',
+      id: 'p',
+      icon: `icon:${'a'.repeat(70)}`,
+      now: 3,
+    });
+    expect(unsupported).toMatchObject({ ok: false, error: 'Invalid page icon.' });
   });
 });

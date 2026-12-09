@@ -5,28 +5,71 @@ import { readWorkspace } from '../core/migrations';
 import type { LoadedWorkspace } from '../core/migrations';
 import { SCHEMA_VERSION } from '../core/model';
 import type { DocNode, FileId, FileMeta, PageId, PageMeta, Snapshot, WorkspaceState } from '../core/model';
+import type { NoteStyle } from '../core/noteStyle';
+import type {
+  ExplicitMorrowNoteStyleSnapshot,
+  MorrowNoteStyleRestoreContext,
+} from '../core/vault/frontmatter';
 import { errorMessage, fail, ok } from '../core/result';
 import type { AttachmentLayout } from '../core/vault/paths';
+import type { VaultCatalogFileVersion } from './vaultBridge';
 import type { Result } from '../core/result';
+import type { ReciprocalRowBatchPhase } from './reciprocalRowBatchRecovery';
 
 export interface WriteBatch {
   pages: PageMeta[];
   docs: Array<{ id: PageId; doc: DocNode }>;
   removed: PageId[];
+  /** Pages whose file references must be rewritten after a resource was renamed. */
+  fileRetargets?: PageId[];
   /** Pages whose only queued change is navigation metadata such as lastOpenedAt. */
   quietPageIds?: PageId[];
   /** Pages that must remain unchanged on disk while applying related row edits. */
   checkPages?: PageId[];
-  /** One simple cross-database row move that requires a durable replay journal. */
+  /** One isolated note-style write; it can not share a batch with other workspace mutations. */
+  noteStylePages?: PageId[];
+  /** One isolated conditional inverse for the most recent style batch. */
+  noteStyleRestore?: NoteStyleRestore;
+  /** A cross-database row move that requires a durable replay journal. */
   rowMoveRecovery?: {
-    rowId: PageId;
+    /** Legacy #439 one-row intent. Kept readable by existing storage and journal v1. */
+    rowId?: PageId;
+    /** #440 bounded batch intent. Rows are ordered as they should appear in the destination. */
+    rowIds?: PageId[];
     sourceDatabaseId: PageId;
     destinationDatabaseId: PageId;
     mappings: Record<string, string>;
   };
+  /** One reciprocal row duplication, undo, or restore batch with its own file recovery journal. */
+  reciprocalRowBatchRecovery?: { phase: ReciprocalRowBatchPhase };
   snapshots?: Snapshot[];
   // the whole workspace at the time of the write, file based storage lays out pages from it
   state?: WorkspaceState;
+}
+
+export interface InheritedNoteStyleRestore {
+  readonly kind: 'restore-inherited';
+  readonly pageId: PageId;
+  readonly appliedStyle: NoteStyle;
+  readonly context: MorrowNoteStyleRestoreContext;
+}
+
+export interface ExplicitNoteStyleRestore {
+  readonly kind: 'restore-explicit';
+  readonly pageId: PageId;
+  readonly appliedStyle: NoteStyle;
+  readonly context: ExplicitMorrowNoteStyleSnapshot;
+}
+
+export type NoteStyleRestore = InheritedNoteStyleRestore | ExplicitNoteStyleRestore;
+
+export type NoteStyleRestoreContext =
+  | { readonly kind: 'inherited'; readonly context: MorrowNoteStyleRestoreContext }
+  | { readonly kind: 'explicit'; readonly context: ExplicitMorrowNoteStyleSnapshot };
+
+export interface NoteStyleWriteReceipt {
+  readonly op: 'check' | 'write';
+  readonly restoreContext: NoteStyleRestoreContext | null;
 }
 
 /** A storage failure with retry semantics the save queue can preserve across its timer. */
@@ -35,6 +78,7 @@ export class WorkspaceWriteError extends Error {
     readonly code: string,
     message: string,
     readonly retryable: boolean,
+    readonly beforeMutation = false,
   ) {
     super(message);
     this.name = 'WorkspaceWriteError';
@@ -69,14 +113,36 @@ export interface WorkspaceRepository {
   load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>>;
   // an optional synchronous preflight lets file storage reject indirect path changes before state commits
   validateWrite?(batch: WriteBatch): string | null;
+  /** Rejects deterministic batch row-transfer conflicts before the session stages its optimistic state. */
+  preflightRowMoveBatch?(input: {
+    state: WorkspaceState;
+    rowIds: readonly PageId[];
+    sourceDatabaseId: PageId;
+    destinationDatabaseId: PageId;
+  }): Promise<string | null>;
   // resolves only after the transaction commits, rejects on any failure
   write(batch: WriteBatch): Promise<void>;
+  /** Performs an isolated style write and may capture a private source receipt for conditional undo. */
+  writeNoteStyle?(
+    batch: WriteBatch,
+    options: { readonly captureRestoreContext: boolean },
+  ): Promise<NoteStyleWriteReceipt>;
+  /** Read-only check used by a batch preview to exclude sources the writer cannot safely restore. */
+  canWriteNoteStyleSource?(pageId: PageId, style: NoteStyle): boolean;
   markInitialized(): Promise<void>;
   // stores files and returns their metadata, the ids may differ from the ones passed in. storage that
   // keeps files beside notes puts them where the layout says for the page they were added to
   putFiles(files: StoredFile[], place?: FilePlace): Promise<FileMeta[]>;
   // where a file is now, for one whose folder was renamed along with a page since it was read
   currentFileId?(id: FileId): FileId;
+  /** Renames one catalog-listed regular file and returns pages whose saved references need retargeting. */
+  renameVaultFile?(
+    path: string,
+    name: string,
+    generation: number,
+    expected: VaultCatalogFileVersion,
+    state: WorkspaceState,
+  ): Promise<Result<{ path: string; affectedPages: PageId[] }>>;
   // writes new contents over a stored file, such as a pdf with highlights added. absent where storage can't
   replaceFile?(id: FileId, data: ArrayBuffer): Promise<void>;
   // a url the page can load the file from directly, null when it has to be read into memory
@@ -87,13 +153,19 @@ export interface WorkspaceRepository {
   readonly location?: string;
   /** Set only by storage that can journal and replay a row move before scanning the vault. */
   readonly supportsRowMoveRecovery?: boolean;
+  /** Set only by storage with atomic or journaled reciprocal row batches. */
+  readonly supportsReciprocalRowBatchRecovery?: boolean;
+  /** Checks durable journal interlocks before staging this operation. */
+  preflightRowRecovery?(starting: 'reciprocal-batch' | 'sequenced-duplicate' | 'row-move'): Promise<string | null>;
   // gives storage the live workspace, to read outside edits against unsaved changes
   attachState?(getState: () => WorkspaceState): void;
   // where a page's file lives, relative to the storage location
   pathOf?(id: PageId): string | null;
+  /** previews file paths for a state without writing it, when this storage has a file layout */
+  previewPagePaths?(state: WorkspaceState): ReadonlyMap<PageId, string | null>;
   // small files of morrow's own beside the pages, such as flashcard progress
   readMeta?(name: string): Promise<string | null>;
-  writeMeta?(name: string, text: string): Promise<void>;
+  writeMeta?(name: string, text: string, expect?: string | null): Promise<void>;
   // how many saves happened on each day, keyed yyyy-mm-dd
   activity?(): Record<string, number>;
   // password protected pages, only storage that writes files supports them
@@ -109,6 +181,8 @@ export interface WorkspaceRepository {
   listFiles(): Promise<FileMeta[]>;
   listVaultFiles?(): Promise<FileMeta[]>;
   hasVaultFile?(id: FileId): Promise<boolean>;
+  /** Metadata-only regular-file probe. Implementations must not read file contents. */
+  listRegularVaultFiles?(ids: readonly FileId[]): Promise<readonly FileId[]>;
   onFilesChange?(listener: () => void): () => void;
   deleteFiles(ids: FileId[]): Promise<void>;
   listSnapshots(pageId: PageId): Promise<Snapshot[]>;
@@ -152,6 +226,7 @@ export async function openRepository(name = 'morrow'): Promise<WorkspaceReposito
 }
 
 class IndexedDbRepository implements WorkspaceRepository {
+  readonly supportsReciprocalRowBatchRecovery = true;
   constructor(private readonly db: IDBPDatabase<MorrowDB>) {}
 
   async load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>> {
@@ -228,6 +303,38 @@ class IndexedDbRepository implements WorkspaceRepository {
       cursor = await cursor.continue();
     }
     return metas;
+  }
+
+  async listRegularVaultFiles(ids: readonly FileId[]): Promise<readonly FileId[]> {
+    const tx = this.db.transaction('files', 'readonly');
+    const found = await Promise.all(ids.map(async (id) => (await tx.store.getKey(id)) === id ? id : null));
+    await tx.done;
+    return found.filter((id): id is FileId => id !== null);
+  }
+
+  async readMeta(name: string): Promise<string | null> {
+    const tx = this.db.transaction('meta', 'readonly');
+    const value = await tx.store.get(name);
+    await tx.done;
+    return typeof value === 'string' ? value : null;
+  }
+
+  async writeMeta(name: string, text: string, expect?: string | null): Promise<void> {
+    const tx = this.db.transaction('meta', 'readwrite');
+    const store = tx.store;
+    const current = await store.get(name);
+    const currentText = current === undefined ? null : typeof current === 'string' ? current : null;
+    if (expect !== undefined && currentText !== expect) {
+      tx.abort();
+      try {
+        await tx.done;
+      } catch {
+        // The aborted transaction is the compare-and-swap failure result.
+      }
+      throw new Error('The recovery metadata changed before it could be updated.');
+    }
+    await store.put(text, name);
+    await tx.done;
   }
 
   async deleteFiles(ids: FileId[]): Promise<void> {

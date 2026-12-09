@@ -10,6 +10,7 @@ import { displayTitle } from '../../../core/model';
 import { parseFormula } from '../../../core/legacyFormula';
 import type { Expr } from '../../../core/legacyFormula';
 import { isEffectivelyTrashed } from '../../../core/tree';
+import type { NamedFormulaReference } from '../../../core/namedReferenceNetwork';
 
 // Keep the official 2.3 help text intact. Legacy functions are offered as suggestions too, so
 // existing pilot expressions can be edited without changing their grammar.
@@ -26,6 +27,17 @@ export const FORMULA_EXAMPLES = [
   'dateBetween(prop("Due"), today(), "days")',
   'concat(prop("Name"), " · ", prop("Status"))',
 ];
+const RESERVED_FORMULA_IDENTIFIERS = new Set([
+  'true',
+  'false',
+  'null',
+  'blank',
+  'and',
+  'or',
+  'not',
+  'thisrow',
+  'currentvalue',
+]);
 
 export type FormulaSuggestionKind = 'function' | 'database' | 'property' | 'context';
 
@@ -44,7 +56,7 @@ export interface FormulaSuggestion {
 export interface FormulaDecoration {
   start: number;
   end: number;
-  kind: 'database' | 'relation' | 'property' | 'ambiguous' | 'function' | 'context';
+  kind: 'database' | 'relation' | 'property' | 'control' | 'result' | 'ambiguous' | 'function' | 'context';
 }
 
 export interface FormulaDiagnosticMessages {
@@ -73,6 +85,7 @@ export function presentFormulaDiagnostic(
 }
 
 export function formulaIdentifier(name: string): string {
+  if (RESERVED_FORMULA_IDENTIFIERS.has(name.toLocaleLowerCase())) return 'ref_' + name;
   if (
     /^[\p{L}_][\p{L}\p{N}_]*$/u.test(name) &&
     !['true', 'false', 'null', 'and', 'or', 'not'].includes(name.toLocaleLowerCase())
@@ -105,6 +118,127 @@ export function adjustFormulaBindings(
       return [];
     })
     .filter((binding) => next.slice(binding.start, binding.end) === binding.source);
+}
+
+export function formulaBindingForNamedReference(
+  reference: Pick<NamedFormulaReference, 'pageId' | 'kind' | 'id'>,
+  span: { start: number; source: string },
+): FormulaReferenceBinding {
+  const common = {
+    start: span.start,
+    end: span.start + span.source.length,
+    source: span.source,
+  };
+  if (reference.kind === 'control')
+    return { ...common, kind: 'control', pageId: reference.pageId, controlId: reference.id };
+  if (reference.kind === 'result')
+    return { ...common, kind: 'result', pageId: reference.pageId, resultId: reference.id };
+  if (reference.kind === 'database')
+    return { ...common, kind: 'database', databaseId: reference.id };
+  return { ...common, kind: 'property', databaseId: reference.pageId, propertyId: reference.id };
+}
+
+export interface NamedFormulaReferenceChoice extends NamedFormulaReference {
+  key: string;
+  formulaName: string;
+  label: string;
+}
+
+export function insertNamedFormulaReference(
+  source: string,
+  bindings: FormulaReferenceBinding[],
+  reference: NamedFormulaReferenceChoice,
+  selection: { start: number; end: number },
+): { source: string; bindings: FormulaReferenceBinding[]; caret: number } {
+  const start = Math.max(0, Math.min(source.length, selection.start));
+  const end = Math.max(start, Math.min(source.length, selection.end));
+  const databaseIdentifier =
+    reference.kind === 'property' ? formulaIdentifier(reference.databaseName ?? reference.pageId) : '';
+  const propertyIdentifier = reference.kind === 'property' ? formulaIdentifier(reference.name) : '';
+  const identifier =
+    reference.kind === 'property'
+      ? databaseIdentifier + '.' + propertyIdentifier
+      : formulaIdentifier(reference.formulaName);
+  const before = source.slice(0, start);
+  const after = source.slice(end);
+  const wordCharacter = /[\p{L}\p{N}_`]/u;
+  const prefixSpace = before && !/\s$/u.test(before) && wordCharacter.test(before.at(-1)!) ? ' ' : '';
+  const suffixSpace = after && !/^\s/u.test(after) && wordCharacter.test(after[0]!) ? ' ' : '';
+  const insertedStart = before.length + prefixSpace.length;
+  const nextSource = `${before}${prefixSpace}${identifier}${suffixSpace}${after}`;
+  const bindingsOutsideSelection = bindings.filter(
+    (binding) => binding.start >= end || binding.end <= start,
+  );
+  const nextBindings = adjustFormulaBindings(source, nextSource, bindingsOutsideSelection).filter(
+    (binding) => !(binding.start === insertedStart && binding.end === insertedStart + identifier.length),
+  );
+  if (reference.kind === 'property') {
+    nextBindings.push(
+      {
+        start: insertedStart,
+        end: insertedStart + databaseIdentifier.length,
+        source: databaseIdentifier,
+        kind: 'database',
+        databaseId: reference.pageId,
+      },
+      formulaBindingForNamedReference(reference, {
+        start: insertedStart + databaseIdentifier.length + 1,
+        source: propertyIdentifier,
+      }),
+    );
+  } else {
+    nextBindings.push(formulaBindingForNamedReference(reference, { start: insertedStart, source: identifier }));
+  }
+  return { source: nextSource, bindings: nextBindings, caret: insertedStart + identifier.length };
+}
+
+export function namedFormulaReferenceChoices(
+  references: NamedFormulaReference[],
+  pageTitles: Readonly<Record<string, string>>,
+  labels: {
+    control: (name: string) => string;
+    result: (name: string) => string;
+    database: (name: string) => string;
+    property: (name: string) => string;
+    unnamed: string;
+  },
+): NamedFormulaReferenceChoice[] {
+  const pagesByTitle = new Map<string, Set<string>>();
+  const objectNameCounts = new Map<string, number>();
+  for (const reference of references) {
+    const title = pageTitles[reference.pageId] ?? reference.pageId;
+    const key = title.toLocaleLowerCase();
+    const pages = pagesByTitle.get(key) ?? new Set<string>();
+    pages.add(reference.pageId);
+    pagesByTitle.set(key, pages);
+
+    const objectNameKey = `${reference.pageId}\u0000${reference.kind}\u0000${reference.name.trim().toLocaleLowerCase()}`;
+    objectNameCounts.set(objectNameKey, (objectNameCounts.get(objectNameKey) ?? 0) + 1);
+  }
+  return references.map((reference) => {
+    const pageTitle = pageTitles[reference.pageId] ?? reference.pageId;
+    const origin =
+      pagesByTitle.get(pageTitle.toLocaleLowerCase())?.size === 1
+        ? pageTitle
+        : `${pageTitle} · ${reference.pageId}`;
+    const formulaName = reference.name.trim() || labels.unnamed;
+    const typeLabel =
+      reference.kind === 'control'
+        ? labels.control(formulaName)
+        : reference.kind === 'result'
+          ? labels.result(formulaName)
+          : reference.kind === 'database'
+            ? labels.database(formulaName)
+            : labels.property(formulaName);
+    const objectNameKey = `${reference.pageId}\u0000${reference.kind}\u0000${reference.name.trim().toLocaleLowerCase()}`;
+    const duplicateObjectName = objectNameCounts.get(objectNameKey)! > 1;
+    return {
+      ...reference,
+      key: `${reference.pageId}:${reference.kind}:${reference.id}`,
+      formulaName,
+      label: `${origin} / ${typeLabel}${duplicateObjectName ? ` · ${reference.id}` : ''}`,
+    };
+  });
 }
 
 function choiceLabel(name: string, id: string, names: Array<{ name: string }>): string {
@@ -298,6 +432,16 @@ function databaseForIdentifier(
       ? propertyValueSource({ databaseId: binding.databaseId, kind: 'row' }, property, state)
       : scalarSource();
   }
+  if (binding?.kind === 'control') {
+    const control = state.pages[binding.pageId]?.controls?.find((item) => item.id === binding.controlId);
+    const targetId = control?.type === 'relation' ? control.relation?.targetDatabaseId : null;
+    if (targetId && state.pages[targetId]?.database)
+      return { databaseId: targetId, kind: control?.relation?.multiple ? 'rows' : 'row' };
+    if (control?.type === 'multiSelect') return listSource('text');
+    if (control?.type === 'dateRange') return listSource('date');
+    return scalarSource();
+  }
+  if (binding?.kind === 'result' || binding?.kind === 'ambiguous') return scalarSource();
   if (binding) return scalarSource();
   if (folded === 'thisrow' || folded === 'currentvalue') return { databaseId: ownerDatabaseId, kind: 'row' };
 
@@ -635,6 +779,10 @@ export function formulaDecorations(
               )?.type === 'relation'
               ? 'relation'
               : 'property'
+            : binding.kind === 'control'
+              ? 'control'
+              : binding.kind === 'result'
+                ? 'result'
             : 'ambiguous',
     }));
   const knownFunctions = new Set(
@@ -673,6 +821,8 @@ export function formulaDecorations(
   }
   const priority: Record<FormulaDecoration['kind'], number> = {
     ambiguous: 7,
+    control: 6,
+    result: 6,
     relation: 5,
     property: 5,
     database: 4,

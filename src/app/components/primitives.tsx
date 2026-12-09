@@ -55,9 +55,9 @@ export function Dialog({
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const element = ref.current;
-    const focusable = element?.querySelector<HTMLElement>(
-      '[data-autofocus], input, button:not(.dialog-close), [tabindex="0"]',
-    );
+    const focusable =
+      element?.querySelector<HTMLElement>('[data-autofocus]') ??
+      element?.querySelector<HTMLElement>('input, button:not(.dialog-close), [tabindex="0"]');
     (focusable ?? element)?.focus();
     const onKey = (event: KeyboardEvent) => {
       // a dialog open over this one, a question asked from settings, takes the keys first

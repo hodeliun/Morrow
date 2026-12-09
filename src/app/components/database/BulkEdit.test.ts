@@ -4,17 +4,44 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { PropDef } from '../../../core/model';
+import { MAX_SESSION_HISTORY_BYTES } from '../../../storage/historyBudget';
 import { MemoryVault } from '../../../storage/memoryVault';
 import { WorkspaceSession } from '../../../storage/session';
 import { VaultRepository } from '../../../storage/vaultRepository';
-import { clearPropertyHistory, setSession, stepProperties } from '../../workspace';
+import { undoRedo } from '../../editor/commits';
+import {
+  clearPropertyHistory,
+  propertyHistorySequence,
+  run,
+  setSession,
+  stepProperties,
+  useWorkspace,
+} from '../../workspace';
 import { resolveBulkValue, toggleRowSelection } from './BulkEdit';
 import { DatabaseView } from './DatabaseView';
+import { setValues, updateView } from './data';
 
 const makeProp = (partial: Partial<PropDef> & Pick<PropDef, 'id' | 'name' | 'type'>): PropDef => ({
   options: [],
   ...partial,
 });
+
+function DatabaseHarness({ databaseId }: { databaseId: string }) {
+  const state = useWorkspace();
+  const page = state.pages[databaseId];
+  return page ? createElement(DatabaseView, { page, editable: true }) : null;
+}
+
+async function openSession(vault = new MemoryVault()) {
+  let sequence = 0;
+  const opened = await WorkspaceSession.open(new VaultRepository(vault, () => `history${++sequence}`), {
+    delayMs: 0,
+  });
+  if (!opened.ok) throw new Error(opened.error);
+  setSession(opened.value);
+  clearPropertyHistory();
+  return opened.value;
+}
 
 describe('toggleRowSelection', () => {
   const rows = ['r1', 'r2', 'r3', 'r4', 'r5'];
@@ -267,8 +294,13 @@ describe('DatabaseView bulk selection and editing', () => {
     expect(session.getState().pages['row2']!.properties['status']).toBe('todo');
     expect(session.getState().pages['row3']!.properties['status']).toBe('done');
 
-    // Reverts both selected pages in one undo step
-    expect(stepProperties('undo')).toBe(true);
+    // Focus inside the official database table routes Undo to this database's property history.
+    const historyTarget = host.querySelector<HTMLButtonElement>('.database button');
+    expect(historyTarget).not.toBeNull();
+    await act(async () => {
+      historyTarget!.focus();
+      undoRedo('undo', historyTarget);
+    });
     expect(session.getState().pages['row1']!.properties['status']).toBe('todo');
     expect(session.getState().pages['row3']!.properties['status']).toBe('todo');
 
@@ -279,5 +311,342 @@ describe('DatabaseView bulk selection and editing', () => {
       selectAll!.click();
     });
     expect(host.querySelector('.db-bulk-bar')?.textContent).toContain('3 selected');
+
+    // The database retains ten page-property operations for this context.
+    for (let i = 0; i < 11; i++) {
+      const result = run({
+        type: 'page.setProperties',
+        id: 'row1',
+        values: { flag: i % 2 === 0 },
+        now: now + i + 1,
+      });
+      expect(result.ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+    }
+    for (let i = 0; i < 10; i++) {
+      expect(stepProperties('undo', { kind: 'database', databaseId: 'db1' })).toBe(true);
+      expect(await session.flush()).toBe(true);
+    }
+    expect(session.getState().pages['row1']!.properties['flag']).toBe(true);
+    expect(stepProperties('undo', { kind: 'database', databaseId: 'db1' })).toBe(false);
+
+    // An out-of-band mutation makes the next history step stale; repeated Undo must preserve it.
+    const staleMutation = run({
+      type: 'page.setProperties',
+      id: 'row1',
+      values: { flag: false },
+      now: now + 20,
+    });
+    expect(staleMutation.ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    const externalMutation = session.execute({
+      type: 'page.setProperties',
+      id: 'row1',
+      values: { flag: true },
+      now: now + 21,
+    });
+    expect(externalMutation.ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    const historyCount = session.historyBudget.entryCount;
+    expect(stepProperties('undo', { kind: 'database', databaseId: 'db1' })).toBe(true);
+    expect(session.getState().pages['row1']!.properties['flag']).toBe(true);
+    expect(session.historyBudget.entryCount).toBe(historyCount);
+    expect(stepProperties('undo', { kind: 'database', databaseId: 'db1' })).toBe(true);
+    expect(session.getState().pages['row1']!.properties['flag']).toBe(true);
+
+    expect(await session.close()).toBe(true);
+    expect(session.historyBudget.entryCount).toBe(0);
+  });
+
+  it('routes Undo from the focused official view to that view and preserves another view', async () => {
+    const session = await openSession();
+    try {
+      const seeded = session.executeAll([
+        {
+          type: 'page.create',
+          id: 'history-db',
+          parentId: null,
+          title: 'History',
+          kind: 'database',
+          now: 1,
+          database: {
+            properties: [{ id: 'number', name: 'Number', type: 'number', options: [] }],
+            views: ['view-a', 'view-b'].map((id) => ({
+              id,
+              name: id === 'view-a' ? 'View A' : 'View B',
+              type: 'table' as const,
+              filters: [],
+              sorts: [],
+              hidden: [],
+              groupBy: null,
+              dateProp: null,
+            })),
+          },
+        },
+        {
+          type: 'page.create',
+          id: 'history-row',
+          parentId: 'history-db',
+          title: 'Row',
+          now: 1,
+          properties: { number: 2 },
+        },
+      ]);
+      expect(seeded.ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      host = document.createElement('div');
+      document.body.appendChild(host);
+      root = createRoot(host);
+      await act(async () => {
+        root!.render(createElement(DatabaseHarness, { databaseId: 'history-db' }));
+      });
+
+      await act(async () =>
+        updateView('history-db', 'view-a', (view) => ({
+          ...view,
+          footerCalculations: { title: 'countAll' },
+        })),
+      );
+      expect(await session.flush()).toBe(true);
+      await act(async () =>
+        updateView('history-db', 'view-b', (view) => ({
+          ...view,
+          footerCalculations: { title: 'countAll' },
+        })),
+      );
+      expect(await session.flush()).toBe(true);
+
+      const viewATab = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((tab) =>
+        tab.textContent?.includes('View A'),
+      );
+      expect(viewATab).toBeDefined();
+      await act(async () => viewATab!.click());
+      expect(viewATab!.getAttribute('aria-selected')).toBe('true');
+      expect(
+        session
+          .getState()
+          .pages['history-db']!.database!.views.map((view) => [
+            view.id,
+            view.conditionalFormats?.length ?? 0,
+            view.footerCalculations?.title ?? null,
+          ]),
+      ).toEqual([
+        ['view-a', 0, 'countAll'],
+        ['view-b', 0, 'countAll'],
+      ]);
+
+      await act(async () => {
+        viewATab!.focus();
+        undoRedo('undo', viewATab!);
+      });
+      expect(
+        session
+          .getState()
+          .pages['history-db']!.database!.views.map((view) => [
+            view.id,
+            view.conditionalFormats?.length ?? 0,
+            view.footerCalculations?.title ?? null,
+          ]),
+      ).toEqual([
+        ['view-a', 0, null],
+        ['view-b', 0, 'countAll'],
+      ]);
+      expect(await session.flush()).toBe(true);
+
+      const externalDatabase = session.getState().pages['history-db']!.database!;
+      expect(
+        session.execute({
+          type: 'database.set',
+          id: 'history-db',
+          database: {
+            ...externalDatabase,
+            views: externalDatabase.views.map((view) =>
+              view.id === 'view-a' ? { ...view, footerCalculations: { title: 'countEmpty' as const } } : view,
+            ),
+          },
+          now: 3,
+        }).ok,
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+      await act(async () => {
+        undoRedo('redo', viewATab!);
+      });
+      expect(
+        session
+          .getState()
+          .pages['history-db']!.database!.views.map((view) => [
+            view.id,
+            view.footerCalculations?.title ?? null,
+          ]),
+      ).toEqual([
+        ['view-a', 'countEmpty'],
+        ['view-b', 'countAll'],
+      ]);
+      await act(async () => {
+        undoRedo('redo', viewATab!);
+      });
+      expect(
+        session
+          .getState()
+          .pages['history-db']!.database!.views.map((view) => [
+            view.id,
+            view.footerCalculations?.title ?? null,
+          ]),
+      ).toEqual([
+        ['view-a', 'countEmpty'],
+        ['view-b', 'countAll'],
+      ]);
+      expect(await session.close()).toBe(true);
+    } finally {
+      if (!session.isClosed) expect(await session.close()).toBe(true);
+    }
+  });
+
+  it('evicts the oldest committed step when a third 11 MiB page edit crosses the shared budget', async () => {
+    const session = await openSession();
+    try {
+      const ids = ['large-a', 'large-b', 'large-c'];
+      expect(
+        session.executeAll(
+          ids.map((id) => ({ type: 'page.create' as const, id, parentId: null, title: id, now: 1 })),
+        ).ok,
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      const payload = 'x'.repeat(11 * 1024 * 1024);
+      for (const id of ids) {
+        expect(
+          run({ type: 'page.setFields', id, properties: {}, extra: { probe: payload }, now: 2 }).ok,
+        ).toBe(true);
+        expect(await session.flush()).toBe(true);
+      }
+
+      expect(ids.map((pageId) => propertyHistorySequence('undo', { kind: 'page', pageId }))).toEqual([
+        null,
+        2,
+        3,
+      ]);
+      expect(session.historyBudget.usedBytes).toBeLessThanOrEqual(MAX_SESSION_HISTORY_BYTES);
+      expect(session.historyBudget.entryCount).toBe(2);
+    } finally {
+      expect(await session.close()).toBe(true);
+    }
+  });
+
+  it('keeps Pilot Data history behind an official bulk edit, undo, and redo in shared order', async () => {
+    const vault = new MemoryVault();
+    const session = await openSession(vault);
+    try {
+      const seeded = session.executeAll([
+        {
+          type: 'page.create',
+          id: 'history-data-db',
+          parentId: null,
+          title: 'Data history',
+          kind: 'database',
+          now: 1,
+          database: {
+            properties: [{ id: 'number', name: 'Number', type: 'number', options: [] }],
+            views: [
+              {
+                id: 'data-view',
+                name: 'Data view',
+                type: 'table',
+                filters: [],
+                sorts: [],
+                hidden: [],
+                groupBy: null,
+                dateProp: null,
+              },
+            ],
+          },
+        },
+        ...['data-row-a', 'data-row-b'].map((id) => ({
+          type: 'page.create' as const,
+          id,
+          parentId: 'history-data-db',
+          title: id,
+          now: 1,
+          properties: { number: 2 },
+        })),
+      ]);
+      expect(seeded.ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+
+      expect(
+        session.patchPilotDataCell({
+          databaseId: 'history-data-db',
+          rowId: 'data-row-a',
+          propertyId: 'number',
+          value: 3,
+          expectedRevision: session.pilotDataRevision('history-data-db'),
+        }).ok,
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect(session.pilotDataHistorySnapshot('history-data-db').canUndo).toBe(true);
+
+      expect(
+        setValues([
+          { rowId: 'data-row-a', propId: 'number', value: 4 },
+          { rowId: 'data-row-b', propId: 'number', value: 4 },
+        ]),
+      ).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect(stepProperties('undo', { kind: 'database', databaseId: 'history-data-db' })).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect([
+        session.getState().pages['data-row-a']!.properties.number,
+        session.getState().pages['data-row-b']!.properties.number,
+      ]).toEqual([3, 2]);
+
+      const undoData = session.pilotDataHistoryChange({
+        databaseId: 'history-data-db',
+        direction: 'undo',
+        expectedRevision: session.pilotDataRevision('history-data-db'),
+      });
+      expect(undoData.ok && undoData.status).toBe('staged');
+      expect(await session.flush()).toBe(true);
+      expect([
+        session.getState().pages['data-row-a']!.properties.number,
+        session.getState().pages['data-row-b']!.properties.number,
+      ]).toEqual([2, 2]);
+
+      const redoData = session.pilotDataHistoryChange({
+        databaseId: 'history-data-db',
+        direction: 'redo',
+        expectedRevision: session.pilotDataRevision('history-data-db'),
+      });
+      expect(redoData.ok && redoData.status).toBe('staged');
+      expect(await session.flush()).toBe(true);
+      expect([
+        session.getState().pages['data-row-a']!.properties.number,
+        session.getState().pages['data-row-b']!.properties.number,
+      ]).toEqual([3, 2]);
+
+      expect(stepProperties('redo', { kind: 'database', databaseId: 'history-data-db' })).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect([
+        session.getState().pages['data-row-a']!.properties.number,
+        session.getState().pages['data-row-b']!.properties.number,
+      ]).toEqual([4, 4]);
+      expect(await session.close()).toBe(true);
+
+      const reopened = await openSession(vault);
+      try {
+        expect(reopened.pilotDataHistorySnapshot('history-data-db')).toEqual({
+          canUndo: false,
+          canRedo: false,
+        });
+        expect([
+          reopened.getState().pages['data-row-a']!.properties.number,
+          reopened.getState().pages['data-row-b']!.properties.number,
+        ]).toEqual([4, 4]);
+      } finally {
+        expect(await reopened.close()).toBe(true);
+      }
+    } finally {
+      if (!session.isClosed) await session.close();
+    }
   });
 });

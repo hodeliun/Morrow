@@ -7,6 +7,8 @@ import { isValidNoteStyle, projectNoteStyle } from '../../core/noteStyle';
 import type { NoteStyle } from '../../core/noteStyle';
 import { ATTACHMENT_LAYOUTS } from '../../core/vault/paths';
 import type { AttachmentLayout } from '../../core/vault/paths';
+import { normalizeFileOpenPreferences } from './fileOpening';
+import type { FileOpenPreference } from './fileOpening';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type WritingFont = 'serif' | 'sans' | 'mono';
@@ -125,6 +127,8 @@ export interface Preferences {
   pageWidths: Record<string, PageWidth>;
   // a profile style copied onto ordinary pages when they are created
   defaultNoteStyle?: NoteStyle;
+  // captured by new notes; existing pages keep their saved or legacy background choice
+  defaultCalculatedResultBackground: boolean;
   // pages that leave out the On this page list of headings
   hiddenOutlines: string[];
   // whether long pages show their outline beside them unless turned off for one, off shows it only on the
@@ -143,6 +147,9 @@ export interface Preferences {
   // where new pictures and files go: beside the note they were added to, in a folder of the note's own, or in
   // the vault's one attachments folder
   attachmentFolder: AttachmentLayout;
+  // how files open on this device, keyed by their lower-case extension. This lives in the local profile,
+  // never in a vault.
+  fileOpenPreferences: Record<string, FileOpenPreference>;
   // reminders set on dates in pages, shown by this computer when they are due
   reminders: Reminder[];
   // how much of a split tab the first side takes
@@ -229,6 +236,7 @@ const defaults: Preferences = {
   palette: 'default',
   font: 'sans',
   width: 'comfortable',
+  defaultCalculatedResultBackground: true,
   sidebarOpen: true,
   sidebarPeek: false,
   readingMode: false,
@@ -251,6 +259,7 @@ const defaults: Preferences = {
   databaseLimit: 100,
   trashDays: 0,
   attachmentFolder: 'beside',
+  fileOpenPreferences: {},
   reminders: [],
   splitShare: 0.5,
   startPage: 'today',
@@ -370,6 +379,7 @@ function read(): Preferences {
       palette: PALETTES.find((palette) => palette === parsed.palette) ?? 'default',
       font: ['serif', 'sans', 'mono'].includes(parsed.font as string) ? parsed.font! : defaults.font,
       width: PAGE_WIDTHS.find((width) => width === parsed.width) ?? 'comfortable',
+      defaultCalculatedResultBackground: parsed.defaultCalculatedResultBackground !== false,
       sidebarOpen: parsed.sidebarOpen !== false,
       sidebarPeek: parsed.sidebarPeek === true,
       readingMode: parsed.readingMode === true,
@@ -407,6 +417,7 @@ function read(): Preferences {
         : [],
       trashDays: ([30, 60, 90] as const).find((days) => days === parsed.trashDays) ?? 0,
       attachmentFolder: ATTACHMENT_LAYOUTS.find((layout) => layout === parsed.attachmentFolder) ?? 'beside',
+      fileOpenPreferences: normalizeFileOpenPreferences(parsed.fileOpenPreferences),
       outlines: parsed.outlines !== false,
       shownOutlines: Array.isArray(parsed.shownOutlines)
         ? parsed.shownOutlines.filter((id): id is string => typeof id === 'string').slice(0, 2000)
@@ -551,11 +562,15 @@ export function getPreferences(): Preferences {
 
 export function setPreferences(patch: Partial<Preferences>): void {
   const normalized = { ...patch };
+  if ('fileOpenPreferences' in patch)
+    normalized.fileOpenPreferences = normalizeFileOpenPreferences(patch.fileOpenPreferences);
   if ('defaultNoteStyle' in patch) {
     normalized.defaultNoteStyle = isValidNoteStyle(patch.defaultNoteStyle)
       ? projectNoteStyle(patch.defaultNoteStyle) ?? undefined
       : undefined;
   }
+  if ('defaultCalculatedResultBackground' in patch)
+    normalized.defaultCalculatedResultBackground = patch.defaultCalculatedResultBackground !== false;
   current = { ...current, ...normalized };
   if ('mcpEnabled' in patch && desktop?.mcp?.setEnabled) {
     void desktop.mcp.setEnabled(Boolean(patch.mcpEnabled));

@@ -27,6 +27,7 @@ function page(databaseId: string, properties: PageMeta['properties'] = {}): Page
     extra: {},
     database: null,
     cover: null,
+    coverPosition: 50,
     tags: [],
     encrypted: false,
   };

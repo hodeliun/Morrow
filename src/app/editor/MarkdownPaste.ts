@@ -2,7 +2,9 @@ import { Extension } from '@tiptap/core';
 import { Fragment, Slice } from '@tiptap/pm/model';
 import type { Node as PMNode, Schema } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { handleNamedControlPasteBeforeBlocks } from './NamedControl';
 import { markdownToDoc } from '../../core/markdown/parse';
+import { literalizeNamedControls } from '../../core/doc';
 import type { PageId } from '../../core/model';
 
 const MARKDOWN_HINTS = [
@@ -19,6 +21,8 @@ const MARKDOWN_HINTS = [
 export function looksLikeMarkdown(text: string): boolean {
   return MARKDOWN_HINTS.some((pattern) => pattern.test(text));
 }
+
+export const markdownPastePluginKey = new PluginKey('markdownPaste');
 
 // a checkbox written as text, the way notion copies its to-do items: [ ] or [x], or [] for an empty one
 const TASK_PREFIX = /^\[([ \u00a0xX]?)\]\s*/;
@@ -65,7 +69,7 @@ export const MarkdownPaste = Extension.create<{ resolvePage: (title: string) => 
     const options = this.options;
     return [
       new Plugin({
-        key: new PluginKey('markdownPaste'),
+        key: markdownPastePluginKey,
         props: {
           transformPasted(slice) {
             const content = realChecklists(editor.schema, slice.content);
@@ -77,7 +81,7 @@ export const MarkdownPaste = Extension.create<{ resolvePage: (title: string) => 
             const text = data.getData('text/plain');
             if (!text || !looksLikeMarkdown(text)) return false;
             if (view.state.selection.$from.parent.type.name === 'codeBlock') return false;
-            const doc = markdownToDoc(text, { resolvePage: options.resolvePage });
+            const doc = literalizeNamedControls(markdownToDoc(text, { resolvePage: options.resolvePage }));
             return editor.commands.insertContent(doc.content ?? []);
           },
         },
@@ -130,6 +134,7 @@ export const PasteOnEmptyLine = Extension.create({
         key: new PluginKey('pasteOnEmptyLine'),
         props: {
           handlePaste: (view, _event, slice) => {
+            if (handleNamedControlPasteBeforeBlocks(view, slice)) return true;
             const { $from, empty } = view.state.selection;
             if (!empty || $from.parent.type.name !== 'paragraph' || $from.parent.content.size > 0)
               return false;

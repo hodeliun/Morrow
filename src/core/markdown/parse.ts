@@ -1,26 +1,49 @@
 import { formatRepeat, parseRepeat, REPEAT_MARK } from '../repeat';
 import MarkdownIt from 'markdown-it';
 import type { StateBlock, StateInline, Token } from 'markdown-it';
-import { BACKGROUND_HEX, calloutTone, COLORS, emptyDoc, nearestColor, TEXT_HEX } from '../model';
+import {
+  BACKGROUND_HEX,
+  calloutTone,
+  COLORS,
+  emptyDoc,
+  nearestColor,
+  TEXT_HEX,
+  validEditorColor,
+  validHexColor,
+} from '../model';
+import type { ColorName, EditorColorValue } from '../model';
 import type { DocMark, DocNode, PageId } from '../model';
 import { inlineText } from '../doc';
 import { decodePolarisDadosViewMarker } from '../polarisDadosView';
+import { imageWidthPercent } from '../imageSizing';
 import { scanMarkdownDestination } from './markdownLinkDestination';
+import { parseLegacyImageMarker } from './imageMarker';
 import {
   ALIGN_PATTERN,
+  IMAGE_WIDTH_PATTERN,
   BOOKMARK_PATTERN,
   MENTION_TITLE,
   BACKGROUND_PATTERN,
+  BACKGROUND_HEX_PATTERN,
   EMBED_TITLE_COMMENT,
   PREVIEW_COMMENT,
-  calloutIcon,
+  parseCalloutIconMetadata,
   LETTERS_COMMENT,
   HEADER_COLUMN,
   imageWidth,
-  toggleLevel,
 } from './serialize';
 import { COLUMN_WIDTHS_PATTERN } from './serialize';
 import { parseColumnLayoutTag } from '../columnWidths';
+import { inlineFormulaMarkerFromHtml } from '../inlineFormula';
+import { parseBlockBackgroundMarker, parseHexHeadingBackgroundMarker } from './blockBackground';
+import { parseEmptyPlaceholderInline } from './emptyParagraphMarkers';
+import {
+  classifyDetailsHtmlBlock,
+  inspectToggleMarkup,
+  isSupportedDetailsTag,
+  readToggleSummaryHeader,
+} from './toggleSummary';
+import { parseToggleBoundaryMarker } from './toggleBoundary';
 
 export interface ParseOptions {
   // resolves a [[wiki link]] target, a title or a path inside the vault, to a page id
@@ -99,12 +122,53 @@ md.inline.ruler.at(
   { alt: linkRuleDefinition.alt },
 );
 
+const imageRuleDefinition = md.inline.ruler.__rules__.find((rule) => rule.name === 'image');
+const markdownImageRule = imageRuleDefinition?.fn as
+  ((state: StateInline, silent: boolean) => boolean) | undefined;
+if (!imageRuleDefinition || !markdownImageRule) throw new Error('markdown-it image rule is unavailable');
+md.inline.ruler.at(
+  'image',
+  (state, silent) => {
+    const imageStart = state.pos;
+    const labelEnd =
+      state.src.charCodeAt(imageStart) === 0x21
+        ? state.md.helpers.parseLinkLabel(state, imageStart + 1, true)
+        : -1;
+    const tokenStart = state.tokens.length;
+    const matched = markdownImageRule(state, silent);
+    if (matched && !silent && labelEnd >= 0 && state.src.charCodeAt(labelEnd + 1) === 0x28) {
+      const imageToken = state.tokens.slice(tokenStart).find((token) => token.type === 'image');
+      if (imageToken) {
+        const meta: Record<string, unknown> = {
+          ...(imageToken.meta ?? {}),
+          morrowMarkdownHrefScanned: true,
+        };
+        const destination = scanMarkdownDestination(state.src, labelEnd + 1, 16_384);
+        if (destination && destination.close === state.pos - 1) {
+          meta.markdownHref = state.src.slice(destination.start, destination.end);
+          meta.morrowMarkdownHrefRange = { start: destination.start, end: destination.end };
+        }
+        imageToken.meta = meta;
+      }
+    }
+    return matched;
+  },
+  { alt: imageRuleDefinition.alt },
+);
+
 const MAX_INPUT = 5_000_000;
 // a checkbox is [ ] or [x], and notion's exports also write an empty box as [] or with a non-breaking space
 const TASK_PREFIX = /^\[([ \u00a0xX]?)\](?:\s+|$)/;
 // obsidian callouts and github alerts: > [!type]+ optional title
 const CALLOUT = /^\[!([A-Za-z][\w-]{0,30})(?:\|([^\]\n]{0,80}))?\]([+-]?)[ \t]*/;
 const WIKI = /^(!?)\[\[([^[\]\n]{0,400}?)\]\]/;
+
+function markdownColor(hex: string, palette: Record<ColorName, string>): EditorColorValue | null {
+  const custom = validHexColor(hex);
+  if (!custom) return nearestColor(hex, palette);
+  const preset = Object.entries(palette).find(([, value]) => value.toLowerCase() === custom)?.[0];
+  return preset ? (preset as ColorName) : custom;
+}
 
 interface TableCellSourceMap {
   normalizedStart: number;
@@ -375,6 +439,34 @@ function emptyLine(paragraph: DocNode): void {
   if (paragraph.content?.length === 1 && paragraph.content[0]!.type === 'hardBreak') paragraph.content = [];
 }
 
+function takeTrailingInlineComment(
+  children: Token[],
+  matches: (value: string) => string | null,
+): string | null {
+  const trailingHardBreak = children.at(-1)?.type === 'hardbreak' ? children.at(-1)! : null;
+  let end = children.length - (trailingHardBreak ? 1 : 0);
+  while (end > 0 && children[end - 1]?.type === 'text' && !children[end - 1]!.content.trim()) end--;
+  const commentIndex = end - 1;
+  const comment = children[commentIndex];
+  if (comment?.type !== 'html_inline') return null;
+  const value = matches(comment.content.trim());
+  if (!value) return null;
+  if (trailingHardBreak) children.pop();
+  children.splice(commentIndex);
+  if (trailingHardBreak) children.push(trailingHardBreak);
+  const before = children[commentIndex - 1];
+  if (before?.type === 'text') before.content = before.content.replace(/\s+$/, '');
+  return value;
+}
+
+function removeEmptyPlaceholderComments(children: Token[], commentIndexes: number[]): void {
+  const comments = new Set(commentIndexes);
+  const kept = children.filter(
+    (child, index) => !comments.has(index) && (child.type !== 'text' || child.content.trim().length > 0),
+  );
+  children.splice(0, children.length, ...kept);
+}
+
 function takeBlockId(paragraph: DocNode): void {
   const last = paragraph.content?.[paragraph.content.length - 1];
   if (paragraph.type !== 'paragraph' || last?.type !== 'text' || !last.text) return;
@@ -476,8 +568,8 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         close();
         break;
       case 'paragraph_close':
-        emptyLine(top());
         takeBlockId(top());
+        emptyLine(top());
         close();
         break;
       case 'heading_close':
@@ -491,22 +583,55 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         break;
       case 'inline': {
         const cell = stack[stack.length - 2];
-        // a list item with a background of its own ends its first line with the comment for it
-        if (cell?.type === 'listItem' && (cell.content ?? []).length === 1) {
-          const children = token.children ?? [];
-          const last = children[children.length - 1];
-          const color =
-            last?.type === 'html_inline' ? BACKGROUND_PATTERN.exec(last.content.trim())?.[1] : null;
-          if (color && (COLORS as readonly string[]).includes(color)) {
-            cell.attrs = { ...cell.attrs, backgroundColor: color };
-            children.pop();
-            const before = children[children.length - 1];
-            if (before?.type === 'text') before.content = before.content.replace(/\s+$/, '');
+        const children = token.children ?? [];
+        const listParagraph = cell?.type === 'listItem' && top().type === 'paragraph';
+        const listParagraphIsFirst = listParagraph && cell.content?.[0] === top();
+        const emptyPlaceholder = parseEmptyPlaceholderInline(children, {
+          allowOfficialBackground: !listParagraph || listParagraphIsFirst,
+        });
+        // List item and paragraph backgrounds have different marker owners. The item marker is
+        // confined to its first direct paragraph; a morrow marker always belongs to that paragraph.
+        if (listParagraph) {
+          const paragraph = top();
+          if (emptyPlaceholder) {
+            if (listParagraphIsFirst && emptyPlaceholder.officialBackground) {
+              cell.attrs = { ...cell.attrs, backgroundColor: emptyPlaceholder.officialBackground };
+            }
+            if (emptyPlaceholder.paragraphBackground) {
+              paragraph.attrs = { ...paragraph.attrs, backgroundColor: emptyPlaceholder.paragraphBackground };
+            }
+            if (emptyPlaceholder.align) paragraph.attrs = { ...paragraph.attrs, align: emptyPlaceholder.align };
+            if (emptyPlaceholder.embedTitle === false) paragraph.attrs = { ...paragraph.attrs, embedTitle: false };
+            removeEmptyPlaceholderComments(children, emptyPlaceholder.commentIndexes);
+          } else {
+            if (listParagraphIsFirst) {
+              const itemColor = takeTrailingInlineComment(children, (comment) => {
+                const named = BACKGROUND_PATTERN.exec(comment)?.[1];
+                if (named && (COLORS as readonly string[]).includes(named)) return named;
+                const hex = BACKGROUND_HEX_PATTERN.exec(comment)?.[1];
+                return validEditorColor(hex);
+              });
+              if (itemColor) cell.attrs = { ...cell.attrs, backgroundColor: itemColor };
+            }
+
+            const paragraphColor = takeTrailingInlineComment(children, parseBlockBackgroundMarker);
+            if (paragraphColor) paragraph.attrs = { ...paragraph.attrs, backgroundColor: paragraphColor };
           }
+        } else if (top().type === 'paragraph' && emptyPlaceholder) {
+          const paragraph = top();
+          if (emptyPlaceholder.officialBackground) {
+            paragraph.attrs = { ...paragraph.attrs, backgroundColor: emptyPlaceholder.officialBackground };
+          }
+          if (emptyPlaceholder.paragraphBackground) {
+            paragraph.attrs = { ...paragraph.attrs, backgroundColor: emptyPlaceholder.paragraphBackground };
+          }
+          if (emptyPlaceholder.align) paragraph.attrs = { ...paragraph.attrs, align: emptyPlaceholder.align };
+          if (emptyPlaceholder.embedTitle === false) paragraph.attrs = { ...paragraph.attrs, embedTitle: false };
+          removeEmptyPlaceholderComments(children, emptyPlaceholder.commentIndexes);
         }
         if (cell && (cell.type === 'tableCell' || cell.type === 'tableHeader'))
-          cellInline(token.children ?? [], options, cell, top());
-        else (top().content ??= []).push(...inlineNodes(token.children ?? [], options));
+          cellInline(children, options, cell, top());
+        else (top().content ??= []).push(...inlineNodes(children, options));
         break;
       }
       case 'fence':
@@ -527,6 +652,13 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
         push({ type: 'horizontalRule' });
         break;
       case 'html_block':
+        {
+          const toggleHeadingNote = parseToggleHeadingNotes(token.content);
+          if (toggleHeadingNote) {
+            note(toggleHeadingNote);
+            break;
+          }
+        }
         if (token.content.trim() === HEADER_COLUMN) {
           headerColumn = true;
           break;
@@ -544,9 +676,27 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
             note({ backgroundColor: color });
             break;
           }
+          {
+            const color = parseBlockBackgroundMarker(token.content.trim());
+            if (color) {
+              note({ backgroundColor: color });
+              break;
+            }
+          }
           const side = ALIGN_PATTERN.exec(token.content.trim())?.[1];
           if (side) {
             note({ align: side });
+            break;
+          }
+          const imagePercent = IMAGE_WIDTH_PATTERN.exec(token.content.trim())?.[1];
+          const widthPercent = imagePercent === undefined ? null : imageWidthPercent(Number(imagePercent));
+          if (widthPercent !== null) {
+            note({ widthPercent });
+            break;
+          }
+          const imageMarker = parseLegacyImageMarker(token.content.trim());
+          if (imageMarker) {
+            note({ ...imageMarker });
             break;
           }
           const bookmark = BOOKMARK_PATTERN.exec(token.content.trim());
@@ -591,6 +741,31 @@ export function markdownToDoc(source: string, options: ParseOptions = {}): DocNo
 
   const doc = normalize(bookmarks(root));
   return (doc.content ?? []).length > 0 ? doc : emptyDoc();
+}
+
+function parseToggleHeadingNotes(source: string): Record<string, unknown> | null {
+  const lines = source.trim().split(/\r?\n/).map((line) => line.trim());
+  if (lines.length === 0 || !lines.some((line) => parseToggleBoundaryMarker(line))) return null;
+
+  const attrs: Record<string, unknown> = {};
+  let sawBoundary = false;
+  for (const line of lines) {
+    const color = parseHexHeadingBackgroundMarker(line);
+    if (color) {
+      if (typeof attrs.backgroundColor === 'string') return null;
+      attrs.backgroundColor = color;
+      continue;
+    }
+    const boundary = parseToggleBoundaryMarker(line);
+    if (boundary) {
+      if (sawBoundary) return null;
+      attrs.toggleBoundary = boundary;
+      sawBoundary = true;
+      continue;
+    }
+    return null;
+  }
+  return sawBoundary ? attrs : null;
 }
 
 function hasInvalidViewListStart(stack: DocNode[]): boolean {
@@ -703,6 +878,13 @@ function bookmarks(node: DocNode): DocNode {
 
 function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
   const html = source.trim();
+  const directDetails = classifyDetailsHtmlBlock(html, false);
+  const insideDetailsContent = b.top().type === 'detailsContent';
+  const containsDetailsOpen = inspectToggleMarkup(html).detailsTags.some((tag) => !tag.selfClosing);
+  const detailsStructure =
+    directDetails.kind === 'open' || !insideDetailsContent || containsDetailsOpen
+      ? directDetails
+      : classifyDetailsHtmlBlock(html, true);
   // a website shown in the page, the way obsidian writes one
   const frame = /^<iframe\b([^>]*)>\s*<\/iframe>$/i.exec(html);
   const frameSrc = frame ? /\ssrc\s*=\s*["']([^"']+)["']/i.exec(frame[1]!)?.[1] : null;
@@ -756,37 +938,71 @@ function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
       return;
     }
   }
-  const details = /^<details[^>]*>/i.exec(html);
+  if (detailsStructure.kind === 'close') {
+    const prefix = html.slice(0, detailsStructure.close.start).trim();
+    if (prefix) b.push({ type: 'rawBlock', attrs: { text: prefix } });
+    if (b.top().type === 'detailsContent') {
+      b.close();
+      b.close();
+    } else {
+      b.push({ type: 'rawBlock', attrs: { text: html.slice(detailsStructure.close.start, detailsStructure.close.end) } });
+    }
+    const suffix = html.slice(detailsStructure.close.end).trim();
+    if (suffix) b.push({ type: 'rawBlock', attrs: { text: suffix } });
+    return;
+  }
+  const details = detailsStructure.kind === 'open' ? detailsStructure.tag : null;
   const aside = /^<aside[^>]*>/i.exec(html);
   if (details) {
-    const summary = /<summary[^>]*>([\s\S]*?)<\/summary>/i.exec(html);
-    const title = decodeEntities((summary?.[1] ?? '').replace(/<[^>]+>/g, '')).trim();
+    const inspection = inspectToggleMarkup(html);
+    const header = readToggleSummaryHeader(html);
+    if (
+      !isSupportedDetailsTag(details) ||
+      (inspection.summaryTags.length > 0 && !header) ||
+      (header && !header.supported)
+    ) {
+      b.push({ type: 'rawBlock', attrs: { text: source.replace(/\n+$/, '') } });
+      return;
+    }
+    const titleMarkup = header ? html.slice(header.titleStart, header.titleEnd) : '';
+    const richTitle = header ? parseToggleSummaryInline(titleMarkup, options) : null;
+    if (header && !richTitle) {
+      b.push({ type: 'rawBlock', attrs: { text: source.replace(/\n+$/, '') } });
+      return;
+    }
+    const title = decodeEntities(titleMarkup.replace(/<[^>]+>/g, '')).trim();
     // <summary><h2>…</h2></summary> is a toggle heading
-    const level = toggleLevel(Number(/^\s*<h([1-6])\b/i.exec(summary?.[1] ?? '')?.[1]));
+    const level = header?.level ?? null;
+    const backgroundColor = header?.backgroundColor ?? null;
     const body: DocNode = { type: 'detailsContent', content: [] };
     const node: DocNode = {
       type: 'details',
-      attrs: { open: /^<details\b[^>]*\sopen\b/i.test(details[0]) },
+      attrs: { open: details.attributes.some((attribute) => attribute.name === 'open') },
       content: [
         {
           type: 'detailsSummary',
-          ...(level ? { attrs: { level } } : {}),
-          content: summaryContent(title, options),
+          ...(level || backgroundColor
+            ? { attrs: { ...(level ? { level } : {}), ...(backgroundColor ? { backgroundColor } : {}) } }
+            : {}),
+          content: richTitle ?? summaryContent(title, options),
         },
         body,
       ],
     };
     b.push(node);
-    const after = html.slice(summary ? summary.index + summary[0].length : details[0].length);
-    const closed = /<\/details>\s*$/i.test(after);
-    const inner = after.replace(/<\/details>\s*$/i, '').trim();
+    const contentStart = header?.summaryClose.end ?? details.end;
+    const after = html.slice(contentStart);
+    const close = detailsStructure.kind === 'open' ? detailsStructure.close : null;
+    const relativeClose = close ? { start: close.start - contentStart, end: close.end - contentStart } : null;
+    const inner = (relativeClose ? after.slice(0, relativeClose.start) : after).trim();
     if (inner) body.content!.push(...(markdownToDoc(inner, options).content ?? []));
-    if (!closed) b.stack.push(node, body);
-  } else if (/^<\/details>/i.test(html)) {
-    if (b.top().type === 'detailsContent') {
-      b.close();
-      b.close();
+    if (!relativeClose) b.stack.push(node, body);
+    else {
+      const suffix = after.slice(relativeClose.end).trim();
+      if (suffix) b.push({ type: 'rawBlock', attrs: { text: suffix } });
     }
+  } else if (/^<\/details\b/i.test(html)) {
+    b.push({ type: 'rawBlock', attrs: { text: source.replace(/\n+$/, '') } });
   } else if (aside) {
     const closed = /<\/aside>\s*$/i.test(html);
     let inner = html
@@ -815,6 +1031,48 @@ function htmlBlock(source: string, options: ParseOptions, b: Builder): void {
 
 // a toggle's title is written as markdown, so links and bold in it come back as they were. it only holds
 // text, anything else in it, like a [[link]], is kept as its words
+/** Parses the Markdown inline forms that a detailsSummary can retain without flattening. */
+export function parseToggleSummaryInline(source: string, options: ParseOptions = {}): DocNode[] | null {
+  if (/[\r\n]/.test(source)) return null;
+  const token = md.parseInline(source, {})[0];
+  const children = token?.children ?? [];
+  if (
+    children.some(
+      (child) => child.type === 'hardbreak' || (child.type === 'html_inline' && !isSupportedSummaryHtml(child.content)),
+    )
+  ) {
+    return null;
+  }
+  const nodes = inlineNodes(children, options);
+  if (
+    nodes.some(
+      (node) =>
+        (node.type !== 'text' && node.type !== 'pageLink') ||
+        (node.type === 'pageLink' && node.attrs?.embed === true),
+    )
+  ) {
+    return null;
+  }
+  return nodes;
+}
+
+function isSupportedSummaryHtml(source: string): boolean {
+  const tag = source.trim().toLowerCase();
+  return (
+    tag === '<u>' ||
+    tag === '</u>' ||
+    tag === '<mark>' ||
+    tag === '</mark>' ||
+    /^<mark\s+style\s*=\s*(["'])\s*background(?:-color)?\s*:\s*#[\da-f]{3}(?:[\da-f]{3})?\s*;?\s*\1\s*>$/i.test(
+      tag,
+    ) ||
+    /^<span\s+style\s*=\s*(["'])\s*color\s*:\s*#[\da-f]{3}(?:[\da-f]{3})?\s*;?\s*\1\s*>$/i.test(
+      tag,
+    ) ||
+    tag === '</span>'
+  );
+}
+
 function summaryContent(title: string, options: ParseOptions): DocNode[] {
   if (!title) return [];
   const tokens = md.parseInline(title, {})[0]?.children ?? [];
@@ -845,7 +1103,7 @@ export function markdownToPage(
 }
 
 export interface MarkdownRetargetSpan {
-  kind: 'markdown' | 'wiki';
+  kind: 'image' | 'markdown' | 'wiki';
   start: number;
   end: number;
   raw: string;
@@ -941,14 +1199,22 @@ export function markdownRetargetSpans(source: string): MarkdownRetargetSpan[] {
               });
             }
           }
-        } else if (token.type === 'link_open' && meta?.morrowMarkdownHrefScanned === true) {
+        } else if (
+          (token.type === 'link_open' || token.type === 'image') &&
+          meta?.morrowMarkdownHrefScanned === true
+        ) {
           const range = sourceRange(meta.morrowMarkdownHrefRange);
           const href = typeof meta.markdownHref === 'string' ? meta.markdownHref : null;
           const mapped = range ? mapRange(range.start, range.end) : null;
           if (href !== null && mapped) {
             const raw = source.slice(mapped.start, mapped.end);
             if (sourceMatches(raw, href))
-              spans.push({ kind: 'markdown', start: mapped.start, end: mapped.end, raw });
+              spans.push({
+                kind: token.type === 'image' ? 'image' : 'markdown',
+                start: mapped.start,
+                end: mapped.end,
+                raw,
+              });
           }
         }
         if (token.children) visit(token.children);
@@ -1232,7 +1498,8 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
     null;
   let mention: { href: string; title: string } | null = null;
 
-  for (const token of tokens) {
+  for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
+    const token = tokens[tokenIndex]!;
     if (pageTarget && token.type !== 'link_close') {
       pageTarget.label += token.content;
       continue;
@@ -1240,6 +1507,45 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
     if (mention && token.type !== 'link_close') {
       mention.title += token.content;
       continue;
+    }
+    if (token.type === 'html_inline') {
+      const result = inlineFormulaMarkerFromHtml(token.content.trim());
+      if (result) {
+        let closing = tokenIndex + 1;
+        while (
+          closing < tokens.length &&
+          !(tokens[closing]!.type === 'html_inline' && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim()))
+        ) {
+          if (tokens[closing]!.type === 'html_inline' && /^<[^>]+>$/.test(tokens[closing]!.content.trim())) break;
+          closing++;
+        }
+        if (closing < tokens.length && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim())) {
+          out.push({
+            type: 'calculatedResult',
+            attrs: { ...result },
+            ...(marks.length ? { marks: [...marks] } : {}),
+          });
+          tokenIndex = closing;
+          continue;
+        }
+      }
+      const marker = /^<span\s+data-morrow-control=["']([A-Za-z0-9_-]{1,64})["']\s*>$/i.exec(token.content.trim());
+      if (marker) {
+        let closing = tokenIndex + 1;
+        while (
+          closing < tokens.length &&
+          !(tokens[closing]!.type === 'html_inline' && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim()))
+        ) {
+          if (tokens[closing]!.type === 'html_inline' && /^<[^>]+>$/.test(tokens[closing]!.content.trim())) break;
+          closing++;
+        }
+        if (closing < tokens.length && /^<\/span\s*>$/i.test(tokens[closing]!.content.trim())) {
+          const label = tokens.slice(tokenIndex + 1, closing).map((item) => item.content).join('').slice(0, 100);
+          out.push({ type: 'namedControl', attrs: { controlId: marker[1], label: label || 'Control' } });
+          tokenIndex = closing;
+          continue;
+        }
+      }
     }
     switch (token.type) {
       case 'text':
@@ -1326,8 +1632,8 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
         break;
       case 'image': {
         const src = String(token.attrGet('src') ?? '');
-        const { alt, width } = sizedAlt(token.content || String(token.attrGet('alt') ?? ''));
-        const sized = width ? { width } : {};
+        const { alt, width, widthPercent } = sizedAlt(token.content || String(token.attrGet('alt') ?? ''));
+        const sized = { ...(width ? { width } : {}), ...(widthPercent ? { widthPercent } : {}) };
         const file = options.resolveFile?.(src) ?? null;
         if (file?.image) out.push({ type: 'image', attrs: { fileId: file.fileId, alt, ...sized } });
         else if (file) add(alt || file.name, [{ type: 'link', attrs: { href: src, fileRef: file } }]);
@@ -1337,11 +1643,11 @@ function inlineNodes(tokens: Token[], options: ParseOptions): DocNode[] {
       case 'html_inline': {
         const tag = token.content.trim().toLowerCase();
         const styled =
-          /^<(span|mark)\s+style\s*=\s*["']\s*(color|background(?:-color)?)\s*:\s*(#[0-9a-f]{3,6})\s*;?\s*["']\s*>$/.exec(
+          /^<(span|mark)\s+style\s*=\s*["']\s*(color|background(?:-color)?)\s*:\s*(#[0-9a-f]{3}(?:[0-9a-f]{3})?)\s*;?\s*["']\s*>$/.exec(
             tag,
           );
         const color = styled
-          ? nearestColor(styled[3]!, styled[2] === 'color' ? TEXT_HEX : BACKGROUND_HEX)
+          ? markdownColor(styled[3]!, styled[2] === 'color' ? TEXT_HEX : BACKGROUND_HEX)
           : null;
         if (styled && color && styled[1] === 'span' && styled[2] === 'color')
           marks.push({ type: 'textColor', attrs: { color } });
@@ -1413,19 +1719,40 @@ export function markdownHrefPath(href: string): MarkdownHrefPath | null {
   };
 }
 
-// obsidian sizes a picture in its alt text: "a cat|300", "a cat|300x200", or just "300" in an embed
-function sizedAlt(text: string): { alt: string; width: number | null } {
+// Obsidian sizes a picture in its alt text with pixels. Morrow adds a percent form and keeps the pixel width
+// after it as a fallback for readers that only understand the official pixel format.
+function sizedAlt(text: string): { alt: string; width?: number; widthPercent?: number } {
+  const percentMatch = /^(?:(.*)\|)?(\d{1,3})%(?:\|(\d{2,4}))?$/.exec(text.trim());
+  const widthPercent = percentMatch ? imageWidthPercent(Number(percentMatch[2])) : null;
+  if (percentMatch && widthPercent !== null) {
+    const width = percentMatch[3] ? imageWidth(Number(percentMatch[3])) : null;
+    return {
+      alt: (percentMatch[1] ?? '').trim(),
+      ...(width ? { width } : {}),
+      widthPercent,
+    };
+  }
   const match = /^(?:(.*)\|)?(\d{2,4})(?:x\d{2,4})?$/.exec(text.trim());
   const width = match ? imageWidth(Number(match[2])) : null;
-  return width ? { alt: (match![1] ?? '').trim(), width } : { alt: text, width: null };
+  return width ? { alt: (match![1] ?? '').trim(), width } : { alt: text };
 }
 
 function wikiNode(link: WikiLink, markup: string, options: ParseOptions, marks: DocMark[]): DocNode[] {
   if (link.embed) {
     const file = link.target ? (options.resolveFile?.(link.target) ?? null) : null;
     if (file?.image) {
-      const { alt, width } = sizedAlt(link.alias ?? '');
-      return [{ type: 'image', attrs: { fileId: file.fileId, alt, ...(width ? { width } : {}) } }];
+      const { alt, width, widthPercent } = sizedAlt(link.alias ?? '');
+      return [
+        {
+          type: 'image',
+          attrs: {
+            fileId: file.fileId,
+            alt,
+            ...(width ? { width } : {}),
+            ...(widthPercent ? { widthPercent } : {}),
+          },
+        },
+      ];
     }
     if (file) {
       const fileMarks = [
@@ -1559,11 +1886,29 @@ function liftMedia(node: DocNode): DocNode[] {
   };
   // a picture set to one side keeps that side once it leaves its paragraph
   const align = node.attrs?.align;
+  const widthPercent = imageWidthPercent(node.attrs?.widthPercent);
+  const imageMetadata = {
+    ...(typeof node.attrs?.caption === 'string' ? { caption: node.attrs.caption } : {}),
+    ...(typeof node.attrs?.width === 'number' ? { width: node.attrs.width } : {}),
+    ...(node.attrs?.markerMetadata ? { markerMetadata: node.attrs.markerMetadata } : {}),
+  };
   for (const child of children) {
     const embed = fileRefOf(child);
     if (child.type === 'image') {
       flush();
-      out.push(align ? { ...child, attrs: { ...child.attrs, align } } : child);
+      out.push(
+        align || widthPercent !== null || Object.keys(imageMetadata).length > 0
+          ? {
+              ...child,
+              attrs: {
+                ...child.attrs,
+                ...(align ? { align } : {}),
+                ...(widthPercent !== null ? { widthPercent } : {}),
+                ...imageMetadata,
+              },
+            }
+          : child,
+      );
     } else if (embed?.embed) {
       flush();
       out.push(mediaBlock(embed));
@@ -1620,9 +1965,9 @@ function toCallout(quote: DocNode): DocNode {
   if (match[3]) attrs.fold = match[3];
   // morrow keeps a callout's icon as icon:🔥 in the metadata, anything else there is kept as it was
   const meta = (match[2] ?? '').split('|').filter((part) => part.trim());
-  const icon = meta.find((part) => part.startsWith('icon:'));
-  if (icon && calloutIcon(icon.slice(5))) attrs.icon = calloutIcon(icon.slice(5));
-  const others = meta.filter((part) => part !== icon);
+  const iconIndex = meta.findIndex((part) => parseCalloutIconMetadata(part) !== null);
+  if (iconIndex >= 0) attrs.icon = parseCalloutIconMetadata(meta[iconIndex]!);
+  const others = meta.filter((_part, index) => index !== iconIndex);
   if (others.length) attrs.meta = others.join('|');
   const content = body.length ? [{ ...first, content: body }, ...rest] : rest;
   return {
@@ -1641,7 +1986,7 @@ function splitTaskLists(node: DocNode): DocNode[] {
     const type = task ? 'taskList' : 'bulletList';
     const last = groups[groups.length - 1];
     if (last?.type === type) last.content!.push(task ?? item);
-    else groups.push({ type, content: [task ?? item] });
+    else groups.push({ type, ...(node.attrs ? { attrs: { ...node.attrs } } : {}), content: [task ?? item] });
   }
   return groups;
 }
@@ -1657,8 +2002,8 @@ function toTaskItem(item: DocNode): DocNode | null {
   return {
     type: 'taskItem',
     attrs: {
+      ...item.attrs,
       checked: /x/i.test(match[1]!),
-      ...(item.attrs?.backgroundColor ? { backgroundColor: item.attrs.backgroundColor } : {}),
     },
     content: [{ ...first, content: inline }, ...(item.content ?? []).slice(1)],
   };

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { legacyNoteStyle, resolveDefaultNoteStyle } from '../../core/noteStyle';
+import { legacyNoteStyle, resolveDefaultNoteStyle, resolveFormulaResultBackground } from '../../core/noteStyle';
 import type { NoteStyle, NoteStyleFont, NoteStyleWidth } from '../../core/noteStyle';
 import type { PageId } from '../../core/model';
 import type { NoteStyleFailureCode } from '../../storage/session';
@@ -14,6 +14,7 @@ const FAILURE_KEYS: Record<NoteStyleFailureCode, TranslationKey> = {
   'session-closed': 'noteStyle.errors.sessionClosed',
   'page-not-found': 'noteStyle.errors.pageNotFound',
   unsupported: 'noteStyle.errors.unsupported',
+  inaccessible: 'noteStyle.errors.unsupported',
   'read-only': 'noteStyle.errors.readOnly',
   trashed: 'noteStyle.errors.trashed',
   'stale-revision': 'noteStyle.errors.staleRevision',
@@ -31,9 +32,23 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
   const [snapshot] = useState(() => (pageId ? getSession().readNoteStyle(pageId) : null));
   const [resetDefault, setResetDefault] = useState(false);
   const [draft, setDraft] = useState<NoteStyle>(() => {
-    if (isDefault) return resolveDefaultNoteStyle(prefs.defaultNoteStyle, prefs.font, prefs.width);
-    if (snapshot?.ok && snapshot.value.style) return snapshot.value.style;
-    return legacyNoteStyle(prefs.font, pageId ? prefs.pageWidths[pageId] ?? prefs.width : prefs.width);
+    if (isDefault)
+      return {
+        ...resolveDefaultNoteStyle(prefs.defaultNoteStyle, prefs.font, prefs.width),
+        formulaResultBackground: prefs.defaultCalculatedResultBackground,
+      };
+    if (snapshot?.ok && snapshot.value.style)
+      return {
+        ...snapshot.value.style,
+        formulaResultBackground: resolveFormulaResultBackground(
+          snapshot.value.style.formulaResultBackground,
+          page?.calculatedResultBackground,
+        ),
+      };
+    return {
+      ...legacyNoteStyle(prefs.font, pageId ? prefs.pageWidths[pageId] ?? prefs.width : prefs.width),
+      formulaResultBackground: resolveFormulaResultBackground(undefined, page?.calculatedResultBackground),
+    };
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -50,7 +65,8 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
   const save = async () => {
     if (saving) return;
     if (isDefault) {
-      setPreferences({ defaultNoteStyle: resetDefault ? undefined : draft });
+      const { formulaResultBackground: _background, ...defaultStyle } = draft;
+      setPreferences({ defaultNoteStyle: resetDefault ? undefined : defaultStyle });
       closeDialog();
       return;
     }
@@ -76,7 +92,10 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
   };
 
   const reset = () => {
-    setDraft(legacyNoteStyle(prefs.font, pageId ? prefs.pageWidths[pageId] ?? prefs.width : prefs.width));
+    setDraft({
+      ...legacyNoteStyle(prefs.font, pageId ? prefs.pageWidths[pageId] ?? prefs.width : prefs.width),
+      formulaResultBackground: prefs.defaultCalculatedResultBackground,
+    });
     setResetDefault(isDefault);
     setError('');
   };
@@ -84,6 +103,9 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
   const unavailable = !isDefault && (!snapshot?.ok || !page || page.kind !== 'page');
 
   const root = `note-style-preview font-${draft.font} width-${draft.width}`;
+  const previewFormulaResultBackground = isDefault
+    ? prefs.defaultCalculatedResultBackground
+    : resolveFormulaResultBackground(draft.formulaResultBackground, page?.calculatedResultBackground);
   const styleVars = {
     '--note-font-size': `${draft.fontSize}px`,
     '--note-line-height': String(draft.lineHeight),
@@ -137,6 +159,16 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
                 <option value="mono">{t('noteStyle.fonts.mono')}</option>
               </select>
             </label>
+            {!isDefault && (
+              <label className="note-style-toggle">
+                <input
+                  type="checkbox"
+                  checked={draft.formulaResultBackground ?? page?.calculatedResultBackground ?? true}
+                  onChange={(event) => update('formulaResultBackground', event.target.checked)}
+                />
+                <span>{t('noteStyle.formulaResultBackground')}</span>
+              </label>
+            )}
             <RangeControl
               label={t('noteStyle.fontSize')}
               value={draft.fontSize}
@@ -178,7 +210,12 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
             </label>
           </section>
           <section className="note-style-preview-section" aria-label={t('noteStyle.preview')}>
-            <article className={root} data-note-style="preview" style={styleVars}>
+            <article
+              className={root}
+              data-note-style="preview"
+              data-formula-result-background={previewFormulaResultBackground ? 'true' : 'false'}
+              style={styleVars}
+            >
               <h2 className="note-style-preview-title">{t('noteStyle.previewTitle')}</h2>
               <div className="prose note-style-preview-body">
                 <h3>{t('noteStyle.previewHeading')}</h3>
@@ -192,6 +229,12 @@ export function NoteStyleDialog({ pageId }: { pageId?: PageId }) {
                   <button type="button" className="relation-chip" tabIndex={-1}>
                     {t('noteStyle.previewRelation')}
                   </button>
+                </p>
+                <p>
+                  <span className="calculated-result">
+                    <span className="calculated-result-name">{t('formulaResult.defaultName')}</span>
+                    <span className="calculated-result-value">12</span>
+                  </span>
                 </p>
               </div>
             </article>

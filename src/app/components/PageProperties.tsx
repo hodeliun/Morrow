@@ -1,6 +1,6 @@
 import { DateField } from './MonthPicker';
 import { Check, Columns3, ExternalLink, Palette, Pencil, Plus, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { stringify } from 'yaml';
 import { displayTitle } from '../../core/model';
 import type { DatabaseDef, PageId, PageMeta, PropDef } from '../../core/model';
@@ -14,7 +14,9 @@ import { TagColorMenu } from './TagColorMenu';
 import { openExternal } from '../platform/desktop';
 import { setPropertyType, usePropertyTypes } from '../propertyTypes';
 import type { ChosenType } from '../propertyTypes';
-import { getState } from '../workspace';
+import { getState, stepProperties } from '../workspace';
+import type { WorkspaceHistoryContext } from '../workspace';
+import { registerUndoHistoryContext } from '../editor/commits';
 import { toast } from '../ui';
 import { run } from '../workspace';
 import { addColumnsFromPages } from './database/data';
@@ -51,6 +53,18 @@ export function PageProperties({
   const [settings, setSettings] = useState<{ prop: PropDef; anchor: HTMLElement } | null>(null);
   const [extraMenu, setExtraMenu] = useState<{ key: string; anchor: HTMLElement } | null>(null);
   const chosenTypes = usePropertyTypes();
+  const databaseId = database?.id ?? null;
+  const historyContext = useMemo<WorkspaceHistoryContext>(
+    () => databaseId !== null
+      ? { kind: 'database', databaseId }
+      : { kind: 'page', pageId: page.id },
+    [databaseId, page.id],
+  );
+  const [historyRoot, setHistoryRoot] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!historyRoot) return;
+    return registerUndoHistoryContext(historyRoot, (direction) => stepProperties(direction, historyContext));
+  }, [historyContext, historyRoot]);
   // a template's repeat settings have their own bar under its title
   const extraKeys = Object.keys(page.extra).filter(
     (key) => !(isTemplate(page) && RECURRENCE_KEYS.includes(key.toLowerCase())),
@@ -81,7 +95,7 @@ export function PageProperties({
   };
 
   return (
-    <section className="row-props" aria-label={t('properties.properties')}>
+    <section ref={setHistoryRoot} className="row-props" aria-label={t('properties.properties')}>
       {database &&
         props.map((prop) => (
           <div key={prop.id} className="row-prop">
@@ -147,6 +161,7 @@ export function PageProperties({
               value={page.extra[key]}
               editable={editable}
               autoFocus={focusKey === key}
+              historyContext={historyContext}
               onChange={(value) => setExtra({ ...page.extra, [key]: value })}
             />
           </span>
@@ -360,6 +375,7 @@ function ExtraValue({
   value,
   editable,
   autoFocus,
+  historyContext,
   onChange,
 }: {
   propKey: string;
@@ -368,6 +384,7 @@ function ExtraValue({
   value: unknown;
   editable: boolean;
   autoFocus: boolean;
+  historyContext: WorkspaceHistoryContext;
   onChange: (value: unknown) => void;
 }) {
   const [editingLinks, setEditingLinks] = useState(false);
@@ -429,6 +446,7 @@ function ExtraValue({
           value={value}
           editable={editable}
           autoFocus
+          historyContext={historyContext}
           onCommit={(next) => onChange(next)}
           onDone={() => setEditingUrl(false)}
         />
@@ -479,6 +497,7 @@ function ExtraValue({
         label={label}
         value={String(value)}
         editable={editable}
+        historyContext={historyContext}
         onCommit={(text) => {
           const number = Number(text);
           onChange(text.trim() && Number.isFinite(number) ? number : text);
@@ -520,6 +539,7 @@ function ExtraValue({
       value={text}
       editable={editable}
       autoFocus={autoFocus || editingLinks}
+      historyContext={historyContext}
       onCommit={(next) => {
         if (!list) return onChange(next);
         onChange(

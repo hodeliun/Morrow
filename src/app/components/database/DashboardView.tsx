@@ -154,8 +154,8 @@ function tileTitle(widget: Widget, database: DatabaseDef): string {
 
 function WidgetBody({ widget, database, rows }: { widget: Widget; database: DatabaseDef; rows: PageMeta[] }) {
   if (NUMBER_KINDS.includes(widget.kind))
-    return <p className="dashboard-number">{formatNumber(widgetNumber(widget, rows))}</p>;
-  if (widget.kind === 'line') return <LineChart points={rowsByMonth(rows, widget.prop)} />;
+    return <p className="dashboard-number">{formatNumber(widgetNumber(widget, rows, database))}</p>;
+  if (widget.kind === 'line') return <LineChart points={rowsByMonth(rows, widget.prop, new Date(), database)} />;
   if (!CHART_KINDS.includes(widget.kind)) return null;
   const prop = database.properties.find((item) => item.id === widget.prop);
   if (!prop) return <p className="muted small">{t('database.widgetPick')}</p>;

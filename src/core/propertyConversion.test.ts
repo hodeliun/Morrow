@@ -39,6 +39,7 @@ function makeRow(id: string, title: string, properties: Record<string, unknown>,
     extra: {},
     database: null,
     cover: null,
+    coverPosition: 50,
     encrypted,
   };
 }
@@ -373,6 +374,7 @@ describe('E003-G61 (#371 · PAR-012): pure propertyConversion preview & planning
         views: [],
       },
       cover: null,
+      coverPosition: 50,
       encrypted: false,
     };
 

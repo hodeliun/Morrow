@@ -1,7 +1,14 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { PageId } from '../core/model';
+import {
+  validateVaultCatalogImagePath,
+  validateVaultCatalogMediaPath,
+  validateVaultCatalogPdfPath,
+} from '../core/vaultFiles';
+import { internalViewerForExtension } from './platform/fileOpening';
 import { activeHash, getTabs, showInMain, showInPane, showInSide, subscribeTabs, targetPane } from './tabs';
 import type { PaneId } from './tabs';
+import { WEB_TAB_ID, parseWebTabHash } from './routeIds';
 
 export type Route =
   | { name: 'home' }
@@ -14,15 +21,30 @@ export type Route =
   | { name: 'archive' }
   | { name: 'files' }
   | { name: 'catalog' }
+  | { name: 'image'; path: string; vaultId: string; originTabId?: string }
+  | { name: 'pdf'; path: string; vaultId: string; originTabId?: string }
+  | { name: 'media'; path: string; vaultId: string; originTabId?: string }
   | { name: 'tags' }
   | { name: 'tag'; tag: string }
   | { name: 'graph'; focus: PageId | null }
   // deck is a page whose cards, with those of the pages inside it, are studied on their own
   | { name: 'review'; deck?: PageId | null }
   | { name: 'search'; query: string }
-  | { name: 'agent'; sessionId?: string | null };
+  | { name: 'agent'; sessionId?: string | null }
+  // the URL never goes in a persisted route; only this opaque identity does
+  | { name: 'web'; id: string };
+
+function hasControlCharacters(value: string): boolean {
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 export function parseRoute(hash: string): Route {
+  const web = parseWebTabHash(hash);
+  if (web) return { name: 'web', id: web.id };
   const [path = '', query = ''] = hash.replace(/^#/, '').split('?');
   const parts = path.split('/').filter(Boolean);
   if (parts[0] === 'page' && parts[1]) {
@@ -38,6 +60,91 @@ export function parseRoute(hash: string): Route {
   if (parts[0] === 'archive') return { name: 'archive' };
   if (parts[0] === 'files') return { name: 'files' };
   if (parts[0] === 'catalog') return { name: 'catalog' };
+  if (parts[0] === 'image' && parts.length === 1) {
+    const params = new URLSearchParams(query);
+    const path = params.get('path') ?? '';
+    const vaultId = params.get('vault') ?? '';
+    const originTabId = params.get('from');
+    const checked = validateVaultCatalogImagePath(path);
+    if (
+      checked.ok &&
+      internalViewerForExtension(checked.value) === 'image' &&
+      vaultId.trim().length > 0 &&
+      vaultId.length <= 256 &&
+      !hasControlCharacters(vaultId) &&
+      (!params.has('from') ||
+        (Boolean(originTabId) &&
+          originTabId!.length <= 128 &&
+          !hasControlCharacters(originTabId!))) &&
+      [...params.keys()].length === (params.has('from') ? 3 : 2) &&
+      params.has('path') &&
+      params.has('vault')
+    ) {
+      return {
+        name: 'image',
+        path: checked.value,
+        vaultId,
+        ...(originTabId ? { originTabId } : {}),
+      };
+    }
+  }
+  if (parts[0] === 'pdf' && parts.length === 1) {
+    const params = new URLSearchParams(query);
+    const path = params.get('path') ?? '';
+    const vaultId = params.get('vault') ?? '';
+    const originTabId = params.get('from');
+    const checked = validateVaultCatalogPdfPath(path);
+    if (
+      checked.ok &&
+      internalViewerForExtension(checked.value) === 'pdf' &&
+      vaultId.trim().length > 0 &&
+      vaultId.length <= 256 &&
+      !hasControlCharacters(vaultId) &&
+      (!params.has('from') ||
+        (Boolean(originTabId) &&
+          originTabId!.length <= 128 &&
+          !hasControlCharacters(originTabId!))) &&
+      [...params.keys()].length === (params.has('from') ? 3 : 2) &&
+      params.has('path') &&
+      params.has('vault')
+    ) {
+      return {
+        name: 'pdf',
+        path: checked.value,
+        vaultId,
+        ...(originTabId ? { originTabId } : {}),
+      };
+    }
+  }
+  if (parts[0] === 'media' && parts.length === 1) {
+    const params = new URLSearchParams(query);
+    const path = params.get('path') ?? '';
+    const vaultId = params.get('vault') ?? '';
+    const originTabId = params.get('from');
+    const checked = validateVaultCatalogMediaPath(path);
+    const viewer = internalViewerForExtension(checked.ok ? checked.value : '');
+    if (
+      checked.ok &&
+      (viewer === 'audio' || viewer === 'video') &&
+      vaultId.trim().length > 0 &&
+      vaultId.length <= 256 &&
+      !hasControlCharacters(vaultId) &&
+      (!params.has('from') ||
+        (Boolean(originTabId) &&
+          originTabId!.length <= 128 &&
+          !hasControlCharacters(originTabId!))) &&
+      [...params.keys()].length === (params.has('from') ? 3 : 2) &&
+      params.has('path') &&
+      params.has('vault')
+    ) {
+      return {
+        name: 'media',
+        path: checked.value,
+        vaultId,
+        ...(originTabId ? { originTabId } : {}),
+      };
+    }
+  }
   if (parts[0] === 'tags' && parts[1])
     return { name: 'tag', tag: decodeURIComponent(parts.slice(1).join('/')) };
   if (parts[0] === 'tags') return { name: 'tags' };
@@ -72,6 +179,21 @@ export function routeHash(route: Route): string {
       return '#/files';
     case 'catalog':
       return '#/catalog';
+    case 'pdf': {
+      const params = new URLSearchParams({ path: route.path, vault: route.vaultId });
+      if (route.originTabId) params.set('from', route.originTabId);
+      return '#/pdf?' + params.toString();
+    }
+    case 'image': {
+      const params = new URLSearchParams({ path: route.path, vault: route.vaultId });
+      if (route.originTabId) params.set('from', route.originTabId);
+      return `#/image?${params.toString()}`;
+    }
+    case 'media': {
+      const params = new URLSearchParams({ path: route.path, vault: route.vaultId });
+      if (route.originTabId) params.set('from', route.originTabId);
+      return `#/media?${params.toString()}`;
+    }
     case 'tags':
       return '#/tags';
     case 'tag':
@@ -84,8 +206,25 @@ export function routeHash(route: Route): string {
       return route.focus ? `#/graph/${encodeURIComponent(route.focus)}` : '#/graph';
     case 'agent':
       return route.sessionId ? `#/agent/${encodeURIComponent(route.sessionId)}` : '#/agent';
+    case 'web':
+      return WEB_TAB_ID.test(route.id) ? `#/web/${route.id}` : '#/';
     default:
       return '#/';
+  }
+}
+
+/** Stable content identity used when an open route is matched across pane instances. */
+export function routeIdentity(route: Route): string {
+  switch (route.name) {
+    case 'page':
+      return `page:${route.id}`;
+    case 'image':
+    case 'pdf':
+      return `${route.name}:${JSON.stringify([route.vaultId, route.path])}`;
+    case 'web':
+      return `web:${route.id}`;
+    default:
+      return `${route.name}:${routeHash(route)}`;
   }
 }
 

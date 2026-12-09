@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type { Command } from '../core/commands';
 import { planArchiveImport } from '../core/importer';
-import { emptyWorkspace } from '../core/model';
+import { DEFAULT_COVER_POSITION, emptyWorkspace, newPageMeta } from '../core/model';
 import type { PageId } from '../core/model';
 import { planMarkdownImport } from '../core/portability';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
 import { defaultDatabase } from '../core/database';
 import { splitFrontmatter } from '../core/vault/frontmatter';
+import { encodeFileIcon } from '../core/icons';
 import {
   MANAGED_KEYS,
+  managedFrontmatter,
   readPageText,
   renderPageText,
   UnsafeFrontmatterUpdateError,
@@ -122,6 +124,100 @@ zero: 0
 ---
 Original body
 `;
+
+describe('cover focal point frontmatter', () => {
+  it('reads and writes image focus while gradients keep the default', () => {
+    const loaded = readPageText(
+      '---\ncover: attachments/cover.webp\nmorrowCoverPosition: 37\nsource: imported\n---\nBody\n',
+    );
+    expect(loaded.cover).toBe('attachments/cover.webp');
+    expect(loaded.coverPosition).toBe(37);
+    expect(loaded.extra.source).toBe('imported');
+
+    const image = newPageMeta({
+      id: 'image-cover',
+      parentId: null,
+      createdAt: 1,
+      cover: 'attachments/cover.webp',
+      coverPosition: 37,
+    });
+    expect(managedFrontmatter(image, 'image-cover', null).get('morrowCoverPosition')).toBe(37);
+
+    const gradient = readPageText('---\ncover: gradient-1\nmorrowCoverPosition: 82\n---\nBody\n');
+    expect(gradient.coverPosition).toBe(DEFAULT_COVER_POSITION);
+    const gradientPage = newPageMeta({
+      id: 'gradient-cover',
+      parentId: null,
+      createdAt: 1,
+      cover: 'gradient-1',
+      coverPosition: 82,
+    });
+    expect(managedFrontmatter(gradientPage, 'gradient-cover', null).has('morrowCoverPosition')).toBe(false);
+  });
+
+  it('keeps legacy image covers centered without adding a YAML property', () => {
+    const original = '---\ncover: attachments/legacy-cover.webp\n---\nLegacy body\n';
+    const loaded = readPageText(original);
+    expect(loaded.coverPosition).toBe(DEFAULT_COVER_POSITION);
+
+    const page = newPageMeta({
+      id: 'legacy-cover',
+      parentId: null,
+      createdAt: 1,
+      title: 'Legacy cover',
+      cover: loaded.cover,
+      coverPosition: loaded.coverPosition,
+    });
+    const frontmatter = Object.fromEntries(managedFrontmatter(page, 'Legacy cover', null));
+    expect(frontmatter).toEqual({ cover: 'attachments/legacy-cover.webp' });
+    expect(renderPageText(frontmatter, loaded.source, loaded.body)).toBe(original);
+  });
+
+  it('does not apply an orphaned legacy position when an image cover is added', async () => {
+    const vault = new TrackedMemoryVault({
+      'Legacy.md': '---\nmorrowCoverPosition: 42\n---\nBody\n',
+    });
+    const session = await open(vault);
+    const legacy = idOf(session, 'Legacy');
+    await runAll(session, [
+      { type: 'page.setCover', id: legacy, cover: 'attachments/new-cover.webp', now: 2 },
+    ]);
+    const saved = vault.text('Legacy.md')!;
+    expect(readPageText(saved).coverPosition).toBe(DEFAULT_COVER_POSITION);
+    expect(saved).not.toContain('morrowCoverPosition');
+    await session.close();
+  });
+});
+
+describe('legacy file icon frontmatter', () => {
+  it('opens and saves an encoded icon longer than the general icon limit unchanged', () => {
+    const icon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
+    const original = `---\nicon: ${JSON.stringify(icon)}\n---\nBody\n`;
+    const loaded = readPageText(original);
+    expect(loaded.icon).toBe(icon);
+    const page = newPageMeta({ id: 'legacy-icon', parentId: null, createdAt: 1, icon: loaded.icon });
+    const managed = Object.fromEntries(managedFrontmatter(page, 'legacy-icon', null));
+    expect(managed.icon).toBe(icon);
+    const saved = renderPageText(managed, null, loaded.body);
+    expect(readPageText(saved).icon).toBe(icon);
+  });
+
+  it('keeps a legacy file icon through a vault open and metadata save', async () => {
+    const icon = encodeFileIcon(`attachments/${'a'.repeat(44)}`, '#3B82F6')!;
+    const vault = new TrackedMemoryVault({ 'Legacy icon.md': `---\nicon: ${JSON.stringify(icon)}\n---\nBody\n` });
+    const session = await open(vault);
+    const pageId = idOf(session, 'Legacy icon');
+    expect(session.getState().pages[pageId]?.icon).toBe(icon);
+
+    await runAll(session, [{ type: 'page.rename', id: pageId, title: 'Legacy icon saved', now: 2 }]);
+    const path = session.pathOf(pageId);
+    if (!path) throw new Error('The saved legacy icon page has no path.');
+    const saved = vault.text(path);
+    expect(saved).toBeDefined();
+    expect(readPageText(saved!).icon).toBe(icon);
+    await session.close();
+  });
+});
 
 function paragraph(text: string) {
   return {

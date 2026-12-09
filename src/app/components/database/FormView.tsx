@@ -9,6 +9,7 @@ import {
   validateDurationValue,
 } from '../../../core/dateTimeDuration';
 import type { DatabaseDef, FileMeta, PageId, PropDef, PropValue } from '../../../core/model';
+import { isCalculatedProperty } from '../../../core/model';
 import { validateNumericConstraint } from '../../../core/numberFormatting';
 import { isVaultFilePropType, isVaultImageFile, validateVaultFilePath } from '../../../core/vaultFiles';
 import { isRichTextPropType, validateRichCellMarkdown } from '../../../core/richCell';
@@ -29,7 +30,7 @@ import { localizedNumericError } from './PropertyValue';
 // the properties a form asks for: all but those worked out by themselves
 export function formFields(database: DatabaseDef, hidden: string[]): PropDef[] {
   return database.properties.filter(
-    (prop) => prop.type !== 'formula' && !isReadOnlyTimestampPropType(prop.type) && !hidden.includes(prop.id),
+    (prop) => !isCalculatedProperty(prop) && !isReadOnlyTimestampPropType(prop.type) && !hidden.includes(prop.id),
   );
 }
 
@@ -220,7 +221,7 @@ export function FormView({
         setTitle('');
         setAnswers({});
       }
-      const action = rowCreationUndoAction(dbId, id);
+      const action = rowCreationUndoAction(dbId, id, Object.keys(values));
       toast(t('database.formSent'), action ? { action, durationMs: 5000 } : { durationMs: 2500 });
     }
   };

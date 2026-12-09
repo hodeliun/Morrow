@@ -18,7 +18,7 @@ import { canvasDoc, emptyCanvas } from '../core/canvas';
 import { applyCommand } from '../core/commands';
 import type { Command } from '../core/commands';
 import { defaultDatabase } from '../core/database';
-import { displayTitle, newPageMeta } from '../core/model';
+import { DEFAULT_COVER_POSITION, displayTitle, isCalculatedProperty, newPageMeta } from '../core/model';
 import type { FileId, FileMeta, PageId, PageKind, PageMeta, PropValue, Snapshot } from '../core/model';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
 import { mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
@@ -42,14 +42,22 @@ import {
   planMarkdownImport,
   planRestore,
   referencedFileIds,
+  unreferencedFileIds,
   safeFileName,
   workspaceMarkdownFiles,
 } from '../core/portability';
 import { inspectDatabaseDependencies } from '../core/databaseDependencies';
+import {
+  inspectInverseRelation,
+  planRelationBatchUpdate,
+  relationTargets,
+  resolveRelationTargetRow,
+} from '../core/relations';
 import { normalizeExtra } from '../core/vault/frontmatter';
 import { sameValue } from '../core/vault/pageFile';
 import type { BackupFile } from '../core/portability';
 import { childrenOf, descendantsOf, isEffectivelyTrashed, livePages } from '../core/tree';
+import { isVaultFilePropType } from '../core/vaultFiles';
 import { commitEditors } from './editor/commits';
 import { storeFiles } from './platform/attachments';
 import { desktop } from './platform/desktop';
@@ -61,7 +69,17 @@ import { getTabs } from './tabs';
 import type { PaneId } from './tabs';
 import { dateLocale, t } from './i18n';
 import { confirmAction, setUi, toast } from './ui';
-import { getSession, getState, getWorkspaceSessionGeneration, run, runAll, runTemplateBatch } from './workspace';
+import {
+  getSession,
+  getState,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  run,
+  runAll,
+  runReciprocalRowCommands,
+  runTemplateBatch,
+} from './workspace';
+import { createRowAsync } from './components/database/data';
 
 export function expandPage(id: PageId | null): void {
   if (!id) return;
@@ -87,6 +105,33 @@ export function createPage(
     ...(options.index !== undefined ? { index: options.index } : {}),
   });
   if (!result.ok) return null;
+  expandPage(parentId);
+  if (options.open !== false) {
+    setUi({ focusTitle: id, mobileSidebar: false });
+    openPage(id);
+  }
+  return id;
+}
+
+/** Async entry point for real UI menus that may create a row with file/image defaults. */
+export async function createPageAsync(
+  options: { parentId?: PageId | null; title?: string; index?: number; open?: boolean; kind?: PageKind } = {},
+): Promise<PageId | null> {
+  const parentId = options.parentId ?? null;
+  const kind = options.kind ?? 'page';
+  const database = parentId ? getState().pages[parentId]?.database : undefined;
+  const hasMediaDefault = database?.properties.some(
+    (property) => isVaultFilePropType(property.type) && property.fillMode === 'default' &&
+      (Boolean(property.defaultFormula) ||
+        (Object.hasOwn(property, 'defaultValue') && property.defaultValue !== null && property.defaultValue !== '')),
+  ) ?? false;
+  if (!hasMediaDefault) return createPage(options);
+  if (kind !== 'page' || options.index !== undefined) {
+    toast(t('database.defaultFileUnavailable'), { tone: 'error' });
+    return null;
+  }
+  const id = await createRowAsync(parentId!, {}, options.title ?? '', newId());
+  if (!id) return null;
   expandPage(parentId);
   if (options.open !== false) {
     setUi({ focusTitle: id, mobileSidebar: false });
@@ -175,10 +220,8 @@ export function ensureToday(date = new Date()): PageId | null {
   if (existing) {
     // a note still titled with its date as another language writes it takes the app's language
     const title = dailyTitle(date, dateLocale());
-    const automatic = [undefined, 'en', 'es', 'pt', ...(navigator.languages ?? [])].map((locale) =>
-      dailyTitle(date, locale),
-    );
-    if (existing.title !== title && automatic.includes(existing.title))
+    const automatic = automaticDailyTitles(date);
+    if (existing.title !== title && automatic.has(existing.title))
       run({ type: 'page.rename', id: existing.id, title, now: Date.now() });
     return existing.id;
   }
@@ -233,7 +276,9 @@ export function ensureToday(date = new Date()): PageId | null {
           extra: templatePlan.extra,
           ...(templatePlan.noteStyle ? { noteStyle: templatePlan.noteStyle } : {}),
           ...(Object.keys(templatePlan.properties).length ? { properties: templatePlan.properties } : {}),
-          ...(templatePlan.cover ? { cover: templatePlan.cover } : {}),
+          ...(templatePlan.cover
+            ? { cover: templatePlan.cover, coverPosition: templatePlan.coverPosition }
+            : {}),
         }
       : {}),
   };
@@ -261,6 +306,26 @@ export function ensureToday(date = new Date()): PageId | null {
   if (!result.ok) return null;
   expandPage(journalId);
   return id;
+}
+
+function automaticDailyTitles(date: Date): Set<string> {
+  const titles = new Set<string>();
+  const locales: Array<string | undefined> = [undefined, 'en', 'es', 'pt', ...(navigator.languages ?? [])];
+  for (const locale of locales) {
+    if (locale === undefined) {
+      titles.add(dailyTitle(date));
+      continue;
+    }
+    let canonicalLocale: string;
+    try {
+      canonicalLocale = Intl.getCanonicalLocales(locale)[0]!;
+    } catch (error) {
+      if (error instanceof RangeError) continue;
+      throw error;
+    }
+    titles.add(dailyTitle(date, canonicalLocale));
+  }
+  return titles;
 }
 
 export function openToday(date = new Date()): void {
@@ -367,6 +432,7 @@ interface TemplateFieldsPlan {
   extraChanged: boolean;
   propertiesChanged: boolean;
   cover: string | null;
+  coverPosition: number;
 }
 
 const NOTE_STYLE_FIELDS = new Set(['font', 'fontSize', 'lineHeight', 'blockSpacing', 'width']);
@@ -430,6 +496,7 @@ function planTemplateFields(
     ),
   );
   const properties = { ...carried, ...page.properties };
+  const cover = !page.cover && template.cover ? template.cover : null;
   return {
     extra: normalizedExtra,
     pageExtraAdditions,
@@ -438,7 +505,9 @@ function planTemplateFields(
     properties,
     extraChanged: !sameTemplateValue(normalizedExtra, page.extra),
     propertiesChanged: !sameTemplateValue(properties, page.properties),
-    cover: !page.cover && template.cover ? template.cover : null,
+    cover,
+    coverPosition:
+      cover && !cover.startsWith('gradient-') ? template.coverPosition : DEFAULT_COVER_POSITION,
   };
 }
 
@@ -447,6 +516,7 @@ interface TemplateCreationPlan {
   noteStyle: NoteStyle | null;
   properties: Record<string, PropValue>;
   cover: string | null;
+  coverPosition: number;
 }
 
 function planTemplateCreation(
@@ -481,7 +551,7 @@ function planTemplateCreation(
   const properties = Object.fromEntries(
     Object.entries(plan.properties).map(([key, value]) => [key, fillProperties(value)]),
   );
-  return { extra, noteStyle, properties, cover: plan.cover };
+  return { extra, noteStyle, properties, cover: plan.cover, coverPosition: plan.coverPosition };
 }
 
 function fillTemplateValue(value: unknown, values: { title: string; date: Date }): unknown {
@@ -542,7 +612,8 @@ export async function applyTemplateTo(pageId: PageId, templateId: PageId): Promi
   if (plan.propertiesChanged) fields.properties = plan.properties;
   if (Object.keys(fields).length)
     commands.push({ type: 'page.setFields', id: pageId, ...fields, now });
-  if (plan.cover) commands.push({ type: 'page.setCover', id: pageId, cover: plan.cover, now });
+  if (plan.cover)
+    commands.push({ type: 'page.setCover', id: pageId, cover: plan.cover, coverPosition: plan.coverPosition, now });
 
   const styleCommand: Command | null = plan.noteStyle
     ? { type: 'page.setNoteStyle', id: pageId, style: plan.noteStyle, now }
@@ -622,7 +693,7 @@ export function createFromTemplate(templateId: PageId, parentId: PageId | null):
     extra: plan.extra,
     ...(Object.keys(plan.properties).length ? { properties: plan.properties } : {}),
     ...(plan.noteStyle ? { noteStyle: plan.noteStyle } : {}),
-    ...(plan.cover ? { cover: plan.cover } : {}),
+    ...(plan.cover ? { cover: plan.cover, coverPosition: plan.coverPosition } : {}),
     ...(template.kind === 'database' && template.database
       ? { kind: 'database' as const, database: template.database }
       : {}),
@@ -670,7 +741,8 @@ export function saveAsTemplate(id: PageId): void {
         extra[createdNoteStyleKey] = createdExtra[createdNoteStyleKey];
       run({ type: 'page.setFields', id: copy, extra, now });
     }
-    if (page.cover) run({ type: 'page.setCover', id: copy, cover: page.cover, now });
+    if (page.cover)
+      run({ type: 'page.setCover', id: copy, cover: page.cover, coverPosition: page.coverPosition, now });
   }
   if (result.ok)
     toast(t('toasts.savedAsTemplate', { title: displayTitle(page) }), {
@@ -765,12 +837,52 @@ export function trashPage(id: PageId): void {
   executeTrash();
 }
 
-export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: string; run: () => void } | undefined {
+export function rowCreationUndoAction(
+  parentId: PageId,
+  id: PageId,
+  explicitPropertyIds: readonly string[] = [],
+): { label: string; run: () => Promise<void> } | undefined {
   const session = getSession();
   const generation = getWorkspaceSessionGeneration();
   const createdState = session.getState();
   const createdPage = createdState.pages[id];
   if (!createdPage || createdPage.parentId !== parentId) return undefined;
+  const explicit = new Set(explicitPropertyIds);
+  const sourceDatabase = createdState.pages[parentId]?.database;
+  const defaultRelations = (sourceDatabase?.properties ?? [])
+    .filter(
+      (property) =>
+        property.type === 'relation' && property.fillMode === 'default' &&
+        (property.defaultRelationRowIds?.length ?? 0) > 0 && !explicit.has(property.id) &&
+        relationTargets(createdPage.properties[property.id] ?? null).length > 0,
+    )
+    .map((property) => {
+      if (property.type !== 'relation') return null;
+      const inverse = inspectInverseRelation(createdState, parentId, property.id);
+      const targetRows = inverse.status === 'valid' && inverse.targetProp
+        ? (property.defaultRelationRowIds ?? [])
+            .map((targetId) => createdState.pages[targetId])
+            .filter((target): target is PageMeta => Boolean(target && relationTargets(createdPage.properties[property.id] ?? null)
+              .some((title) => title.trim().toLowerCase() === displayTitle(target).trim().toLowerCase())))
+            .map((target) => ({
+              id: target.id,
+              parentId: target.parentId,
+              inversePropertyId: inverse.targetProp!.id,
+              inverseValue: target.properties[inverse.targetProp!.id] ?? null,
+              requiresBacklink: relationTargets(target.properties[inverse.targetProp!.id] ?? null)
+                .some((title) => title.trim().toLowerCase() === displayTitle(createdPage).trim().toLowerCase()),
+            }))
+        : [];
+      return {
+        propertyId: property.id,
+        sourceProperty: property,
+        inverseStatus: inverse.status,
+        inverseDatabaseId: inverse.targetDb?.id,
+        inverseProperty: inverse.targetProp,
+        targetRows,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
   const stablePage = (page: PageMeta) => {
     const { lastOpenedAt: _lastOpenedAt, ...content } = page;
     return content;
@@ -778,7 +890,7 @@ export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: st
   const createdSignature = JSON.stringify({ page: stablePage(createdPage), doc: createdState.docs[id] });
   return {
     label: t('toasts.undo'),
-    run: () => {
+    run: async () => {
       if (generation !== getWorkspaceSessionGeneration()) return;
       try {
         if (getSession() !== session) return;
@@ -797,14 +909,188 @@ export function rowCreationUndoAction(parentId: PageId, id: PageId): { label: st
         toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
         return;
       }
+      if (defaultRelations.length > 0) {
+        const currentDatabase = current.pages[parentId];
+        if (currentDatabase?.kind !== 'database' || !currentDatabase.database) {
+          toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+          return;
+        }
+        const protectedIds = new Set<PageId>([
+          ...session.unreadable,
+          ...session.protectedReasons.keys(),
+        ]);
+        const updates: Array<{ rowId: PageId; propId: string; value: null }> = [];
+        for (const relation of defaultRelations) {
+          const sourceProp = currentDatabase.database.properties.find(
+            (property) => property.id === relation.propertyId,
+          );
+          const inverse = inspectInverseRelation(current, parentId, relation.propertyId);
+          if (
+            !sourceProp || !sameValue(sourceProp, relation.sourceProperty) ||
+            inverse.status !== relation.inverseStatus ||
+            (inverse.targetDb?.id ?? undefined) !== relation.inverseDatabaseId ||
+            !sameValue(inverse.targetProp ?? null, relation.inverseProperty ?? null)
+          ) {
+            toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+            return;
+          }
+          for (const target of relation.targetRows) {
+            const currentTarget = current.pages[target.id];
+            if (
+              !currentTarget || currentTarget.parentId !== target.parentId || currentTarget.trashedAt !== null ||
+              !sameValue(currentTarget.properties[target.inversePropertyId] ?? null, target.inverseValue)
+            ) {
+              toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+              return;
+            }
+          }
+          updates.push({ rowId: id, propId: relation.propertyId, value: null });
+        }
+        const plan = planRelationBatchUpdate(current, updates, { protectedIds, now: Date.now() });
+        if (!plan.ok) {
+          toast(plan.reason, { tone: 'error' });
+          return;
+        }
+        const touched = new Set(plan.touchedCells.map((cell) => `${cell.rowId}\0${cell.propertyId}`));
+        if (
+          defaultRelations.some((relation) =>
+            relation.targetRows.some(
+              (target) =>
+                target.requiresBacklink && !touched.has(`${target.id}\0${target.inversePropertyId}`),
+            ),
+          )
+        ) {
+          toast(t('database.rowChangedCannotUndo'), { tone: 'error' });
+          return;
+        }
+        const undoCheckPages = new Set<PageId>([id, parentId]);
+        for (const relation of defaultRelations) {
+          if (relation.sourceProperty.relation) undoCheckPages.add(relation.sourceProperty.relation);
+          if (relation.inverseDatabaseId) undoCheckPages.add(relation.inverseDatabaseId);
+          for (const targetId of relation.sourceProperty.defaultRelationRowIds ?? []) {
+            undoCheckPages.add(targetId);
+            const target = createdState.pages[targetId];
+            if (target?.parentId) undoCheckPages.add(target.parentId);
+          }
+          for (const target of relation.targetRows) {
+            undoCheckPages.add(target.id);
+            if (target.parentId) undoCheckPages.add(target.parentId);
+          }
+        }
+        const trashed = await session.applyDefaultRelationBatch(id, [
+          ...plan.commands,
+          { type: 'page.trash', id, now: Date.now() },
+        ], current, [...undoCheckPages]);
+        if (!trashed.ok) {
+          toast(trashed.error, { tone: 'error' });
+          return;
+        }
+        if (generation !== getWorkspaceSessionGeneration()) return;
+        try {
+          if (getSession() !== session) return;
+        } catch {
+          return;
+        }
+        toast(t('toasts.movedToTrash', { title: displayTitle(page) }));
+        return;
+      }
       trashPage(id);
     },
   };
 }
 
 export function restorePage(id: PageId): void {
-  const page = getState().pages[id];
+  const state = getState();
+  const page = state.pages[id];
   if (!page) return;
+  const parent = page.parentId ? state.pages[page.parentId] : undefined;
+  const database = parent?.kind === 'database' ? parent.database : undefined;
+  const reciprocalProperties = database?.properties.filter((property) => {
+    if (
+      property.type !== 'relation' || isCalculatedProperty(property) ||
+      relationTargets(page.properties[property.id] ?? null).length === 0
+    )
+      return false;
+    return inspectInverseRelation(state, parent!.id, property.id).status === 'valid';
+  }) ?? [];
+  if (
+    reciprocalProperties.length > 0 && parent?.kind === 'database' && database &&
+    !isEffectivelyTrashed(state.pages, parent.id)
+  ) {
+    const session = getSession();
+    const generation = getWorkspaceSessionGeneration();
+    const relatedRows = new Set<PageId>([id, parent.id]);
+    for (const property of reciprocalProperties) {
+      const inverse = inspectInverseRelation(state, parent.id, property.id);
+      if (inverse.status !== 'valid' || !inverse.targetDb || !inverse.targetProp) continue;
+      relatedRows.add(inverse.targetDb.id);
+      for (const title of relationTargets(page.properties[property.id] ?? null)) {
+        const target = resolveRelationTargetRow(state, inverse.targetDb.id, title);
+        if (!target) continue;
+        relatedRows.add(target.id);
+        if (target.parentId) relatedRows.add(target.parentId);
+        if (inverse.targetProp.relationLimit === 'single') {
+          const existingBacklinks = relationTargets(target.properties[inverse.targetProp.id] ?? null);
+          if (existingBacklinks.some((backlink) => backlink.trim().toLowerCase() !== displayTitle(page).trim().toLowerCase())) {
+            toast(
+              `“${displayTitle(page)}” cannot be restored because its single reciprocal link is already in use.`,
+              { tone: 'error' },
+            );
+            return;
+          }
+        }
+      }
+    }
+
+    const restored = applyCommand(state, { type: 'page.restore', id });
+    if (!restored.ok) {
+      toast(restored.error, { tone: 'error' });
+      return;
+    }
+    const resetValues = Object.fromEntries(reciprocalProperties.map((property) => [property.id, null]));
+    const reset = applyCommand(restored.value.state, {
+      type: 'page.setProperties', id, values: resetValues, now: Date.now(),
+    });
+    if (!reset.ok) {
+      toast(reset.error, { tone: 'error' });
+      return;
+    }
+    const relationPlan = planRelationBatchUpdate(
+      reset.value.state,
+      reciprocalProperties.map((property) => ({
+        rowId: id,
+        propId: property.id,
+        value: structuredClone(page.properties[property.id] ?? null),
+      })),
+      {
+        protectedIds: new Set([...session.unreadable, ...session.protectedReasons.keys()]),
+        now: Date.now(),
+      },
+    );
+    if (!relationPlan.ok) {
+      toast(relationPlan.reason, { tone: 'error' });
+      return;
+    }
+    const commands: Command[] = [
+      { type: 'page.restore', id },
+      { type: 'page.setProperties', id, values: resetValues, now: Date.now() },
+      ...relationPlan.commands,
+    ];
+    void runReciprocalRowCommands({
+      session,
+      generation,
+      expectedState: state,
+      commands,
+      checkPages: [...relatedRows],
+      phase: 'restore',
+    }).then((result) => {
+      if (!result.ok || session.isClosed || !isCurrentWorkspaceSession(session, generation)) return;
+      toast(t('toasts.restoredPage', { title: displayTitle(page) }), {
+        action: { label: t('toasts.open'), run: () => openPage(id) },
+      });
+    });
+    return;
+  }
   const result = run({ type: 'page.restore', id });
   if (result.ok)
     toast(t('toasts.restoredPage', { title: displayTitle(page) }), {
@@ -873,7 +1159,7 @@ async function removeFilesLeftBehind(files: Set<FileId>): Promise<void> {
   try {
     await getSession().flush();
     const used = await usedFileIds();
-    const unused = [...files].filter((id) => !used.has(getSession().currentFileId(id)));
+    const unused = unreferencedFileIds(files, used, (id) => getSession().currentFileId(id));
     if (unused.length) await getSession().deleteFiles(unused);
   } catch (error) {
     console.warn('Morrow could not remove the files of deleted pages:', error);

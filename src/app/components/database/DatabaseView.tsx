@@ -17,11 +17,13 @@ import {
   Filter,
   GalleryVerticalEnd,
   GanttChart,
+  GripVertical,
   GitFork,
   LayoutDashboard,
   LayoutList,
   Maximize2,
   Plus,
+  Play,
   Search,
   Settings2,
   SlidersHorizontal,
@@ -34,6 +36,8 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
+import { databaseHasSequenceDefaults } from '../../../core/commands';
+import { conditionalFormatCssStyle, resolveConditionalFormatForCell, resolveConditionalFormatForRow } from '../../../core/conditionalFormatEvaluation';
 import { dateTimeCalendarDay, isValidCivilDate, parseDateTimeInput } from '../../../core/dateTimeDuration';
 import {
   formatCivilDate,
@@ -62,7 +66,17 @@ import {
   visibleRows,
   newView,
   valueOf,
+  matchesFilter,
+  viewFrozenColumnCount,
+  withViewColumnOrder,
+  withViewFrozenColumnCount,
+  withViewHiddenColumns,
 } from '../../../core/database';
+import {
+  footerCalculationForView,
+  summarizeFooterCalculation,
+} from '../../../core/footerCalculations';
+import type { FooterCalculationResult } from '../../../core/footerCalculations';
 import {
   cellRangeSize,
   copyPlainTextToClipboard,
@@ -70,7 +84,6 @@ import {
   isCellInRange,
   isEditableCellPropertyType,
   resolveIdCellRange,
-  serializeCellRangeTsv,
   type CellRangeDirection,
   type IdCellCoord,
   type IdCellRangeSelection,
@@ -79,6 +92,13 @@ import { planGridFill, validateGridFillRelationTargets } from '../../../core/gri
 import type { GridFillColumn, GridFillMode, GridFillPlan, GridFillResult, GridFillRow } from '../../../core/gridFill';
 import { sameValue } from '../../../core/vault/pageFile';
 import { childrenOf, isEffectivelyTrashed } from '../../../core/tree';
+import { planCurrencyDistribution, MAX_CURRENCY_DISTRIBUTION_ROWS } from '../../../core/tableActionDistribution';
+import type { CurrencyDistributionPlan } from '../../../core/tableActionDistribution';
+import {
+  currencyCodeForProperty,
+  currencyNumberPrecision,
+  isCurrencyNumberProperty,
+} from '../../../core/tableActionSchema';
 import {
   createRowClipboardPayload,
   serializeRowClipboard,
@@ -89,27 +109,39 @@ import {
   planReorderRows,
   planTrashRows,
   planUndoRowOperation,
+  rowOrderAfterMove,
+  rowOrderMutationIds,
 } from '../../../core/rowOperations';
-import type { RowOperationPlan } from '../../../core/rowOperations';
+import type { RowOperationPlan, RowPlacement } from '../../../core/rowOperations';
+import {
+  planGridClipboardPaste,
+  serializeGridClipboard,
+} from '../../../core/gridClipboard';
+import type { GridClipboardCell, GridPasteColumn } from '../../../core/gridClipboard';
 import {
   getSession,
   getState,
   getWorkspaceSessionGeneration,
   isCurrentWorkspaceSession,
-  confirmSimpleRowMove,
+  confirmRecoverableRowMove,
+  contextualHistoryOwner,
   run,
+  runReciprocalRowCommands,
+  stepDatabaseViewHistory,
   runRowCommands,
   stepProperties,
   useWorkspace,
 } from '../../workspace';
-import { displayTitle, VIEW_TYPES } from '../../../core/model';
+import { displayTitle, isCalculatedProperty, VIEW_TYPES } from '../../../core/model';
 import { formatFormulaPropNumber, formatPropNumber } from '../../../core/numberFormatting';
 import { unclaimedKeys } from '../../../core/properties';
 import { resolveLinkTarget } from '../../../core/search';
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from '../../../core/migrations';
 import type {
   DocNode,
+  DatabaseActionDef,
   DatabaseDef,
+  FooterCalculation,
   FilterOp,
   PageId,
   PageMeta,
@@ -120,6 +152,7 @@ import type {
   WorkspaceState,
 } from '../../../core/model';
 import { fileUrl } from '../../platform/attachments';
+import { readGridClipboardEvent, writeGridClipboard } from '../../dados/gridClipboard';
 import { newId, pickFiles, saveFile } from '../../platform/files';
 import { copyText } from '../../platform/desktop';
 import { rowCreationUndoAction } from '../../operations';
@@ -132,7 +165,7 @@ import {
   isImeComposingEvent,
   numberEditStartKey,
 } from '../../dados/cellEditing';
-import { ownsUndo } from '../../editor/commits';
+import { ownsUndo, registerUndoHistoryContext } from '../../editor/commits';
 import { usePreferences } from '../../platform/preferences';
 import { Menu } from '../Menu';
 import { Popover } from '../Popover';
@@ -156,6 +189,7 @@ import { BulkEditBar, toggleRowSelection } from './BulkEdit';
 import { RowMovePreviewDialog } from './RowMovePreviewDialog';
 import { Grouped, Limited } from './Grouped';
 import { AutomationsPanel } from './AutomationsPanel';
+import { ConditionalFormatsPanel } from './ConditionalFormatsPanel';
 import { DashboardView } from './DashboardView';
 import { FormView } from './FormView';
 import { TimelineView } from './TimelineView';
@@ -168,6 +202,7 @@ import {
   PropertyInput,
 } from './PropertyValue';
 import { ColumnDescription, ColumnFilterControl, PropertySettings } from './PropertySettings';
+import { FooterCalculationSettings, footerCalculationLabel } from './FooterCalculationSettings';
 import { dateLocale, t, tp, useTranslation } from '../../i18n';
 import { filterLabel, propLabel, viewLabel, viewName } from '../../i18n/labels';
 
@@ -184,6 +219,96 @@ const VIEW_ICONS: Record<ViewType, LucideIcon> = {
 
 const viewKey = (id: PageId) => `morrow.view.${id}`;
 const EMPTY_RENDERED_ROW_IDS: PageId[] = [];
+const EMPTY_PROTECTED_ROW_IDS: ReadonlySet<PageId> = new Set();
+
+interface RowReorderTarget {
+  anchorRowId: PageId;
+  placement: RowPlacement;
+}
+
+interface RowReorderDrag {
+  pointerId: number;
+  captureTarget: HTMLButtonElement;
+  startX: number;
+  startY: number;
+  handleRowId: PageId;
+  sourceIds: PageId[];
+  visibleRowIds: PageId[];
+  viewId: string;
+  viewSnapshot: string;
+  session: ReturnType<typeof getSession>;
+  generation: number;
+  baseState: WorkspaceState;
+  started: boolean;
+  target: RowReorderTarget | null;
+}
+
+interface RowReorderContext {
+  pageId: PageId;
+  viewId: string;
+  view: ViewDef | null;
+  viewSnapshot: string;
+  selectedIds: ReadonlySet<PageId>;
+  enabled: boolean;
+  blockedRowIds: ReadonlySet<PageId>;
+}
+
+interface RowReorderActions {
+  canReorder: (
+    visibleIds: readonly PageId[],
+    displayedView: ViewDef | null,
+    currentState?: WorkspaceState,
+  ) => boolean;
+  prepare: (rowIds: readonly PageId[]) => {
+    session: ReturnType<typeof getSession>;
+    generation: number;
+    state: WorkspaceState;
+  } | null;
+  apply: (
+    plan: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    sourceIds: readonly PageId[],
+    successMessage: string,
+    afterApply?: () => void,
+  ) => boolean;
+  permission: (
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    rowIds: readonly PageId[],
+  ) => string | null;
+  focus: (rowId: PageId) => void;
+}
+
+function rowReorderSourceIds(
+  handleRowId: PageId,
+  visibleRowIds: readonly PageId[],
+  selectedIds: ReadonlySet<PageId>,
+): PageId[] {
+  if (!selectedIds.has(handleRowId)) return [handleRowId];
+  return visibleRowIds.filter((id) => selectedIds.has(id));
+}
+
+function sameRowIds(left: readonly PageId[], right: readonly PageId[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
+function rowIdsFromTableRoot(
+  tableRootRef: { current: HTMLElement | null },
+  context: RowReorderContext,
+): PageId[] {
+  const table = Array.from(tableRootRef.current?.querySelectorAll<HTMLTableElement>('table.db-table') ?? [])
+    .find((candidate) =>
+      candidate.dataset.databaseId === context.pageId && candidate.dataset.viewId === context.viewId,
+    );
+  return Array.from(table?.querySelectorAll<HTMLTableRowElement>('tbody tr[data-row-id]') ?? [])
+    .map((row) => row.dataset.rowId)
+    .filter((id): id is PageId => !!id);
+}
+
+function rowOperationTime(): number {
+  return Date.now();
+}
 
 function protectedRowIds(session: ReturnType<typeof getSession>): Set<PageId> {
   return new Set([...session.unreadable, ...session.protectedReasons.keys()]);
@@ -195,11 +320,12 @@ function rowActionProblem(
   generation: number,
   databaseId: PageId,
   rowIds: readonly PageId[],
+  allowMutationFence = false,
 ): string | null {
   if (!editable) return t('database.rowActionUnavailable');
   if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
     return t('database.rowActionUnavailable');
-  if (session.isMutationFenced) return t('database.rowActionUnavailable');
+  if (session.isMutationFenced && !allowMutationFence) return t('database.rowActionUnavailable');
   if (session.saveStatus.errorCode === 'save-conflict')
     return session.saveStatus.error ?? t('database.rowSaveConflict');
 
@@ -220,6 +346,384 @@ function rowActionProblem(
       return session.protectedReasons.get(id) ?? t('database.rowProtected');
   }
   return null;
+}
+
+function canReorderRowsWithView(
+  databaseId: PageId,
+  visibleIds: readonly PageId[],
+  displayedView: ViewDef | null,
+  currentState: WorkspaceState,
+): boolean {
+  const siblings = childrenOf(currentState.pages, databaseId).map((row) => row.id);
+  return (
+    displayedView?.type === 'table' &&
+    displayedView.sorts.length === 0 &&
+    displayedView.filters.length === 0 &&
+    displayedView.groupBy === null &&
+    !displayedView.search?.trim() &&
+    visibleIds.length === siblings.length &&
+    visibleIds.every((id, index) => id === siblings[index])
+  );
+}
+
+function releaseRowReorderPointerCapture(drag: RowReorderDrag): void {
+  try {
+    if (drag.captureTarget.hasPointerCapture(drag.pointerId))
+      drag.captureTarget.releasePointerCapture(drag.pointerId);
+  } catch {
+    // Pointer capture is best effort and may already have been released by the browser.
+  }
+}
+function useRowReorderDragEffect({
+  pageId,
+  drag,
+  setDrag,
+  dragRef,
+  contextRef,
+  actionsRef,
+  tableRootRef,
+}: {
+  pageId: PageId;
+  drag: RowReorderDrag | null;
+  setDrag: (next: RowReorderDrag | null) => void;
+  dragRef: { current: RowReorderDrag | null };
+  contextRef: { current: RowReorderContext | null };
+  actionsRef: { current: RowReorderActions | null };
+  tableRootRef: { current: HTMLElement | null };
+}): void {
+  useEffect(() => {
+    if (!drag) return;
+    const initialPointerId = drag.pointerId;
+    const update = (next: RowReorderDrag | null) => {
+      dragRef.current = next;
+      setDrag(next);
+    };
+    const cancel = (message?: string) => {
+      const active = dragRef.current;
+      if (active?.pointerId !== initialPointerId) return;
+      update(null);
+      releaseRowReorderPointerCapture(active);
+      if (message) toast(message, { tone: 'error' });
+    };
+    const current = (active: RowReorderDrag) => {
+      const context = contextRef.current;
+      const actions = actionsRef.current;
+      if (
+        !context || !actions || !context.enabled || !context.view ||
+        context.pageId !== pageId || context.viewId !== active.viewId ||
+        context.viewSnapshot !== active.viewSnapshot ||
+        getWorkspaceSessionGeneration() !== active.generation ||
+        !isCurrentWorkspaceSession(active.session, active.generation) || active.session.isClosed
+      ) return null;
+      let currentState: WorkspaceState;
+      try {
+        currentState = active.session.getState();
+      } catch {
+        return null;
+      }
+      if (!currentState.pages[context.pageId] || currentState !== active.baseState) return null;
+      const visibleIds = rowIdsFromTableRoot(tableRootRef, context);
+      if (
+        !sameRowIds(visibleIds, active.visibleRowIds) ||
+        !actions.canReorder(visibleIds, context.view, currentState) ||
+        !sameRowIds(rowReorderSourceIds(active.handleRowId, visibleIds, context.selectedIds), active.sourceIds) ||
+        active.sourceIds.some((id) => context.blockedRowIds.has(id)) ||
+        actions.permission(active.session, active.generation, active.sourceIds)
+      ) return null;
+      return { context, actions, visibleIds, currentState };
+    };
+    const targetAt = (event: PointerEvent, active: RowReorderDrag): RowReorderTarget | null => {
+      const checked = current(active);
+      if (!checked) return null;
+      const table = Array.from(tableRootRef.current?.querySelectorAll<HTMLTableElement>('table.db-table') ?? [])
+        .find((candidate) =>
+          candidate.dataset.databaseId === checked.context.pageId && candidate.dataset.viewId === checked.context.viewId,
+        );
+      if (!table) return null;
+      const point = typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint(event.clientX, event.clientY)
+        : null;
+      const eventTarget = event.target instanceof Element ? event.target : null;
+      const row = point?.closest<HTMLTableRowElement>('tbody tr[data-row-id]') ??
+        eventTarget?.closest<HTMLTableRowElement>('tbody tr[data-row-id]') ?? null;
+      if (!row || row.closest('table') !== table) return null;
+      const anchorRowId = row.dataset.rowId;
+      if (
+        !anchorRowId || !checked.visibleIds.includes(anchorRowId) ||
+        active.sourceIds.includes(anchorRowId) || checked.context.blockedRowIds.has(anchorRowId)
+      ) return null;
+      const rect = row.getBoundingClientRect();
+      const placement: RowPlacement = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      const desiredIds = rowOrderAfterMove(checked.visibleIds, active.sourceIds, anchorRowId, placement);
+      if (!desiredIds) return null;
+      const changedIds = rowOrderMutationIds(checked.visibleIds, desiredIds, checked.currentState.pages);
+      if (!changedIds.length) return null;
+      const unsafeRow = changedIds.some((id) => {
+        const row = checked.currentState.pages[id];
+        return (
+          checked.context.blockedRowIds.has(id) || !row || row.encrypted ||
+          active.session.unreadable.has(id) || active.session.protectedReasons.has(id) ||
+          row.kind === 'database' || Boolean(row.database)
+        );
+      });
+      return unsafeRow ? null : { anchorRowId, placement };
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      const active = dragRef.current;
+      if (!active || event.pointerId !== active.pointerId) return;
+      if (event.buttons === 0 && event.pointerType !== 'touch') {
+        cancel();
+        return;
+      }
+      if (!active.started && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < 5) return;
+      if (!current(active)) {
+        cancel(t('database.rowActionStale'));
+        return;
+      }
+      const target = targetAt(event, active);
+      if (
+        active.started && active.target?.anchorRowId === target?.anchorRowId &&
+        active.target?.placement === target?.placement
+      ) return;
+      update({ ...active, started: true, target });
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      const active = dragRef.current;
+      if (!active || event.pointerId !== active.pointerId) return;
+      if (!active.started && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < 5) {
+        cancel();
+        return;
+      }
+      const checked = current(active);
+      if (!checked) {
+        cancel(t('database.rowActionStale'));
+        return;
+      }
+      const target = targetAt(event, active);
+      if (!target) {
+        cancel();
+        return;
+      }
+      const prepared = checked.actions.prepare(active.sourceIds);
+      if (!prepared) {
+        cancel();
+        return;
+      }
+      const visibleIds = rowIdsFromTableRoot(tableRootRef, checked.context);
+      const latestContext = contextRef.current;
+      if (
+        !latestContext || !latestContext.view || latestContext.viewId !== active.viewId ||
+        latestContext.viewSnapshot !== active.viewSnapshot ||
+        prepared.session !== active.session || prepared.generation !== active.generation ||
+        prepared.state !== active.baseState || prepared.session.getState() !== active.baseState ||
+        !isCurrentWorkspaceSession(prepared.session, prepared.generation) ||
+        !sameRowIds(visibleIds, active.visibleRowIds) ||
+        !checked.actions.canReorder(visibleIds, latestContext.view, prepared.state) ||
+        !sameRowIds(rowReorderSourceIds(active.handleRowId, visibleIds, latestContext.selectedIds), active.sourceIds)
+      ) {
+        cancel(t('database.rowActionStale'));
+        return;
+      }
+      const plan = planReorderRows(
+        prepared.state,
+        latestContext.pageId,
+        active.sourceIds,
+        target.anchorRowId,
+        target.placement,
+        visibleIds,
+        latestContext.view,
+        protectedRowIds(prepared.session),
+      );
+      if (!plan.ok) {
+        cancel(plan.error);
+        return;
+      }
+      cancel();
+      checked.actions.apply(
+        plan.value,
+        prepared.session,
+        prepared.generation,
+        active.sourceIds,
+        t('database.rowsMoved'),
+        () => checked.actions.focus(active.sourceIds[0]!),
+      );
+    };
+    const onPointerCancel = (event: PointerEvent) => {
+      if (event.pointerId === initialPointerId) cancel();
+    };
+    const onLostPointerCapture = (event: PointerEvent) => {
+      if (event.pointerId === initialPointerId) cancel();
+    };
+    const onPointerDown = () => cancel();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
+    const onBlur = () => cancel();
+    document.addEventListener('pointermove', onPointerMove, true);
+    document.addEventListener('pointerup', onPointerUp, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('pointercancel', onPointerCancel, true);
+    document.addEventListener('lostpointercapture', onLostPointerCapture, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('pointermove', onPointerMove, true);
+      document.removeEventListener('pointerup', onPointerUp, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointercancel', onPointerCancel, true);
+      document.removeEventListener('lostpointercapture', onLostPointerCapture, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [drag, dragRef, setDrag, contextRef, actionsRef, tableRootRef, pageId]);
+  useEffect(() => () => {
+    const active = dragRef.current;
+    if (!active) return;
+    dragRef.current = null;
+    releaseRowReorderPointerCapture(active);
+  }, [dragRef]);
+}
+
+interface PendingTableActionAttempt {
+  rowId: PageId;
+  actionSnapshot: string;
+  rowSnapshot: string;
+  undo: ReturnType<typeof rowCreationUndoAction>;
+}
+
+interface PendingCurrencyDistributionAttempt {
+  actionSnapshot: string;
+  sourceSnapshot: string;
+  schemaSnapshot: string;
+  distribution: CurrencyDistributionPlan;
+  observed: RowOperationPlan;
+  rowSnapshots: Record<PageId, string | null>;
+  undoPending: boolean;
+  undo: { label: string; run: () => void | Promise<void> };
+}
+
+// Retry identity lives only in this session. A process crash between writes is not an atomic transaction.
+const pendingTableActionAttempts = new WeakMap<ReturnType<typeof getSession>, Map<string, PendingTableActionAttempt>>();
+const pendingCurrencyDistributionAttempts = new WeakMap<
+  ReturnType<typeof getSession>,
+  Map<string, PendingCurrencyDistributionAttempt>
+>();
+const activeTableActionRuns = new WeakMap<ReturnType<typeof getSession>, Set<string>>();
+
+function dispatchDatabaseHistory(databaseId: PageId, viewId: string, direction: 'undo' | 'redo'): void {
+  const owner = contextualHistoryOwner({ databaseId, databaseViewId: viewId }, direction);
+  if (owner === 'view') {
+    stepDatabaseViewHistory(direction, { databaseId, viewId });
+    return;
+  }
+  if (owner === 'page') {
+    stepProperties(direction, { kind: 'database', databaseId });
+    return;
+  }
+  if (owner !== 'data') return;
+
+  const session = getSession();
+  const generation = getWorkspaceSessionGeneration();
+  const result = session.pilotDataHistoryChange({
+    databaseId,
+    direction,
+    expectedRevision: session.pilotDataRevision(databaseId),
+  });
+  if (!result.ok) {
+    toast(result.message, { tone: 'error' });
+    return;
+  }
+  if (result.status === 'no-op') return;
+  void session.flush().then((saved) => {
+    if (saved || !isCurrentWorkspaceSession(session, generation)) return;
+    toast(session.saveStatus.error ?? t('database.rowSaveConflict'), { tone: 'error' });
+  });
+}
+
+function tableActionAttemptKey(databaseId: PageId, actionId: string, sourceRowId: PageId): string {
+  return `${databaseId}\0${actionId}\0${sourceRowId}`;
+}
+
+function tableActionAttemptsFor(session: ReturnType<typeof getSession>): Map<string, PendingTableActionAttempt> {
+  let attempts = pendingTableActionAttempts.get(session);
+  if (!attempts) {
+    attempts = new Map();
+    pendingTableActionAttempts.set(session, attempts);
+  }
+  return attempts;
+}
+
+function currencyDistributionAttemptsFor(
+  session: ReturnType<typeof getSession>,
+): Map<string, PendingCurrencyDistributionAttempt> {
+  let attempts = pendingCurrencyDistributionAttempts.get(session);
+  if (!attempts) {
+    attempts = new Map();
+    pendingCurrencyDistributionAttempts.set(session, attempts);
+  }
+  return attempts;
+}
+
+function activeTableActionKeysFor(session: ReturnType<typeof getSession>): Set<string> {
+  let active = activeTableActionRuns.get(session);
+  if (!active) {
+    active = new Set();
+    activeTableActionRuns.set(session, active);
+  }
+  return active;
+}
+
+function tableActionPageSnapshot(session: ReturnType<typeof getSession>, id: PageId): string | null {
+  const state = session.getState();
+  const page = state.pages[id];
+  if (!page) return null;
+  const { lastOpenedAt: _lastOpenedAt, ...stablePage } = page;
+  return JSON.stringify({ page: stablePage, doc: state.docs[id] }) ?? null;
+}
+
+function formatCurrencyDistributionAmount(value: number, property: PropDef): string {
+  return formatPropNumber(value, { ...property, display: 'currency', precision: 2 }, dateLocale());
+}
+
+function currencyDistributionSchemaSnapshot(database: DatabaseDef | null | undefined): string {
+  return JSON.stringify({
+    properties: database?.properties ?? [],
+    automations: database?.automations ?? [],
+  });
+}
+
+function reconcileCurrencyDistributionRows(
+  attempt: PendingCurrencyDistributionAttempt,
+  session: ReturnType<typeof getSession>,
+): boolean {
+  const state = session.getState();
+  for (const id of attempt.observed.rowIds) {
+    const snapshot = tableActionPageSnapshot(session, id);
+    if (snapshot === attempt.rowSnapshots[id]) continue;
+    const record = attempt.observed.records.find((candidate) => candidate.id === id);
+    const page = state.pages[id];
+    if (!record?.after || !page) return false;
+    const withoutLifecycleFields = (value: PageMeta) => {
+      const {
+        lastOpenedAt: _lastOpenedAt,
+        order: _order,
+        parentId: _parentId,
+        trashedAt: _trashedAt,
+        updatedAt: _updatedAt,
+        ...stablePage
+      } = value;
+      return stablePage;
+    };
+    if (
+      JSON.stringify(withoutLifecycleFields(record.after)) !== JSON.stringify(withoutLifecycleFields(page)) ||
+      JSON.stringify(record.afterDoc ?? null) !== JSON.stringify(state.docs[id] ?? null)
+    ) return false;
+    attempt.rowSnapshots[id] = snapshot;
+  }
+  return true;
 }
 
 function rowUndoProblem(
@@ -267,6 +771,7 @@ export function DatabaseView({
   const [viewId, setViewId] = useState<string | null>(() => readViewChoice(page.id));
   const view =
     database.views.find((candidate) => candidate.id === (onlyView ?? viewId)) ?? database.views[0] ?? null;
+  const formatRequestHandlerRef = useRef<((propId: string) => void) | null>(null);
   const [searchDraftByView, setSearchDraftByView] = useState<
     Record<string, { baseSearch: string; draft: string }>
   >({});
@@ -328,7 +833,31 @@ export function DatabaseView({
   const [movingView, setMovingView] = useState<string | null>(null);
   const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
   const selectionScope = `${page.id}:${view?.id ?? ''}`;
+  const historyViewId = view?.id;
   const tableRootRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!historyViewId) return;
+    const root = tableRootRef.current;
+    if (!root) return;
+    return registerUndoHistoryContext(root, (direction, target) => {
+      if (
+        target instanceof HTMLElement &&
+        target.closest('.named-control-value, .named-control-history')
+      ) {
+        stepProperties(direction, { kind: 'database', databaseId: page.id });
+        return;
+      }
+      dispatchDatabaseHistory(page.id, historyViewId, direction);
+    });
+  }, [page.id, historyViewId]);
+  const rowReorderContextRef = useRef<RowReorderContext | null>(null);
+  const rowReorderActionsRef = useRef<RowReorderActions | null>(null);
+  const [rowReorderDrag, setRowReorderDrag] = useState<RowReorderDrag | null>(null);
+  const rowReorderPreviewSourceIds = useMemo(
+    () => new Set(rowReorderDrag?.sourceIds ?? []),
+    [rowReorderDrag?.sourceIds],
+  );
+  const rowReorderDragRef = useRef<RowReorderDrag | null>(null);
   const [reportedRows, setReportedRows] = useState<{ scope: string; ids: PageId[] }>({ scope: '', ids: [] });
   const reportRenderedRows = useCallback((items: PageMeta[]) => {
     const ids = items.map((row) => row.id);
@@ -346,6 +875,10 @@ export function DatabaseView({
     return Array.from(tableRootRef.current?.querySelectorAll<HTMLTableRowElement>(selector) ?? [])
       .map((row) => row.dataset.rowId)
       .filter((id): id is PageId => !!id);
+  };
+  const currentReorderRowIds = () => {
+    const context = rowReorderContextRef.current;
+    return context ? rowIdsFromTableRoot(tableRootRef, context) : [];
   };
   const hasRenderedRows = (ids: readonly PageId[]) => {
     const current = new Set(currentRenderedRowIds());
@@ -399,6 +932,55 @@ export function DatabaseView({
         : [],
     [view?.type, editable, orderedRenderedRowIds, rowsById, selected],
   );
+
+  const visibleRowIds = renderedRowIds;
+  let reorderSession: ReturnType<typeof getSession> | null = null;
+  try {
+    reorderSession = getSession();
+  } catch {
+    // the row margin stays unavailable until a workspace session is ready
+  }
+  const reorderGeneration = getWorkspaceSessionGeneration();
+  const protectedIdsForReorder = reorderSession ? protectedRowIds(reorderSession) : EMPTY_PROTECTED_ROW_IDS;
+  const blockedRowIdsForReorder = new Set<PageId>();
+  for (const id of visibleRowIds) {
+    const row = state.pages[id];
+    if (
+      !row || row.parentId !== page.id || row.encrypted || protectedIdsForReorder.has(id) ||
+      isEffectivelyTrashed(state.pages, id) || row.kind === 'database' || row.database
+    ) blockedRowIdsForReorder.add(id);
+  }
+  const displayedReorderView = searchView ?? view;
+  const reorderProblem = reorderSession
+    ? rowActionProblem(editable, reorderSession, reorderGeneration, page.id, [])
+    : t('database.rowActionUnavailable');
+  const rowReorderEnabled = Boolean(
+    view?.type === 'table' &&
+    visibleRowIds.length > 1 &&
+    reorderProblem === null &&
+    canReorderRowsWithView(page.id, visibleRowIds, displayedReorderView, state),
+  );
+  const rowReorderContext: RowReorderContext = {
+    pageId: page.id,
+    viewId: view?.id ?? '',
+    view: displayedReorderView,
+    viewSnapshot: displayedReorderView ? JSON.stringify(displayedReorderView) : '',
+    selectedIds: selected,
+    enabled: rowReorderEnabled,
+    blockedRowIds: blockedRowIdsForReorder,
+  };
+  useEffect(() => {
+    rowReorderContextRef.current = rowReorderContext;
+  });
+  useRowReorderDragEffect({
+    pageId: page.id,
+    drag: rowReorderDrag,
+    setDrag: setRowReorderDrag,
+    dragRef: rowReorderDragRef,
+    contextRef: rowReorderContextRef,
+    actionsRef: rowReorderActionsRef,
+    tableRootRef,
+  });
 
   if (!view) return null;
   // properties in the order of the view's columns, for cards and lists as well as the table
@@ -457,17 +1039,84 @@ export function DatabaseView({
     visibleIds: readonly PageId[],
     displayedView: ViewDef | null,
     currentState: WorkspaceState = state,
-  ) => {
-    const siblings = childrenOf(currentState.pages, page.id).map((row) => row.id);
-    return (
-      displayedView?.type === 'table' &&
-      displayedView.sorts.length === 0 &&
-      displayedView.filters.length === 0 &&
-      displayedView.groupBy === null &&
-      !displayedView.search?.trim() &&
-      visibleIds.length === siblings.length &&
-      visibleIds.every((id, index) => id === siblings[index])
-    );
+  ) => canReorderRowsWithView(page.id, visibleIds, displayedView, currentState);
+
+  const presentRowPlan = (
+    observed: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    message: string,
+    tone?: 'error',
+    afterApply?: () => void,
+    durableReciprocalBatch = false,
+    checkPages: PageId[] = [],
+  ): void => {
+    const undo = () => {
+      if (!isCurrentWorkspaceSession(session, generation) || session.isClosed) return;
+      const current = session.getState();
+      if (
+        (observed.kind === 'insert' || observed.kind === 'duplicate') &&
+        !hasRenderedRows(observed.rowIds)
+      ) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      const currentSavedView = current.pages[page.id]?.database?.views.find((candidate) => candidate.id === view?.id);
+      const currentDisplayedView = displayedViewRef.current.id === view?.id
+        ? displayedViewRef.current.view
+        : currentSavedView ?? null;
+      if (observed.kind === 'reorder' && !canReorderWithView(currentRenderedRowIds(), currentDisplayedView, current)) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      const undoProblem = rowUndoProblem(editableRef.current, session, generation, observed);
+      if (undoProblem) {
+        toast(undoProblem, { tone: 'error' });
+        return;
+      }
+      const commands = planUndoRowOperation(current, observed, Date.now(), protectedRowIds(session));
+      if (!commands.ok) {
+        toast(commands.error, { tone: 'error' });
+        return;
+      }
+      if (session.getState() !== current || !isCurrentWorkspaceSession(session, generation)) {
+        toast(t('database.rowActionStale'), { tone: 'error' });
+        return;
+      }
+      if (durableReciprocalBatch) {
+        void runReciprocalRowCommands({
+          session,
+          generation,
+          expectedState: current,
+          commands: commands.value,
+          checkPages,
+          phase: 'undo',
+          validateBeforeStage: () => {
+            if (!hasRenderedRows(observed.rowIds)) return t('database.rowActionStale');
+            const problem = rowActionProblem(
+              editableRef.current,
+              session,
+              generation,
+              page.id,
+              observed.rowIds,
+              true,
+            );
+            if (problem) return problem;
+            const currentState = session.getState();
+            for (const record of observed.records) {
+              const row = currentState.pages[record.id];
+              if (!record.after || !row || isEffectivelyTrashed(currentState.pages, record.id))
+                return t('database.rowActionStale');
+            }
+            return null;
+          },
+        });
+      } else {
+        runRowCommands(commands.value);
+      }
+    };
+    toast(message, { ...(tone ? { tone } : {}), action: { label: t('toasts.undo'), run: undo } });
+    afterApply?.();
   };
 
   const applyRowPlan = (
@@ -491,48 +1140,93 @@ export function DatabaseView({
       toast(t('database.rowActionStale'), { tone: 'error' });
       return false;
     }
+    const reciprocalDuplicate = plan.kind === 'duplicate' &&
+      plan.records.some((record) => !plan.rowIds.includes(record.id));
+    if (reciprocalDuplicate && !session.supportsReciprocalRowBatchRecovery) {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return false;
+    }
+    const checkPages = [...new Set([
+      page.id,
+      ...sourceIds,
+      ...plan.records.map((record) => record.id),
+      ...plan.records.map((record) => record.before?.parentId).filter((id): id is PageId => !!id),
+      ...plan.records.map((record) => record.after?.parentId).filter((id): id is PageId => !!id),
+    ])];
+    if (reciprocalDuplicate) {
+      void runReciprocalRowCommands({
+        session,
+        generation,
+        expectedState: plan.baseState,
+        commands: plan.commands,
+        checkPages,
+        phase: 'duplicate',
+        validateBeforeStage: () => {
+          if (!hasRenderedRows(sourceIds)) return t('database.rowActionStale');
+          const problem = rowActionProblem(
+            editableRef.current,
+            session,
+            generation,
+            page.id,
+            sourceIds,
+            true,
+          );
+          if (problem) return problem;
+          const currentState = session.getState();
+          for (const record of plan.records) {
+            const row = currentState.pages[record.id];
+            if (!record.after) return t('database.rowActionStale');
+            if (row) {
+              if (isEffectivelyTrashed(currentState.pages, record.id)) return t('database.rowActionStale');
+              continue;
+            }
+            // A duplicate's new rows are part of the prepared batch, not live until staging.
+            const parentId = record.after.parentId;
+            const parent = parentId ? currentState.pages[parentId] : undefined;
+            if (
+              plan.baseState.pages[record.id] || record.before !== null || !parent ||
+              parent.kind !== 'database' || isEffectivelyTrashed(currentState.pages, parent.id)
+            ) return t('database.rowActionStale');
+          }
+          return null;
+        },
+      }).then((applied) => {
+        if (applied.ok && isCurrentWorkspaceSession(session, generation) && !session.isClosed) {
+          presentRowPlan(
+            observeRowOperation(plan, applied.value),
+            session,
+            generation,
+            successMessage,
+            undefined,
+            afterApply,
+            true,
+            checkPages,
+          );
+        }
+      });
+      return true;
+    }
     const applied = runRowCommands(plan.commands);
     if (!applied.ok) return false;
-    const observed = observeRowOperation(plan, applied.value);
-    const undo = () => {
-      const current = session.getState();
-      if (
-        (observed.kind === 'insert' || observed.kind === 'duplicate') &&
-        !hasRenderedRows(observed.rowIds)
-      ) {
-        toast(t('database.rowActionStale'), { tone: 'error' });
-        return;
-      }
-      const currentSavedView = current.pages[page.id]?.database?.views.find((candidate) => candidate.id === view?.id);
-      const currentDisplayedView = displayedViewRef.current.id === view?.id
-        ? displayedViewRef.current.view
-        : currentSavedView ?? null;
-      if (observed.kind === 'reorder' && !canReorderWithView(currentRenderedRowIds(), currentDisplayedView, current)) {
-        toast(t('database.rowActionStale'), { tone: 'error' });
-        return;
-      }
-      const undoProblem = rowUndoProblem(editable, session, generation, observed);
-      if (undoProblem) {
-        toast(undoProblem, { tone: 'error' });
-        return;
-      }
-      const commands = planUndoRowOperation(current, observed, Date.now(), protectedRowIds(session));
-      if (!commands.ok) {
-        toast(commands.error, { tone: 'error' });
-        return;
-      }
-      if (session.getState() !== current || !isCurrentWorkspaceSession(session, generation)) {
-        toast(t('database.rowActionStale'), { tone: 'error' });
-        return;
-      }
-      runRowCommands(commands.value);
-    };
-    toast(successMessage, { action: { label: t('toasts.undo'), run: undo } });
-    afterApply?.();
+    presentRowPlan(
+      observeRowOperation(plan, applied.value),
+      session,
+      generation,
+      successMessage,
+      undefined,
+      afterApply,
+    );
     return true;
   };
 
   const selectedRowIds = selectedRows.map((row) => row.id);
+  const rowReorderPreview = rowReorderDrag?.started
+    ? {
+        sourceIds: rowReorderPreviewSourceIds,
+        anchorRowId: rowReorderDrag.target?.anchorRowId ?? null,
+        placement: rowReorderDrag.target?.placement ?? null,
+      }
+    : null;
   const openMovePreview = () => {
     if (!selectedRowIds.length) return;
     const prepared = prepareRowAction(selectedRowIds);
@@ -550,7 +1244,6 @@ export function DatabaseView({
       !movePreview.rowIds.every((id) => renderedRowIds.includes(id))
     ),
   );
-  const visibleRowIds = renderedRowIds;
   const reorderableView =
     canReorderWithView(visibleRowIds, searchView ?? view, state) &&
     selectedRowIds.length === selected.size &&
@@ -606,7 +1299,12 @@ export function DatabaseView({
     if (!selectedRowIds.length) return;
     const prepared = prepareRowAction(selectedRowIds);
     if (!prepared) return;
-    const payload = createRowClipboardPayload(prepared.state, page.id, selectedRowIds);
+    const payload = createRowClipboardPayload(
+      prepared.state,
+      page.id,
+      selectedRowIds,
+      protectedRowIds(prepared.session),
+    );
     if (!payload.ok) {
       toast(payload.error, { tone: 'error' });
       return;
@@ -638,7 +1336,7 @@ export function DatabaseView({
       page.id,
       selectedRowIds,
       newId,
-      Date.now(),
+      rowOperationTime(),
       t('database.rowCopySuffix'),
       protectedRowIds(prepared.session),
     );
@@ -646,21 +1344,59 @@ export function DatabaseView({
       toast(plan.error, { tone: 'error' });
       return;
     }
+    const successMessage = t(plan.value.rowIds.length === 1 ? 'database.rowDuplicatedOne' : 'database.rowsDuplicated', {
+      count: plan.value.rowIds.length,
+    });
+    const afterDuplicate = (resultPlan: RowOperationPlan) => {
+      const ids = new Set(resultPlan.rowIds);
+      setSelection({ scope: selectionScope, ids });
+      const first = resultPlan.rowIds[0]!;
+      lastSelectedRef.current = { scope: selectionScope, id: first };
+      requestRowFocus(first);
+    };
+
+    if (databaseHasSequenceDefaults(prepared.state.pages[page.id]?.database)) {
+      let stagedPlan: RowOperationPlan | null = null;
+      void prepared.session.duplicateSequencedDatabaseRows({
+        plan: plan.value,
+        sourceRowIds: selectedRowIds,
+        copySuffix: t('database.rowCopySuffix'),
+        protectedIds: protectedRowIds(prepared.session),
+        validateBeforeStage: async () => {
+          if (!isCurrentWorkspaceSession(prepared.session, prepared.generation))
+            return t('database.rowActionUnavailable');
+          if (!hasRenderedRows(selectedRowIds)) return t('database.rowActionStale');
+          return rowActionProblem(editable, prepared.session, prepared.generation, page.id, selectedRowIds);
+        },
+        onStaged: (observed) => {
+          stagedPlan = observed;
+        },
+      }).then((result) => {
+        if (!isCurrentWorkspaceSession(prepared.session, prepared.generation)) return;
+        if (!result.ok) {
+          if (stagedPlan) {
+            presentRowPlan(stagedPlan, prepared.session, prepared.generation, result.error, 'error', () =>
+              afterDuplicate(stagedPlan!),
+            );
+          } else {
+            toast(result.error, { tone: 'error' });
+          }
+          return;
+        }
+        presentRowPlan(result.value, prepared.session, prepared.generation, successMessage, undefined, () =>
+          afterDuplicate(result.value),
+        );
+      });
+      return;
+    }
+
     applyRowPlan(
       plan.value,
       prepared.session,
       prepared.generation,
       selectedRowIds,
-      t(plan.value.rowIds.length === 1 ? 'database.rowDuplicatedOne' : 'database.rowsDuplicated', {
-        count: plan.value.rowIds.length,
-      }),
-      () => {
-        const ids = new Set(plan.value.rowIds);
-        setSelection({ scope: selectionScope, ids });
-        const first = plan.value.rowIds[0]!;
-        lastSelectedRef.current = { scope: selectionScope, id: first };
-        requestRowFocus(first);
-      },
+      successMessage,
+      () => afterDuplicate(plan.value),
     );
   };
 
@@ -759,6 +1495,65 @@ export function DatabaseView({
     );
   };
 
+  const updateRowReorderDrag = (next: RowReorderDrag | null) => {
+    rowReorderDragRef.current = next;
+    setRowReorderDrag(next);
+  };
+
+  const beginRowReorder = (handleRowId: PageId, event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 || rowReorderDragRef.current) return;
+    rowReorderActionsRef.current = {
+      canReorder: canReorderWithView,
+      prepare: prepareRowAction,
+      apply: applyRowPlan,
+      permission: (session, generation, rowIds) => rowActionProblem(editable, session, generation, page.id, rowIds),
+      focus: requestRowFocus,
+    };
+    const context = rowReorderContextRef.current;
+    const actions = rowReorderActionsRef.current;
+    if (!context?.enabled || !context.view || !actions) return;
+    const visibleIds = currentReorderRowIds();
+    if (!visibleIds.includes(handleRowId)) return;
+    const sourceIds = rowReorderSourceIds(handleRowId, visibleIds, context.selectedIds);
+    if (!sourceIds.length || sourceIds.some((id) => context.blockedRowIds.has(id))) return;
+    const prepared = actions.prepare(sourceIds);
+    if (!prepared) return;
+    if (
+      prepared.state !== prepared.session.getState() ||
+      !isCurrentWorkspaceSession(prepared.session, prepared.generation) ||
+      !actions.canReorder(visibleIds, context.view, prepared.state)
+    ) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const captureTarget = event.currentTarget;
+    try {
+      captureTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture is unavailable in some hosts; document listeners remain a fallback.
+    }
+    updateRowReorderDrag({
+      pointerId: event.pointerId,
+      captureTarget,
+      startX: event.clientX,
+      startY: event.clientY,
+      handleRowId,
+      sourceIds,
+      visibleRowIds: visibleIds,
+      viewId: context.viewId,
+      viewSnapshot: context.viewSnapshot,
+      session: prepared.session,
+      generation: prepared.generation,
+      baseState: prepared.state,
+      started: false,
+      target: null,
+    });
+  };
+
+
+
   return (
     <section
       ref={tableRootRef}
@@ -855,6 +1650,7 @@ export function DatabaseView({
           onSearchCommit={commitSearchDraft}
           onSearchCancel={cancelSearchDraft}
           onClearFilters={clearViewFilters}
+          formatRequestHandlerRef={formatRequestHandlerRef}
         />
       </div>
       {editable && <ColumnSuggestion dbId={page.id} database={database} rows={allRows} />}
@@ -890,6 +1686,14 @@ export function DatabaseView({
                 props={visible}
                 editable={editable}
                 selectedIds={selected}
+                rowReorderEnabled={rowReorderEnabled}
+                rowReorderVisibleRowIds={visibleRowIds}
+                rowReorderBlockedIds={blockedRowIdsForReorder}
+                rowReorderSelectionBlocked={visibleRowIds.some(
+                  (id) => selected.has(id) && blockedRowIdsForReorder.has(id),
+                )}
+                rowReorderPreview={rowReorderPreview}
+                onRowReorderPointerDown={beginRowReorder}
                 focusRequest={focusRequest}
                 onToggleRow={(id, shiftKey) =>
                   toggleRow(
@@ -899,6 +1703,7 @@ export function DatabaseView({
                   )
                 }
                 onToggleAll={toggleAllRows}
+                onRequestFormat={(propId) => formatRequestHandlerRef.current?.(propId)}
               />
             ) : view.type === 'list' ? (
               <ListView rows={shown} props={visible} database={database} />
@@ -999,7 +1804,9 @@ export function DatabaseView({
             movePreview.session.supportsSimpleRowMoveRecovery &&
             movePreview.session.unreadable.size === 0 &&
             movePreview.session.protectedReasons.size === 0 &&
-            Boolean(movePreview.session.pathOf(movePreview.rowIds[0] ?? '')?.toLocaleLowerCase().endsWith('.md'))
+            movePreview.rowIds.every((id) =>
+              movePreview.session.pathOf(id)?.toLocaleLowerCase().endsWith('.md'),
+            )
           }
           onConfirm={async (destinationDatabaseId, mappings) => {
             if (!hasRenderedRows(movePreview.rowIds)) {
@@ -1017,13 +1824,13 @@ export function DatabaseView({
               toast(problem, { tone: 'error' });
               return false;
             }
-            const result = await confirmSimpleRowMove({
+            const result = await confirmRecoverableRowMove({
               session: movePreview.session,
               generation: movePreview.generation,
               expectedState: movePreview.state,
               sourceDatabaseId: page.id,
               destinationDatabaseId,
-              rowId: movePreview.rowIds[0]!,
+              rowIds: movePreview.rowIds,
               mappings,
               isEditable: () => editableRef.current,
             });
@@ -1103,7 +1910,7 @@ async function newRowAndOpen(dbId: PageId, values: Record<string, PropValue>): P
   const generation = getWorkspaceSessionGeneration();
   const id = await createRowAsync(dbId, values);
   if (id && isCurrentWorkspaceSession(capturedSession, generation)) {
-    const action = rowCreationUndoAction(dbId, id);
+    const action = rowCreationUndoAction(dbId, id, Object.keys(values));
     toast(t('database.rowCreated'), action ? { action } : {});
     openPage(id);
   }
@@ -1145,6 +1952,7 @@ function ViewSettings({
           className="text-input small"
           value={view.name}
           editable
+          historyContext={{ kind: 'database-view', databaseId: dbId, viewId: view.id }}
           onCommit={(name) =>
             updateView(dbId, view.id, (current) => ({
               ...current,
@@ -1202,7 +2010,241 @@ function ViewSettings({
   );
 }
 
-type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'automations' | 'dependencies';
+type ToolPanel = 'options' | 'filter' | 'sort' | 'properties' | 'layout' | 'format' | 'automations' | 'actions' | 'dependencies';
+
+function TableActionsPanel({
+  dbId,
+  database,
+  editable,
+}: {
+  dbId: PageId;
+  database: DatabaseDef;
+  editable: boolean;
+}) {
+  const [name, setName] = useState('');
+  const [disabledWhen, setDisabledWhen] = useState('');
+  const [actionType, setActionType] = useState<DatabaseActionDef['type']>('createRow');
+  const [totalPropId, setTotalPropId] = useState('');
+  const [countPropId, setCountPropId] = useState('');
+  const [amountPropId, setAmountPropId] = useState('');
+  const checkboxProperties = database.properties.filter((property) => property.type === 'checkbox');
+  const currencyProperties = database.properties.filter(
+    (property) => isCurrencyNumberProperty(property) && property.fillMode !== 'calculated' && currencyNumberPrecision(property) === 2,
+  );
+  const countProperties = database.properties.filter(
+    (property) => property.type === 'number' && property.fillMode !== 'calculated' && property.display === undefined &&
+      property.currency === undefined && property.format?.currency === undefined,
+  );
+  const selectedTotalProperty = currencyProperties.find((property) => property.id === totalPropId) ?? currencyProperties[0];
+  const selectedCountProperty = countProperties.find((property) => property.id === countPropId) ?? countProperties[0];
+  const amountCurrencyProperties = currencyProperties.filter(
+    (property) => currencyCodeForProperty(property) === currencyCodeForProperty(selectedTotalProperty),
+  );
+  const selectedAmountProperty = amountCurrencyProperties.find((property) => property.id === amountPropId) ??
+    amountCurrencyProperties[0];
+  const canAdd = Boolean(name.trim()) && (database.actions?.length ?? 0) < 20 &&
+    (actionType === 'createRow' || Boolean(selectedTotalProperty && selectedCountProperty && selectedAmountProperty));
+  const add = () => {
+    const clean = name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
+    if (!clean) {
+      toast(t('database.tableActionNameRequired'), { tone: 'error' });
+      return;
+    }
+    if (database.actions?.some((action) => action.name.trim().toLowerCase() === clean.toLowerCase())) {
+      toast(t('database.tableActionDuplicateName'), { tone: 'error' });
+      return;
+    }
+    if ((database.actions?.length ?? 0) >= 20) {
+      toast(t('database.tableActionLimit'), { tone: 'error' });
+      return;
+    }
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const problem = rowActionProblem(editable, session, getWorkspaceSessionGeneration(), dbId, []);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return;
+    }
+    const property = checkboxProperties.find((candidate) => candidate.id === disabledWhen);
+    const action: DatabaseActionDef | null = actionType === 'createRow'
+      ? {
+          id: newId(),
+          name: clean,
+          type: 'createRow',
+          ...(property ? { disabledWhen: { prop: property.id, op: 'checked', value: null } } : {}),
+        }
+      : selectedTotalProperty && selectedCountProperty && selectedAmountProperty
+        ? {
+            id: newId(),
+            name: clean,
+            type: 'distributeCurrency',
+            totalProp: selectedTotalProperty.id,
+            countProp: selectedCountProperty.id,
+            amountProp: selectedAmountProperty.id,
+            ...(property ? { disabledWhen: { prop: property.id, op: 'checked', value: null } } : {}),
+          }
+        : null;
+    if (!action) {
+      toast(t('database.tableActionDistributionNeedsColumns'), { tone: 'error' });
+      return;
+    }
+    if (!updateDatabase(dbId, (current) => ({ ...current, actions: [...(current.actions ?? []), action] }))) {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    setName('');
+    setDisabledWhen('');
+  };
+  const remove = (actionId: string) => {
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const problem = rowActionProblem(editable, session, getWorkspaceSessionGeneration(), dbId, []);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return;
+    }
+    updateDatabase(dbId, (current) => ({
+      ...current,
+      actions: (current.actions ?? []).filter((action) => action.id !== actionId),
+    }));
+  };
+
+  return (
+    <div className="db-table-actions-settings">
+      <p className="muted small">{t('database.tableActionsDescription')}</p>
+      {(database.actions?.length ?? 0) > 0 && (
+        <ul className="db-table-action-list">
+          {database.actions!.map((action) => (
+            <li key={action.id}>
+              <span>{action.name}</span>
+              <button
+                type="button"
+                className="icon-button tiny"
+                aria-label={t('database.tableActionRemove', { name: action.name })}
+                title={t('database.tableActionRemove', { name: action.name })}
+                disabled={!editable}
+                onClick={() => remove(action.id)}
+              >
+                <Trash2 size={13} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        className="db-table-action-new"
+        onSubmit={(event) => {
+          event.preventDefault();
+          add();
+        }}
+      >
+        <label>
+          <span>{t('database.tableActionName')}</span>
+          <input
+            className="text-input small"
+            value={name}
+            maxLength={80}
+            placeholder={t('database.tableActionNamePlaceholder')}
+            disabled={!editable}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </label>
+        <label>
+          <span>{t('database.tableActionOperation')}</span>
+          <select
+            className="text-input small"
+            data-action-config="operation"
+            value={actionType}
+            disabled={!editable}
+            onChange={(event) => setActionType(event.target.value as DatabaseActionDef['type'])}
+          >
+            <option value="createRow">{t('database.tableActionCreateRow')}</option>
+            <option value="distributeCurrency">{t('database.tableActionDistributeCurrency')}</option>
+          </select>
+        </label>
+        {actionType === 'distributeCurrency' && (
+          <>
+            <label>
+              <span>{t('database.tableActionTotalColumn')}</span>
+              <select
+                className="text-input small"
+                data-action-config="total"
+                value={selectedTotalProperty?.id ?? ''}
+                disabled={!editable || currencyProperties.length === 0}
+                onChange={(event) => setTotalPropId(event.target.value)}
+              >
+                {currencyProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>{t('database.tableActionCountColumn')}</span>
+              <select
+                className="text-input small"
+                data-action-config="count"
+                value={selectedCountProperty?.id ?? ''}
+                disabled={!editable || countProperties.length === 0}
+                onChange={(event) => setCountPropId(event.target.value)}
+              >
+                {countProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>{t('database.tableActionAmountColumn')}</span>
+              <select
+                className="text-input small"
+                data-action-config="amount"
+                value={selectedAmountProperty?.id ?? ''}
+                disabled={!editable || amountCurrencyProperties.length === 0}
+                onChange={(event) => setAmountPropId(event.target.value)}
+              >
+                {amountCurrencyProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+              </select>
+            </label>
+            <p className="muted small">{t('database.tableActionDistributionLimit', { limit: MAX_CURRENCY_DISTRIBUTION_ROWS })}</p>
+            {currencyProperties.length === 0 || countProperties.length === 0 ? (
+              <p className="muted small">{t('database.tableActionDistributionNeedsColumns')}</p>
+            ) : null}
+          </>
+        )}
+        {checkboxProperties.length > 0 && (
+          <label>
+            <span>{t('database.tableActionDisabledWhen')}</span>
+            <select
+              className="text-input small"
+              data-action-config="disabledWhen"
+              value={disabledWhen}
+              disabled={!editable}
+              onChange={(event) => setDisabledWhen(event.target.value)}
+            >
+              <option value="">{t('database.tableActionAlwaysEnabled')}</option>
+              {checkboxProperties.map((property) => (
+                <option key={property.id} value={property.id}>
+                  {t('database.tableActionChecked', { name: property.name })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button type="submit" className="button small primary" disabled={!editable || !canAdd}>
+          <Plus size={13} /> {t('database.tableActionAdd')}
+        </button>
+      </form>
+      {checkboxProperties.length === 0 && (
+        <p className="muted small">{t('database.tableActionNoCondition')}</p>
+      )}
+    </div>
+  );
+}
 
 // the frontmatter keys rows already have but no column shows yet, such as the properties of notes that
 // came from obsidian, offered once until they are added or dismissed
@@ -1266,6 +2308,7 @@ function Toolbar({
   onSearchCommit,
   onSearchCancel,
   onClearFilters,
+  formatRequestHandlerRef,
 }: {
   dbId: PageId;
   database: DatabaseDef;
@@ -1278,12 +2321,25 @@ function Toolbar({
   onSearchCommit: (value?: string) => void;
   onSearchCancel: () => void;
   onClearFilters: () => void;
+  formatRequestHandlerRef: React.MutableRefObject<((propId: string) => void) | null>;
 }) {
   const state = useWorkspace();
   const unclaimed = useMemo(() => unclaimedKeys(database, rows), [database, rows]);
   const dependencyMap = useMemo(() => inspectDatabaseDependencies(state, dbId), [state, dbId]);
   const [panel, setPanel] = useState<{ kind: ToolPanel; anchor: HTMLElement } | null>(null);
   const optionsAnchorRef = useRef<HTMLButtonElement>(null);
+  const [formatDefaultProp, setFormatDefaultProp] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    formatRequestHandlerRef.current = (propId) => {
+      if (!editable || !database.properties.some((property) => property.id === propId)) return;
+      setFormatDefaultProp(propId);
+      const anchor = optionsAnchorRef.current;
+      if (anchor) setPanel({ kind: 'format', anchor });
+    };
+    return () => {
+      formatRequestHandlerRef.current = null;
+    };
+  }, [formatRequestHandlerRef, editable, database.properties]);
   const open = (kind: ToolPanel) => (event: React.MouseEvent<HTMLElement>) =>
     setPanel({ kind, anchor: event.currentTarget });
   const names = [
@@ -1443,6 +2499,21 @@ function Toolbar({
               <Eye size={14} />
               <span>{t('database.properties')}</span>
             </button>
+            {view.type === 'table' && editable && (
+              <button
+                type="button"
+                className="db-options-item"
+                onClick={() => {
+                  setFormatDefaultProp(null);
+                  setPanel({ kind: 'format', anchor: optionsAnchorRef.current ?? panel.anchor });
+                }}
+              >
+                <span>{t('database.conditionalFormatting')}</span>
+                {!!view.conditionalFormats?.length && (
+                  <span className="db-options-item-badge">{view.conditionalFormats.length}</span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               className="db-options-item"
@@ -1469,6 +2540,20 @@ function Toolbar({
                 <span>{t('database.automations')}</span>
                 {!!database.automations?.length && (
                   <span className="db-options-item-badge">{database.automations.length}</span>
+                )}
+              </button>
+            )}
+            {editable && (
+              <button
+                type="button"
+                className="db-options-item"
+                data-action="db-table-actions"
+                onClick={() => setPanel({ kind: 'actions', anchor: optionsAnchorRef.current ?? panel.anchor })}
+              >
+                <Play size={14} />
+                <span>{t('database.tableActions')}</span>
+                {!!database.actions?.length && (
+                  <span className="db-options-item-badge">{database.actions.length}</span>
                 )}
               </button>
             )}
@@ -1500,6 +2585,32 @@ function Toolbar({
           className="db-panel is-wide"
         >
           <AutomationsPanel dbId={dbId} database={database} />
+        </Popover>
+      )}
+      {panel?.kind === 'format' && (
+        <Popover
+          anchor={panel.anchor}
+          onClose={() => setPanel(null)}
+          label={t('database.conditionalFormatting')}
+          className="db-panel is-wide"
+        >
+          <ConditionalFormatsPanel
+            dbId={dbId}
+            database={database}
+            view={view}
+            editable={editable}
+            defaultPropId={formatDefaultProp}
+          />
+        </Popover>
+      )}
+      {panel?.kind === 'actions' && (
+        <Popover
+          anchor={panel.anchor}
+          onClose={() => setPanel(null)}
+          label={t('database.tableActions')}
+          className="db-panel is-wide"
+        >
+          <TableActionsPanel dbId={dbId} database={database} editable={editable} />
         </Popover>
       )}
       {panel?.kind === 'dependencies' && (
@@ -1804,12 +2915,20 @@ function Toolbar({
                   className="text-input small"
                   data-action="db-frozen-columns"
                   disabled={!editable}
-                  value={String(view.frozen ?? 0)}
+                  value={String(
+                    viewFrozenColumnCount(
+                      view,
+                      viewColumns(view, database.properties).filter(
+                        (column) => column === TITLE_PROP || !view.hidden.includes(column.id),
+                      ),
+                    ),
+                  )}
                   onChange={(event) =>
                     updateView(dbId, view.id, (current) => {
-                      const { frozen: _old, ...rest } = current;
-                      const frozen = Number(event.target.value);
-                      return frozen > 0 ? { ...rest, frozen } : rest;
+                      const columns = viewColumns(current, database.properties).filter(
+                        (column) => column === TITLE_PROP || !current.hidden.includes(column.id),
+                      );
+                      return withViewFrozenColumnCount(current, Number(event.target.value), columns);
                     })
                   }
                 >
@@ -1903,12 +3022,15 @@ function Toolbar({
                     }
                     disabled={!editable}
                     onClick={() =>
-                      updateView(dbId, view.id, (current) => ({
-                        ...current,
-                        hidden: hidden
-                          ? current.hidden.filter((id) => id !== prop.id)
-                          : [...current.hidden, prop.id],
-                      }))
+                      updateView(dbId, view.id, (current) =>
+                        withViewHiddenColumns(
+                          current,
+                          hidden
+                            ? current.hidden.filter((id) => id !== prop.id)
+                            : [...current.hidden, prop.id],
+                          database.properties,
+                        ),
+                      )
                     }
                   >
                     {hidden ? <EyeOff size={13} /> : <Eye size={13} />}
@@ -2146,6 +3268,7 @@ function FocusLast({
 
 const TITLE_WIDTH = 260;
 const COLUMN_WIDTH = 180;
+const ROW_REORDER_WIDTH = 24;
 const SELECT_WIDTH = 34;
 
 function SelectAllCheckbox({
@@ -2221,6 +3344,7 @@ function ColumnResizer({
 
 function isOriginTextControl(target: EventTarget | null): boolean {
   if (target instanceof HTMLTextAreaElement) return true;
+  if (target instanceof HTMLSelectElement) return true;
   if (target instanceof HTMLInputElement) {
     return !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(target.type);
   }
@@ -2243,6 +3367,74 @@ function hasOriginTextSelection(target: EventTarget | null): boolean {
   return false;
 }
 
+function formatFooterCalculationResult(
+  result: FooterCalculationResult,
+  calculation: FooterCalculation,
+  column: typeof TITLE_PROP | PropDef,
+  locale: string,
+  legacySummary = false,
+): string {
+  if (result.error) return '!';
+  const { value } = result;
+  if (value === null) return '—';
+  if (
+    calculation === 'percentEmpty' ||
+    calculation === 'percentNonEmpty' ||
+    calculation === 'percentChecked' ||
+    calculation === 'percentUnchecked'
+  ) {
+    if (typeof value !== 'number') return String(value);
+    return legacySummary
+      ? `${Math.round(value * 100)}%`
+      : new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }).format(value);
+  }
+  if (column !== TITLE_PROP) {
+    if (
+      calculation === 'range' &&
+      (column.type === 'date' ||
+        column.type === 'datetime' ||
+        column.type === 'createdTime' ||
+        column.type === 'updatedTime' ||
+        (column.type === 'formula' && column.formulaResultType === 'date')) &&
+      typeof value === 'number'
+    ) {
+      return t(value === 1 ? 'database.footerRangeDay' : 'database.footerRangeDays', { count: value });
+    }
+    if (column.type === 'date' && typeof value === 'string') return formatCivilDate(value, locale);
+    if (column.type === 'datetime' && typeof value === 'string')
+      return formatTimestampDisplay(value, locale, column.timezone);
+    if ((column.type === 'createdTime' || column.type === 'updatedTime') && typeof value === 'number')
+      return formatTimestampDisplay(value, locale, column.timezone);
+    if (column.type === 'formula' && column.formulaResultType === 'date' && typeof value === 'string')
+      return formatFormulaResultValue(column, value, locale);
+    if (
+      column.type === 'duration' &&
+      ['sum', 'average', 'median', 'min', 'max', 'range'].includes(calculation) &&
+      typeof value === 'number'
+    ) {
+      return formatDuration(value, column.durationUnit);
+    }
+  }
+  if (
+    calculation === 'sum' ||
+    calculation === 'average' ||
+    calculation === 'median' ||
+    calculation === 'min' ||
+    calculation === 'max' ||
+    calculation === 'range'
+  ) {
+    if (typeof value === 'number' && column !== TITLE_PROP) {
+      return (
+        (column.type === 'formula' ? formatFormulaPropNumber(value, column, locale) : undefined) ??
+        formatPropNumber(value, column, locale)
+      );
+    }
+  }
+  return typeof value === 'number'
+    ? new Intl.NumberFormat(locale, { maximumFractionDigits: 10 }).format(value)
+    : String(value);
+}
+
 function formatOriginCellText(
   row: PageMeta,
   column: typeof TITLE_PROP | PropDef,
@@ -2251,9 +3443,32 @@ function formatOriginCellText(
 ): string {
   if (column === TITLE_PROP) return row.title;
   const locale = dateLocale();
-  if (column.type === 'formula') {
+  if (isCalculatedProperty(column)) {
     const result = formulaResult(row, column, database);
     if (result.error) return t('database.error');
+    if (column.type === 'relation') {
+      const targets = Array.isArray(result.value)
+        ? result.value.filter((value): value is string => typeof value === 'string')
+        : typeof result.value === 'string'
+          ? [result.value]
+          : [];
+      const targetRows = column.relation ? rowsOf(state, column.relation) : [];
+      return targets
+        .map((targetId) => {
+          const target = targetRows.find((candidate) => candidate.id === targetId);
+          return target ? databaseRowLabel(state, target) : targetId;
+        })
+        .join(', ');
+    }
+    if (column.type === 'number' && typeof result.value === 'number')
+      return formatPropNumber(result.value, column, locale);
+    if (column.type === 'date' && typeof result.value === 'string')
+      return formatCivilDate(result.value, locale);
+    if (column.type === 'datetime' && typeof result.value === 'string')
+      return formatTimestampDisplay(result.value, locale, column.timezone);
+    if (column.type === 'duration' && typeof result.value === 'number')
+      return formatDuration(result.value, column.durationUnit);
+    if (column.type === 'select') return formatValue(column, result.value as PropValue);
     if (typeof result.value === 'number') {
       return (
         formatFormulaPropNumber(result.value, column, locale) ??
@@ -2318,6 +3533,45 @@ interface OriginGridFillInteraction {
   pointerId: number | null;
 }
 
+function originClipboardCell(
+  row: PageMeta,
+  column: typeof TITLE_PROP | PropDef,
+  database: DatabaseDef,
+  state: WorkspaceState,
+): GridClipboardCell {
+  const display = formatOriginCellText(row, column, database, state);
+  if (column === TITLE_PROP) return { type: 'title', value: row.title, display };
+  if (column.type === 'formula') {
+    const result = formulaResult(row, column, database);
+    if (result.error) return { type: 'text', value: display, display };
+    if (typeof result.value === 'number') return { type: 'number', value: result.value, display };
+    if (typeof result.value === 'boolean') return { type: 'checkbox', value: result.value, display };
+    if (typeof result.value === 'string') return { type: 'text', value: result.value, display };
+    if (result.value === null) return { type: 'formula', value: null, display };
+    return { type: 'text', value: display, display };
+  }
+  if (column.type === 'createdTime' || column.type === 'updatedTime') {
+    return { type: 'text', value: display, display };
+  }
+  const raw = row.properties[column.id] ?? null;
+  if (column.type === 'select') {
+    if (raw === null) return { type: 'select', value: null, display };
+    const option = typeof raw === 'string' ? column.options.find((candidate) => candidate.id === raw) : undefined;
+    return option
+      ? { type: 'select', value: option.name, display }
+      : { type: 'text', value: display, display };
+  }
+  if (column.type === 'multiSelect') {
+    if (raw === null) return { type: 'multiSelect', value: null, display };
+    const ids = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : null;
+    const names = ids?.map((id) => column.options.find((candidate) => candidate.id === id)?.name);
+    return names && names.every((name): name is string => typeof name === 'string')
+      ? { type: 'multiSelect', value: names, display }
+      : { type: 'text', value: display, display };
+  }
+  return { type: column.type, value: raw, display };
+}
+
 function TableView({
   dbId,
   database,
@@ -2326,16 +3580,36 @@ function TableView({
   props,
   editable,
   selectedIds,
+  rowReorderEnabled,
+  rowReorderVisibleRowIds,
+  rowReorderBlockedIds,
+  rowReorderSelectionBlocked,
+  rowReorderPreview,
+  onRowReorderPointerDown,
   focusRequest,
   onToggleRow,
   onToggleAll,
+  onRequestFormat,
 }: ViewProps & {
   selectedIds: Set<PageId>;
+  rowReorderEnabled: boolean;
+  rowReorderVisibleRowIds: readonly PageId[];
+  rowReorderBlockedIds: ReadonlySet<PageId>;
+  rowReorderSelectionBlocked: boolean;
+  rowReorderPreview: {
+    sourceIds: ReadonlySet<PageId>;
+    anchorRowId: PageId | null;
+    placement: RowPlacement | null;
+  } | null;
+  onRowReorderPointerDown: (rowId: PageId, event: React.PointerEvent<HTMLButtonElement>) => void;
   focusRequest: { rowId: PageId; token: number } | null;
   onToggleRow: (id: PageId, shiftKey: boolean) => void;
   onToggleAll: (ids: PageId[], checked: boolean) => void;
+  onRequestFormat: (propId: string) => void;
 }) {
   const state = useWorkspace();
+  const sessionAtRender = getSession();
+  const workspaceGenerationAtRender = getWorkspaceSessionGeneration();
   const tableRef = useRef<HTMLTableElement>(null);
   const [cellRange, setCellRange] = useState<IdCellRangeSelection | null>(null);
   const [isDraggingCells, setIsDraggingCells] = useState(false);
@@ -2354,6 +3628,9 @@ function TableView({
   } | null>(null);
   const [adding, setAdding] = useState<HTMLElement | null>(null);
   const [focusNew, setFocusNew] = useState<string | null>(null);
+  const [pendingTableActionId, setPendingTableActionId] = useState<string | null>(null);
+  const pendingTableActionRef = useRef<string | null>(null);
+  const runningTableActionRef = useRef<string | null>(null);
   const [expandedByView, setExpandedByView] = useState<Record<string, boolean>>({});
   const titleLabel = titleColumnLabel(database, t('database.name'));
   const shiftKeyRef = useRef(false);
@@ -2366,9 +3643,44 @@ function TableView({
     setExpandedByView((current) => ({ ...current, [key]: !current[key] }));
   };
   const rowHeight = view.rowHeight ?? 'normal';
-  const columns = viewColumns(view, props);
+  const showRowReorder = rowReorderEnabled && rows.length > 1 && sameRowIds(rowReorderVisibleRowIds, rows.map((row) => row.id));
+  const columns = useMemo(() => viewColumns(view, props), [props, view]);
   const keyOf = (column: (typeof columns)[number]) => (column === TITLE_PROP ? TITLE_PROP : column.id);
+  const footerResults = columns.flatMap((column) => {
+    const columnId = keyOf(column);
+    const calculation = footerCalculationForView(view, columnId);
+    if (!calculation) return [];
+    let formulaError: string | null = null;
+    const values = rows.map((row) => {
+      if (column !== TITLE_PROP && isCalculatedProperty(column)) {
+        const formula = formulaResult(row, column, database);
+        if (formula.error) formulaError = formula.error;
+        return (Array.isArray(formula.value) ? formula.value.map(String) : formula.value) as PropValue;
+      }
+      return valueOf(row, columnId, database);
+    });
+    const summary = formulaError
+      ? { value: null, error: formulaError }
+      : summarizeFooterCalculation(values, calculation, column, view.summaries !== undefined);
+    return [
+      {
+        column,
+        columnId,
+        calculation,
+        ...summary,
+      },
+    ];
+  });
+  const footerResultByColumn = new Map(footerResults.map((item) => [item.columnId, item]));
   const rowIds = useMemo(() => rows.map((row) => row.id), [rows]);
+  const rowIdsRef = useRef(rowIds);
+  const selectedIdsRef = useRef(selectedIds);
+  const editableRef = useRef(editable);
+  useLayoutEffect(() => {
+    rowIdsRef.current = rowIds;
+    selectedIdsRef.current = selectedIds;
+    editableRef.current = editable;
+  }, [editable, rowIds, selectedIds]);
   const colIds = useMemo(
     () => columns.map((column) => (column === TITLE_PROP ? TITLE_PROP : column.id)),
     [columns],
@@ -2815,10 +4127,130 @@ function TableView({
 
   const copySelectedCells = (copyEvent?: ClipboardEvent): boolean => {
     if (!resolvedRange) return false;
-    const tsv = serializeCellRangeTsv(resolvedRange.bounds, (r, c) =>
-      formatOriginCellText(rows[r]!, columns[c]!, database, state),
+    const clipboardRows: GridClipboardCell[][] = [];
+    for (let rowIndex = resolvedRange.bounds.rowStart; rowIndex <= resolvedRange.bounds.rowEnd; rowIndex += 1) {
+      const row: GridClipboardCell[] = [];
+      for (let colIndex = resolvedRange.bounds.colStart; colIndex <= resolvedRange.bounds.colEnd; colIndex += 1) {
+        row.push(originClipboardCell(rows[rowIndex]!, columns[colIndex]!, database, state));
+      }
+      clipboardRows.push(row);
+    }
+    const copied = serializeGridClipboard(clipboardRows);
+    if (copied.ok) void writeGridClipboard(copied.envelope, document, copyEvent);
+    else void copyPlainTextToClipboard(copied.text, document, copyEvent);
+    return true;
+  };
+
+  const pasteSelectedCells = (pasteEvent: ClipboardEvent): boolean => {
+    const eventTarget = pasteEvent.target instanceof Element ? pasteEvent.target : null;
+    const editingMenu = eventTarget?.closest(
+      '[role="menu"], [role="listbox"], [role="dialog"], [data-col-menu], [data-view-toolbar], [data-view-settings]',
     );
-    void copyPlainTextToClipboard(tsv, document, copyEvent);
+    if (
+      isOriginTextControl(eventTarget) ||
+      isOriginTextControl(document.activeElement) ||
+      editingMenu
+    ) return false;
+    const cell = eventTarget?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    if (!cell || cell.closest('table') !== tableRef.current || !cellRange) return false;
+    const rowId = cell.dataset.rowId;
+    const colId = cell.dataset.colId;
+    if (!rowId || !colId) return false;
+
+    pasteEvent.preventDefault();
+    pasteEvent.stopPropagation();
+    const selection =
+      cellRange.focus.rowId === rowId && cellRange.focus.colId === colId
+        ? cellRange
+        : { anchor: { rowId, colId }, focus: { rowId, colId } };
+    if (!editable) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    if (
+      getSession() !== sessionAtRender ||
+      getWorkspaceSessionGeneration() !== workspaceGenerationAtRender ||
+      !isCurrentWorkspaceSession(sessionAtRender, workspaceGenerationAtRender) ||
+      getState() !== state
+    ) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    const currentDatabase = state.pages[dbId];
+    if (
+      currentDatabase?.kind !== 'database' ||
+      !currentDatabase.database?.views.some((candidate) => candidate.id === view.id)
+    ) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+
+    const parsed = readGridClipboardEvent(pasteEvent);
+    if (!parsed.ok) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    const pasteColumns: GridPasteColumn[] = columns.map((column) =>
+      column === TITLE_PROP
+        ? { id: TITLE_PROP, type: 'title', editable: false }
+        : {
+            id: column.id,
+            type: column.type,
+            property: column,
+            editable:
+              isEditableCellPropertyType(column.type) &&
+              column.fillMode !== 'calculated',
+          },
+    );
+    const planned = planGridClipboardPaste({
+      payload: parsed.value.payload,
+      rowIds,
+      columns: pasteColumns,
+      selection,
+      locale: dateLocale(),
+    });
+    if (!planned.ok) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+
+    const session = sessionAtRender;
+    const hasBlockedRow = planned.value.updates.some((update) => {
+      const row = state.pages[update.rowId];
+      return (
+        !row ||
+        row.parentId !== dbId ||
+        row.encrypted ||
+        session.unreadable.has(update.rowId) ||
+        session.protectedReasons.has(update.rowId)
+      );
+    });
+    if (
+      hasBlockedRow ||
+      session.unreadable.has(dbId) ||
+      session.protectedReasons.has(dbId) ||
+      session.saveStatus.errorCode === 'save-conflict'
+    ) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+
+    const updates = planned.value.updates.filter((update) => {
+      const row = state.pages[update.rowId];
+      const before = row?.properties[update.propertyId] ?? null;
+      return JSON.stringify(before) !== JSON.stringify(update.value);
+    });
+    if (updates.length === 0) return true;
+    if (getSession() !== session || !isCurrentWorkspaceSession(session, workspaceGenerationAtRender) || getState() !== state) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    pendingCellFocusRef.current = selection.focus;
+    setValues(updates.map(({ rowId: updateRowId, propertyId, value }) => ({
+      rowId: updateRowId,
+      propId: propertyId,
+      value,
+    })));
     return true;
   };
 
@@ -2846,7 +4278,11 @@ function TableView({
       const row = rows[r]!;
       for (let c = resolvedRange.bounds.colStart; c <= resolvedRange.bounds.colEnd; c += 1) {
         const column = columns[c]!;
-        if (column === TITLE_PROP || !isEditableCellPropertyType(column.type)) continue;
+        if (
+          column === TITLE_PROP ||
+          !isEditableCellPropertyType(column.type) ||
+          column.fillMode === 'calculated'
+        ) continue;
         const currentValue = row.properties[column.id];
         if (!Object.hasOwn(row.properties, column.id) || currentValue === null || currentValue === undefined) {
           continue;
@@ -2893,10 +4329,12 @@ function TableView({
     return true;
   };
   const moveColumn = (key: string, before: string) =>
-    updateView(dbId, view.id, (current) => ({
-      ...current,
-      columns: moveKey(viewColumns(current, database.properties).map(keyOf), key, before),
-    }));
+    updateView(dbId, view.id, (current) =>
+      withViewColumnOrder(
+        current,
+        moveKey(viewColumns(current, database.properties).map(keyOf), key, before),
+      ),
+    );
   const widthOf = (key: string) =>
     dragging?.key === key
       ? dragging.width
@@ -2920,6 +4358,7 @@ function TableView({
       />
     );
   const total =
+    (showRowReorder ? ROW_REORDER_WIDTH : 0) +
     (editable ? SELECT_WIDTH : 0) +
     widthOf(TITLE_PROP) +
     props.reduce((sum, prop) => sum + widthOf(prop.id), 0) +
@@ -2927,10 +4366,620 @@ function TableView({
   const selectedCount = rows.filter((row) => selectedIds.has(row.id)).length;
   const allChecked = rows.length > 0 && selectedCount === rows.length;
   const someChecked = selectedCount > 0 && selectedCount < rows.length;
+  const selectedActionRows = rows.filter((row) => selectedIds.has(row.id));
+  const selectedActionRow = selectedActionRows.length === 1 ? selectedActionRows[0] : null;
+  const tableActionDisabledReason = (action: DatabaseActionDef): string | null => {
+    if (pendingTableActionId !== null) return 'pending';
+    if (!editable) return 'unavailable';
+    if (selectedIds.size !== 1 || !selectedActionRow) return 'selection';
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      return 'unavailable';
+    }
+    if (rowActionProblem(editable, session, getWorkspaceSessionGeneration(), dbId, [selectedActionRow.id]))
+      return 'unavailable';
+    if (action.disabledWhen) {
+      const conditionProperty = database.properties.find(
+        (property) => property.id === action.disabledWhen!.prop && property.type === 'checkbox',
+      );
+      if (!conditionProperty) return 'condition';
+      try {
+        if (matchesFilter(selectedActionRow, { id: action.id, ...action.disabledWhen }, database))
+          return 'condition';
+      } catch {
+        return 'condition';
+      }
+    }
+    return null;
+  };
+  const setTableActionPending = (actionId: string | null) => {
+    pendingTableActionRef.current = actionId;
+    setPendingTableActionId(actionId);
+  };
+  const makeCurrencyDistributionUndo = (
+    observed: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    actionKey: string,
+    attempts: Map<string, PendingCurrencyDistributionAttempt>,
+    activeKeys: Set<string>,
+    getAttempt: () => PendingCurrencyDistributionAttempt | null,
+  ) => ({
+    label: t('toasts.undo'),
+    run: async () => {
+      if (!isCurrentWorkspaceSession(session, generation) || session.isClosed || activeKeys.has(actionKey)) return;
+      activeKeys.add(actionKey);
+      try {
+        const attempt = getAttempt();
+        if (attempt?.undoPending) {
+          if (!(await session.flush())) {
+            toast(t('database.tableActionUndoNotSaved', {
+              error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+            }), { tone: 'error', action: attempt.undo });
+            return;
+          }
+          attempt.undoPending = false;
+          if (attempts.get(actionKey) === attempt) attempts.delete(actionKey);
+          for (const id of observed.rowIds) session.clearDefaultRowCreationPending(id);
+          toast(t('database.tableActionUndoSaved'), { tone: 'info' });
+          return;
+        }
+        const current = session.getState();
+        const problem = rowUndoProblem(editableRef.current, session, generation, observed);
+        if (problem) {
+          toast(problem, { tone: 'error' });
+          return;
+        }
+        const commands = planUndoRowOperation(current, observed, Date.now(), protectedRowIds(session));
+        if (!commands.ok) {
+          toast(commands.error, { tone: 'error' });
+          return;
+        }
+        if (session.getState() !== current || !isCurrentWorkspaceSession(session, generation)) {
+          toast(t('database.rowActionStale'), { tone: 'error' });
+          return;
+        }
+        const applied = runRowCommands(commands.value);
+        if (!applied.ok) return;
+        const undoAttempt = getAttempt();
+        if (undoAttempt) undoAttempt.undoPending = true;
+        if (!(await session.flush())) {
+          toast(t('database.tableActionUndoNotSaved', {
+            error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+          }), { tone: 'error', ...(undoAttempt ? { action: undoAttempt.undo } : {}) });
+          return;
+        }
+        if (undoAttempt) {
+          undoAttempt.undoPending = false;
+          if (attempts.get(actionKey) === undoAttempt) attempts.delete(actionKey);
+        }
+        for (const id of observed.rowIds) session.clearDefaultRowCreationPending(id);
+        toast(t('database.tableActionUndoSaved'), { tone: 'info' });
+      } finally {
+        activeKeys.delete(actionKey);
+      }
+    },
+  });
+  const runCurrencyDistributionAction = (action: Extract<DatabaseActionDef, { type: 'distributeCurrency' }>) => {
+    if (pendingTableActionRef.current !== null || runningTableActionRef.current !== null) return;
+    const disabledReason = tableActionDisabledReason(action);
+    if (disabledReason) return;
+    const sourceRow = selectedActionRow;
+    if (!sourceRow) return;
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const generation = getWorkspaceSessionGeneration();
+    const initialState = session.getState();
+    const initialDatabase = initialState.pages[dbId];
+    const initialSource = initialState.pages[sourceRow.id];
+    if (!initialDatabase || !initialSource) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+    const actionKey = tableActionAttemptKey(dbId, action.id, sourceRow.id);
+    const activeKeys = activeTableActionKeysFor(session);
+    if (activeKeys.has(actionKey)) return;
+    const attempts = currencyDistributionAttemptsFor(session);
+    const actionSnapshot = JSON.stringify(action);
+    const schemaSnapshot = currencyDistributionSchemaSnapshot(initialDatabase.database);
+    const priorAttempt = attempts.get(actionKey);
+    if (priorAttempt?.undoPending) {
+      if (activeKeys.has(actionKey)) return;
+      activeKeys.add(actionKey);
+      setTableActionPending(action.id);
+      runningTableActionRef.current = action.id;
+      void (async () => {
+        try {
+          if (!isCurrentWorkspaceSession(session, generation) || session.isClosed) return;
+          const saved = await session.flush();
+          if (!isCurrentWorkspaceSession(session, generation)) return;
+          if (!saved) {
+            toast(t('database.tableActionUndoNotSaved', {
+              error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+            }), { tone: 'error', action: priorAttempt.undo });
+            return;
+          }
+          priorAttempt.undoPending = false;
+          if (attempts.get(actionKey) === priorAttempt) attempts.delete(actionKey);
+          for (const id of priorAttempt.observed.rowIds) session.clearDefaultRowCreationPending(id);
+          toast(t('database.tableActionUndoSaved'), { tone: 'info' });
+        } finally {
+          runningTableActionRef.current = null;
+          if (pendingTableActionRef.current === action.id) setTableActionPending(null);
+          activeKeys.delete(actionKey);
+        }
+      })();
+      return;
+    }
+    let distribution: CurrencyDistributionPlan;
+    if (priorAttempt) {
+      const sourceSnapshot = tableActionPageSnapshot(session, sourceRow.id);
+      const rowsUnchanged = reconcileCurrencyDistributionRows(priorAttempt, session);
+      if (
+        priorAttempt.actionSnapshot !== actionSnapshot ||
+        priorAttempt.schemaSnapshot !== schemaSnapshot ||
+        priorAttempt.sourceSnapshot !== sourceSnapshot ||
+        !rowsUnchanged
+      ) {
+        toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: priorAttempt.undo });
+        return;
+      }
+      distribution = priorAttempt.distribution;
+    } else {
+      const planned = planCurrencyDistribution(
+        initialState,
+        dbId,
+        sourceRow.id,
+        action,
+        newId,
+        0,
+      );
+      if (!planned.ok) {
+        toast(planned.error, { tone: 'error' });
+        return;
+      }
+      distribution = planned.value;
+    }
+    const database = initialDatabase.database;
+    const totalProperty = database?.properties.find((property) => property.id === action.totalProp);
+    const amountProperty = database?.properties.find((property) => property.id === action.amountProp);
+    if (!database || !totalProperty || !amountProperty) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+    const amountPreview = distribution.amountValues.map((value, index) =>
+      t('database.tableActionDistributePreviewRow', {
+        index: index + 1,
+        amount: formatCurrencyDistributionAmount(value, amountProperty),
+      }),
+    );
+    const releaseActionLock = () => {
+      if (pendingTableActionRef.current === action.id) setTableActionPending(null);
+      activeKeys.delete(actionKey);
+    };
+    activeKeys.add(actionKey);
+    setTableActionPending(action.id);
+    confirmAction({
+      title: t('database.tableActionConfirmTitle', { name: action.name }),
+      body: t(distribution.usedRemainderFallback
+        ? 'database.tableActionDistributeSmallAmountBody'
+        : 'database.tableActionDistributeConfirmBody', {
+        count: distribution.amountValues.length,
+        row: displayTitle(sourceRow),
+        database: displayTitle(initialDatabase),
+        total: formatCurrencyDistributionAmount(distribution.totalCents / 100, totalProperty),
+      }),
+      details: amountPreview,
+      confirmLabel: t('database.tableActionDistributeConfirm'),
+      onCancel: releaseActionLock,
+      onConfirm: () => {
+        if (runningTableActionRef.current !== null) {
+          releaseActionLock();
+          return;
+        }
+        runningTableActionRef.current = action.id;
+        return (async () => {
+          const currentProblem = () => {
+            if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
+              return t('database.rowActionUnavailable');
+            if (
+              !rowIdsRef.current.includes(sourceRow.id) ||
+              selectedIdsRef.current.size !== 1 ||
+              !selectedIdsRef.current.has(sourceRow.id)
+            ) return t('database.rowActionStale');
+            const currentState = session.getState();
+            const currentDatabase = currentState.pages[dbId];
+            const currentSource = currentState.pages[sourceRow.id];
+            const rowProblem = rowActionProblem(
+              editableRef.current,
+              session,
+              generation,
+              dbId,
+              [sourceRow.id],
+            );
+            if (rowProblem) return rowProblem;
+            const currentAction = currentDatabase?.database?.actions?.find((candidate) => candidate.id === action.id);
+            if (
+              currentState !== initialState || currentDatabase !== initialDatabase || currentSource !== initialSource ||
+              !currentAction || JSON.stringify(currentAction) !== actionSnapshot
+            ) return t('database.rowActionStale');
+            if (action.disabledWhen) {
+              const conditionProperty = currentDatabase.database?.properties.find(
+                (property) => property.id === action.disabledWhen!.prop && property.type === 'checkbox',
+              );
+              if (!conditionProperty) return t('database.tableActionConditionChanged');
+              try {
+                if (matchesFilter(currentSource!, { id: action.id, ...action.disabledWhen }, currentDatabase.database!))
+                  return t('database.tableActionConditionChanged');
+              } catch {
+                return t('database.tableActionConditionChanged');
+              }
+            }
+            return null;
+          };
+          const reportPending = (attempt: PendingCurrencyDistributionAttempt, error: string) => {
+            toast(t('database.tableActionRowsNotSaved', { error }), { tone: 'error', action: attempt.undo });
+          };
+          try {
+            const problem = currentProblem();
+            if (problem) {
+              toast(problem, { tone: 'error' });
+              return;
+            }
+            let attempt = attempts.get(actionKey);
+            if (attempt) {
+              const currentDatabase = session.getState().pages[dbId]?.database;
+              const rowsUnchanged = reconcileCurrencyDistributionRows(attempt, session);
+              if (
+                attempt.actionSnapshot !== actionSnapshot ||
+                attempt.schemaSnapshot !== currencyDistributionSchemaSnapshot(currentDatabase) ||
+                attempt.sourceSnapshot !== tableActionPageSnapshot(session, sourceRow.id) ||
+                !rowsUnchanged
+              ) {
+                toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: attempt.undo });
+                return;
+              }
+            } else {
+              const plannedForExecution = planCurrencyDistribution(
+                initialState,
+                dbId,
+                sourceRow.id,
+                action,
+                (() => {
+                  let nextId = 0;
+                  const rowIds = distribution.operation.rowIds;
+                  return () => rowIds[nextId++]!;
+                })(),
+                Date.now(),
+              );
+              if (!plannedForExecution.ok) {
+                toast(plannedForExecution.error, { tone: 'error' });
+                return;
+              }
+              distribution = plannedForExecution.value;
+              const applied = runRowCommands(distribution.operation.commands);
+              if (!applied.ok) return;
+              const observed = observeRowOperation(distribution.operation, session.getState());
+              const rowSnapshots = Object.fromEntries(
+                observed.rowIds.map((id) => [id, tableActionPageSnapshot(session, id)]),
+              ) as Record<PageId, string | null>;
+              let ownedAttempt: PendingCurrencyDistributionAttempt | null = null;
+              const undo = makeCurrencyDistributionUndo(
+                observed,
+                session,
+                generation,
+                actionKey,
+                attempts,
+                activeKeys,
+                () => ownedAttempt,
+              );
+              attempt = {
+                actionSnapshot,
+                sourceSnapshot: tableActionPageSnapshot(session, sourceRow.id) ?? '',
+                schemaSnapshot,
+                distribution,
+                observed,
+                rowSnapshots,
+                undoPending: false,
+                undo,
+              };
+              ownedAttempt = attempt;
+              attempts.set(actionKey, attempt);
+            }
+            const saved = await session.flush();
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            if (!saved) {
+              const currentDatabase = session.getState().pages[dbId]?.database;
+              if (
+                attempt.schemaSnapshot !== currencyDistributionSchemaSnapshot(currentDatabase) ||
+                !reconcileCurrencyDistributionRows(attempt, session)
+              ) {
+                toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: attempt.undo });
+              } else {
+                reportPending(attempt, session.saveStatus.error ?? t('database.tableActionSavePending'));
+              }
+              return;
+            }
+            const currentDatabase = session.getState().pages[dbId]?.database;
+            if (
+              attempt.schemaSnapshot !== currencyDistributionSchemaSnapshot(currentDatabase) ||
+              !reconcileCurrencyDistributionRows(attempt, session)
+            ) {
+              toast(t('database.tableActionRowsPendingChanged'), { tone: 'error', action: attempt.undo });
+              return;
+            }
+            if (attempts.get(actionKey) === attempt) attempts.delete(actionKey);
+            for (const id of attempt.observed.rowIds) session.clearDefaultRowCreationPending(id);
+            toast(t('database.tableActionRowsCreated', { count: attempt.distribution.amountValues.length }), {
+              action: attempt.undo,
+            });
+            const focusId = [...attempt.observed.rowIds].reverse().find((id) => {
+              const row = session.getState().pages[id];
+              return row?.parentId === dbId && row.trashedAt === null;
+            });
+            if (focusId) setFocusNew(focusId);
+          } catch (error) {
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            const attempt = attempts.get(actionKey);
+            if (attempt) reportPending(attempt, error instanceof Error ? error.message : String(error));
+            else toast(t('database.tableActionFailed', { error: error instanceof Error ? error.message : String(error) }), { tone: 'error' });
+          } finally {
+            runningTableActionRef.current = null;
+            releaseActionLock();
+          }
+        })();
+      },
+    });
+  };
+  const runTableAction = (action: DatabaseActionDef) => {
+    if (action.type === 'distributeCurrency') {
+      runCurrencyDistributionAction(action);
+      return;
+    }
+    if (pendingTableActionRef.current !== null || runningTableActionRef.current !== null) return;
+    const disabledReason = tableActionDisabledReason(action);
+    if (disabledReason) {
+      if (disabledReason === 'unavailable' && selectedActionRow) {
+        try {
+          const session = getSession();
+          const problem = rowActionProblem(
+            editableRef.current,
+            session,
+            getWorkspaceSessionGeneration(),
+            dbId,
+            [selectedActionRow.id],
+          );
+          if (problem) toast(problem, { tone: 'error' });
+        } catch {
+          toast(t('database.rowActionUnavailable'), { tone: 'error' });
+        }
+      }
+      return;
+    }
+    const sourceRow = selectedActionRow;
+    if (!sourceRow) return;
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession();
+    } catch {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return;
+    }
+    const generation = getWorkspaceSessionGeneration();
+    const initialState = session.getState();
+    const initialDatabase = initialState.pages[dbId];
+    const initialSource = initialState.pages[sourceRow.id];
+    if (!initialDatabase || !initialSource) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return;
+    }
+
+    const actionKey = tableActionAttemptKey(dbId, action.id, sourceRow.id);
+    const activeKeys = activeTableActionKeysFor(session);
+    if (activeKeys.has(actionKey)) return;
+    activeKeys.add(actionKey);
+    const releaseActionLock = () => {
+      if (pendingTableActionRef.current === action.id) setTableActionPending(null);
+      activeKeys.delete(actionKey);
+    };
+    setTableActionPending(action.id);
+    confirmAction({
+      title: t('database.tableActionConfirmTitle', { name: action.name }),
+      body: t('database.tableActionConfirmBody', {
+        name: action.name,
+        row: displayTitle(sourceRow),
+        database: state.pages[dbId] ? displayTitle(state.pages[dbId]!) : t('database.tableActions'),
+      }),
+      confirmLabel: t('database.tableActionConfirm'),
+      onCancel: releaseActionLock,
+      onConfirm: () => {
+        if (runningTableActionRef.current !== null) {
+          releaseActionLock();
+          return;
+        }
+        runningTableActionRef.current = action.id;
+        return (async () => {
+          let createdId: PageId | null = null;
+          let requestedId: PageId | null = null;
+          const actionSnapshot = JSON.stringify(action);
+          const attempts = tableActionAttemptsFor(session);
+          const finishWithError = (message: string, stagedId?: PageId) => {
+            const stagedPage = stagedId ? session.getState().pages[stagedId] : undefined;
+            const attempt = stagedId ? attempts.get(actionKey) : undefined;
+            const relationDefaultPending = stagedId !== undefined &&
+              session.pendingDefaultRowCreationIds.includes(stagedId);
+            const undo = !relationDefaultPending && stagedPage?.parentId === dbId && stagedPage.trashedAt === null
+              ? attempt && attempt.rowId === stagedId ? attempt.undo : undefined
+              : undefined;
+            const safeMessage = relationDefaultPending
+              ? t('database.tableActionRetryBeforeUndo', {
+                  error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+                })
+              : message;
+            toast(safeMessage, { tone: 'error', ...(undo ? { action: undo } : {}) });
+          };
+          const rememberAttempt = (rowId: PageId): boolean => {
+            const existing = attempts.get(actionKey);
+            if (existing) return existing.rowId === rowId;
+            const row = session.getState().pages[rowId];
+            const rowSnapshot = tableActionPageSnapshot(session, rowId);
+            if (!row || row.parentId !== dbId || row.trashedAt !== null || !rowSnapshot) return false;
+            attempts.set(actionKey, {
+              rowId,
+              actionSnapshot,
+              rowSnapshot,
+              undo: rowCreationUndoAction(dbId, rowId),
+            });
+            return true;
+          };
+          const currentActionProblem = (requireUnchangedDatabase: boolean): string | null => {
+            if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
+              return t('database.rowActionUnavailable');
+            if (
+              !rowIdsRef.current.includes(sourceRow.id) ||
+              selectedIdsRef.current.size !== 1 ||
+              !selectedIdsRef.current.has(sourceRow.id)
+            ) return t('database.rowActionStale');
+            const currentState = session.getState();
+            const currentDatabase = currentState.pages[dbId];
+            const currentSource = currentState.pages[sourceRow.id];
+            const problem = rowActionProblem(
+              editableRef.current,
+              session,
+              generation,
+              dbId,
+              [sourceRow.id],
+            );
+            if (problem) return problem;
+            const currentDatabaseDef = currentDatabase?.database;
+            const currentAction = currentDatabaseDef?.actions?.find((candidate) => candidate.id === action.id);
+            if (!currentSource || !currentDatabaseDef || !currentAction || JSON.stringify(currentAction) !== actionSnapshot)
+              return t('database.rowActionStale');
+            if (action.disabledWhen) {
+              const conditionProperty = currentDatabaseDef.properties.find(
+                (property) => property.id === action.disabledWhen!.prop && property.type === 'checkbox',
+              );
+              if (!conditionProperty) return t('database.tableActionConditionChanged');
+              try {
+                if (matchesFilter(currentSource, { id: action.id, ...action.disabledWhen }, currentDatabaseDef))
+                  return t('database.tableActionConditionChanged');
+              } catch {
+                return t('database.tableActionConditionChanged');
+              }
+            }
+            if (requireUnchangedDatabase && currentDatabase !== initialDatabase) return t('database.rowActionStale');
+            if (currentSource !== initialSource) return t('database.rowActionStale');
+            return null;
+          };
+          try {
+            const problem = currentActionProblem(true);
+            if (problem) {
+              toast(problem, { tone: 'error' });
+              return;
+            }
+
+            let attempt = attempts.get(actionKey);
+            if (attempt) {
+              const pendingPage = session.getState().pages[attempt.rowId];
+              if (!pendingPage || pendingPage.parentId !== dbId || pendingPage.trashedAt !== null) {
+                attempts.delete(actionKey);
+                attempt = undefined;
+              } else if (
+                attempt.actionSnapshot !== actionSnapshot ||
+                tableActionPageSnapshot(session, attempt.rowId) !== attempt.rowSnapshot
+              ) {
+                finishWithError(t('database.tableActionPendingChanged'), attempt.rowId);
+                return;
+              }
+            }
+            if (attempt) {
+              createdId = attempt.rowId;
+            } else {
+              requestedId = newId();
+              createdId = await createRowAsync(dbId, {}, '', requestedId, {
+                anchorRowId: sourceRow.id,
+                placement: 'after',
+                isAnchorVisible: () => rowIdsRef.current.includes(sourceRow.id),
+                canCreate: () => currentActionProblem(false) === null,
+                onStaged: rememberAttempt,
+              });
+              if (!isCurrentWorkspaceSession(session, generation)) return;
+              const stagedRowExists = attempts.get(actionKey)?.rowId === requestedId;
+              if (!createdId) {
+                const pendingAttempt = attempts.get(actionKey);
+                if (stagedRowExists) {
+                  finishWithError(
+                    t('database.tableActionNotSaved', {
+                      error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+                    }),
+                    requestedId,
+                  );
+                } else if (pendingAttempt) {
+                  finishWithError(t('database.tableActionPendingChanged'), pendingAttempt.rowId);
+                } else {
+                  const actionProblem = currentActionProblem(false) ?? t('database.rowActionStale');
+                  toast(t('database.tableActionFailed', { error: actionProblem }), { tone: 'error' });
+                }
+                return;
+              }
+            }
+
+            const saved = await session.flush();
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            const createdPage = session.getState().pages[createdId];
+            if (!saved) {
+              finishWithError(
+                t('database.tableActionNotSaved', {
+                  error: session.saveStatus.error ?? t('database.tableActionSavePending'),
+                }),
+                createdId,
+              );
+              return;
+            }
+            if (!createdPage || createdPage.parentId !== dbId || createdPage.trashedAt !== null) {
+              attempts.delete(actionKey);
+              toast(t('database.tableActionFailed', { error: t('database.rowActionStale') }), { tone: 'error' });
+              return;
+            }
+            if (attempts.get(actionKey)?.rowId === createdId && tableActionPageSnapshot(session, createdId) !== attempts.get(actionKey)?.rowSnapshot) {
+              finishWithError(t('database.tableActionPendingChanged'), createdId);
+              return;
+            }
+            const successfulAttempt = attempts.get(actionKey);
+            attempts.delete(actionKey);
+            session.clearDefaultRowCreationPending(createdId);
+            const undo = successfulAttempt?.rowId === createdId
+              ? successfulAttempt.undo
+              : undefined;
+            toast(t('database.rowCreated'), undo ? { action: undo } : {});
+            setFocusNew(createdId);
+          } catch (error) {
+            if (!isCurrentWorkspaceSession(session, generation)) return;
+            const message = error instanceof Error ? error.message : String(error);
+            const stagedId = createdId ?? requestedId;
+            finishWithError(
+              t('database.tableActionNotSaved', { error: message }),
+              stagedId ?? undefined,
+            );
+          } finally {
+            runningTableActionRef.current = null;
+            releaseActionLock();
+          }
+        })();
+      },
+    });
+  };
   // the first columns the view keeps in place while the table scrolls sideways, each from where the ones
   // before it end. the row checkboxes stay in place with them
-  const frozen = Math.min(view.frozen ?? 0, columns.length);
-  const lead = editable ? SELECT_WIDTH : 0;
+  const frozen = Math.min(viewFrozenColumnCount(view, columns), columns.length);
+  const lead = (showRowReorder ? ROW_REORDER_WIDTH : 0) + (editable ? SELECT_WIDTH : 0);
   const stuck = (index: number, headerCell = false): React.CSSProperties | undefined => {
     if (index >= frozen) return undefined;
     let left = lead;
@@ -2940,6 +4989,10 @@ function TableView({
   const stuckClass = (index: number) =>
     index < frozen ? ` is-frozen${index === frozen - 1 ? ' is-frozen-last' : ''}` : '';
   const selectStuck = (headerCell = false): React.CSSProperties | undefined =>
+    frozen > 0
+      ? { position: 'sticky', left: showRowReorder ? ROW_REORDER_WIDTH : 0, zIndex: headerCell ? 3 : 2 }
+      : undefined;
+  const reorderStuck = (headerCell = false): React.CSSProperties | undefined =>
     frozen > 0 ? { position: 'sticky', left: 0, zIndex: headerCell ? 3 : 2 } : undefined;
   return (
     <div className="db-table-wrap">
@@ -3037,13 +5090,26 @@ function TableView({
           setCellRange({ anchor: { rowId, colId }, focus: { rowId, colId } });
         }}
         onCopy={(event) => {
+          if ((event.target as HTMLElement).closest('tfoot')) return;
           if (!resolvedRange) return;
           if (!isMultiCellSelected && hasOriginTextSelection(event.target)) return;
           copySelectedCells(event.nativeEvent);
         }}
+        onPaste={(event) => {
+          const target = event.target;
+          if (isOriginTextControl(target)) return;
+          if (
+            target instanceof Element &&
+            target.closest(
+              '[role="menu"], [role="listbox"], [role="dialog"], [data-col-menu], [data-view-toolbar], [data-view-settings]',
+            )
+          ) return;
+          pasteSelectedCells(event.nativeEvent);
+        }}
         onKeyDownCapture={(event) => {
           if (isImeComposingEvent(event.nativeEvent)) return;
           const target = event.target as HTMLElement;
+          if (target.closest('tfoot')) return;
           if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
           if (
             isMultiCellSelected &&
@@ -3061,6 +5127,7 @@ function TableView({
         onKeyDown={(event) => {
           if (event.defaultPrevented) return;
           const target = event.target as HTMLElement;
+          if (target.closest('tfoot')) return;
           if (target.closest('.db-col-select, thead, .db-panel, [role="dialog"], [role="menu"]')) return;
           const cell = target.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]');
           if (!cell || cell.closest('table') !== tableRef.current) return;
@@ -3208,11 +5275,12 @@ function TableView({
             pendingCellFocusRef.current = coord;
             event.preventDefault();
             event.stopPropagation();
-            stepProperties(redo ? 'redo' : 'undo');
+            dispatchDatabaseHistory(dbId, view.id, redo ? 'redo' : 'undo');
           }
         }}
       >
         <colgroup>
+          {showRowReorder && <col className="db-col-reorder" style={{ width: ROW_REORDER_WIDTH }} />}
           {editable && <col className="db-col-select" style={{ width: SELECT_WIDTH }} />}
           {columns.map((column) => (
             <col key={keyOf(column)} style={{ width: widthOf(keyOf(column)) }} />
@@ -3222,6 +5290,14 @@ function TableView({
         </colgroup>
         <thead>
           <tr>
+            {showRowReorder && (
+              <th
+                scope="col"
+                className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`}
+                style={reorderStuck(true)}
+                aria-label={t('database.reorderRows')}
+              />
+            )}
             {editable && (
               <th
                 scope="col"
@@ -3353,12 +5429,20 @@ function TableView({
             const isSelected = editable && selectedIds.has(row.id);
             const isExpanded = Boolean(expandedByView[`${view.id}:${row.id}`]);
             const rowClass = `${isSelected ? 'is-selected' : ''}${isExpanded ? ' is-row-expanded' : ''}`.trim();
+            const rowStyle = conditionalFormatCssStyle(resolveConditionalFormatForRow(row, view, database, state));
+            const isReorderSource = rowReorderPreview?.sourceIds.has(row.id) ?? false;
+            const reorderPlacement = rowReorderPreview?.anchorRowId === row.id
+              ? rowReorderPreview.placement ?? undefined
+              : undefined;
             return (
               <tr
                 key={row.id}
                 className={rowClass || undefined}
                 data-row-id={row.id}
                 data-expanded={isExpanded ? 'true' : undefined}
+                data-row-reorder-source={isReorderSource ? 'true' : undefined}
+                data-row-reorder-placement={reorderPlacement}
+                style={rowStyle}
                 onKeyDown={(event) => {
                   const target = event.target;
                   const inPlainTextInput =
@@ -3379,8 +5463,29 @@ function TableView({
                   }
                 }}
               >
+                {showRowReorder && (
+                  <td
+                    className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`}
+                    style={{ ...rowStyle, ...(reorderStuck(false) ?? {}) }}
+                  >
+                    {!rowReorderBlockedIds.has(row.id) && (
+                      <button
+                        type="button"
+                        className="db-row-reorder-handle"
+                        data-testid="row-reorder-handle"
+                        aria-label={t('database.rowReorderHandle', { title: displayTitle(row) })}
+                        title={t('database.rowReorderHandle', { title: displayTitle(row) })}
+                        disabled={selectedIds.has(row.id) && rowReorderSelectionBlocked}
+                        tabIndex={-1}
+                        onPointerDown={(event) => onRowReorderPointerDown(row.id, event)}
+                      >
+                        <GripVertical size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </td>
+                )}
                 {editable && (
-                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)}>
+                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={{ ...rowStyle, ...(selectStuck(false) ?? {}) }}>
                     <input
                       type="checkbox"
                       className="prop-checkbox db-row-checkbox"
@@ -3434,7 +5539,7 @@ function TableView({
                       key={TITLE_PROP}
                       {...rangeAttrs}
                       className={`db-col-title${stuckClass(index)}${rangeClasses}`}
-                      style={stuck(index, false)}
+                      style={{ ...conditionalFormatCssStyle(resolveConditionalFormatForCell(row, TITLE_PROP, view, database, state)), ...(stuck(index, false) ?? {}) }}
                     >
                       <RowTitle
                         row={row}
@@ -3463,13 +5568,13 @@ function TableView({
                         `${column.type === 'checkbox' ? 'db-col-checkbox' : ''}${stuckClass(index)}${rangeClasses}`.trim() ||
                         undefined
                       }
-                      style={stuck(index, false)}
+                      style={{ ...conditionalFormatCssStyle(resolveConditionalFormatForCell(row, column.id, view, database, state)), ...(stuck(index, false) ?? {}) }}
                     >
                       <PropertyInput
                         dbId={dbId}
                         prop={column}
                         row={row}
-                        editable={editable}
+                        editable={editable && column.fillMode !== 'calculated'}
                         expanded={isExpanded}
                       />
                       {isFillHandleCell && (
@@ -3488,11 +5593,105 @@ function TableView({
                     </td>
                   );
                 })}
-                {editable && <td />}
+                {editable && <td style={rowStyle} />}
               </tr>
             );
           })}
         </tbody>
+        {(editable || footerResults.length > 0) && (
+          <tfoot>
+            {editable && (
+              <tr className="db-footer-new-row" data-footer-new-row="true">
+                {showRowReorder && (
+                  <td
+                    className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`}
+                    style={reorderStuck(false)}
+                  />
+                )}
+                <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)} />
+                {columns.map((column, index) => {
+                  const columnId = keyOf(column);
+                  return (
+                    <td
+                      key={columnId}
+                      data-col-id={columnId}
+                      className={
+                        `${column === TITLE_PROP ? 'db-col-title' : ''}${stuckClass(index)}`.trim() || undefined
+                      }
+                      style={stuck(index, false)}
+                    >
+                      {column === TITLE_PROP && (
+                        <button
+                          type="button"
+                          className="db-new-row"
+                          onClick={() => {
+                            const capturedSession = getSession();
+                            const generation = getWorkspaceSessionGeneration();
+                            void createRowAsync(dbId).then((id) => {
+                              if (!id || !isCurrentWorkspaceSession(capturedSession, generation)) return;
+                              const action = rowCreationUndoAction(dbId, id);
+                              toast(t('database.rowCreated'), action ? { action } : {});
+                              setFocusNew(id);
+                            });
+                          }}
+                        >
+                          <Plus size={14} /> {t('database.new')}
+                        </button>
+                      )}
+                    </td>
+                  );
+                })}
+                <td />
+              </tr>
+            )}
+            {footerResults.length > 0 && (
+              <tr className="db-footer-calculations" aria-label={t('database.footerResults')}>
+                {showRowReorder && <td className={`db-col-reorder${frozen > 0 ? ' is-frozen' : ''}`} style={reorderStuck(false)} />}
+                {editable && (
+                  <td className={`db-col-select${frozen > 0 ? ' is-frozen' : ''}`} style={selectStuck(false)} />
+                )}
+                {columns.map((column, index) => {
+                  const columnId = keyOf(column);
+                  const result = footerResultByColumn.get(columnId);
+                  const display = result
+                    ? formatFooterCalculationResult(
+                        result,
+                        result.calculation,
+                        result.column,
+                        dateLocale(),
+                        view.summaries !== undefined,
+                      )
+                    : '';
+                  return (
+                    <td
+                      key={columnId}
+                      data-col-id={columnId}
+                      className={`${column === TITLE_PROP ? 'db-col-title' : ''}${stuckClass(index)} db-footer-cell`.trim()}
+                      style={stuck(index, false)}
+                      data-footer-column-id={columnId}
+                      data-footer-calculation={result?.calculation}
+                    >
+                      {result && (
+                        <output
+                          className="db-footer-value"
+                          data-footer-value={String(result.value)}
+                          aria-label={t('database.footerResult', {
+                            calculation: footerCalculationLabel(result.calculation),
+                            value: display,
+                          })}
+                          title={result.error ?? footerCalculationLabel(result.calculation)}
+                        >
+                          {display}
+                        </output>
+                      )}
+                    </td>
+                  );
+                })}
+                {editable && <td />}
+              </tr>
+            )}
+          </tfoot>
+        )}
       </table>
       {gridFill && !gridFill.dragging && (
         <div className="db-fill-controls" data-testid="grid-fill-preview" role="group" aria-label={t('database.fillHandle')}>
@@ -3534,23 +5733,39 @@ function TableView({
           </button>
         </div>
       )}
-      {editable && (
-        <button
-          type="button"
-          className="db-new-row"
-          onClick={() => {
-            const capturedSession = getSession();
-            const generation = getWorkspaceSessionGeneration();
-            void createRowAsync(dbId).then((id) => {
-              if (!id || !isCurrentWorkspaceSession(capturedSession, generation)) return;
-              const action = rowCreationUndoAction(dbId, id);
-              toast(t('database.rowCreated'), action ? { action } : {});
-              setFocusNew(id);
-            });
-          }}
-        >
-          <Plus size={14} /> {t('database.new')}
-        </button>
+      {!!database.actions?.length && (
+        <div className="db-table-action-buttons" role="group" aria-label={t('database.tableActions')}>
+          {database.actions.map((action) => {
+            const disabledReason = tableActionDisabledReason(action);
+            const disabledTitle = disabledReason === 'condition'
+              ? t('database.tableActionDisabledByCondition')
+              : disabledReason === 'selection'
+                ? t('database.tableActionSelectOne')
+                : disabledReason === 'pending'
+                  ? t('database.tableActionWaiting')
+                  : disabledReason === 'unavailable'
+                    ? t('database.rowActionUnavailable')
+                    : undefined;
+            return (
+              <button
+                key={action.id}
+                type="button"
+                className="button small db-table-action-button"
+                aria-label={action.name}
+                aria-description={disabledTitle}
+                aria-busy={disabledReason === 'pending'}
+                title={disabledTitle ?? action.name}
+                data-action={`table-action-${action.id}`}
+                data-disabled-reason={disabledReason ?? undefined}
+                disabled={disabledReason !== null}
+                onClick={() => runTableAction(action)}
+              >
+                {disabledReason === 'pending' ? <Zap size={13} /> : <Play size={13} />}
+                {action.name}
+              </button>
+            );
+          })}
+        </div>
       )}
       {titleMenuAnchor && (
         <TitleColumnSettings
@@ -3578,6 +5793,10 @@ function TableView({
             const anchorKey = header.prop.id;
             setHeader(null);
             setInserting({ anchorKey, position, anchor });
+          }}
+          onRequestFormat={(propId) => {
+            onRequestFormat(propId);
+            setHeader(null);
           }}
           onClose={() => setHeader(null)}
         />
@@ -3657,7 +5876,15 @@ function Card({
           <span className={`db-cover cover-${coverGradient}`} data-cover={coverGradient} />
         ) : (
           <span className="db-cover" data-cover={coverFileId ?? undefined}>
-            {image ? <img src={image} alt="" /> : <span className="db-cover-empty" />}
+            {image ? (
+              <img
+                src={image}
+                alt=""
+                style={row.cover && !row.cover.startsWith('gradient-') ? { objectPosition: `center ${row.coverPosition}%` } : undefined}
+              />
+            ) : (
+              <span className="db-cover-empty" />
+            )}
           </span>
         ))}
       <span className="db-card-title">
@@ -3781,6 +6008,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
   const { weekStart } = usePreferences();
   const prop = database.properties.find((candidate) => candidate.id === view.dateProp);
   if (!prop) return <p className="muted db-hint">{t('database.calendarHint')}</p>;
+  const canEditDate = editable && prop.fillMode !== 'calculated';
   const shown = props.filter((item) => item.id !== prop.id);
   const start = new Date(month);
   start.setDate(1 - ((month.getDay() - weekStart + 7) % 7));
@@ -3790,7 +6018,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
   );
   const byDay = new Map<string, PageMeta[]>();
   for (const row of rows) {
-    const value = row.properties[prop.id];
+    const value = valueOf(row, prop.id, database);
     if (typeof value === 'string') {
       const dayKey =
         prop.type === 'datetime'
@@ -3846,7 +6074,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
           >
             <Download size={14} /> .ics
           </button>
-          {editable && (
+          {canEditDate && (
             <button
               type="button"
               className="button small"
@@ -3873,13 +6101,14 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
               role="gridcell"
               className={`db-day${inMonth ? '' : ' is-outside'}${key === today ? ' is-today' : ''}${over === key ? ' is-over' : ''}`}
               onDragOver={(event) => {
-                if (!editable || !event.dataTransfer.types.includes(DRAG)) return;
+                if (!canEditDate || !event.dataTransfer.types.includes(DRAG)) return;
                 event.preventDefault();
                 setOver(key);
               }}
               onDragLeave={() => setOver((current) => (current === key ? null : current))}
               onDrop={(event) => {
                 setOver(null);
+                if (!canEditDate) return;
                 const id = event.dataTransfer.getData(DRAG);
                 if (id) setValue(id, prop.id, calendarValueForDay(key));
               }}
@@ -3890,7 +6119,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                   key={row.id}
                   type="button"
                   className="db-event"
-                  draggable={editable}
+                  draggable={canEditDate}
                   onDragStart={(event) => event.dataTransfer.setData(DRAG, row.id)}
                   onClick={() => openPage(row.id)}
                 >
@@ -3907,7 +6136,7 @@ function CalendarView({ dbId, database, view, rows, props, editable }: ViewProps
                   )}
                 </button>
               ))}
-              {editable && (
+              {canEditDate && (
                 <button
                   type="button"
                   className="db-day-add"
@@ -4221,6 +6450,15 @@ function TitleColumnSettings({
         </div>
       </form>
       <ColumnFilterControl dbId={dbId} view={view} propId={TITLE_PROP} propType="title" />
+      {view.type === 'table' && (
+        <FooterCalculationSettings
+          dbId={dbId}
+          view={view}
+          columnId={TITLE_PROP}
+          columnName={titleColumnLabel(database, t('database.name'))}
+          columnType="title"
+        />
+      )}
       <div className="popover-actions">
         {database.displayPropertyId ? (
           <button

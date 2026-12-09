@@ -626,6 +626,15 @@
   color: var(--text);
   border-color: var(--border);
 }
+
+.tab-bar.is-layout-mode .tab[draggable='true'] {
+  cursor: grab;
+}
+
+.tab-bar.is-layout-mode .tab[draggable='true']:active {
+  cursor: grabbing;
+}
+
 .tab-icon {
   display: grid;
   place-items: center;
@@ -661,7 +670,8 @@
   color: var(--text);
 }
 /* sits on the same line as the middle of the tabs, outside the strip so it stays in view */
-.tab-new {
+.tab-new,
+.tab-web {
   flex: none;
   -webkit-app-region: no-drag;
   align-self: flex-end;

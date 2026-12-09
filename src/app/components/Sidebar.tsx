@@ -59,7 +59,7 @@ import { canOpenFolders, desktop } from '../platform/desktop';
 import { useVaultName } from '../platform/vault';
 import { chooseVaultFolder, createVault, switchVault } from '../vaults';
 import { getSession } from '../workspace';
-import { createPage, expandPage, importMarkdown, movePage, toggleFavorite, trashPage } from '../operations';
+import { createPage, createPageAsync, expandPage, importMarkdown, movePage, toggleFavorite, trashPage } from '../operations';
 import { getPreferences, setPreferences, SIDEBAR_GROUPS, usePreferences } from '../platform/preferences';
 import type { SidebarItem, SidebarModule } from '../platform/preferences';
 import { navigate, openPage, useActiveRoute } from '../router';
@@ -99,16 +99,16 @@ export function PageIcon({ page }: { page: PageMeta }) {
 // the four kinds of page a person can make from the sidebar or a page's menu
 export function newPageEntries(parentId: PageId | null) {
   return [
-    { label: t('sidebar.page'), icon: FileText, onSelect: () => createPage({ parentId }) },
+    { label: t('sidebar.page'), icon: FileText, onSelect: () => void createPageAsync({ parentId }) },
     {
       label: t('sidebar.database'),
       icon: Table2,
-      onSelect: () => createPage({ parentId, kind: 'database' }),
+      onSelect: () => void createPageAsync({ parentId, kind: 'database' }),
     },
     {
       label: t('sidebar.canvas'),
       icon: LayoutDashboard,
-      onSelect: () => createPage({ parentId, kind: 'canvas' }),
+      onSelect: () => void createPageAsync({ parentId, kind: 'canvas' }),
     },
     {
       label: t('sidebar.fromTemplate'),
@@ -228,7 +228,9 @@ export function Sidebar() {
         icon={Search}
         label={t('common.search')}
         hint={formatShortcut('Mod+K')}
-        onClick={() => setUi({ palette: true, mobileSidebar: false })}
+        onClick={() =>
+          setUi({ palette: true, paletteForSide: false, paletteTargetPane: null, mobileSidebar: false })
+        }
       />
     ),
     home: (
@@ -973,7 +975,7 @@ const TreeRow = memo(function TreeRow(props: RowProps) {
             title={t('sidebar.addSubpageTo', { title: displayTitle(page) })}
             onClick={(event) => {
               event.stopPropagation();
-              createPage({ parentId: page.id });
+              void createPageAsync({ parentId: page.id });
             }}
           >
             <Plus size={14} />

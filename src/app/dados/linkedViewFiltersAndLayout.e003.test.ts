@@ -599,7 +599,13 @@ describe('per-view saved AND/OR filter groups, quick filter separation, and colu
     expect(lv2.querySelector<HTMLElement>('tbody td[data-field="notes"]')?.dataset.columnWrap).toBe(
       'nowrap',
     );
-    expect(originHost.querySelectorAll('.db-table thead th')).toHaveLength(9); // select + name + 6 props + add
+    const originTable = originHost.querySelector<HTMLTableElement>('.db-table')!;
+    expect(originTable.querySelectorAll('thead th.db-col-reorder')).toHaveLength(1);
+    expect(originTable.querySelectorAll('thead th.db-col-select')).toHaveLength(1);
+    expect(originTable.querySelectorAll('thead th[data-col-id]')).toHaveLength(7); // name + 6 props
+    expect(originTable.querySelectorAll('thead th.db-col-add')).toHaveLength(1);
+    expect(lv1.querySelector('thead th.db-col-reorder')).toBeNull();
+    expect(lv2.querySelector('thead th.db-col-reorder')).toBeNull();
 
     // 7) Flush, close, and reopen vault -> LV1 column layout restores identically, LV2 & origin unchanged
     expect(await session.flush()).toBe(true);
