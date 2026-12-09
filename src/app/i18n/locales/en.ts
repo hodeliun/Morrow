@@ -2873,6 +2873,7 @@ export const en = {
     fillApplied: '{count} cell(s) filled.',
     fillUnavailable: 'This range cannot be filled safely.',
     fillStale: 'The data or view changed. Cancel and preview again.',
+    pasteRefused: 'The clipboard data cannot be pasted into this selection.',
     protectedRangeRefused: 'Cannot clear cells because a protected row is in the selected range.',
     readonlyRangeRefused: 'Cannot clear cells in read-only mode.',
     options: 'Options',

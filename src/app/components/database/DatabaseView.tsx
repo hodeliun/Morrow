@@ -84,7 +84,6 @@ import {
   isCellInRange,
   isEditableCellPropertyType,
   resolveIdCellRange,
-  serializeCellRangeTsv,
   type CellRangeDirection,
   type IdCellCoord,
   type IdCellRangeSelection,
@@ -114,6 +113,11 @@ import {
   rowOrderMutationIds,
 } from '../../../core/rowOperations';
 import type { RowOperationPlan, RowPlacement } from '../../../core/rowOperations';
+import {
+  planGridClipboardPaste,
+  serializeGridClipboard,
+} from '../../../core/gridClipboard';
+import type { GridClipboardCell, GridPasteColumn } from '../../../core/gridClipboard';
 import {
   getSession,
   getState,
@@ -148,6 +152,7 @@ import type {
   WorkspaceState,
 } from '../../../core/model';
 import { fileUrl } from '../../platform/attachments';
+import { readGridClipboardEvent, writeGridClipboard } from '../../dados/gridClipboard';
 import { newId, pickFiles, saveFile } from '../../platform/files';
 import { copyText } from '../../platform/desktop';
 import { rowCreationUndoAction } from '../../operations';
@@ -3339,6 +3344,7 @@ function ColumnResizer({
 
 function isOriginTextControl(target: EventTarget | null): boolean {
   if (target instanceof HTMLTextAreaElement) return true;
+  if (target instanceof HTMLSelectElement) return true;
   if (target instanceof HTMLInputElement) {
     return !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(target.type);
   }
@@ -3527,6 +3533,45 @@ interface OriginGridFillInteraction {
   pointerId: number | null;
 }
 
+function originClipboardCell(
+  row: PageMeta,
+  column: typeof TITLE_PROP | PropDef,
+  database: DatabaseDef,
+  state: WorkspaceState,
+): GridClipboardCell {
+  const display = formatOriginCellText(row, column, database, state);
+  if (column === TITLE_PROP) return { type: 'title', value: row.title, display };
+  if (column.type === 'formula') {
+    const result = formulaResult(row, column, database);
+    if (result.error) return { type: 'text', value: display, display };
+    if (typeof result.value === 'number') return { type: 'number', value: result.value, display };
+    if (typeof result.value === 'boolean') return { type: 'checkbox', value: result.value, display };
+    if (typeof result.value === 'string') return { type: 'text', value: result.value, display };
+    if (result.value === null) return { type: 'formula', value: null, display };
+    return { type: 'text', value: display, display };
+  }
+  if (column.type === 'createdTime' || column.type === 'updatedTime') {
+    return { type: 'text', value: display, display };
+  }
+  const raw = row.properties[column.id] ?? null;
+  if (column.type === 'select') {
+    if (raw === null) return { type: 'select', value: null, display };
+    const option = typeof raw === 'string' ? column.options.find((candidate) => candidate.id === raw) : undefined;
+    return option
+      ? { type: 'select', value: option.name, display }
+      : { type: 'text', value: display, display };
+  }
+  if (column.type === 'multiSelect') {
+    if (raw === null) return { type: 'multiSelect', value: null, display };
+    const ids = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : null;
+    const names = ids?.map((id) => column.options.find((candidate) => candidate.id === id)?.name);
+    return names && names.every((name): name is string => typeof name === 'string')
+      ? { type: 'multiSelect', value: names, display }
+      : { type: 'text', value: display, display };
+  }
+  return { type: column.type, value: raw, display };
+}
+
 function TableView({
   dbId,
   database,
@@ -3563,6 +3608,8 @@ function TableView({
   onRequestFormat: (propId: string) => void;
 }) {
   const state = useWorkspace();
+  const sessionAtRender = getSession();
+  const workspaceGenerationAtRender = getWorkspaceSessionGeneration();
   const tableRef = useRef<HTMLTableElement>(null);
   const [cellRange, setCellRange] = useState<IdCellRangeSelection | null>(null);
   const [isDraggingCells, setIsDraggingCells] = useState(false);
@@ -4080,10 +4127,130 @@ function TableView({
 
   const copySelectedCells = (copyEvent?: ClipboardEvent): boolean => {
     if (!resolvedRange) return false;
-    const tsv = serializeCellRangeTsv(resolvedRange.bounds, (r, c) =>
-      formatOriginCellText(rows[r]!, columns[c]!, database, state),
+    const clipboardRows: GridClipboardCell[][] = [];
+    for (let rowIndex = resolvedRange.bounds.rowStart; rowIndex <= resolvedRange.bounds.rowEnd; rowIndex += 1) {
+      const row: GridClipboardCell[] = [];
+      for (let colIndex = resolvedRange.bounds.colStart; colIndex <= resolvedRange.bounds.colEnd; colIndex += 1) {
+        row.push(originClipboardCell(rows[rowIndex]!, columns[colIndex]!, database, state));
+      }
+      clipboardRows.push(row);
+    }
+    const copied = serializeGridClipboard(clipboardRows);
+    if (copied.ok) void writeGridClipboard(copied.envelope, document, copyEvent);
+    else void copyPlainTextToClipboard(copied.text, document, copyEvent);
+    return true;
+  };
+
+  const pasteSelectedCells = (pasteEvent: ClipboardEvent): boolean => {
+    const eventTarget = pasteEvent.target instanceof Element ? pasteEvent.target : null;
+    const editingMenu = eventTarget?.closest(
+      '[role="menu"], [role="listbox"], [role="dialog"], [data-col-menu], [data-view-toolbar], [data-view-settings]',
     );
-    void copyPlainTextToClipboard(tsv, document, copyEvent);
+    if (
+      isOriginTextControl(eventTarget) ||
+      isOriginTextControl(document.activeElement) ||
+      editingMenu
+    ) return false;
+    const cell = eventTarget?.closest<HTMLTableCellElement>('td[data-row-id][data-col-id]') ?? null;
+    if (!cell || cell.closest('table') !== tableRef.current || !cellRange) return false;
+    const rowId = cell.dataset.rowId;
+    const colId = cell.dataset.colId;
+    if (!rowId || !colId) return false;
+
+    pasteEvent.preventDefault();
+    pasteEvent.stopPropagation();
+    const selection =
+      cellRange.focus.rowId === rowId && cellRange.focus.colId === colId
+        ? cellRange
+        : { anchor: { rowId, colId }, focus: { rowId, colId } };
+    if (!editable) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    if (
+      getSession() !== sessionAtRender ||
+      getWorkspaceSessionGeneration() !== workspaceGenerationAtRender ||
+      !isCurrentWorkspaceSession(sessionAtRender, workspaceGenerationAtRender) ||
+      getState() !== state
+    ) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    const currentDatabase = state.pages[dbId];
+    if (
+      currentDatabase?.kind !== 'database' ||
+      !currentDatabase.database?.views.some((candidate) => candidate.id === view.id)
+    ) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+
+    const parsed = readGridClipboardEvent(pasteEvent);
+    if (!parsed.ok) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    const pasteColumns: GridPasteColumn[] = columns.map((column) =>
+      column === TITLE_PROP
+        ? { id: TITLE_PROP, type: 'title', editable: false }
+        : {
+            id: column.id,
+            type: column.type,
+            property: column,
+            editable:
+              isEditableCellPropertyType(column.type) &&
+              column.fillMode !== 'calculated',
+          },
+    );
+    const planned = planGridClipboardPaste({
+      payload: parsed.value.payload,
+      rowIds,
+      columns: pasteColumns,
+      selection,
+      locale: dateLocale(),
+    });
+    if (!planned.ok) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+
+    const session = sessionAtRender;
+    const hasBlockedRow = planned.value.updates.some((update) => {
+      const row = state.pages[update.rowId];
+      return (
+        !row ||
+        row.parentId !== dbId ||
+        row.encrypted ||
+        session.unreadable.has(update.rowId) ||
+        session.protectedReasons.has(update.rowId)
+      );
+    });
+    if (
+      hasBlockedRow ||
+      session.unreadable.has(dbId) ||
+      session.protectedReasons.has(dbId) ||
+      session.saveStatus.errorCode === 'save-conflict'
+    ) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+
+    const updates = planned.value.updates.filter((update) => {
+      const row = state.pages[update.rowId];
+      const before = row?.properties[update.propertyId] ?? null;
+      return JSON.stringify(before) !== JSON.stringify(update.value);
+    });
+    if (updates.length === 0) return true;
+    if (getSession() !== session || !isCurrentWorkspaceSession(session, workspaceGenerationAtRender) || getState() !== state) {
+      toast(t('database.pasteRefused'), { tone: 'error' });
+      return true;
+    }
+    pendingCellFocusRef.current = selection.focus;
+    setValues(updates.map(({ rowId: updateRowId, propertyId, value }) => ({
+      rowId: updateRowId,
+      propId: propertyId,
+      value,
+    })));
     return true;
   };
 
@@ -4927,6 +5094,17 @@ function TableView({
           if (!resolvedRange) return;
           if (!isMultiCellSelected && hasOriginTextSelection(event.target)) return;
           copySelectedCells(event.nativeEvent);
+        }}
+        onPaste={(event) => {
+          const target = event.target;
+          if (isOriginTextControl(target)) return;
+          if (
+            target instanceof Element &&
+            target.closest(
+              '[role="menu"], [role="listbox"], [role="dialog"], [data-col-menu], [data-view-toolbar], [data-view-settings]',
+            )
+          ) return;
+          pasteSelectedCells(event.nativeEvent);
         }}
         onKeyDownCapture={(event) => {
           if (isImeComposingEvent(event.nativeEvent)) return;

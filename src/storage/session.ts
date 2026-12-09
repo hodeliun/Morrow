@@ -2110,7 +2110,7 @@ export class WorkspaceSession {
     return { ok: true, clearedCount: pendingClears.length, revision: stagedRevision };
   }
 
-  /** Applies a validated built-in grid fill as one protected session transaction and Undo entry. */
+  /** Applies a validated grid fill or paste as one protected transaction and contextual history entry. */
   applyPilotDataCells(input: {
     databaseId: PageId;
     cells: unknown;
@@ -2123,7 +2123,7 @@ export class WorkspaceSession {
     const captured = ownDataFields(input, ['databaseId', 'cells', 'expectedRevision']);
     const raw = captured?.values;
     if (!captured?.valid || !raw || !isPilotDataId(raw.databaseId)) {
-      return { ok: false, code: 'invalid-value', message: 'Grid fill requires a valid database identifier.' };
+      return { ok: false, code: 'invalid-value', message: 'Grid operation requires a valid database identifier.' };
     }
     const databaseId = raw.databaseId;
     const expectedRevision = raw.expectedRevision;
@@ -2133,7 +2133,7 @@ export class WorkspaceSession {
       raw.cells.length === 0 ||
       raw.cells.length > 1000
     ) {
-      return { ok: false, code: 'invalid-value', message: 'Grid fill requires between 1 and 1,000 valid cells.' };
+      return { ok: false, code: 'invalid-value', message: 'Grid operation requires between 1 and 1,000 valid cells.' };
     }
     const requested: Array<{ rowId: PageId; propertyId: string; value: unknown }> = [];
     const seen = new Set<string>();
@@ -2147,10 +2147,10 @@ export class WorkspaceSession {
         !isPilotDataId(cell.propertyId) ||
         !isPilotDataCellCandidateShape(cell.value)
       ) {
-        return { ok: false, code: 'invalid-value', message: 'Grid fill contains an invalid coordinate or value.' };
+        return { ok: false, code: 'invalid-value', message: 'Grid operation contains an invalid coordinate or value.' };
       }
       const key = `${cell.rowId}\0${cell.propertyId}`;
-      if (seen.has(key)) return { ok: false, code: 'invalid-value', message: 'Grid fill contains a duplicate destination.' };
+      if (seen.has(key)) return { ok: false, code: 'invalid-value', message: 'Grid operation contains a duplicate destination cell.' };
       seen.add(key);
       requested.push({ rowId: cell.rowId, propertyId: cell.propertyId, value: cell.value });
     }
@@ -2171,7 +2171,7 @@ export class WorkspaceSession {
     }
     const revision = this.pilotDataRevision(database.id);
     if (expectedRevision !== revision) {
-      return { ok: false, code: 'stale-revision', message: 'The database changed after the grid fill preview.' };
+      return { ok: false, code: 'stale-revision', message: 'The database changed after the grid operation preview.' };
     }
     if (this.queue.status.errorCode === 'save-conflict') {
       return {
@@ -2210,20 +2210,23 @@ export class WorkspaceSession {
       }
       const property = matches[0]!;
       if (!isPilotDataEditableType(property.type) || property.fillMode === 'calculated') {
-        return { ok: false, code: 'read-only', message: 'Only editable properties can receive a grid fill.' };
+        return { ok: false, code: 'read-only', message: 'Only manual editable properties can receive a grid fill or paste.' };
       }
-      const candidateValue = property.type === 'relation' && typeof cell.value === 'string'
-        ? [cell.value]
-        : cell.value;
-      const invalid = property.type === 'number' && cell.value === null
+      // Grid updates may clear an occupied number cell; patchCell keeps its stricter legacy contract.
+      const candidateValue = property.type === 'relation' && typeof cell.value === 'string' ? [cell.value] : cell.value;
+      const invalid = property.type === 'number' && candidateValue === null
         ? null
         : validatePilotDataCellCandidate(property, candidateValue);
       if (invalid) return { ok: false, code: 'invalid-value', message: invalid };
       const value: PropValue =
         property.type === 'multiSelect' && Array.isArray(candidateValue)
-          ? candidateValue.length > 0 ? [...candidateValue] : null
+          ? candidateValue.length > 0
+            ? [...candidateValue]
+            : null
           : property.type === 'relation' && Array.isArray(candidateValue)
-            ? candidateValue.length > 0 ? candidateValue.map((item) => String(item).trim()) : null
+            ? candidateValue.length > 0
+              ? candidateValue.map((item) => String(item).trim())
+              : null
             : property.type === 'datetime' && typeof candidateValue === 'string'
               ? new Date(Date.parse(candidateValue)).toISOString()
               : (candidateValue as PropValue);

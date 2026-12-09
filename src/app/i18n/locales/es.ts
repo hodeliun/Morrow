@@ -2907,6 +2907,7 @@ export const es: TranslationSchema = {
     fillApplied: '{count} celda(s) rellenada(s).',
     fillUnavailable: 'Este rango no se puede rellenar de forma segura.',
     fillStale: 'Los datos o la vista cambiaron. Cancela y vuelve a previsualizar.',
+    pasteRefused: 'No se pueden pegar los datos del portapapeles en esta selección.',
     protectedRangeRefused:
       'No se pueden limpiar celdas porque hay una fila protegida en el rango seleccionado.',
     readonlyRangeRefused: 'No se pueden limpiar celdas en modo de solo lectura.',

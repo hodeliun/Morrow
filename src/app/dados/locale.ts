@@ -235,6 +235,8 @@ export interface ProviderMessages {
   readonly fillApplied: (count: number) => string;
   readonly fillUnavailable: string;
   readonly fillStale: string;
+  readonly cellsPasted: (count: number) => string;
+  readonly pasteRefused: string;
   readonly relationOpenTarget: (label: string) => string;
   readonly relationMissingTarget: (target: string) => string;
 }
@@ -500,6 +502,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fillApplied: (count) => `${count} célula(s) preenchida(s).`,
     fillUnavailable: 'Este intervalo não pode ser preenchido com segurança.',
     fillStale: 'Os dados ou a visualização mudaram. Cancele e refaça a prévia.',
+    cellsPasted: (count) =>
+      count === 1 ? '1 célula colada.' : `${count} células coladas.`,
+    pasteRefused: 'Não foi possível colar os dados nesta seleção.',
     relationOpenTarget: (label) => `Abrir ${label}`,
     relationMissingTarget: (target) => `Destino ausente: ${target}`,
   },
@@ -757,6 +762,8 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fillApplied: (count) => `${count} cell(s) filled.`,
     fillUnavailable: 'This range cannot be filled safely.',
     fillStale: 'The data or view changed. Cancel and preview again.',
+    cellsPasted: (count) => (count === 1 ? '1 cell pasted.' : `${count} cells pasted.`),
+    pasteRefused: 'The clipboard data cannot be pasted into this selection.',
     relationOpenTarget: (label) => `Open ${label}`,
     relationMissingTarget: (target) => `Missing target: ${target}`,
   },
@@ -1022,6 +1029,9 @@ const MESSAGES: Record<SupportedLocale, ProviderMessages> = {
     fillApplied: (count) => `${count} celda(s) rellenada(s).`,
     fillUnavailable: 'Este rango no se puede rellenar de forma segura.',
     fillStale: 'Los datos o la vista cambiaron. Cancela y vuelve a previsualizar.',
+    cellsPasted: (count) =>
+      count === 1 ? '1 celda pegada.' : `${count} celdas pegadas.`,
+    pasteRefused: 'No se pueden pegar los datos del portapapeles en esta selección.',
     relationOpenTarget: (label) => `Abrir ${label}`,
     relationMissingTarget: (target) => `Destino ausente: ${target}`,
   },

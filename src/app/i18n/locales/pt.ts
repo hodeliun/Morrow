@@ -2900,6 +2900,7 @@ export const pt: TranslationSchema = {
     fillApplied: '{count} célula(s) preenchida(s).',
     fillUnavailable: 'Este intervalo não pode ser preenchido com segurança.',
     fillStale: 'Os dados ou a visualização mudaram. Cancele e refaça a prévia.',
+    pasteRefused: 'Não foi possível colar os dados nesta seleção.',
     protectedRangeRefused:
       'Não é possível limpar células porque há uma linha protegida no intervalo selecionado.',
     readonlyRangeRefused: 'Não é possível limpar células em modo somente leitura.',
