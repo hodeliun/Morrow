@@ -1,0 +1,60 @@
+name: E003 417 exact macOS Intel candidate
+
+on:
+  push:
+    branches: [e003/validation-417-macos-intel]
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    env:
+      CANDIDATE_SOURCE_SHA: da7466ff5aee88ac8d2128848d72c3ca2aba2950
+      CANDIDATE_SOURCE_TREE: cbb79ae531d9bc3b9fc8b9d50ac52e71a9dd6bb6
+      APPLE_SIGNING_IDENTITY: '-'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: da7466ff5aee88ac8d2128848d72c3ca2aba2950
+          persist-credentials: false
+      - name: Check exact candidate source and Intel runner
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_SOURCE_TREE"
+          test "$(uname -m)" = x86_64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Build exact macOS Intel package without launching the product
+        run: >-
+          npm run tauri -- build --ci --config src-tauri/tauri.candidate.conf.json
+          --features candidate --target x86_64-apple-darwin --bundles dmg
+      - name: Verify macOS payload architecture
+        shell: bash
+        run: |
+          binary="src-tauri/target/x86_64-apple-darwin/release/morrow"
+          test "$(lipo -archs "$binary")" = x86_64
+      - name: Assemble the candidate manifest and installer
+        shell: bash
+        run: >-
+          node scripts/candidate/package-candidate.mjs --platform macos --arch x64
+          --output "$RUNNER_TEMP/candidate-package"
+          --bundle-dirs src-tauri/target/x86_64-apple-darwin/release/bundle/dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: morrow-candidate-macos-x64-${{ github.run_id }}
+          path: ${{ runner.temp }}/candidate-package
+          if-no-files-found: error
+          retention-days: 14
