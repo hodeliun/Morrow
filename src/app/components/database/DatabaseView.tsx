@@ -122,6 +122,7 @@ import {
   confirmRecoverableRowMove,
   contextualHistoryOwner,
   run,
+  runReciprocalRowCommands,
   stepDatabaseViewHistory,
   runRowCommands,
   stepProperties,
@@ -314,11 +315,12 @@ function rowActionProblem(
   generation: number,
   databaseId: PageId,
   rowIds: readonly PageId[],
+  allowMutationFence = false,
 ): string | null {
   if (!editable) return t('database.rowActionUnavailable');
   if (!isCurrentWorkspaceSession(session, generation) || session.isClosed)
     return t('database.rowActionUnavailable');
-  if (session.isMutationFenced) return t('database.rowActionUnavailable');
+  if (session.isMutationFenced && !allowMutationFence) return t('database.rowActionUnavailable');
   if (session.saveStatus.errorCode === 'save-conflict')
     return session.saveStatus.error ?? t('database.rowSaveConflict');
 
@@ -1041,8 +1043,11 @@ export function DatabaseView({
     message: string,
     tone?: 'error',
     afterApply?: () => void,
+    durableReciprocalBatch = false,
+    checkPages: PageId[] = [],
   ): void => {
     const undo = () => {
+      if (!isCurrentWorkspaceSession(session, generation) || session.isClosed) return;
       const current = session.getState();
       if (
         (observed.kind === 'insert' || observed.kind === 'duplicate') &&
@@ -1059,7 +1064,7 @@ export function DatabaseView({
         toast(t('database.rowActionStale'), { tone: 'error' });
         return;
       }
-      const undoProblem = rowUndoProblem(editable, session, generation, observed);
+      const undoProblem = rowUndoProblem(editableRef.current, session, generation, observed);
       if (undoProblem) {
         toast(undoProblem, { tone: 'error' });
         return;
@@ -1073,7 +1078,37 @@ export function DatabaseView({
         toast(t('database.rowActionStale'), { tone: 'error' });
         return;
       }
-      runRowCommands(commands.value);
+      if (durableReciprocalBatch) {
+        void runReciprocalRowCommands({
+          session,
+          generation,
+          expectedState: current,
+          commands: commands.value,
+          checkPages,
+          phase: 'undo',
+          validateBeforeStage: () => {
+            if (!hasRenderedRows(observed.rowIds)) return t('database.rowActionStale');
+            const problem = rowActionProblem(
+              editableRef.current,
+              session,
+              generation,
+              page.id,
+              observed.rowIds,
+              true,
+            );
+            if (problem) return problem;
+            const currentState = session.getState();
+            for (const record of observed.records) {
+              const row = currentState.pages[record.id];
+              if (!record.after || !row || isEffectivelyTrashed(currentState.pages, record.id))
+                return t('database.rowActionStale');
+            }
+            return null;
+          },
+        });
+      } else {
+        runRowCommands(commands.value);
+      }
     };
     toast(message, { ...(tone ? { tone } : {}), action: { label: t('toasts.undo'), run: undo } });
     afterApply?.();
@@ -1100,10 +1135,82 @@ export function DatabaseView({
       toast(t('database.rowActionStale'), { tone: 'error' });
       return false;
     }
+    const reciprocalDuplicate = plan.kind === 'duplicate' &&
+      plan.records.some((record) => !plan.rowIds.includes(record.id));
+    if (reciprocalDuplicate && !session.supportsReciprocalRowBatchRecovery) {
+      toast(t('database.rowActionUnavailable'), { tone: 'error' });
+      return false;
+    }
+    const checkPages = [...new Set([
+      page.id,
+      ...sourceIds,
+      ...plan.records.map((record) => record.id),
+      ...plan.records.map((record) => record.before?.parentId).filter((id): id is PageId => !!id),
+      ...plan.records.map((record) => record.after?.parentId).filter((id): id is PageId => !!id),
+    ])];
+    if (reciprocalDuplicate) {
+      void runReciprocalRowCommands({
+        session,
+        generation,
+        expectedState: plan.baseState,
+        commands: plan.commands,
+        checkPages,
+        phase: 'duplicate',
+        validateBeforeStage: () => {
+          if (!hasRenderedRows(sourceIds)) return t('database.rowActionStale');
+          const problem = rowActionProblem(
+            editableRef.current,
+            session,
+            generation,
+            page.id,
+            sourceIds,
+            true,
+          );
+          if (problem) return problem;
+          const currentState = session.getState();
+          for (const record of plan.records) {
+            const row = currentState.pages[record.id];
+            if (!record.after) return t('database.rowActionStale');
+            if (row) {
+              if (isEffectivelyTrashed(currentState.pages, record.id)) return t('database.rowActionStale');
+              continue;
+            }
+            // A duplicate's new rows are part of the prepared batch, not live until staging.
+            const parentId = record.after.parentId;
+            const parent = parentId ? currentState.pages[parentId] : undefined;
+            if (
+              plan.baseState.pages[record.id] || record.before !== null || !parent ||
+              parent.kind !== 'database' || isEffectivelyTrashed(currentState.pages, parent.id)
+            ) return t('database.rowActionStale');
+          }
+          return null;
+        },
+      }).then((applied) => {
+        if (applied.ok && isCurrentWorkspaceSession(session, generation) && !session.isClosed) {
+          presentRowPlan(
+            observeRowOperation(plan, applied.value),
+            session,
+            generation,
+            successMessage,
+            undefined,
+            afterApply,
+            true,
+            checkPages,
+          );
+        }
+      });
+      return true;
+    }
     const applied = runRowCommands(plan.commands);
     if (!applied.ok) return false;
-    const observed = observeRowOperation(plan, applied.value);
-    presentRowPlan(observed, session, generation, successMessage, undefined, afterApply);
+    presentRowPlan(
+      observeRowOperation(plan, applied.value),
+      session,
+      generation,
+      successMessage,
+      undefined,
+      afterApply,
+    );
     return true;
   };
 

@@ -1,7 +1,9 @@
 import { MAX_ROW_CLIPBOARD_ROWS } from '../core/rowClipboard';
 import type { PageId, WorkspaceState } from '../core/model';
+import { MORROW_DIR } from '../core/vault/paths';
 
 export const ROW_DUPLICATE_RECOVERY_META = 'row-duplicate-recovery.json';
+export const ROW_DUPLICATE_RECOVERY_PATH = `${MORROW_DIR}/${ROW_DUPLICATE_RECOVERY_META}`;
 export const MAX_ROW_DUPLICATE_RECOVERY_BYTES = 2_000_000;
 
 export interface RowDuplicateRecoveryJournal {

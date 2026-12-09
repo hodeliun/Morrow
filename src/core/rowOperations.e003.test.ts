@@ -444,7 +444,7 @@ describe('row operation planners', () => {
     });
     let nextId = 0;
     const planned = planDuplicateRows(state, 'db-main', ['row-a', 'row-b'], () => `copy-${++nextId}`, 50, 'copy');
-    expect(planned.ok).toBe(true);
+    expect(planned.ok, planned.ok ? 'duplicate plan unexpectedly succeeded' : planned.error).toBe(true);
     if (!planned.ok) return;
     const after = applyAll(state, planned.value.commands);
     const copies = planned.value.rowIds.map((id) => after.pages[id]!);
@@ -536,38 +536,91 @@ describe('row operation planners', () => {
     expect(rowsOf(state, 'db-main')).toHaveLength(4);
   });
 
-  it('refuses populated reciprocal relations without mutation but duplicates unidirectional multi-links', () => {
-    for (const limit of ['multiple', 'single'] as const) {
-      const reciprocal = relationState(limit);
-      const rejected = planDuplicateRows(reciprocal, 'db-main', ['row-source'], () => 'copy-source', 50, 'copy');
-      expect(rejected).toMatchObject({ ok: false, error: expect.stringContaining('reciprocal link') });
-      const sourcePage = reciprocal.pages['db-main']!;
-      const withSequence = applyAll(reciprocal, [{
-        type: 'database.set',
-        id: 'db-main',
-        now: 51,
-        database: {
-          ...sourcePage.database!,
-          properties: [
-            ...sourcePage.database!.properties,
-            {
-              id: 'serial', name: 'Serial', type: 'number', options: [], fillMode: 'default',
-              defaultSequence: { start: 1, increment: 1 },
-            },
-          ],
-        },
-      }]);
-      const rejectedWithSequence = planDuplicateRows(
-        withSequence, 'db-main', ['row-source'], () => 'copy-sequenced', 52, 'copy',
-      );
-      expect(rejectedWithSequence).toMatchObject({
-        ok: false,
-        error: expect.stringContaining('reciprocal link'),
-      });
-      expect(rowsOf(reciprocal, 'db-main')).toHaveLength(1);
-      expect(reciprocal.pages['row-source']?.properties.links).toEqual(['Target row']);
-      expect(reciprocal.pages['row-target']?.properties.back).toEqual(['Alpha']);
+  it('duplicates reciprocal multiple links atomically, refuses a single inverse, and copies one-way multi-links', () => {
+    let reciprocal = relationState('multiple');
+    reciprocal = applyAll(reciprocal, [
+      {
+        type: 'page.create', id: 'row-beta', parentId: 'db-main', title: 'Beta', now: 4,
+        properties: { label: 'b', links: ['Target row'] },
+      },
+      { type: 'page.setProperties', id: 'row-target', values: { back: ['Alpha', 'Beta'] }, now: 5 },
+      {
+        type: 'page.create', id: 'db-other', parentId: null, title: 'Other target', kind: 'database', now: 6,
+        database: { properties: [textProperty], views: [] },
+      },
+      { type: 'page.create', id: 'other-target-row', parentId: 'db-other', title: 'Target row', now: 7 },
+    ]);
+    const generated = ['copy-alpha', 'copy-beta'];
+    const planned = planDuplicateRows(
+      reciprocal,
+      'db-main',
+      ['row-source', 'row-beta'],
+      () => generated.shift()!,
+      50,
+      'copy',
+    );
+    expect(planned.ok, planned.ok ? 'duplicate plan unexpectedly succeeded' : planned.error).toBe(true);
+    if (planned.ok) {
+      const after = applyAll(reciprocal, planned.value.commands);
+      expect(planned.value.rowIds).toEqual(['copy-alpha', 'copy-beta']);
+      expect(after.pages['row-source']?.properties.links).toEqual(['Target row']);
+      expect(after.pages['row-beta']?.properties.links).toEqual(['Target row']);
+      expect(after.pages['copy-alpha']?.properties.links).toEqual(['Target row']);
+      expect(after.pages['copy-beta']?.properties.links).toEqual(['Target row']);
+      expect(after.pages['row-target']?.properties.back).toEqual([
+        'Alpha', 'Beta', 'Alpha copy', 'Beta copy',
+      ]);
+      expect(after.pages['other-target-row']?.properties).toEqual({});
+
+      const observed = observeRowOperation(planned.value, after);
+      const undo = planUndoRowOperation(after, observed, 60);
+      expect(undo.ok).toBe(true);
+      if (undo.ok) {
+        expect(undo.value[0]).toMatchObject({
+          type: 'page.setProperties', id: 'row-target', values: { back: ['Alpha', 'Beta'] },
+        });
+        expect(undo.value.slice(1)).toEqual([
+          { type: 'page.trash', id: 'copy-alpha', now: 60 },
+          { type: 'page.trash', id: 'copy-beta', now: 60 },
+        ]);
+        const undone = applyAll(after, undo.value);
+        expect(undone.pages['row-target']?.properties.back).toEqual(['Alpha', 'Beta']);
+        expect(undone.pages['row-source']?.properties.links).toEqual(['Target row']);
+        expect(undone.pages['row-beta']?.properties.links).toEqual(['Target row']);
+        expect(undone.pages['copy-alpha']?.properties.links).toEqual(['Target row']);
+        expect(undone.pages['copy-beta']?.properties.links).toEqual(['Target row']);
+        expect(undone.pages['copy-alpha']?.trashedAt).toBe(60);
+        expect(undone.pages['copy-beta']?.trashedAt).toBe(60);
+      }
     }
+
+    const single = relationState('single');
+    const singleBefore = structuredClone(single);
+    const rejected = planDuplicateRows(single, 'db-main', ['row-source'], () => 'copy-source', 50, 'copy');
+    expect(rejected).toMatchObject({ ok: false, error: expect.stringContaining('single reciprocal link') });
+    expect(single).toEqual(singleBefore);
+    expect(rowsOf(single, 'db-main')).toHaveLength(1);
+    expect(single.pages['row-source']?.properties.links).toEqual(['Target row']);
+    expect(single.pages['row-target']?.properties.back).toEqual(['Alpha']);
+
+    const ambiguous = applyAll(relationState('multiple'), [{
+      type: 'page.create', id: 'row-target-duplicate', parentId: 'db-target', title: 'Target row', now: 7,
+      properties: { label: 'duplicate' },
+    }]);
+    const ambiguousBefore = structuredClone(ambiguous);
+    const ambiguousResult = planDuplicateRows(
+      ambiguous,
+      'db-main',
+      ['row-source'],
+      () => 'copy-source',
+      50,
+      'copy',
+    );
+    expect(ambiguousResult).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('does not point to one unique live row'),
+    });
+    expect(ambiguous).toEqual(ambiguousBefore);
 
     const forward: PropDef = {
       id: 'out',
@@ -590,15 +643,15 @@ describe('row operation planners', () => {
       { type: 'page.create', id: 'row-one', parentId: 'db-target', title: 'Target one', now: 3 },
       { type: 'page.create', id: 'row-two', parentId: 'db-target', title: 'Target two', now: 4 },
     ]);
-    const planned = planDuplicateRows(unidirectional, 'db-main', ['row-source'], () => 'copy-source', 50, 'copy');
-    expect(planned.ok).toBe(true);
-    if (!planned.ok) return;
-    const after = applyAll(unidirectional, planned.value.commands);
+    const oneWayPlan = planDuplicateRows(unidirectional, 'db-main', ['row-source'], () => 'copy-source', 50, 'copy');
+    expect(oneWayPlan.ok).toBe(true);
+    if (!oneWayPlan.ok) return;
+    const after = applyAll(unidirectional, oneWayPlan.value.commands);
     expect(after.pages['copy-source']?.properties.out).toEqual(['Target one', 'Target two']);
     expect(after.pages['row-one']?.properties).toEqual({});
     expect(after.pages['row-two']?.properties).toEqual({});
 
-    const observed = observeRowOperation(planned.value, after);
+    const observed = observeRowOperation(oneWayPlan.value, after);
     const undo = planUndoRowOperation(after, observed, 60);
     expect(undo.ok).toBe(true);
     if (undo.ok) {

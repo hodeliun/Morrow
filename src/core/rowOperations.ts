@@ -390,8 +390,10 @@ export function planDuplicateRows(
         properties[property.id] = null;
         if (!hasStoredValue(value)) continue;
         const inverse = inspectInverseRelation(state, databaseId, property.id);
-        if (inverse.status !== 'none')
-          return fail(`Relation “${property.name}” has a reciprocal link that cannot be duplicated safely without leaving an incorrect back-link.`);
+        if (inverse.status === 'broken')
+          return fail(`Relation “${property.name}” has a broken reciprocal link and cannot be duplicated safely.`);
+        if (inverse.status === 'valid' && inverse.targetProp?.relationLimit === 'single')
+          return fail(`Relation “${property.name}” has a single reciprocal link that cannot be duplicated without displacing an existing link.`);
         const targetId = property.relation;
         const target = targetId ? state.pages[targetId] : undefined;
         if (!target || target.kind !== 'database' || isEffectivelyTrashed(state.pages, targetId!))
@@ -445,12 +447,21 @@ export function planDuplicateRows(
   );
   const relationPlan = planRelationBatchUpdate(created.value, relationUpdates, { protectedIds, now });
   if (!relationPlan.ok) return fail(relationPlan.reason);
-  const copiedIds = new Set(copies.map((copy) => copy.id));
-  const forwardRelationIds = new Set(
-    database.value.properties.filter((property) => property.type === 'relation').map((property) => property.id),
-  );
-  if (relationPlan.touchedCells.some((cell) => forwardRelationIds.has(cell.propertyId) && !copiedIds.has(cell.rowId)))
-    return fail('Duplicating these relations would change an existing row. The rows were not duplicated.');
+  const expectedBacklinks = new Set<string>();
+  for (const copy of copies) {
+    for (const property of database.value.properties) {
+      if (property.type !== 'relation' || isDerived(property)) continue;
+      expectedBacklinks.add(`${copy.id}\0${property.id}`);
+      const inverse = inspectInverseRelation(created.value, databaseId, property.id);
+      if (inverse.status !== 'valid' || !inverse.targetDb || !inverse.targetProp) continue;
+      for (const title of relationTargets(copy.source.properties[property.id] ?? null)) {
+        const target = resolveRelationTargetRow(created.value, inverse.targetDb.id, title);
+        if (target) expectedBacklinks.add(`${target.id}\0${inverse.targetProp.id}`);
+      }
+    }
+  }
+  if (relationPlan.touchedCells.some((cell) => !expectedBacklinks.has(`${cell.rowId}\0${cell.propertyId}`)))
+    return fail('Duplicating these relations would change an unrelated relation. The rows were not duplicated.');
 
   return makePlan(state, 'duplicate', databaseId, copies.map((copy) => copy.id), [
     ...createCommands,
@@ -518,12 +529,39 @@ export function planUndoRowOperation(
   const recordedIds = new Set(plan.records.map((record) => record.id));
   let commands: Command[];
   if (plan.kind === 'insert' || plan.kind === 'duplicate') {
+    if (
+      plan.kind === 'duplicate' &&
+      plan.records.some((record) => !plan.rowIds.includes(record.id) && protectedIds.has(record.id))
+    ) return fail('Undo is unavailable because a reciprocal target is protected or read only.');
     const unrecordedChild = plan.rowIds.some((id) =>
       descendantsOf(state.pages, id).some((child) => !recordedIds.has(child.id)),
     );
     if (unrecordedChild)
       return fail('Undo would also move child pages outside this operation to the trash. Move them first.');
-    commands = plan.rowIds.map((id): Command => ({ type: 'page.trash', id, now }));
+    const restoreBacklinks: Command[] = [];
+    if (plan.kind === 'duplicate') {
+      const duplicateIds = new Set(plan.rowIds);
+      for (const record of plan.records) {
+        if (duplicateIds.has(record.id) || !record.before || !record.after) continue;
+        const database = record.before.parentId ? state.pages[record.before.parentId]?.database : undefined;
+        if (!database) continue;
+        const values: Record<string, PropValue> = {};
+        for (const property of database.properties) {
+          if (
+            property.type === 'relation' &&
+            JSON.stringify(record.before.properties[property.id] ?? null) !==
+              JSON.stringify(record.after.properties[property.id] ?? null)
+          ) values[property.id] = structuredClone(record.before.properties[property.id] ?? null);
+        }
+        if (Object.keys(values).length > 0) {
+          restoreBacklinks.push({ type: 'page.setProperties', id: record.id, values, now });
+        }
+      }
+    }
+    commands = [
+      ...restoreBacklinks,
+      ...plan.rowIds.map((id): Command => ({ type: 'page.trash', id, now })),
+    ];
   } else if (plan.kind === 'trash') {
     const restoreCommands: Command[] = plan.rowIds.map((id) => ({ type: 'page.restore', id }));
     const restored = simulate(state, restoreCommands);

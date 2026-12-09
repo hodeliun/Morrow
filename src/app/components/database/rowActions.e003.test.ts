@@ -22,6 +22,7 @@ import { MemoryVault } from '../../../storage/memoryVault';
 import { WorkspaceSession } from '../../../storage/session';
 import { REGISTRY_PATH, VaultRepository } from '../../../storage/vaultRepository';
 import { setPreferences } from '../../platform/preferences';
+import { restorePage } from '../../operations';
 import { closeConfirm, getUi, setUi } from '../../ui';
 import { clearPropertyHistory, setSession, stepProperties, useWorkspace } from '../../workspace';
 import { DatabaseView } from './DatabaseView';
@@ -33,6 +34,7 @@ let replacementSession: WorkspaceSession | null = null;
 let activeVault: MemoryVault | null = null;
 let host: HTMLDivElement | null = null;
 let root: ReturnType<typeof createRoot> | null = null;
+let currentEditable = true;
 
 class FailingRowWriteMemoryVault extends MemoryVault {
   failNextRowWrite = false;
@@ -87,7 +89,7 @@ class PausedActionRowWriteMemoryVault extends MemoryVault {
 function LiveDatabase({ dbId }: { dbId: string }) {
   const state = useWorkspace();
   const page = state.pages[dbId];
-  return page ? createElement(DatabaseView, { page, editable: true }) : null;
+  return page ? createElement(DatabaseView, { page, editable: currentEditable }) : null;
 }
 
 async function openDatabase(
@@ -463,6 +465,7 @@ afterEach(async () => {
   closeConfirm();
   setUi({ toasts: [] });
   activeVault = null;
+  currentEditable = true;
   copyMock.mockReset();
   copyMock.mockResolvedValue(true);
   setPreferences({ locale: 'en', readingMode: false });
@@ -733,6 +736,314 @@ describe('database row actions (#378)', () => {
     expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-beta', 'row-gamma', 'row-delta']);
     expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
       .toBe(103);
+  });
+
+  it.each(['session changed', 'origin protected', 'target protected', 'actor became read-only'])(
+    'revalidates reciprocal duplication before staging when %s',
+    async (mode) => {
+      const session = await openDatabase();
+      const source = session.getState().pages['db-actions']!;
+      const targetDatabase = {
+        properties: [
+          { id: 'label', name: 'Label', type: 'text' as const, options: [] },
+          {
+            id: 'back', name: 'Backlinks', type: 'relation' as const, options: [], relation: 'db-actions',
+            inversePropertyId: 'related', relationLimit: 'multiple' as const,
+          },
+        ],
+        views: [],
+      };
+      const seeded = session.executeAll([
+        {
+          type: 'page.create', id: 'db-target', parentId: null, title: 'Targets', kind: 'database', now: 20,
+          database: targetDatabase,
+        },
+        {
+          type: 'page.create', id: 'target-row', parentId: 'db-target', title: 'Target row', now: 21,
+          properties: { label: 'T', back: ['Alpha', 'Beta'] },
+        },
+        {
+          type: 'database.set', id: 'db-actions', now: 22,
+          database: {
+            ...source.database!,
+            properties: [...source.database!.properties, {
+              id: 'related', name: 'Related', type: 'relation', options: [], relation: 'db-target',
+              inversePropertyId: 'back',
+            }],
+          },
+        },
+        { type: 'page.setProperties', id: 'row-alpha', values: { related: ['Target row'] }, now: 23 },
+        { type: 'page.setProperties', id: 'row-beta', values: { related: ['Target row'] }, now: 24 },
+      ]);
+      expect(seeded.ok).toBe(true);
+      expect(await session.flush()).toBe(true);
+      expect(session.getState().pages['target-row']?.properties.back).toEqual(['Alpha', 'Beta']);
+      await mountDatabase();
+      await act(async () => {
+        selectRow('Alpha');
+        selectRow('Beta');
+      });
+
+      const openedReplacement = await WorkspaceSession.open(
+        new VaultRepository(new MemoryVault(), () => `replacement-${++sequence}`), { delayMs: 0 },
+      );
+      if (!openedReplacement.ok) throw new Error(openedReplacement.error);
+      replacementSession = openedReplacement.value;
+      const menu = await openActionsMenu();
+      const journal = '.morrow/reciprocal-row-batch-recovery.json';
+      const readText = activeVault!.readText.bind(activeVault);
+      let entered = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      vi.spyOn(activeVault!, 'readText').mockImplementation(async (path) => {
+        if (!entered && path === journal) {
+          entered = true;
+          await gate;
+        }
+        return readText(path);
+      });
+      const before = new Map(activeVault!.paths().map((path) => [path, activeVault!.text(path)]));
+      await chooseMenuItem(menu, 'Duplicate rows');
+      for (let attempt = 0; attempt < 30 && !entered; attempt++) await flushTicks();
+      expect(entered).toBe(true);
+      if (mode === 'actor became read-only') {
+        await act(async () => {
+          currentEditable = false;
+          root!.render(createElement(LiveDatabase, { dbId: 'db-actions' }));
+        });
+        await flushTicks();
+      }
+      await act(async () => {
+        if (mode === 'session changed') setSession(replacementSession!);
+        if (mode === 'origin protected') session.protectedReasons.set('row-alpha', 'New read-only origin');
+        if (mode === 'target protected') session.protectedReasons.set('target-row', 'New read-only backlink target');
+        release();
+        await flushTicks();
+      });
+      expect(await session.flush()).toBe(true);
+      const copies = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.endsWith('copy'));
+      const markdownCopies = activeVault!.paths().filter((path) => /copy\.md$/i.test(path));
+      expect(markdownCopies).toEqual([]);
+      expect(copies.map((row) => row.title)).toEqual([]);
+      expect(new Map(activeVault!.paths().map((path) => [path, activeVault!.text(path)]))).toEqual(before);
+    },
+  );
+
+  it('finishes reciprocal writes on the old vault without publishing stale Undo after a session switch', async () => {
+    const session = await openDatabase();
+    const source = session.getState().pages['db-actions']!;
+    const targetDatabase = {
+      properties: [
+        { id: 'label', name: 'Label', type: 'text' as const, options: [] },
+        {
+          id: 'back', name: 'Backlinks', type: 'relation' as const, options: [], relation: 'db-actions',
+          inversePropertyId: 'related', relationLimit: 'multiple' as const,
+        },
+      ],
+      views: [],
+    };
+    const seeded = session.executeAll([
+      {
+        type: 'page.create', id: 'db-target', parentId: null, title: 'Targets', kind: 'database', now: 20,
+        database: targetDatabase,
+      },
+      {
+        type: 'page.create', id: 'target-row', parentId: 'db-target', title: 'Target row', now: 21,
+        properties: { label: 'T', back: ['Alpha', 'Beta'] },
+      },
+      {
+        type: 'database.set', id: 'db-actions', now: 22,
+        database: {
+          ...source.database!,
+          properties: [...source.database!.properties, {
+            id: 'related', name: 'Related', type: 'relation', options: [], relation: 'db-target',
+            inversePropertyId: 'back',
+          }],
+        },
+      },
+      { type: 'page.setProperties', id: 'row-alpha', values: { related: ['Target row'] }, now: 23 },
+      { type: 'page.setProperties', id: 'row-beta', values: { related: ['Target row'] }, now: 24 },
+    ]);
+    expect(seeded.ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    expect(session.getState().pages['target-row']?.properties.back).toEqual(['Alpha', 'Beta']);
+    await mountDatabase();
+    await act(async () => {
+      selectRow('Alpha');
+      selectRow('Beta');
+    });
+
+    const openedReplacement = await WorkspaceSession.open(
+      new VaultRepository(new MemoryVault(), () => `replacement-${++sequence}`), { delayMs: 0 },
+    );
+    if (!openedReplacement.ok) throw new Error(openedReplacement.error);
+    replacementSession = openedReplacement.value;
+    const menu = await openActionsMenu();
+    const journal = '.morrow/reciprocal-row-batch-recovery.json';
+    const apply = activeVault!.apply.bind(activeVault);
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(activeVault!, 'apply').mockImplementation(async (operations) => {
+      if (operations.some((op) => op.op === 'delete' && op.path === journal)) {
+        entered = true;
+        await gate;
+      }
+      return apply(operations);
+    });
+    await chooseMenuItem(menu, 'Duplicate rows');
+    for (let attempt = 0; attempt < 30 && !entered; attempt++) await flushTicks();
+    expect(entered).toBe(true);
+    expect(activeVault!.text(journal)).toBeTruthy();
+    const oldToastIds = getUi().toasts.map((item) => item.id);
+    await act(async () => {
+      setSession(replacementSession!);
+      release();
+      await flushTicks();
+    });
+    expect(activeVault!.text(journal)).toBeUndefined();
+    const copies = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.endsWith('copy'));
+    expect(copies.map((row) => row.title)).toEqual(['Alpha copy', 'Beta copy']);
+    expect(rowsOf(replacementSession.getState(), 'db-actions')).toEqual([]);
+    const newToasts = getUi().toasts.filter((item) => !oldToastIds.includes(item.id));
+    expect(newToasts).toEqual([]);
+  });
+
+  it('ignores a contextual Undo action after its workspace session has been replaced', async () => {
+    const session = await openDatabase();
+    await mountDatabase();
+    await act(async () => {
+      selectRow('Alpha');
+      selectRow('Beta');
+    });
+    const menu = await openActionsMenu();
+    await chooseMenuItem(menu, 'Duplicate rows');
+    const undo = getUi().toasts.at(-1)?.action;
+    expect(undo?.label).toBe('Undo');
+    const copies = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.endsWith('copy'));
+    expect(copies).toHaveLength(2);
+
+    const openedReplacement = await WorkspaceSession.open(
+      new VaultRepository(new MemoryVault(), () => `replacement-${++sequence}`), { delayMs: 0 },
+    );
+    if (!openedReplacement.ok) throw new Error(openedReplacement.error);
+    replacementSession = openedReplacement.value;
+    const priorToasts = getUi().toasts.map((item) => item.id);
+    setSession(replacementSession);
+    await act(async () => undo?.run());
+
+    expect(rowsOf(session.getState(), 'db-actions')).toHaveLength(6);
+    expect(rowsOf(replacementSession.getState(), 'db-actions')).toEqual([]);
+    expect(getUi().toasts.map((item) => item.id)).toEqual(priorToasts);
+  });
+
+  it('persists reciprocal copies, undoes once, restores backlinks, and suppresses a stale restore toast', async () => {
+    const session = await openDatabase();
+    const source = session.getState().pages['db-actions']!;
+    const targetDatabase = {
+      properties: [
+        { id: 'label', name: 'Label', type: 'text' as const, options: [] },
+        {
+          id: 'back', name: 'Backlinks', type: 'relation' as const, options: [], relation: 'db-actions',
+          inversePropertyId: 'related', relationLimit: 'multiple' as const,
+        },
+      ],
+      views: [],
+    };
+    const seeded = session.executeAll([
+      {
+        type: 'page.create', id: 'db-target', parentId: null, title: 'Targets', kind: 'database', now: 20,
+        database: targetDatabase,
+      },
+      {
+        type: 'page.create', id: 'target-row', parentId: 'db-target', title: 'Target row', now: 21,
+        properties: { label: 'T', back: ['Alpha', 'Beta'] },
+      },
+      {
+        type: 'database.set', id: 'db-actions', now: 22,
+        database: {
+          ...source.database!,
+          properties: [...source.database!.properties, {
+            id: 'related', name: 'Related', type: 'relation', options: [], relation: 'db-target',
+            inversePropertyId: 'back',
+          }],
+        },
+      },
+      { type: 'page.setProperties', id: 'row-alpha', values: { related: ['Target row'] }, now: 23 },
+      { type: 'page.setProperties', id: 'row-beta', values: { related: ['Target row'] }, now: 24 },
+    ]);
+    expect(seeded.ok).toBe(true);
+    expect(await session.flush()).toBe(true);
+    expect(session.getState().pages['target-row']?.properties.back).toEqual(['Alpha', 'Beta']);
+    await mountDatabase();
+    await act(async () => {
+      selectRow('Alpha');
+      selectRow('Beta');
+    });
+
+    const menu = await openActionsMenu();
+    await chooseMenuItem(menu, 'Duplicate rows');
+    const copies = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.endsWith('copy'));
+    expect(copies.map((row) => row.title)).toEqual(['Alpha copy', 'Beta copy']);
+    expect(session.getState().pages['target-row']?.properties.back).toEqual([
+      'Alpha', 'Beta', 'Alpha copy', 'Beta copy',
+    ]);
+    expect(copies.map((row) => row.properties.related)).toEqual([['Target row'], ['Target row']]);
+    expect(session.getState().pages['row-alpha']?.properties.related).toEqual(['Target row']);
+    expect(session.getState().pages['row-beta']?.properties.related).toEqual(['Target row']);
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    expect(await session.flush()).toBe(true);
+
+    const undo = getUi().toasts.at(-1)?.action;
+    await act(async () => {
+      undo?.run();
+      await flushTicks();
+    });
+    expect(session.getState().pages['target-row']?.properties.back).toEqual(['Alpha', 'Beta']);
+    expect(session.getState().pages[copies[0]!.id]?.properties.related).toEqual(['Target row']);
+    expect(session.getState().pages[copies[0]!.id]?.trashedAt).not.toBeNull();
+
+    expect(await session.flush()).toBe(true);
+    const openedReplacement = await WorkspaceSession.open(
+      new VaultRepository(new MemoryVault(), () => `replacement-${++sequence}`), { delayMs: 0 },
+    );
+    if (!openedReplacement.ok) throw new Error(openedReplacement.error);
+    replacementSession = openedReplacement.value;
+    const journal = '.morrow/reciprocal-row-batch-recovery.json';
+    const apply = activeVault!.apply.bind(activeVault);
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(activeVault!, 'apply').mockImplementation(async (operations) => {
+      if (operations.some((op) => op.op === 'delete' && op.path === journal)) {
+        entered = true;
+        await gate;
+      }
+      return apply(operations);
+    });
+    const toastIdsBeforeRestore = getUi().toasts.map((item) => item.id);
+    await act(async () => restorePage(copies[0]!.id));
+    for (let attempt = 0; attempt < 30 && !entered; attempt++) await flushTicks();
+    expect(entered).toBe(true);
+    expect(activeVault!.text(journal)).toBeTruthy();
+    await act(async () => {
+      setSession(replacementSession!);
+      release();
+      await flushTicks();
+    });
+    expect(activeVault!.text(journal)).toBeUndefined();
+    const restoreToasts = getUi().toasts.filter((item) => !toastIdsBeforeRestore.includes(item.id));
+    expect(restoreToasts).toEqual([]);
+
+    expect(session.getState().pages['target-row']?.properties.back).toEqual(['Alpha', 'Beta', 'Alpha copy']);
+    expect(session.getState().pages[copies[0]!.id]?.properties.related).toEqual(['Target row']);
+    expect(session.getState().pages[copies[0]!.id]?.trashedAt).toBeNull();
+    expect(await session.flush()).toBe(true);
+
+    const reopened = await reopenActiveSession();
+    expect(reopened.getState().pages['target-row']?.properties.back).toEqual(['Alpha', 'Beta', 'Alpha copy']);
+    expect(reopened.getState().pages[copies[0]!.id]?.properties.related).toEqual(['Target row']);
+    expect(reopened.getState().pages[copies[0]!.id]?.trashedAt).toBeNull();
   });
 
   it('refuses duplicate Undo when a child page was added to a copied row', async () => {

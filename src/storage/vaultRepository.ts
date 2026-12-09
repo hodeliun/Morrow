@@ -95,6 +95,7 @@ import { WorkspaceWriteError } from './repository';
 import {
   parseRowDuplicateRecoveryJournal,
   ROW_DUPLICATE_RECOVERY_META,
+  ROW_DUPLICATE_RECOVERY_PATH,
 } from './rowDuplicateRecovery';
 import type {
   ExternalPatch,
@@ -106,6 +107,20 @@ import type {
   WriteBatch,
 } from './repository';
 import type { VaultBridge, VaultCatalogFileVersion, VaultChange } from './vaultBridge';
+import {
+  parseReciprocalRowBatchJournal,
+  reciprocalRowBatchFinalFileState,
+  reciprocalRowBatchJournalWriteGuards,
+  reciprocalRowBatchOperations,
+  reciprocalRowBatchPrefix,
+  RECIPROCAL_ROW_BATCH_JOURNAL_PATH,
+  serializeReciprocalRowBatchJournal,
+} from './reciprocalRowBatchRecovery';
+import type {
+  ReciprocalRowBatchJournal,
+  ReciprocalRowBatchMutation,
+  ReciprocalRowBatchPhase,
+} from './reciprocalRowBatchRecovery';
 import {
   classifyVaultResourceRename,
   parseVaultResourceRenameJournal,
@@ -408,7 +423,6 @@ function affectedPlacements(layout: Map<PageId, Placement>, from: string): Map<P
 
 export const REGISTRY_PATH = `${MORROW_DIR}/workspace.json`;
 export const RECENT_PATH = `${MORROW_DIR}/recent.json`;
-const ROW_DUPLICATE_RECOVERY_PATH = `${MORROW_DIR}/${ROW_DUPLICATE_RECOVERY_META}`;
 const HISTORY_DIR = `${MORROW_DIR}/history`;
 const MAX_RECENT = 300;
 const MAX_ACTIVITY_DAYS = 400;
@@ -433,6 +447,7 @@ function isEmptyRecentMetadata(value: unknown): boolean {
 
 export class VaultRepository implements WorkspaceRepository {
   readonly supportsRowMoveRecovery = true;
+  readonly supportsReciprocalRowBatchRecovery = true;
   private layout = new Map<PageId, Placement>();
   private folderOnly = new Set<PageId>();
   private sources = new Map<PageId, PageSource>();
@@ -480,6 +495,7 @@ export class VaultRepository implements WorkspaceRepository {
   private lastState: WorkspaceState | null = null;
   private readonly pendingDatabaseChildren = new Set<PageId>();
   private requiresRowMoveReopen = false;
+  private requiresReciprocalRowBatchReopen = false;
 
   constructor(
     private readonly bridge: VaultBridge,
@@ -539,14 +555,38 @@ export class VaultRepository implements WorkspaceRepository {
     this.currentState = getState;
   }
 
+  async preflightRowRecovery(
+    starting: 'reciprocal-batch' | 'sequenced-duplicate' | 'row-move',
+  ): Promise<string | null> {
+    const paths = starting === 'sequenced-duplicate'
+      ? [RECIPROCAL_ROW_BATCH_JOURNAL_PATH, SIMPLE_ROW_MOVE_JOURNAL_PATH, VAULT_RESOURCE_RENAME_JOURNAL_PATH]
+      : [
+          RECIPROCAL_ROW_BATCH_JOURNAL_PATH,
+          SIMPLE_ROW_MOVE_JOURNAL_PATH,
+          VAULT_RESOURCE_RENAME_JOURNAL_PATH,
+          ROW_DUPLICATE_RECOVERY_PATH,
+        ];
+    for (const path of paths) {
+      if ((await this.bridge.readText(path)) !== null)
+        return path === ROW_DUPLICATE_RECOVERY_PATH
+          ? 'A sequenced row duplication is awaiting recovery. Reopen the vault before transferring rows.'
+          : path === RECIPROCAL_ROW_BATCH_JOURNAL_PATH
+            ? 'A reciprocal row batch is awaiting recovery. Reopen the vault before transferring rows.'
+            : 'Another row or vault recovery journal is pending. Reopen the vault before starting this operation.';
+    }
+    return null;
+  }
+
   async preflightRowMoveBatch(input: {
     state: WorkspaceState;
     rowIds: readonly PageId[];
     sourceDatabaseId: PageId;
     destinationDatabaseId: PageId;
   }): Promise<string | null> {
+    const recoveryRefusal = await this.preflightRowRecovery('row-move');
+    if (recoveryRefusal) return recoveryRefusal;
     const duplicateReceiptBefore = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
-    if (duplicateReceiptBefore)
+    if (duplicateReceiptBefore !== null)
       return 'A sequenced row duplication is awaiting recovery. Reopen the vault before transferring rows.';
     const [registryBefore, recentBefore] = await Promise.all([
       this.bridge.readText(REGISTRY_PATH),
@@ -556,12 +596,15 @@ export class VaultRepository implements WorkspaceRepository {
       return 'Workspace metadata changed outside Morrow. Reopen the vault before transferring rows.';
 
     const scan = await this.bridge.scan();
-    const [duplicateReceiptAfter, registryAfter, recentAfter] = await Promise.all([
+    const [duplicateReceiptAfter, reciprocalJournalAfter, registryAfter, recentAfter] = await Promise.all([
       this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH),
+      this.bridge.readText(RECIPROCAL_ROW_BATCH_JOURNAL_PATH),
       this.bridge.readText(REGISTRY_PATH),
       this.bridge.readText(RECENT_PATH),
     ]);
-    if (duplicateReceiptAfter || duplicateReceiptAfter !== duplicateReceiptBefore)
+    if (reciprocalJournalAfter !== null)
+      return 'A reciprocal row batch is awaiting recovery. Reopen the vault before transferring rows.';
+    if (duplicateReceiptAfter !== null || duplicateReceiptAfter !== duplicateReceiptBefore)
       return 'The sequenced duplicate recovery receipt changed during transfer preflight. No rows were staged.';
     if (registryAfter !== registryBefore || recentAfter !== recentBefore)
       return 'Workspace metadata changed during transfer preflight. No rows were staged.';
@@ -625,12 +668,15 @@ export class VaultRepository implements WorkspaceRepository {
     if (references.value.length > MAX_BATCH_ROW_MOVE_REFERENCES)
       return 'Too many link referrers can be safely retargeted in one batch.';
 
-    const [duplicateReceiptFinal, registryFinal, recentFinal] = await Promise.all([
+    const [duplicateReceiptFinal, reciprocalJournalFinal, registryFinal, recentFinal] = await Promise.all([
       this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH),
+      this.bridge.readText(RECIPROCAL_ROW_BATCH_JOURNAL_PATH),
       this.bridge.readText(REGISTRY_PATH),
       this.bridge.readText(RECENT_PATH),
     ]);
-    if (duplicateReceiptFinal || duplicateReceiptFinal !== duplicateReceiptBefore)
+    if (reciprocalJournalFinal !== null)
+      return 'A reciprocal row batch appeared during transfer preflight. No rows were staged.';
+    if (duplicateReceiptFinal !== null || duplicateReceiptFinal !== duplicateReceiptBefore)
       return 'The sequenced duplicate recovery receipt changed during transfer preflight. No rows were staged.';
     if (registryFinal !== registryBefore || recentFinal !== recentBefore)
       return 'Workspace metadata changed during transfer preflight. No rows were staged.';
@@ -639,13 +685,14 @@ export class VaultRepository implements WorkspaceRepository {
 
   async load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>> {
     try {
+      await this.recoverPendingReciprocalRowBatch();
       await this.recoverPendingSimpleRowMove();
       await this.recoverPendingVaultResourceRename();
       const [scan, registryText, recentText, duplicateJournalText] = await Promise.all([
         this.bridge.scan(),
         this.bridge.readText(REGISTRY_PATH),
         this.bridge.readText(RECENT_PATH),
-        this.bridge.readText(`${MORROW_DIR}/${ROW_DUPLICATE_RECOVERY_META}`),
+        this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH),
       ]);
       const parseMetadata = (
         text: string | null,
@@ -853,12 +900,20 @@ export class VaultRepository implements WorkspaceRepository {
       await this.writeNoteStyleBatch(batch, false);
       return;
     }
-    if (!batch.rowMoveRecovery) return this.writeBatch(batch);
+    if (batch.rowMoveRecovery && batch.reciprocalRowBatchRecovery)
+      throw new WorkspaceWriteError(
+        'unsupported-row-recovery-combination',
+        'A row move and reciprocal duplication cannot share one recovery batch.',
+        false,
+      );
+    if (!batch.rowMoveRecovery && !batch.reciprocalRowBatchRecovery) return this.writeBatch(batch);
     try {
       await this.writeBatch(batch);
     } catch (error) {
+      const beforeMutation = error instanceof WorkspaceWriteError && error.beforeMutation;
       // A failed row move must not be retried by timer, flush, close, or the old in-memory session.
-      this.requiresRowMoveReopen = true;
+      if (batch.rowMoveRecovery) this.requiresRowMoveReopen = true;
+      if (batch.reciprocalRowBatchRecovery && !beforeMutation) this.requiresReciprocalRowBatchReopen = true;
       throw error;
     }
   }
@@ -1040,10 +1095,25 @@ export class VaultRepository implements WorkspaceRepository {
   }
 
   private async writeBatch(batch: WriteBatch): Promise<void> {
+    if (this.requiresReciprocalRowBatchReopen)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-reopen-required',
+        'A reciprocal row batch is waiting for recovery. Reopen the vault before retrying or making changes.',
+        false,
+      );
     if (this.requiresRowMoveReopen)
       throw new WorkspaceWriteError(
         'row-move-reopen-required',
         'A row move is waiting for recovery. Reopen the vault before retrying or making changes.',
+        false,
+      );
+    if (
+      !batch.reciprocalRowBatchRecovery &&
+      (await this.bridge.readText(RECIPROCAL_ROW_BATCH_JOURNAL_PATH)) !== null
+    )
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-reopen-required',
+        'A reciprocal row batch is waiting for recovery. Reopen the vault before making changes.',
         false,
       );
     const state = batch.state ?? this.lastState;
@@ -1531,6 +1601,12 @@ export class VaultRepository implements WorkspaceRepository {
         : null;
       let journalText: string | null = null;
       if (rowMoveJournal) journalText = await this.writeSimpleRowMoveJournal(rowMoveJournal);
+      const reciprocalRowBatchJournal = batch.reciprocalRowBatchRecovery
+        ? await this.prepareReciprocalRowBatchJournal(batch.reciprocalRowBatchRecovery.phase, transactionOps)
+        : null;
+      let reciprocalRowBatchJournalText: string | null = null;
+      if (reciprocalRowBatchJournal)
+        reciprocalRowBatchJournalText = await this.writeReciprocalRowBatchJournal(reciprocalRowBatchJournal);
       try {
         if (rowMoveJournal && journalText) {
           transactionOps = [
@@ -1547,6 +1623,13 @@ export class VaultRepository implements WorkspaceRepository {
             registry: rowMoveJournal.registryBefore,
           });
         }
+        if (reciprocalRowBatchJournal && reciprocalRowBatchJournalText) {
+          const checks = transactionOps.filter((op) => op.op === 'check');
+          transactionOps = [
+            ...checks,
+            ...reciprocalRowBatchOperations(reciprocalRowBatchJournal, reciprocalRowBatchJournalText),
+          ];
+        }
         await this.run(
           transactionOps,
           next,
@@ -1557,11 +1640,22 @@ export class VaultRepository implements WorkspaceRepository {
           replacedPendingRetargets,
           plannedFileRetargets,
           rowMoveJournal?.rowId,
+          reciprocalRowBatchJournalText ?? undefined,
         );
+        if (reciprocalRowBatchJournal && reciprocalRowBatchJournalText)
+          await this.completeReciprocalRowBatchJournal(reciprocalRowBatchJournal, reciprocalRowBatchJournalText);
         if (rowMoveJournal && journalText) await this.completeSimpleRowMoveJournal(rowMoveJournal, journalText);
         if (batch.fileRetargets?.length && this.pendingResourceRename)
           await this.completePendingVaultResourceRename();
       } catch (error) {
+        if (reciprocalRowBatchJournal && reciprocalRowBatchJournalText) {
+          this.requiresReciprocalRowBatchReopen = true;
+          throw new WorkspaceWriteError(
+            'reciprocal-row-batch-recovery-required',
+            'The reciprocal row batch stopped before it could be verified. Its recovery journal was preserved; reopen the vault before making more changes. ' + errorMessage(error),
+            false,
+          );
+        }
         if (rowMoveJournal && journalText) {
           const unmoved = await this.isUnmovedSimpleRowMove(rowMoveJournal, journalText);
           if (unmoved) {
@@ -1591,6 +1685,328 @@ export class VaultRepository implements WorkspaceRepository {
     this.registryText = registry.workspace;
     if (!batch.rowMoveRecovery) this.recentText = registry.recent;
     this.registryDirty = false;
+  }
+
+  private reciprocalRowBatchInterlockGuards(): VaultOpGuard[] {
+    return [
+      { path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: null },
+      { path: VAULT_RESOURCE_RENAME_JOURNAL_PATH, expect: null },
+      { path: ROW_DUPLICATE_RECOVERY_PATH, expect: null },
+    ];
+  }
+
+  private async prepareReciprocalRowBatchJournal(
+    phase: ReciprocalRowBatchPhase,
+    ops: VaultOp[],
+  ): Promise<ReciprocalRowBatchJournal> {
+    if (this.pendingResourceRename)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-conflict',
+        'A vault resource rename is pending recovery. Reopen the vault before changing reciprocal rows.',
+        false,
+      );
+    for (const path of [
+      RECIPROCAL_ROW_BATCH_JOURNAL_PATH,
+      SIMPLE_ROW_MOVE_JOURNAL_PATH,
+      VAULT_RESOURCE_RENAME_JOURNAL_PATH,
+      ROW_DUPLICATE_RECOVERY_PATH,
+    ]) {
+      const pending = await this.bridge.readText(path);
+      if (pending !== null)
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-conflict',
+          'Another row or vault recovery journal is pending. Reopen the vault before changing reciprocal rows.',
+          false,
+        );
+    }
+
+    const initial = new Map<string, string | null>();
+    const current = new Map<string, string | null>();
+    const guardsByPath = new Map<string, string | null>();
+    const mutations: ReciprocalRowBatchMutation[] = [];
+    const safeWritePath = (path: string) =>
+      path === REGISTRY_PATH || path === RECENT_PATH ||
+      /^\.morrow\/history\/[A-Za-z0-9_-]{1,64}\.json$/i.test(path) || isPageFile(path);
+    const ensureCurrent = async (path: string): Promise<string | null> => {
+      if (current.has(path)) return current.get(path)!;
+      const text = await this.bridge.readText(path);
+      initial.set(path, text);
+      current.set(path, text);
+      return text;
+    };
+
+    for (const op of ops) {
+      if (op.op === 'check') {
+        const previous = guardsByPath.get(op.path);
+        if (previous !== undefined && previous !== op.expect)
+          throw new WorkspaceWriteError(
+            'reciprocal-row-batch-unsupported',
+            'The reciprocal row batch contains conflicting preflight guards.',
+            false,
+          );
+        guardsByPath.set(op.path, op.expect);
+        continue;
+      }
+      if (op.op === 'rmdir') continue;
+      if (op.op === 'remove' || op.op === 'delete')
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-unsupported',
+          'This reciprocal row operation includes a destructive file action outside its recovery journal.',
+          false,
+        );
+      if (op.op === 'rename') {
+        if (op.optional) {
+          if (!(await this.bridge.exists(op.from))) continue;
+          throw new WorkspaceWriteError(
+            'reciprocal-row-batch-unsupported',
+            'This reciprocal row operation would move a page folder with separate files; those files must be moved first.',
+            false,
+          );
+        }
+        if (!isPageFile(op.from) || !isPageFile(op.to))
+          throw new WorkspaceWriteError(
+            'reciprocal-row-batch-unsupported',
+            'This reciprocal row operation includes a folder move outside its recovery journal.',
+            false,
+          );
+        const before = await ensureCurrent(op.from);
+        const destination = await ensureCurrent(op.to);
+        if (before === null || destination !== null)
+          throw new WorkspaceWriteError(
+            'save-conflict',
+            'A row file changed or its destination is occupied. No reciprocal row files were changed.',
+            false,
+            true,
+          );
+        mutations.push({ kind: 'rename', from: op.from, to: op.to, before });
+        current.set(op.from, null);
+        current.set(op.to, before);
+        continue;
+      }
+      if (op.op === 'write') {
+        if (!safeWritePath(op.path))
+          throw new WorkspaceWriteError(
+            'reciprocal-row-batch-unsupported',
+            'This reciprocal row operation includes a file outside its recovery journal.',
+            false,
+          );
+        const before = await ensureCurrent(op.path);
+        if (op.expect !== undefined && op.expect !== before)
+          throw new WorkspaceWriteError(
+            'save-conflict',
+            'A reciprocal row file changed on disk. No reciprocal row files were changed.',
+            false,
+            true,
+          );
+        if (before === op.text) continue;
+        mutations.push({ kind: 'write', path: op.path, before, after: op.text, ...(op.id ? { id: op.id } : {}) });
+        current.set(op.path, op.text);
+      }
+    }
+
+    if (mutations.length === 0)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-unsupported',
+        'The reciprocal row batch has no recoverable file changes.',
+        false,
+      );
+
+    const guards: Array<{ path: string; text: string | null }> = [];
+    for (const [path, text] of guardsByPath) {
+      if (initial.has(path)) {
+        if (initial.get(path) !== text)
+          throw new WorkspaceWriteError(
+            'save-conflict',
+            'A reciprocal row file changed after it was prepared. No reciprocal row files were changed.',
+            false,
+            true,
+          );
+        continue;
+      }
+      guards.push({ path, text });
+    }
+
+    const journal: ReciprocalRowBatchJournal = {
+      version: 1,
+      id: this.newId(),
+      phase,
+      initial: Object.fromEntries(initial),
+      mutations,
+      guards,
+    };
+    const serialized = serializeReciprocalRowBatchJournal(journal);
+    if (!serialized.ok)
+      throw new WorkspaceWriteError('reciprocal-row-batch-too-large', serialized.error, false, true);
+    const validated = parseReciprocalRowBatchJournal(serialized.value);
+    if (!validated.ok)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-unsupported',
+        `The reciprocal row operation exceeds the recovery journal's supported envelope. No files were changed. ${validated.error}`,
+        false,
+        true,
+      );
+    return journal;
+  }
+
+  private async writeReciprocalRowBatchJournal(journal: ReciprocalRowBatchJournal): Promise<string> {
+    const serialized = serializeReciprocalRowBatchJournal(journal);
+    if (!serialized.ok)
+      throw new WorkspaceWriteError('reciprocal-row-batch-too-large', serialized.error, false, true);
+    const validated = parseReciprocalRowBatchJournal(serialized.value);
+    if (!validated.ok)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-unsupported',
+        `The reciprocal row operation exceeds the recovery journal's supported envelope. No files were changed. ${validated.error}`,
+        false,
+        true,
+      );
+    const existing = await this.bridge.readText(RECIPROCAL_ROW_BATCH_JOURNAL_PATH);
+    if (existing !== null)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-journal-conflict',
+        'An earlier reciprocal row batch must be recovered before another one can start.',
+        false,
+      );
+    const results = await this.bridge.apply([
+      {
+        op: 'write',
+        path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH,
+        text: serialized.value,
+        expect: null,
+        guards: [
+          ...reciprocalRowBatchJournalWriteGuards(journal, null),
+          ...this.reciprocalRowBatchInterlockGuards(),
+        ],
+      },
+    ]);
+    const result = results[0];
+    let journalCasRefusal = results.length === 1 && result?.ok === false && result.code === 'conflict';
+    if (journalCasRefusal) {
+      for (const path of [
+        RECIPROCAL_ROW_BATCH_JOURNAL_PATH,
+        SIMPLE_ROW_MOVE_JOURNAL_PATH,
+        VAULT_RESOURCE_RENAME_JOURNAL_PATH,
+        ROW_DUPLICATE_RECOVERY_PATH,
+      ]) {
+        try {
+          if ((await this.bridge.readText(path)) !== null) {
+            journalCasRefusal = false;
+            break;
+          }
+        } catch {
+          journalCasRefusal = false;
+          break;
+        }
+      }
+    }
+    if (results.length !== 1 || !result?.ok)
+      throw new WorkspaceWriteError(
+        journalCasRefusal ? 'reciprocal-row-batch-journal-conflict' : 'reciprocal-row-batch-journal-failed',
+        journalCasRefusal
+          ? 'A guarded file changed before the reciprocal row journal was written. No row files were changed.'
+          : 'The reciprocal row recovery journal could not be confirmed, so the batch needs recovery.',
+        false,
+        journalCasRefusal,
+      );
+    return serialized.value;
+  }
+
+  private async completeReciprocalRowBatchJournal(
+    journal: ReciprocalRowBatchJournal,
+    journalText: string,
+  ): Promise<void> {
+    const currentText = await this.bridge.readText(RECIPROCAL_ROW_BATCH_JOURNAL_PATH);
+    if (currentText !== journalText)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-journal-conflict',
+        'The reciprocal row recovery journal changed before completion; it was preserved.',
+        false,
+      );
+    const final = reciprocalRowBatchFinalFileState(journal);
+    for (const [path, expected] of Object.entries(final)) {
+      if ((await this.bridge.readText(path)) !== expected)
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-verify-failed',
+          'The reciprocal row files do not match the completed batch; the recovery journal was preserved.',
+          false,
+        );
+    }
+    for (const guard of journal.guards) {
+      if ((await this.bridge.readText(guard.path)) !== guard.text)
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-verify-conflict',
+          'A guarded file changed before the reciprocal row batch completed; the journal was preserved.',
+          false,
+        );
+    }
+    const guards = [
+      ...reciprocalRowBatchJournalWriteGuards(journal, journalText, final),
+      ...this.reciprocalRowBatchInterlockGuards(),
+    ];
+    const operations: VaultOp[] = [
+      ...guards.map((guard) => ({ op: 'check' as const, path: guard.path, expect: guard.expect })),
+      { op: 'delete', path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH, guards },
+    ];
+    const results = await this.bridge.apply(operations);
+    if (results.length !== operations.length || results.some((result) => !result.ok))
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-recovery-required',
+        'The reciprocal row batch is complete but its journal could not be cleared. Reopen the vault to finish recovery.',
+        false,
+      );
+  }
+
+  private async recoverPendingReciprocalRowBatch(): Promise<void> {
+    const text = await this.bridge.readText(RECIPROCAL_ROW_BATCH_JOURNAL_PATH);
+    if (text === null) return;
+    const decoded = parseReciprocalRowBatchJournal(text);
+    if (!decoded.ok)
+      throw new WorkspaceWriteError('reciprocal-row-batch-journal-invalid', decoded.error, false);
+    const journal = decoded.value;
+    for (const path of [
+      SIMPLE_ROW_MOVE_JOURNAL_PATH,
+      VAULT_RESOURCE_RENAME_JOURNAL_PATH,
+      ROW_DUPLICATE_RECOVERY_PATH,
+    ]) {
+      const other = await this.bridge.readText(path);
+      if (other !== null)
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-recovery-conflict',
+          'Another row or vault recovery journal is also pending. No file was changed; resolve the other recovery first.',
+          false,
+        );
+    }
+    for (const guard of journal.guards) {
+      if ((await this.bridge.readText(guard.path)) !== guard.text)
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-recovery-conflict',
+          'A guarded file changed while reciprocal row recovery was pending. Its bytes and the journal were preserved.',
+          false,
+        );
+    }
+    const current = new Map<string, string | null>();
+    for (const path of Object.keys(journal.initial)) current.set(path, await this.bridge.readText(path));
+    const prefix = reciprocalRowBatchPrefix(journal, current);
+    if (prefix === null)
+      throw new WorkspaceWriteError(
+        'reciprocal-row-batch-recovery-conflict',
+        'The current row files do not match a safe point in the reciprocal batch. Their bytes and the journal were preserved.',
+        false,
+      );
+    if (prefix < journal.mutations.length) {
+    const operations = reciprocalRowBatchOperations(journal, text, prefix).map((operation) => {
+      if (operation.op !== 'write' && operation.op !== 'rename') return operation;
+      return { ...operation, guards: [...(operation.guards ?? []), ...this.reciprocalRowBatchInterlockGuards()] };
+    });
+      const results = await this.bridge.apply(operations);
+      if (results.length !== operations.length || results.some((result) => !result.ok))
+        throw new WorkspaceWriteError(
+          'reciprocal-row-batch-recovery-interrupted',
+          'Reciprocal row recovery was interrupted. Its journal remains for a safe retry.',
+          false,
+        );
+    }
+    await this.completeReciprocalRowBatchJournal(journal, text);
   }
 
   private async prepareSimpleRowMoveJournal(
@@ -1833,7 +2249,7 @@ export class VaultRepository implements WorkspaceRepository {
   ): Promise<PreparedBatchRowMove> {
     const intent = batch.rowMoveRecovery!;
     const duplicateReceiptText = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
-    if (duplicateReceiptText)
+    if (duplicateReceiptText !== null)
       throw new WorkspaceWriteError(
         'save-conflict',
         'A sequenced row duplication is awaiting recovery. Reopen the vault before transferring rows; no files were changed.',
@@ -2203,7 +2619,7 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
     const duplicateReceiptText = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
-    if (duplicateReceiptText !== expectedDuplicateReceiptText || duplicateReceiptText)
+    if (duplicateReceiptText !== expectedDuplicateReceiptText || duplicateReceiptText !== null)
       throw new WorkspaceWriteError(
         'save-conflict',
         'The sequenced duplicate recovery receipt appeared or changed before the transfer journal was saved; no files were changed.',
@@ -2294,6 +2710,7 @@ export class VaultRepository implements WorkspaceRepository {
     return [
       { op: 'check', path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
       { op: 'check', path: ROW_DUPLICATE_RECOVERY_PATH, expect: duplicateReceiptText },
+      { op: 'check', path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH, expect: null },
       ...journal.guards.map((guard) => ({ op: 'check' as const, path: guard.path, expect: guard.text })),
       { op: 'check', path: journal.sourceDatabasePath, expect: journal.sourceDatabaseText },
       { op: 'check', path: journal.destinationDatabasePath, expect: journal.destinationDatabaseText },
@@ -2323,6 +2740,7 @@ export class VaultRepository implements WorkspaceRepository {
     return [
       { path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
       { path: ROW_DUPLICATE_RECOVERY_PATH, expect: duplicateReceiptText },
+      { path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH, expect: null },
       ...journal.guards.map((guard) => ({ path: guard.path, expect: guard.text })),
       { path: journal.sourceDatabasePath, expect: journal.sourceDatabaseText },
       { path: journal.destinationDatabasePath, expect: journal.destinationDatabaseText },
@@ -2532,6 +2950,7 @@ export class VaultRepository implements WorkspaceRepository {
   ): VaultOp[] {
     return [
       { op: 'check', path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
+      { op: 'check', path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH, expect: null },
       ...journal.guards.map((guard) => ({ op: 'check' as const, path: guard.path, expect: guard.text })),
       { op: 'check', path: journal.sourceDatabasePath, expect: journal.sourceDatabaseText },
       { op: 'check', path: journal.destinationDatabasePath, expect: journal.destinationDatabaseText },
@@ -2550,6 +2969,7 @@ export class VaultRepository implements WorkspaceRepository {
   ): VaultOpGuard[] {
     return [
       { path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
+      { path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH, expect: null },
       ...journal.guards.map((guard) => ({ path: guard.path, expect: guard.text })),
       { path: journal.sourceDatabasePath, expect: journal.sourceDatabaseText },
       { path: journal.destinationDatabasePath, expect: journal.destinationDatabaseText },
@@ -2723,7 +3143,7 @@ export class VaultRepository implements WorkspaceRepository {
 
   private async recoverPendingBatchRowMove(journal: BatchRowMoveJournal, journalText: string): Promise<void> {
     const duplicateReceiptText = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
-    if (duplicateReceiptText)
+    if (duplicateReceiptText !== null)
       throw new WorkspaceWriteError(
         'row-move-recovery-conflict',
         'A sequenced row duplication is awaiting recovery. The batch transfer journal and duplicate receipt were preserved; reopen after duplicate recovery.',
@@ -3325,6 +3745,7 @@ export class VaultRepository implements WorkspaceRepository {
     replacedPendingRetargets: ReadonlySet<PageId>,
     plannedFileRetargets: ReadonlySet<PageId>,
     rowMovePageId?: PageId,
+    reciprocalRowBatchJournalText?: string,
   ): Promise<void> {
     const started = Date.now();
     for (const op of ops) if (op.op === 'write') this.wroteAt.set(op.path.toLowerCase(), started);
@@ -3340,6 +3761,7 @@ export class VaultRepository implements WorkspaceRepository {
         replacedPendingRetargets,
         plannedFileRetargets,
         rowMovePageId,
+        reciprocalRowBatchJournalText,
       );
     } finally {
       this.saving--;
@@ -3361,8 +3783,15 @@ export class VaultRepository implements WorkspaceRepository {
     replacedPendingRetargets: ReadonlySet<PageId>,
     plannedFileRetargets: ReadonlySet<PageId>,
     rowMovePageId?: PageId,
+    reciprocalRowBatchJournalText?: string,
   ): Promise<void> {
-    let pending = ops;
+    const gatedOps = reciprocalRowBatchJournalText
+      ? ops.map((operation) => {
+          if (operation.op !== 'write' && operation.op !== 'rename') return operation;
+          return { ...operation, guards: [...(operation.guards ?? []), ...this.reciprocalRowBatchInterlockGuards()] };
+        })
+      : ops;
+    let pending = gatedOps;
     const layout = new Map(this.layout);
     const preAppliedLayout = new Map(layout);
     const preAppliedOthers = fileLookup(this.others);
@@ -3405,6 +3834,16 @@ export class VaultRepository implements WorkspaceRepository {
         if (failedAt === -1) throw new Error('The desktop shell stopped before finishing the save.');
         const failed = results[failedAt]!;
         const op = pending[failedAt]!;
+        if (reciprocalRowBatchJournalText) {
+          const conflict = !failed.ok && failed.code === 'conflict';
+          throw new WorkspaceWriteError(
+            conflict ? 'reciprocal-row-batch-conflict' : 'reciprocal-row-batch-interrupted',
+            conflict
+              ? 'A guarded file changed during the reciprocal row batch. Its bytes and recovery journal were preserved; reopen the vault to review them.'
+              : 'The reciprocal row batch stopped partway through. Its recovery journal is saved; reopen the vault to recover it.',
+            false,
+          );
+        }
         if (rowMovePageId) {
           const conflict = !failed.ok && failed.code === 'conflict';
           throw new WorkspaceWriteError(
@@ -3715,6 +4154,15 @@ export class VaultRepository implements WorkspaceRepository {
       path: `${MORROW_DIR}/${name}`,
       text,
       ...(expect === undefined ? {} : { expect }),
+      ...(name === ROW_DUPLICATE_RECOVERY_META
+        ? {
+            guards: [
+              { path: RECIPROCAL_ROW_BATCH_JOURNAL_PATH, expect: null },
+              { path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: null },
+              { path: VAULT_RESOURCE_RENAME_JOURNAL_PATH, expect: null },
+            ],
+          }
+        : {}),
     }]);
     if (!result || !result.ok) throw new Error(result?.message ?? 'The recovery metadata write did not complete.');
   }

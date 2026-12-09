@@ -14,6 +14,7 @@ import { errorMessage, fail, ok } from '../core/result';
 import type { AttachmentLayout } from '../core/vault/paths';
 import type { VaultCatalogFileVersion } from './vaultBridge';
 import type { Result } from '../core/result';
+import type { ReciprocalRowBatchPhase } from './reciprocalRowBatchRecovery';
 
 export interface WriteBatch {
   pages: PageMeta[];
@@ -39,6 +40,8 @@ export interface WriteBatch {
     destinationDatabaseId: PageId;
     mappings: Record<string, string>;
   };
+  /** One reciprocal row duplication, undo, or restore batch with its own file recovery journal. */
+  reciprocalRowBatchRecovery?: { phase: ReciprocalRowBatchPhase };
   snapshots?: Snapshot[];
   // the whole workspace at the time of the write, file based storage lays out pages from it
   state?: WorkspaceState;
@@ -150,6 +153,10 @@ export interface WorkspaceRepository {
   readonly location?: string;
   /** Set only by storage that can journal and replay a row move before scanning the vault. */
   readonly supportsRowMoveRecovery?: boolean;
+  /** Set only by storage with atomic or journaled reciprocal row batches. */
+  readonly supportsReciprocalRowBatchRecovery?: boolean;
+  /** Checks durable journal interlocks before staging this operation. */
+  preflightRowRecovery?(starting: 'reciprocal-batch' | 'sequenced-duplicate' | 'row-move'): Promise<string | null>;
   // gives storage the live workspace, to read outside edits against unsaved changes
   attachState?(getState: () => WorkspaceState): void;
   // where a page's file lives, relative to the storage location
@@ -219,6 +226,7 @@ export async function openRepository(name = 'morrow'): Promise<WorkspaceReposito
 }
 
 class IndexedDbRepository implements WorkspaceRepository {
+  readonly supportsReciprocalRowBatchRecovery = true;
   constructor(private readonly db: IDBPDatabase<MorrowDB>) {}
 
   async load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>> {

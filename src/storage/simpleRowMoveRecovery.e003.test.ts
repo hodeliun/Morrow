@@ -5,6 +5,7 @@ import { childrenOf } from '../core/tree';
 import { MemoryVault } from './memoryVault';
 import { WorkspaceSession } from './session';
 import { REGISTRY_PATH, VaultRepository } from './vaultRepository';
+import { RECIPROCAL_ROW_BATCH_JOURNAL_PATH } from './reciprocalRowBatchRecovery';
 import { SIMPLE_ROW_MOVE_JOURNAL_PATH } from './simpleRowMoveRecovery';
 import {
   createBatchRowMoveInventory,
@@ -547,6 +548,24 @@ describe('E003-G66 #439 single-row durable move recovery', () => {
 });
 
 describe('E003-G86 #440 mapped batch row transfer recovery', () => {
+  it('refuses #440 before staging when a reciprocal batch journal is pending', async () => {
+    const vault = new InterruptedMoveVault(batchFixture());
+    const sourceBefore = vault.text('Intake/Amber.md');
+    const { session, result } = await startBatchMove(
+      vault,
+      { 'intake-score': 'archive-score' },
+      () => vault.external({ [RECIPROCAL_ROW_BATCH_JOURNAL_PATH]: 'pending' }),
+    );
+
+    expect(result.ok).toBe(false);
+    expect(session!.getState().pages['transfer-amber']?.parentId).toBe('transfer-intake');
+    expect(vault.text('Intake/Amber.md')).toBe(sourceBefore);
+    expect(vault.text('Archive/Amber.md')).toBeUndefined();
+    expect(vault.text(SIMPLE_ROW_MOVE_JOURNAL_PATH)).toBeUndefined();
+    expect(vault.text(RECIPROCAL_ROW_BATCH_JOURNAL_PATH)).toBe('pending');
+    await session!.close();
+  });
+
   it('moves selected rows in source order, preserves IDs/YAML/body, and retargets proven links', async () => {
     const vault = new InterruptedMoveVault(batchFixture());
     const { session, result, observedParents, observedSnapshots } = await startBatchMove(vault);

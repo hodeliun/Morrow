@@ -14,7 +14,7 @@ import {
 import { isVaultFilePropType, validateVaultFilePath } from '../core/vaultFiles';
 import { isRichTextPropType, MAX_RICH_CELL_LENGTH, validateRichCellMarkdown } from '../core/richCell';
 import { validateNumericConstraint } from '../core/numberFormatting';
-import type { Command } from '../core/commands';
+import type { Changes, Command } from '../core/commands';
 import { isDocEmpty, isRecord } from '../core/doc';
 import { snapshotDue } from '../core/history';
 import { isRecoverableRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
@@ -78,6 +78,7 @@ import {
   serializeRowDuplicateRecoveryJournal,
 } from './rowDuplicateRecovery';
 import type { RowDuplicateRecoveryJournal } from './rowDuplicateRecovery';
+import { MAX_RECIPROCAL_ROW_BATCH_GUARDS } from './reciprocalRowBatchRecovery';
 
 const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
@@ -503,6 +504,7 @@ export class WorkspaceSession {
   private readonly closeListeners = new Set<() => void>();
   private readonly mutationFenceListeners = new Set<() => void>();
   private readonly pendingDefaultRowCreations = new Set<PageId>();
+  private pendingReciprocalRowBatchRecovery: WriteBatch['reciprocalRowBatchRecovery'] | null = null;
   private readonly inFlightDefaultRowCreations = new Set<PageId>();
   private readonly pilotDataSessionId = randomSessionId();
   private readonly noteStyleSessionId = randomSessionId();
@@ -586,7 +588,12 @@ export class WorkspaceSession {
     return this.repository.supportsRowMoveRecovery === true;
   }
 
+  get supportsReciprocalRowBatchRecovery(): boolean {
+    return this.repository.supportsReciprocalRowBatchRecovery === true;
+  }
+
   async unlockPage(id: PageId, password: string): Promise<Result<WorkspaceState>> {
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     if (this.protectedReasons.has(id)) return fail(this.protectionMessage(id));
     if (!this.repository.unlockPage) return fail('Encrypted pages need a vault folder.');
     const opened = await this.repository.unlockPage(id, password, this.state);
@@ -603,8 +610,8 @@ export class WorkspaceSession {
 
   // saves the page, then forgets its key and its content until it is unlocked again
   async lockPage(id: PageId): Promise<void> {
-    if (this.protectedReasons.has(id)) return;
-    await this.queue.flush();
+    if (this.isMutationFenced || this.protectedReasons.has(id)) return;
+    if (!(await this.queue.flush())) return;
     this.repository.lockPage?.(id);
     this.unreadable.add(id);
     const docs = { ...this.state.docs };
@@ -615,9 +622,11 @@ export class WorkspaceSession {
   }
 
   async protectPage(id: PageId, password: string): Promise<Result<WorkspaceState>> {
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     if (!this.repository.protectPage) return fail('Encrypted pages need a vault folder.');
     if (this.unreadable.has(id)) return fail(this.protectionMessage(id));
-    await this.queue.flush();
+    if (!(await this.queue.flush()))
+      return fail(this.queue.status.error ?? 'Pending workspace changes could not be saved before protecting the page.');
     await this.repository.protectPage(id, password);
     const result = this.execute({ type: 'page.setEncrypted', id, encrypted: true, now: Date.now() });
     if (result.ok) await this.queue.flush();
@@ -625,6 +634,7 @@ export class WorkspaceSession {
   }
 
   async unprotectPage(id: PageId): Promise<Result<WorkspaceState>> {
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     const result = this.execute({ type: 'page.setEncrypted', id, encrypted: false, now: Date.now() });
     if (!result.ok) return result;
     await this.queue.flush();
@@ -1285,6 +1295,7 @@ export class WorkspaceSession {
   }
 
   async writeMeta(name: string, text: string, expect?: string | null): Promise<void> {
+    if (this.isMutationFenced) throw new Error(MUTATION_FENCE_MESSAGE);
     await this.repository.writeMeta?.(name, text, expect);
   }
 
@@ -1306,6 +1317,7 @@ export class WorkspaceSession {
   }
 
   async replaceFile(id: FileId, data: ArrayBuffer): Promise<Result<void>> {
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     if (!this.repository.replaceFile) return fail('Files kept here cannot be changed.');
     try {
       await this.repository.replaceFile(id, data);
@@ -2552,6 +2564,9 @@ export class WorkspaceSession {
         const initialGuardError = await input.validateBeforeStage?.();
         if (initialGuardError) return fail(initialGuardError);
         if (this.closed || this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+        const recoveryRefusal = await this.repository.preflightRowRecovery?.('sequenced-duplicate');
+        if (recoveryRefusal) return fail(recoveryRefusal);
+        if (this.closed || this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
 
         const replayKey = JSON.stringify([databaseId, sourceRowIds, plan.rowIds]);
         const replay = this.sequencedDuplicatePlans.get(replayKey);
@@ -3335,6 +3350,66 @@ export class WorkspaceSession {
     for (const listener of this.listeners) listener();
   }
 
+  private reciprocalBatchChanges(baseline: WorkspaceState, staged: WorkspaceState): Changes {
+    const ids = new Set([...Object.keys(baseline.pages), ...Object.keys(staged.pages)]);
+    const removed = new Set([...ids].filter((id) => baseline.pages[id] && !staged.pages[id]));
+    const pages = new Set(
+      [...ids].filter((id) => staged.pages[id] && baseline.pages[id] !== staged.pages[id]),
+    );
+    const docs = new Set(
+      [...ids].filter((id) => staged.pages[id] && !removed.has(id) && baseline.docs[id] !== staged.docs[id]),
+    );
+    return { pages, docs, removed };
+  }
+
+  private canRestoreUnwrittenReciprocalBatch(
+    baseline: WorkspaceState,
+    staged: WorkspaceState,
+    current: WorkspaceState,
+  ): boolean {
+    if (current === staged) return true;
+    const ids = new Set([...Object.keys(baseline.pages), ...Object.keys(staged.pages)]);
+    for (const id of ids) {
+      if (baseline.pages[id] === staged.pages[id] && baseline.docs[id] === staged.docs[id]) continue;
+      const stillStaged = current.pages[id] === staged.pages[id] && current.docs[id] === staged.docs[id];
+      const alreadyRestored = current.pages[id] === baseline.pages[id] && current.docs[id] === baseline.docs[id];
+      if (!stillStaged && !alreadyRestored) return false;
+    }
+    return true;
+  }
+
+  /** Removes only reciprocal batch state that is still identical to its staged value. */
+  private restoreUnwrittenReciprocalBatch(
+    baseline: WorkspaceState,
+    staged: WorkspaceState,
+    current: WorkspaceState,
+  ): void {
+    if (!this.canRestoreUnwrittenReciprocalBatch(baseline, staged, current)) return;
+    if (current === staged) {
+      this.restoreUnwrittenBatch(baseline, staged);
+      return;
+    }
+    const pages = { ...current.pages };
+    const docs = { ...current.docs };
+    const affected: PageId[] = [];
+    const ids = new Set([...Object.keys(baseline.pages), ...Object.keys(staged.pages)]);
+    for (const id of ids) {
+      if (baseline.pages[id] === staged.pages[id] && baseline.docs[id] === staged.docs[id]) continue;
+      if (current.pages[id] !== staged.pages[id] || current.docs[id] !== staged.docs[id]) continue;
+      if (baseline.pages[id] === undefined) delete pages[id];
+      else pages[id] = baseline.pages[id]!;
+      if (baseline.docs[id] === undefined) delete docs[id];
+      else docs[id] = baseline.docs[id]!;
+      affected.push(id);
+    }
+    if (affected.length === 0) return;
+    this.state = { pages, docs };
+    this.bumpNoteStyleRevisions(affected);
+    this.rememberSequenceHighWater(this.state);
+    this.refreshPilotDataRevisions(this.state);
+    for (const listener of this.listeners) listener();
+  }
+
   /** Moves one previewed row through the normal save queue, fenced until its durable journal completes. */
   async moveSimpleDatabaseRow(input: {
     expectedState: WorkspaceState;
@@ -3620,6 +3695,108 @@ export class WorkspaceSession {
     }
   }
 
+  /** Applies a reciprocal row operation behind a save fence and a replayable file batch. */
+  async applyReciprocalRowBatch(input: {
+    expectedState: WorkspaceState;
+    commands: Command[];
+    checkPages: PageId[];
+    phase: 'duplicate' | 'undo' | 'restore';
+    isCurrent?: () => boolean;
+    validateBeforeStage?: () => string | null;
+  }): Promise<Result<WorkspaceState>> {
+    if (this.closed) return fail('The workspace session is closed.');
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (!this.supportsReciprocalRowBatchRecovery)
+      return fail('This storage cannot safely recover reciprocal row changes after reopening.');
+    if (this.state !== input.expectedState)
+      return fail('The workspace changed after the reciprocal row operation was prepared. Retry it.');
+    const checkPages = [...new Set(input.checkPages)];
+    if (checkPages.length > MAX_RECIPROCAL_ROW_BATCH_GUARDS)
+      return fail('The reciprocal row operation exceeds the safe recovery guard limit. No rows were changed.');
+
+    const stageProblem = (): string | null => {
+      if (this.closed || !this.mutationFenced || this.state !== input.expectedState)
+        return 'The workspace changed while reciprocal row recovery was checked. Retry the row operation.';
+      if (input.isCurrent && !input.isCurrent())
+        return 'The workspace changed while reciprocal row recovery was checked. Retry the row operation.';
+      for (const id of checkPages) {
+        if (this.unreadable.has(id) || this.protectedReasons.has(id))
+          return this.protectionMessage(id);
+      }
+      return input.validateBeforeStage?.() ?? null;
+    };
+
+    this.setMutationFenced(true);
+    let staged = false;
+    try {
+      if (!(await this.queue.flush())) {
+        this.setMutationFenced(false);
+        return fail(this.queue.status.error ?? 'Pending changes could not be saved before the row operation.');
+      }
+      const initialProblem = stageProblem();
+      if (initialProblem) {
+        this.setMutationFenced(false);
+        return fail(initialProblem);
+      }
+      if (this.queue.status.errorCode === 'save-conflict') {
+        this.setMutationFenced(false);
+        return fail(this.queue.status.error ?? 'The vault changed outside Morrow. Reopen it before retrying.');
+      }
+      const recoveryRefusal = await this.repository.preflightRowRecovery?.('reciprocal-batch');
+      const checkedProblem = stageProblem();
+      if (checkedProblem) {
+        this.setMutationFenced(false);
+        return fail(checkedProblem);
+      }
+      if (recoveryRefusal) {
+        this.setMutationFenced(false);
+        return fail(recoveryRefusal);
+      }
+
+      const queueRevisionBeforeStage = this.queue.revision;
+      this.pendingReciprocalRowBatchRecovery = { phase: input.phase };
+      const result = this.executeBatch(input.commands, undefined, undefined, {
+        checkPages,
+        allowWhenFenced: true,
+      });
+      this.pendingReciprocalRowBatchRecovery = null;
+      if (!result.ok) {
+        this.setMutationFenced(false);
+        return result;
+      }
+      staged = true;
+      if (!(await this.queue.flush())) {
+        const error = this.queue.status.error ??
+          'The reciprocal row batch needs vault recovery. Reopen the vault before making more changes.';
+        if (this.queue.failedBeforeMutation) {
+          const expectedQueueChanges = this.reciprocalBatchChanges(input.expectedState, result.value);
+          const currentState = this.state;
+          if (!this.canRestoreUnwrittenReciprocalBatch(input.expectedState, result.value, currentState))
+            return fail(error);
+          const discarded = this.queue.discardPreMutationFailure(() =>
+            this.restoreUnwrittenReciprocalBatch(input.expectedState, result.value, currentState),
+            {
+              revision: queueRevisionBeforeStage + 1,
+              changes: expectedQueueChanges,
+              reciprocalRowBatchPhase: input.phase,
+            },
+          );
+          if (discarded) {
+            this.setMutationFenced(false);
+            return fail(error);
+          }
+        }
+        return fail(error);
+      }
+      this.setMutationFenced(false);
+      return ok(this.state);
+    } catch (error) {
+      this.pendingReciprocalRowBatchRecovery = null;
+      if (!staged) this.setMutationFenced(false);
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   private executeBatch(
     commands: Command[],
     pilotDataDatabaseId?: PageId,
@@ -3726,6 +3903,7 @@ export class WorkspaceSession {
         ]),
       ],
       options.rowMoveRecovery,
+      this.pendingReciprocalRowBatchRecovery ?? undefined,
     );
     for (const listener of this.listeners) listener();
     return ok(draft);
@@ -3739,11 +3917,13 @@ export class WorkspaceSession {
   }
 
   markInitialized(): Promise<void> {
+    if (this.isMutationFenced) return Promise.reject(new Error(MUTATION_FENCE_MESSAGE));
     return this.repository.markInitialized();
   }
 
   // files are written straight away, a page only references them once they are safely stored
   async addFiles(files: StoredFile[], place?: FilePlace): Promise<Result<FileMeta[]>> {
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     try {
       return ok(await this.repository.putFiles(files, place));
     } catch (error) {
@@ -3808,6 +3988,7 @@ export class WorkspaceSession {
   }
 
   deleteFiles(ids: FileId[]): Promise<void> {
+    if (this.isMutationFenced) return Promise.reject(new Error(MUTATION_FENCE_MESSAGE));
     if (ids.length > 0 && this.unreadable.size > 0) {
       const id = this.unreadable.values().next().value as PageId;
       return Promise.reject(
@@ -3828,6 +4009,7 @@ export class WorkspaceSession {
   }
 
   changeSnapshot(pageId: PageId, id: string, change: { name: string } | null): Promise<void> {
+    if (this.isMutationFenced) return Promise.reject(new Error(MUTATION_FENCE_MESSAGE));
     if (this.unreadable.has(pageId)) return Promise.reject(new Error(this.protectionMessage(pageId)));
     return this.repository.changeSnapshot(pageId, id, change);
   }
@@ -3835,6 +4017,7 @@ export class WorkspaceSession {
   // earlier versions brought over from another storage, written as they are
   async importSnapshots(snapshots: Snapshot[]): Promise<void> {
     if (snapshots.length === 0) return;
+    if (this.isMutationFenced) throw new Error(MUTATION_FENCE_MESSAGE);
     const protectedSnapshot = snapshots.find((snapshot) => this.unreadable.has(snapshot.pageId));
     if (protectedSnapshot) throw new Error(this.protectionMessage(protectedSnapshot.pageId));
     await this.queue.flush();
@@ -3845,6 +4028,7 @@ export class WorkspaceSession {
 
   // the current content is kept as a version first, so restoring can always be undone
   async restoreSnapshot(snapshot: Snapshot): Promise<Result<WorkspaceState>> {
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
     if (!this.state.pages[snapshot.pageId]) return fail('That page no longer exists.');
     if (this.unreadable.has(snapshot.pageId)) return fail(this.protectionMessage(snapshot.pageId));
     await this.queue.flush();
@@ -3876,6 +4060,7 @@ export class WorkspaceSession {
 
   // the page as it is now is kept in its history, before the assistant changes it for you
   async keepVersion(pageId: PageId): Promise<void> {
+    if (this.isMutationFenced) throw new Error(MUTATION_FENCE_MESSAGE);
     if (this.unreadable.has(pageId)) return;
     const doc = this.state.docs[pageId];
     if (!doc || isDocEmpty(doc) || this.state.pages[pageId]?.encrypted) return;

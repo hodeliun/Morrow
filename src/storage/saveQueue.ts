@@ -55,6 +55,7 @@ export class SaveQueue {
   private retryBlocked = false;
   private disposed = false;
   private rowMoveRecovery: WriteBatch['rowMoveRecovery'] | null = null;
+  private reciprocalRowBatchRecovery: WriteBatch['reciprocalRowBatchRecovery'] | null = null;
   private lastFailureBeforeMutation = false;
   private revisionClock = 0;
   private committedRevisionClock = 0;
@@ -123,14 +124,35 @@ export class SaveQueue {
 
   /** Drop an isolated staged batch only when its guarded preflight failed before any mutation. */
   discardPreMutationConflict(beforeSaved?: () => void): boolean {
+    if (this.current.errorCode !== 'save-conflict') return false;
+    return this.discardPreMutationFailure(beforeSaved);
+  }
+
+  /** Drop a staged batch only when its writer confirmed that no file mutation started. */
+  discardPreMutationFailure(
+    beforeSaved?: () => void,
+    expectedBatch?: {
+      revision: number;
+      changes: Changes;
+      reciprocalRowBatchPhase: NonNullable<WriteBatch['reciprocalRowBatchRecovery']>['phase'];
+    },
+  ): boolean {
+    const matches = (actual: ReadonlySet<PageId>, expected: ReadonlySet<PageId>) =>
+      actual.size === expected.size && [...expected].every((id) => actual.has(id));
     if (
       this.inFlight !== null ||
       this.writing.size > 0 ||
       this.dirtyFileRetargets.size > 0 ||
       !this.failedBeforeMutation ||
-      this.current.errorCode !== 'save-conflict'
-    )
-      return false;
+      (expectedBatch && (
+        this.revisionClock !== expectedBatch.revision ||
+        this.rowMoveRecovery !== null ||
+        this.reciprocalRowBatchRecovery?.phase !== expectedBatch.reciprocalRowBatchPhase ||
+        !matches(this.dirtyPages, expectedBatch.changes.pages) ||
+        !matches(this.dirtyDocs, expectedBatch.changes.docs) ||
+        !matches(this.removed, expectedBatch.changes.removed)
+      ))
+    ) return false;
     this.clearTimer();
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
@@ -138,6 +160,7 @@ export class SaveQueue {
     this.checkPages.clear();
     this.quiet.clear();
     this.rowMoveRecovery = null;
+    this.reciprocalRowBatchRecovery = null;
     this.retryBlocked = false;
     this.lastFailureBeforeMutation = false;
     beforeSaved?.();
@@ -165,6 +188,7 @@ export class SaveQueue {
     quiet = false,
     checkPages: PageId[] = [],
     rowMoveRecovery?: WriteBatch['rowMoveRecovery'],
+    reciprocalRowBatchRecovery?: WriteBatch['reciprocalRowBatchRecovery'],
   ): void {
     if (this.disposed) return;
     if (quiet) {
@@ -183,6 +207,7 @@ export class SaveQueue {
     this.retryBlocked = false;
     this.lastFailureBeforeMutation = false;
     if (rowMoveRecovery) this.rowMoveRecovery = rowMoveRecovery;
+    if (reciprocalRowBatchRecovery) this.reciprocalRowBatchRecovery = reciprocalRowBatchRecovery;
     for (const id of checkPages) this.checkPages.add(id);
     for (const id of [...changes.pages, ...changes.docs, ...changes.removed]) this.quiet.delete(id);
     for (const id of changes.pages) this.dirtyPages.add(id);
@@ -233,7 +258,9 @@ export class SaveQueue {
     const removed = [...this.removed];
     const checkPages = [...this.checkPages];
     const rowMoveRecovery = this.rowMoveRecovery;
+    const reciprocalRowBatchRecovery = this.reciprocalRowBatchRecovery;
     this.rowMoveRecovery = null;
+    this.reciprocalRowBatchRecovery = null;
     this.dirtyPages.clear();
     this.dirtyDocs.clear();
     this.dirtyFileRetargets.clear();
@@ -268,6 +295,7 @@ export class SaveQueue {
           quietPageIds: [...quietPages].filter((id) => state.pages[id]),
           ...(checkPages.length > 0 ? { checkPages } : {}),
           ...(rowMoveRecovery ? { rowMoveRecovery } : {}),
+          ...(reciprocalRowBatchRecovery ? { reciprocalRowBatchRecovery } : {}),
           state,
         };
         for (const id of pages) {
@@ -311,6 +339,7 @@ export class SaveQueue {
       // put the ids back so the next attempt writes the latest version of each record
       for (const id of checkPages) this.checkPages.add(id);
       if (rowMoveRecovery) this.rowMoveRecovery ??= rowMoveRecovery;
+      if (reciprocalRowBatchRecovery) this.reciprocalRowBatchRecovery ??= reciprocalRowBatchRecovery;
       for (const id of docs) if (!this.removed.has(id)) this.dirtyDocs.add(id);
       for (const id of fileRetargets) if (!this.removed.has(id)) this.dirtyFileRetargets.add(id);
       for (const id of removed) this.removed.add(id);

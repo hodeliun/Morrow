@@ -18,7 +18,7 @@ import { canvasDoc, emptyCanvas } from '../core/canvas';
 import { applyCommand } from '../core/commands';
 import type { Command } from '../core/commands';
 import { defaultDatabase } from '../core/database';
-import { DEFAULT_COVER_POSITION, displayTitle, newPageMeta } from '../core/model';
+import { DEFAULT_COVER_POSITION, displayTitle, isCalculatedProperty, newPageMeta } from '../core/model';
 import type { FileId, FileMeta, PageId, PageKind, PageMeta, PropValue, Snapshot } from '../core/model';
 import { databaseFromSubpages, fieldsForMove, releaseRow } from '../core/properties';
 import { mergeNoteStyleExtra, noteStyleValue, projectNoteStyle } from '../core/noteStyle';
@@ -47,7 +47,12 @@ import {
   workspaceMarkdownFiles,
 } from '../core/portability';
 import { inspectDatabaseDependencies } from '../core/databaseDependencies';
-import { inspectInverseRelation, planRelationBatchUpdate, relationTargets } from '../core/relations';
+import {
+  inspectInverseRelation,
+  planRelationBatchUpdate,
+  relationTargets,
+  resolveRelationTargetRow,
+} from '../core/relations';
 import { normalizeExtra } from '../core/vault/frontmatter';
 import { sameValue } from '../core/vault/pageFile';
 import type { BackupFile } from '../core/portability';
@@ -64,7 +69,16 @@ import { getTabs } from './tabs';
 import type { PaneId } from './tabs';
 import { dateLocale, t } from './i18n';
 import { confirmAction, setUi, toast } from './ui';
-import { getSession, getState, getWorkspaceSessionGeneration, run, runAll, runTemplateBatch } from './workspace';
+import {
+  getSession,
+  getState,
+  getWorkspaceSessionGeneration,
+  isCurrentWorkspaceSession,
+  run,
+  runAll,
+  runReciprocalRowCommands,
+  runTemplateBatch,
+} from './workspace';
 import { createRowAsync } from './components/database/data';
 
 export function expandPage(id: PageId | null): void {
@@ -986,8 +1000,97 @@ export function rowCreationUndoAction(
 }
 
 export function restorePage(id: PageId): void {
-  const page = getState().pages[id];
+  const state = getState();
+  const page = state.pages[id];
   if (!page) return;
+  const parent = page.parentId ? state.pages[page.parentId] : undefined;
+  const database = parent?.kind === 'database' ? parent.database : undefined;
+  const reciprocalProperties = database?.properties.filter((property) => {
+    if (
+      property.type !== 'relation' || isCalculatedProperty(property) ||
+      relationTargets(page.properties[property.id] ?? null).length === 0
+    )
+      return false;
+    return inspectInverseRelation(state, parent!.id, property.id).status === 'valid';
+  }) ?? [];
+  if (
+    reciprocalProperties.length > 0 && parent?.kind === 'database' && database &&
+    !isEffectivelyTrashed(state.pages, parent.id)
+  ) {
+    const session = getSession();
+    const generation = getWorkspaceSessionGeneration();
+    const relatedRows = new Set<PageId>([id, parent.id]);
+    for (const property of reciprocalProperties) {
+      const inverse = inspectInverseRelation(state, parent.id, property.id);
+      if (inverse.status !== 'valid' || !inverse.targetDb || !inverse.targetProp) continue;
+      relatedRows.add(inverse.targetDb.id);
+      for (const title of relationTargets(page.properties[property.id] ?? null)) {
+        const target = resolveRelationTargetRow(state, inverse.targetDb.id, title);
+        if (!target) continue;
+        relatedRows.add(target.id);
+        if (target.parentId) relatedRows.add(target.parentId);
+        if (inverse.targetProp.relationLimit === 'single') {
+          const existingBacklinks = relationTargets(target.properties[inverse.targetProp.id] ?? null);
+          if (existingBacklinks.some((backlink) => backlink.trim().toLowerCase() !== displayTitle(page).trim().toLowerCase())) {
+            toast(
+              `“${displayTitle(page)}” cannot be restored because its single reciprocal link is already in use.`,
+              { tone: 'error' },
+            );
+            return;
+          }
+        }
+      }
+    }
+
+    const restored = applyCommand(state, { type: 'page.restore', id });
+    if (!restored.ok) {
+      toast(restored.error, { tone: 'error' });
+      return;
+    }
+    const resetValues = Object.fromEntries(reciprocalProperties.map((property) => [property.id, null]));
+    const reset = applyCommand(restored.value.state, {
+      type: 'page.setProperties', id, values: resetValues, now: Date.now(),
+    });
+    if (!reset.ok) {
+      toast(reset.error, { tone: 'error' });
+      return;
+    }
+    const relationPlan = planRelationBatchUpdate(
+      reset.value.state,
+      reciprocalProperties.map((property) => ({
+        rowId: id,
+        propId: property.id,
+        value: structuredClone(page.properties[property.id] ?? null),
+      })),
+      {
+        protectedIds: new Set([...session.unreadable, ...session.protectedReasons.keys()]),
+        now: Date.now(),
+      },
+    );
+    if (!relationPlan.ok) {
+      toast(relationPlan.reason, { tone: 'error' });
+      return;
+    }
+    const commands: Command[] = [
+      { type: 'page.restore', id },
+      { type: 'page.setProperties', id, values: resetValues, now: Date.now() },
+      ...relationPlan.commands,
+    ];
+    void runReciprocalRowCommands({
+      session,
+      generation,
+      expectedState: state,
+      commands,
+      checkPages: [...relatedRows],
+      phase: 'restore',
+    }).then((result) => {
+      if (!result.ok || session.isClosed || !isCurrentWorkspaceSession(session, generation)) return;
+      toast(t('toasts.restoredPage', { title: displayTitle(page) }), {
+        action: { label: t('toasts.open'), run: () => openPage(id) },
+      });
+    });
+    return;
+  }
   const result = run({ type: 'page.restore', id });
   if (result.ok)
     toast(t('toasts.restoredPage', { title: displayTitle(page) }), {

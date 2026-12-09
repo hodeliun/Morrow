@@ -502,6 +502,35 @@ export function runRowCommands(commands: Command[]): Result<WorkspaceState> {
   return { ok: true, value: getState() };
 }
 
+/** Runs a reciprocal row batch only after its file journal has been durably verified. */
+export async function runReciprocalRowCommands(input: {
+  session: WorkspaceSession;
+  generation: number;
+  expectedState: WorkspaceState;
+  commands: Command[];
+  checkPages: PageId[];
+  phase: 'duplicate' | 'undo' | 'restore';
+  validateBeforeStage?: () => string | null;
+}): Promise<Result<WorkspaceState>> {
+  const prepared = input.commands.map(withNoteDefaults);
+  const prior = input.session.getState();
+  const current = () => isCurrentWorkspaceSession(input.session, input.generation) && !input.session.isClosed;
+  const result = await input.session.applyReciprocalRowBatch({
+    expectedState: input.expectedState,
+    commands: prepared,
+    checkPages: input.checkPages,
+    phase: input.phase,
+    isCurrent: current,
+    validateBeforeStage: input.validateBeforeStage,
+  });
+  if (!result.ok) {
+    if (current()) toast(result.error, { tone: 'error' });
+    return result;
+  }
+  if (current()) runAutomations(prior, result.value, prepared);
+  return { ok: true, value: input.session.getState() };
+}
+
 /** Revalidates a compatible preview and moves one simple row through the durable session path. */
 export async function confirmSimpleRowMove(input: {
   session: WorkspaceSession;
