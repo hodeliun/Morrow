@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "channel": "candidate",
+  "application": {
+    "product_name": "Morrow Candidate",
+    "version": "2.3.0",
+    "identifier": "app.morrow.desktop.candidate",
+    "automatic_updates": "disabled"
+  },
+  "target": {
+    "platform": "windows",
+    "arch": "x64"
+  },
+  "source": {
+    "repository": "hodeliun/Morrow",
+    "ref": "e003/candidate-installers",
+    "commit": "a5df83921623fc446a130bd2851646c0e9b0b83a",
+    "tree": "e5d8ec72280a36fc9fc12f041c0a9f9809c80783",
+    "run_id": "47753445321",
+    "run_attempt": "1"
+  },
+  "files": [
+    {
+      "path": "DemoVault/Project.md",
+      "size_bytes": 167,
+      "sha256": "3c4fb88e39998ecf07ab8bbf17ad2f30030fc1867dc7a0af34d809a70b695db3"
+    },
+    {
+      "path": "DemoVault/Tasks.md",
+      "size_bytes": 105,
+      "sha256": "e6564c650d3eb26c3fda0ffe34e74abe6ad924fafcbe7dbf788175dc600eab45"
+    },
+    {
+      "path": "DemoVault/Welcome.md",
+      "size_bytes": 245,
+      "sha256": "59837ea5cd0a8ba1bc653ec4f4d5b53990641f2b5d740cd04adadafd08a05332"
+    },
+    {
+      "path": "Installers/Morrow Candidate_2.3.0_x64-setup.exe",
+      "size_bytes": 26048427,
+      "sha256": "a1f2a8e95a11028a7e4e07bb5324deb06bfba20fa142868d0ad0fd37e7ac905f"
+    },
+    {
+      "path": "README-CANDIDATE.md",
+      "size_bytes": 2668,
+      "sha256": "6bf35b6e5a7acd63c27e6cb563d027bf5e099b1dd46930600f367bf9db15343a"
+    }
+  ]
+}

@@ -74,7 +74,7 @@ test('WebDriver requests preserve session, element, key, execute, and close cont
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].url, '/session');
   assert.deepEqual(calls[0].body, {
-    capabilities: { alwaysMatch: { 'tauri:options': { application: '/tmp/morrow pilot.exe', args: [] } } },
+    capabilities: { alwaysMatch: { browserName: 'wry', 'tauri:options': { application: '/tmp/morrow pilot.exe', args: [] } } },
   });
   assert.ok(calls.some(({ method, url }) => method === 'POST' && url === '/session/session-123/element/element-456/click'));
   assert.ok(calls.some(({ method, url }) => method === 'POST' && url === '/session/session-123/element/element-456/clear'));
@@ -136,7 +136,7 @@ test('WebDriver screenshot writes only the decoded response to its controlled te
   const root = await mkdtemp(path.join(os.tmpdir(), 'morrow-webdriver-screenshot-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const screenshot = path.join(root, 'screen.png');
-  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
   await withWebDriverServer(async ({ request, response }) => {
     if (request.url === '/session') sendJson(response, { sessionId: 'session-shot' });
     else if (request.url === '/session/session-shot/screenshot') sendJson(response, bytes.toString('base64'));

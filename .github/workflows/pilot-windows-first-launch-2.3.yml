@@ -1,0 +1,308 @@
+name: Pilot Windows first-launch 2.3
+
+on:
+  push:
+    branches:
+      - codex/e003-g07-windows-runtime
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  prepare:
+    name: Stage and bind exact candidate without launching it
+    if: github.ref == 'refs/heads/codex/e003-g07-windows-runtime' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      binding_artifact_id: ${{ steps.upload-binding.outputs.artifact-id }}
+      binding_artifact_digest: ${{ steps.upload-binding.outputs.artifact-digest }}
+      binding_artifact_name: morrow-e003-416-stage-binding-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+      binding_payload_sha256: ${{ steps.prepare.outputs.binding_payload_sha256 }}
+      candidate_binding_prepared: ${{ steps.prepare.outputs.candidate_binding_prepared }}
+      runner_source_sha: ${{ steps.prepare.outputs.runner_source_sha }}
+      runner_source_tree: ${{ steps.prepare.outputs.runner_source_tree }}
+      candidate_manifest_sha256: ${{ steps.prepare.outputs.candidate_manifest_sha256 }}
+      candidate_installer_sha256: ${{ steps.prepare.outputs.candidate_installer_sha256 }}
+      candidate_executable_sha256: ${{ steps.prepare.outputs.candidate_executable_sha256 }}
+      candidate_artifact_digest: ${{ steps.prepare.outputs.candidate_artifact_digest }}
+      runtime_stage_manifest_sha256: ${{ steps.prepare.outputs.runtime_stage_manifest_sha256 }}
+      runtime_stage_state: ${{ steps.prepare.outputs.runtime_stage_state }}
+      webview2_runtime_version: ${{ steps.prepare.outputs.webview2_runtime_version }}
+      tauri_driver_sha256: ${{ steps.prepare.outputs.tauri_driver_sha256 }}
+      edgedriver_version: ${{ steps.prepare.outputs.edgedriver_version }}
+      edgedriver_archive_sha256: ${{ steps.prepare.outputs.edgedriver_archive_sha256 }}
+      edgedriver_executable_sha256: ${{ steps.prepare.outputs.edgedriver_executable_sha256 }}
+    steps:
+      - name: Checkout runner source without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run CheckOnly helper contract and 2.3 binding tests
+        shell: pwsh
+        run: >-
+          $env:TEMP = $env:RUNNER_TEMP;
+          $env:TMP = $env:RUNNER_TEMP;
+          $env:TMPDIR = $env:RUNNER_TEMP;
+          $env:MORROW_TEST_SCRATCH = $env:RUNNER_TEMP;
+          node --test scripts/pilot/windows-run-gate.test.mjs scripts/pilot/windows-run-gate.independent.test.mjs scripts/pilot/webdriver-client.test.mjs scripts/pilot/webdriver-client.independent.test.mjs scripts/pilot/windows-first-launch-stage-2.3.test.mjs scripts/pilot/windows-first-launch-2.3-webdriver.test.mjs scripts/pilot/windows-first-launch-2.3.test.mjs
+
+      - name: Parse protected process observer and inherited Windows process contracts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & pwsh -NoLogo -NoProfile -NonInteractive -File 'scripts/pilot/windows-first-launch-2.3-observe.test.ps1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & pwsh -NoLogo -NoProfile -NonInteractive -File 'scripts/pilot/windows-process.test.ps1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & pwsh -NoLogo -NoProfile -NonInteractive -File 'scripts/pilot/windows-process.independent.test.ps1' -AdapterPath 'scripts/pilot/windows-process.ps1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Require a reviewed non-sample 2.3 pin before artifact access
+        shell: pwsh
+        run: >-
+          node scripts/pilot/windows-first-launch-2.3.mjs validate-pin
+          --mode execution
+          --pin scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json
+
+      - name: Read the pinned candidate run and artifact metadata
+        id: metadata
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pinPath = 'scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json'
+          $pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
+          $artifactJson = & gh api "repos/hodeliun/Morrow/actions/artifacts/$($pin.candidate.artifactId)"
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate artifact metadata request failed.' }
+          $runJson = & gh api "repos/hodeliun/Morrow/actions/runs/$($pin.candidate.runId)/attempts/$($pin.candidate.runAttempt)"
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned candidate build attempt metadata request failed.' }
+          $jobJson = & gh api "repos/hodeliun/Morrow/actions/jobs/$($pin.candidate.windowsJobId)"
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Windows x64 candidate job metadata request failed.' }
+          $artifactPath = Join-Path $env:RUNNER_TEMP 'candidate-artifact-metadata.json'
+          $runPath = Join-Path $env:RUNNER_TEMP 'candidate-build-run.json'
+          $jobPath = Join-Path $env:RUNNER_TEMP 'candidate-build-windows-x64-job.json'
+          [IO.File]::WriteAllText($artifactPath, [string]::Join("`n", @($artifactJson)), [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText($runPath, [string]::Join("`n", @($runJson)), [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText($jobPath, [string]::Join("`n", @($jobJson)), [Text.UTF8Encoding]::new($false))
+          "artifact_metadata=$artifactPath" >> $env:GITHUB_OUTPUT
+          "build_run_metadata=$runPath" >> $env:GITHUB_OUTPUT
+          "build_job_metadata=$jobPath" >> $env:GITHUB_OUTPUT
+
+      - name: Download and verify the candidate ZIP by pinned artifact ID
+        id: download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = Get-Content -LiteralPath 'scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json' -Raw | ConvertFrom-Json
+          $artifactRoot = Join-Path $env:RUNNER_TEMP "candidate-$($pin.candidate.runId)-$($pin.candidate.artifactId)"
+          $zip = "$artifactRoot.zip"
+          if ($PSVersionTable.PSVersion -lt [version]'7.4' -or (Test-Path -LiteralPath $artifactRoot) -or (Test-Path -LiteralPath $zip)) {
+            throw 'Candidate ZIP requires a fresh destination and PowerShell binary redirection.'
+          }
+          & gh api "repos/hodeliun/Morrow/actions/artifacts/$($pin.candidate.artifactId)/zip" > $zip
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned candidate artifact download failed.' }
+          $digest = 'sha256:' + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -cne $pin.candidate.artifactDigest -or (Get-Item -LiteralPath $zip).Length -ne $pin.candidate.artifactSizeBytes) {
+            throw 'Downloaded candidate ZIP bytes differ from the pinned artifact.'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $artifactRoot
+          "artifact_root=$artifactRoot" >> $env:GITHUB_OUTPUT
+
+      - name: Extract only morrow.exe without running the NSIS installer
+        id: extract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = Get-Content -LiteralPath 'scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json' -Raw | ConvertFrom-Json
+          $artifactRoot = '${{ steps.download.outputs.artifact_root }}'
+          $installerPath = Join-Path $artifactRoot ($pin.candidate.installerPath -replace '/', '\')
+          if ((Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash -ne $pin.candidate.installerSha256) {
+            throw 'Pinned installer SHA-256 differs before NSIS extraction.'
+          }
+          $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+          $sevenZipPath = if ($sevenZip) { $sevenZip.Source } else { Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
+          if (!(Test-Path -LiteralPath $sevenZipPath -PathType Leaf)) {
+            throw 'NSIS archive extractor unavailable; do not execute the installer as a fallback.'
+          }
+          $extractRoot = Join-Path $env:RUNNER_TEMP "candidate-extract-$($env:GITHUB_RUN_ID)-1"
+          New-Item -ItemType Directory -Path $extractRoot | Out-Null
+          & $sevenZipPath x -y "-o$extractRoot" $installerPath 'morrow.exe' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS payload extraction failed; the installer was not executed.' }
+          $executables = @(Get-ChildItem -LiteralPath $extractRoot -Filter 'morrow.exe' -File -Recurse)
+          if ($executables.Count -ne 1) { throw 'Expected exactly one extracted morrow.exe.' }
+          "executable_path=$($executables[0].FullName)" >> $env:GITHUB_OUTPUT
+          "executable_root=$extractRoot" >> $env:GITHUB_OUTPUT
+
+      - name: Set up pinned Cargo installation toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Stage WebView2, official matching EdgeDriver and tauri-driver without launching services
+        id: prepare
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rustupHomeOutput = @(rustup show home)
+          if ($LASTEXITCODE -ne 0 -or $rustupHomeOutput.Count -ne 1) { throw 'Cannot resolve the hosted Rust toolchain directory.' }
+          $rustupHome = $rustupHomeOutput[0].Trim()
+          if (![IO.Path]::IsPathFullyQualified($rustupHome) -or !(Test-Path -LiteralPath $rustupHome -PathType Container)) {
+            throw 'Hosted Rust toolchain directory is not an existing absolute directory.'
+          }
+          $env:RUSTUP_HOME = $rustupHome
+          $preparedRoot = Join-Path $env:RUNNER_TEMP "morrow-e003-g81-prepared-$($env:GITHUB_RUN_ID)-1"
+          New-Item -ItemType Directory -Path $preparedRoot | Out-Null
+          $bindingPath = Join-Path $preparedRoot 'binding.json'
+          $stageRoot = Join-Path $preparedRoot 'stage'
+          node scripts/pilot/windows-first-launch-2.3.mjs prepare `
+            --pin scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json `
+            --artifact-root '${{ steps.download.outputs.artifact_root }}' `
+            --executable '${{ steps.extract.outputs.executable_path }}' `
+            --executable-root '${{ steps.extract.outputs.executable_root }}' `
+            --artifact-metadata '${{ steps.metadata.outputs.artifact_metadata }}' `
+            --build-run-metadata '${{ steps.metadata.outputs.build_run_metadata }}' `
+            --build-job-metadata '${{ steps.metadata.outputs.build_job_metadata }}' `
+            --stage-root $stageRoot `
+            --binding $bindingPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "prepared_root=$preparedRoot" >> $env:GITHUB_OUTPUT
+          $stage = Get-Content -LiteralPath (Join-Path $stageRoot 'runtime-stage.json') -Raw | ConvertFrom-Json
+          @(
+            "Candidate commit: $($stage.candidate.commit)",
+            "Candidate tree: $($stage.candidate.tree)",
+            "Candidate build run/attempt/artifact: $($stage.candidate.runId)/$($stage.candidate.runAttempt)/$($stage.candidate.artifactId)",
+            "Candidate artifact digest: $($stage.candidate.artifactDigest)",
+            "Candidate installer SHA-256: $($stage.candidate.installerSha256)",
+            "Candidate executable SHA-256: $($stage.candidate.executableSha256)",
+            "Runner source SHA/tree: $($stage.runner.sourceSha)/$($stage.runner.sourceTree)",
+            "Runtime Stage manifest SHA-256: $((Get-FileHash -LiteralPath (Join-Path $stageRoot 'runtime-stage.json') -Algorithm SHA256).Hash.ToLowerInvariant())",
+            "WebView2 version: $($stage.webView2.version)",
+            "tauri-driver 2.1.0 SHA-256: $($stage.drivers.tauriDriver.sha256)",
+            "EdgeDriver version: $($stage.drivers.edgeDriver.version)",
+            "EdgeDriver archive SHA-256: $($stage.drivers.edgeDriver.archiveSha256)",
+            "EdgeDriver executable SHA-256: $($stage.drivers.edgeDriver.executableSha256)",
+            'No candidate app or driver service was launched in this job.'
+          ) -join "`n" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload immutable candidate and runtime Stage binding for reviewer inspection
+        id: upload-binding
+        uses: actions/upload-artifact@v4
+        with:
+          name: morrow-e003-416-stage-binding-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ steps.prepare.outputs.prepared_root }}
+          if-no-files-found: error
+          retention-days: 30
+
+  protected-first-launch:
+    name: Per-run Environment consumer (partial empty first-open evidence)
+    if: github.run_attempt == 1 && needs.prepare.result == 'success' && needs.prepare.outputs.candidate_binding_prepared == 'true'
+    needs: [prepare]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment:
+      name: morrow-e003-windows-pilot
+    steps:
+      - name: Checkout the exact runner source without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Initialize isolated receipt directory
+        id: receipt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "morrow-e003-g81-protected-$($env:GITHUB_RUN_ID)-1"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $stageRoot = Join-Path $env:RUNNER_TEMP "morrow-e003-g81-stage-$($env:GITHUB_RUN_ID)-1\stage"
+          New-Item -ItemType Directory -Path (Split-Path -Parent $stageRoot) | Out-Null
+          "root=$root" >> $env:GITHUB_OUTPUT
+          "stage_root=$stageRoot" >> $env:GITHUB_OUTPUT
+
+      - name: Download only this run's immutable Stage and binding by artifact ID
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.binding_artifact_id }}
+          path: ${{ runner.temp }}/morrow-e003-g81-stage-${{ github.run_id }}-1
+
+      - name: Read back binding artifact metadata
+        id: binding-metadata
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = & gh api "repos/hodeliun/Morrow/actions/artifacts/${{ needs.prepare.outputs.binding_artifact_id }}"
+          if ($LASTEXITCODE -ne 0) { throw 'Binding artifact API readback failed.' }
+          $path = Join-Path '${{ steps.receipt.outputs.root }}' 'binding-artifact-metadata.json'
+          [IO.File]::WriteAllText($path, [string]::Join("`n", @($metadata)), [Text.UTF8Encoding]::new($false))
+          "path=$path" >> $env:GITHUB_OUTPUT
+
+      - name: Verify run, attempt, source hashes and one-consumer claim
+        id: protected-precheck
+        shell: pwsh
+        env:
+          GATE_BINDING_ARTIFACT_ID: ${{ needs.prepare.outputs.binding_artifact_id }}
+          GATE_BINDING_ARTIFACT_DIGEST: ${{ needs.prepare.outputs.binding_artifact_digest }}
+          GATE_BINDING_ARTIFACT_NAME: ${{ needs.prepare.outputs.binding_artifact_name }}
+          GATE_BINDING_PAYLOAD_SHA256: ${{ needs.prepare.outputs.binding_payload_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/pilot/windows-first-launch-2.3.mjs protected-precheck `
+            --pin scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json `
+            --binding '${{ runner.temp }}/morrow-e003-g81-stage-${{ github.run_id }}-1/binding.json' `
+            --artifact-metadata '${{ steps.binding-metadata.outputs.path }}' `
+            --stage-root '${{ steps.receipt.outputs.stage_root }}' `
+            --receipt '${{ steps.receipt.outputs.root }}/precheck-receipt.json'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify fresh-runner pins, then capture the empty first-open and empty reopen through localhost WebDriver
+        id: first-launch
+        if: always() && steps.protected-precheck.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MORROW_PWSH_PATH = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $root = '${{ steps.receipt.outputs.root }}'
+          $stageRoot = '${{ steps.receipt.outputs.stage_root }}'
+          $evidenceRoot = Join-Path $root 'evidence'
+          $receiptPath = Join-Path $root 'first-launch-receipt.json'
+          node scripts/pilot/windows-first-launch-2.3-webdriver.mjs run `
+            --pin scripts/pilot/fixtures/windows-first-launch-candidate-2.3.pin.json `
+            --binding '${{ runner.temp }}/morrow-e003-g81-stage-${{ github.run_id }}-1/binding.json' `
+            --stage-root $stageRoot `
+            --run-root $root `
+            --evidence-root $evidenceRoot `
+            --receipt $receiptPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload protected receipts, process observations and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: morrow-e003-416-first-launch-evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/morrow-e003-g81-protected-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Remove only the run-isolated candidate and WebView2 profiles
+        if: always() && steps.first-launch.outcome == 'success'
+        shell: pwsh
+        run: >-
+          node scripts/pilot/windows-first-launch-2.3-webdriver.mjs cleanup-profiles
+          --run-root '${{ steps.receipt.outputs.root }}'
+          --receipt '${{ steps.receipt.outputs.root }}/first-launch-receipt.json'

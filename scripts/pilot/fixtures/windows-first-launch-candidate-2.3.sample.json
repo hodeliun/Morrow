@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "state": "sample-only",
+  "fixtureOnly": true,
+  "candidate": {
+    "repository": "hodeliun/Morrow",
+    "ref": "e003/candidate-installers",
+    "commit": "a5df83921623fc446a130bd2851646c0e9b0b83a",
+    "tree": "e5d8ec72280a36fc9fc12f041c0a9f9809c80783",
+    "runId": "47753445321",
+    "runAttempt": "1",
+    "artifactId": "16031393305",
+    "artifactName": "morrow-candidate-windows-x64-47753445321",
+    "artifactDigest": "sha256:b32e53bf6f51ad682a71c81d19bdb4700f2749846852fcd67e0b21a6ae220d87",
+    "artifactSizeBytes": 26040351,
+    "artifactExpiresAtUtc": "2026-12-21T05:14:05Z",
+    "manifestPath": "CANDIDATE-MANIFEST.json",
+    "manifestSha256": "5104c1908198ceefc5d2ee9c9a8f1204d5e8089189e759b23cb4c45c31c2a1fe",
+    "installerPath": "Installers/Morrow Candidate_2.3.0_x64-setup.exe",
+    "installerSizeBytes": 26048427,
+    "installerSha256": "a1f2a8e95a11028a7e4e07bb5324deb06bfba20fa142868d0ad0fd37e7ac905f",
+    "executablePath": "morrow.exe",
+    "executableSizeBytes": 34812416,
+    "executableSha256": "fca0f077cf24c9eeea4441c87e2ce7910b9efca1cd7bcec3b94c2fb7665654ba",
+    "executableHashEvidence": "https://github.com/hodeliun/Morrow/issues/416#issuecomment-7473759868",
+    "application": {
+      "version": "2.3.0",
+      "productName": "Morrow Candidate",
+      "identifier": "app.morrow.desktop.candidate",
+      "automaticUpdates": "disabled",
+      "appDataLabel": "Morrow Candidate",
+      "keyringService": "Morrow Candidate"
+    }
+  },
+  "runnerBaseline": {
+    "ref": "codex/e003-g07-windows-runtime",
+    "sha": "e935d98244ea7d80868f65db6969d9decfac7b20"
+  },
+  "requiredEnvironment": "morrow-e003-windows-pilot",
+  "launchAdapter": {
+    "state": "missing-owner-webdriver-stage",
+    "tauriDriverVersion": "2.1.0",
+    "tauriDriverSha256": null,
+    "webView2RuntimeVersion": null,
+    "edgeDriverVersion": null,
+    "edgeDriverArchiveSha256": null,
+    "edgeDriverExecutableSha256": null
+  }
+}

@@ -184,6 +184,41 @@ function Get-PilotTemporaryPathProof {
   }
 }
 
+function Get-PilotKnownFolderPathProof {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string] $Path,
+    [Parameter(Mandatory)][string] $KnownFolderRoot,
+    [Parameter(Mandatory)][bool] $WasAbsentBeforeSpawn,
+    [Parameter(Mandatory)][string] $RunnerTemp
+  )
+
+  if (-not $WasAbsentBeforeSpawn) { throw 'The Tauri profile path was not proven absent before app spawn.' }
+  $root = ConvertTo-PilotCanonicalPath -Path $KnownFolderRoot
+  $full = ConvertTo-PilotCanonicalPath -Path $Path
+  $relative = [IO.Path]::GetRelativePath($root, $full)
+  if ([string]::IsNullOrWhiteSpace($relative) -or $relative -eq '.' -or [IO.Path]::IsPathRooted($relative) -or
+      $relative -eq '..' -or $relative.StartsWith('..\', [StringComparison]::Ordinal) -or
+      $relative.StartsWith('../', [StringComparison]::Ordinal)) {
+    throw 'The Tauri profile path is not under the preflighted Windows Known Folder.'
+  }
+  if (-not (Test-Path -LiteralPath $full -PathType Container)) { throw 'The confirmed Tauri dataPath directory does not exist.' }
+  $current = $root
+  foreach ($segment in @($relative.Split([char[]]@('\'), [StringSplitOptions]::RemoveEmptyEntries))) {
+    $current = Join-Path $current $segment
+    if (-not (Test-Path -LiteralPath $current)) { throw 'A Tauri profile path component disappeared during observation.' }
+    $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The Tauri Known Folder profile crosses a reparse point.' }
+  }
+  $temp = ConvertTo-PilotCanonicalPath -Path $RunnerTemp
+  $tempRelative = [IO.Path]::GetRelativePath($temp, $full)
+  $underTemp = -not [string]::IsNullOrWhiteSpace($tempRelative) -and $tempRelative -ne '.' -and
+    -not [IO.Path]::IsPathRooted($tempRelative) -and $tempRelative -ne '..' -and
+    -not $tempRelative.StartsWith('..\', [StringComparison]::Ordinal) -and
+    -not $tempRelative.StartsWith('../', [StringComparison]::Ordinal)
+  return [pscustomobject]@{ path = $full; underRunnerTemp = $underTemp; noReparse = $true; freshKnownFolder = $true }
+}
+
 function Assert-WindowsPilotOwnershipChain {
   [CmdletBinding()]
   param(
@@ -294,7 +329,13 @@ function Assert-WindowsPilotObservationShape {
       throw "The issue 184 isolated path proof is missing $field."
     }
   }
-  foreach ($name in @('backend', 'webview', 'vault', 'evidence')) {
+  $backendUnderTemp = [bool]$Observation.isolatedPaths.backendUnderRunnerTemp
+  $backendFreshKnownFolder = $Observation.isolatedPaths.PSObject.Properties['backendFreshKnownFolder'] -and
+    [bool]$Observation.isolatedPaths.backendFreshKnownFolder
+  if ((-not $backendUnderTemp -and -not $backendFreshKnownFolder) -or -not [bool]$Observation.isolatedPaths.backendNoReparse) {
+    throw 'The issue 184 backend profile is neither a run-temp path nor a verified fresh Known Folder path.'
+  }
+  foreach ($name in @('webview', 'vault', 'evidence')) {
     $underRunnerTempField = "${name}UnderRunnerTemp"
     $noReparseField = "${name}NoReparse"
     if (-not [bool]$Observation.isolatedPaths.PSObject.Properties[$underRunnerTempField].Value -or
@@ -317,6 +358,8 @@ function Get-WindowsPilotOwnershipObservation {
     [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int] $ExpectedDriverParentProcessId,
     [Parameter(Mandatory)][ValidateRange(4444, 4444)][int] $DriverPort,
     [Parameter(Mandatory)][string] $BackendDataPath,
+    [Parameter()][string] $BackendKnownFolderRoot,
+    [Parameter()][bool] $BackendWasAbsentBeforeSpawn = $false,
     [Parameter(Mandatory)][string] $WebViewDataPath,
     [Parameter(Mandatory)][string] $VaultPath,
     [Parameter(Mandatory)][string] $EvidencePath,
@@ -331,7 +374,21 @@ function Get-WindowsPilotOwnershipObservation {
     throw 'The WebView2 process has no observable --user-data-dir argument.'
   }
   $listener = Get-WindowsLoopbackListenerProof -Port $DriverPort -ExpectedProcessId $DriverProcessId
-  $backendPathProof = Get-PilotTemporaryPathProof -Path $BackendDataPath -RunnerTemp $RunnerTemp
+  if ([string]::IsNullOrWhiteSpace($BackendKnownFolderRoot)) {
+    $tempProof = Get-PilotTemporaryPathProof -Path $BackendDataPath -RunnerTemp $RunnerTemp
+    $backendPathProof = [pscustomobject]@{
+      path = $tempProof.path
+      underRunnerTemp = $tempProof.underRunnerTemp
+      noReparse = $tempProof.noReparse
+      freshKnownFolder = $false
+    }
+  } else {
+    $backendPathProof = Get-PilotKnownFolderPathProof `
+      -Path $BackendDataPath `
+      -KnownFolderRoot $BackendKnownFolderRoot `
+      -WasAbsentBeforeSpawn $BackendWasAbsentBeforeSpawn `
+      -RunnerTemp $RunnerTemp
+  }
   $webviewPathProof = Get-PilotTemporaryPathProof -Path $WebViewDataPath -RunnerTemp $RunnerTemp
   $effectiveWebviewPathProof = Get-PilotTemporaryPathProof -Path $webview.commandLineUserDataDir -RunnerTemp $RunnerTemp
   $vaultPathProof = Get-PilotTemporaryPathProof -Path $VaultPath -RunnerTemp $RunnerTemp
@@ -352,6 +409,7 @@ function Get-WindowsPilotOwnershipObservation {
       backendPath = $backendPathProof.path
       backendUnderRunnerTemp = $backendPathProof.underRunnerTemp
       backendNoReparse = $backendPathProof.noReparse
+      backendFreshKnownFolder = $backendPathProof.freshKnownFolder
       webviewPath = $webviewPathProof.path
       webviewUnderRunnerTemp = $webviewPathProof.underRunnerTemp
       webviewNoReparse = $webviewPathProof.noReparse
