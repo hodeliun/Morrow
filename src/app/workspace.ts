@@ -33,7 +33,7 @@ import {
 } from '../core/legacyTableProjection';
 import { isEffectivelyTrashed } from '../core/tree';
 import { namedControlValuesEqual } from '../core/controls';
-import { isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
+import { isRecoverableRowMovePreview, isSimpleRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
 import type { RowPropertyMapping } from '../core/rowMovePreview';
 import { displayTitle, isCalculatedProperty } from '../core/model';
 import type { NamedControlDef, NamedControlValue, PageId, PageMeta, PropDef, ViewDef, WorkspaceState } from '../core/model';
@@ -560,6 +560,72 @@ export async function confirmSimpleRowMove(input: {
     mappings: input.mappings,
     properties: row.properties,
     extra: row.extra,
+    isCurrent: current,
+  });
+}
+
+/** Revalidates a mapped batch and moves its rows through the bounded replay journal. */
+export async function confirmRecoverableRowMove(input: {
+  session: WorkspaceSession;
+  generation: number;
+  expectedState: WorkspaceState;
+  sourceDatabaseId: PageId;
+  destinationDatabaseId: PageId;
+  rowIds: readonly PageId[];
+  mappings: RowPropertyMapping;
+  isEditable: () => boolean;
+}): Promise<Result<WorkspaceState>> {
+  if (input.rowIds.length === 1)
+    return confirmSimpleRowMove({
+      ...input,
+      rowId: input.rowIds[0]!,
+    });
+  const current = () =>
+    input.isEditable() && isCurrentWorkspaceSession(input.session, input.generation) && !input.session.isClosed;
+  if (!current()) return { ok: false, error: 'The row move is no longer available in this workspace.' };
+  if (!input.session.supportsSimpleRowMoveRecovery)
+    return { ok: false, error: 'This storage cannot recover a row move after the vault is reopened.' };
+  if (input.session.getState() !== input.expectedState)
+    return { ok: false, error: 'The workspace changed after this preview. Reopen the preview.' };
+
+  const flushed = await input.session.flush();
+  if (!current()) return { ok: false, error: 'The workspace changed while the preview was open.' };
+  if (!flushed)
+    return {
+      ok: false,
+      error: input.session.saveStatus.error ?? 'Pending changes could not be saved before moving the rows.',
+    };
+  const state = input.session.getState();
+  if (state !== input.expectedState)
+    return { ok: false, error: 'The workspace changed while pending saves finished. Reopen the preview.' };
+  if (input.session.unreadable.size > 0 || input.session.protectedReasons.size > 0)
+    return { ok: false, error: 'A protected page prevents checking all references to this row batch.' };
+  if (input.rowIds.some((id) => !input.session.pathOf(id)?.toLocaleLowerCase().endsWith('.md')))
+    return { ok: false, error: 'Only Markdown rows can use this recovery step.' };
+
+  const protectedIds = new Set(input.session.protectedReasons.keys());
+  for (const id of input.session.unreadable) protectedIds.add(id);
+  const planned = planRowMovePreview(
+    state,
+    input.sourceDatabaseId,
+    input.destinationDatabaseId,
+    input.rowIds,
+    input.mappings,
+    protectedIds,
+  );
+  if (!planned.ok) return planned;
+  if (!planned.value.compatible || !isRecoverableRowMovePreview(state, planned.value))
+    return {
+      ok: false,
+      error: planned.value.issues.join('\n') || 'This preview is outside the supported recoverable batch case.',
+    };
+
+  return input.session.moveSimpleDatabaseRows({
+    expectedState: state,
+    rowIds: input.rowIds,
+    sourceDatabaseId: input.sourceDatabaseId,
+    destinationDatabaseId: input.destinationDatabaseId,
+    mappings: input.mappings,
     isCurrent: current,
   });
 }

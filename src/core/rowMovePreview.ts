@@ -140,6 +140,65 @@ export function isSimpleRowMovePreview(state: WorkspaceState, plan: RowMovePrevi
   return true;
 }
 
+/** A bounded batch can move Markdown leaves when the vault writer can prove every link retarget. */
+export function isRecoverableRowMovePreview(state: WorkspaceState, plan: RowMovePreviewPlan): boolean {
+  if (plan.rowIds.length === 1) return isSimpleRowMovePreview(state, plan);
+  if (
+    !plan.compatible ||
+    plan.rowIds.length < 2 ||
+    plan.rowIds.length > MAX_ROW_MOVE_PREVIEW_ROWS ||
+    plan.rows.length !== plan.rowIds.length ||
+    new Set(plan.rowIds).size !== plan.rowIds.length
+  )
+    return false;
+
+  const moving = new Set(plan.rowIds);
+  for (const id of plan.rowIds) {
+    const row = state.pages[id];
+    if (
+      !row ||
+      row.parentId !== plan.sourceDatabaseId ||
+      row.kind === 'database' ||
+      row.database ||
+      row.kind === 'canvas' ||
+      descendantsOf(state.pages, id).length > 0
+    )
+      return false;
+  }
+
+  for (const [pageId, doc] of Object.entries(state.docs)) {
+    if (findUnknownTypes(doc).length > 0) return false;
+    let unsupported = false;
+    walk(doc, (node) => {
+      if (moving.has(pageId)) {
+        if (
+          node.type === 'image' ||
+          node.type === 'fileAttachment' ||
+          node.type === 'polarisDadosView' ||
+          node.type === 'canvas'
+        )
+          unsupported = true;
+      } else if (
+        node.type === 'canvas' &&
+        Array.isArray(node.attrs?.nodes) &&
+        node.attrs.nodes.some(
+          (item) =>
+            typeof item === 'object' &&
+            item !== null &&
+            'pageId' in item &&
+            typeof item.pageId === 'string' &&
+            moving.has(item.pageId),
+        )
+      ) {
+        unsupported = true;
+      }
+      return !unsupported;
+    });
+    if (unsupported) return false;
+  }
+  return true;
+}
+
 function isDerived(property: PropDef): boolean {
   return (
     property.type === 'formula' ||

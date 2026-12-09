@@ -2839,10 +2839,10 @@ export const es: TranslationSchema = {
     rowMovePreviewOnly:
       'Esta es solo una vista previa de compatibilidad: no se moverá ni cambiará ninguna fila.',
     rowMoveSimpleOnly:
-      'Esta etapa puede mover una fila Markdown compatible, sin enlaces ni archivos hijos que deban actualizarse. Las demás transferencias siguen siendo solo una vista previa; no se moverá ninguna fila antes de confirmar.',
-    rowMoveConfirm: 'Mover esta fila',
+      'Esta etapa puede mover filas Markdown compatibles cuando se puedan demostrar y actualizar los enlaces entre ellas y los que apuntan a ellas. Los archivos secundarios y las dependencias ambiguas siguen solo en vista previa; no se moverán filas.',
+    rowMoveConfirm: 'Mover filas seleccionadas',
     rowMoveConfirming: 'Moviendo…',
-    rowMoveComplete: 'Fila movida a la tabla de destino.',
+    rowMoveComplete: 'Selección trasladada a la tabla de destino.',
     rowMovePreviewDestination: 'Tabla de destino',
     rowMovePreviewNoDestinations: 'No hay tablas de destino editables disponibles.',
     rowMovePreviewMapTo: 'Mapear {name} a',

@@ -2833,10 +2833,10 @@ export const pt: TranslationSchema = {
     rowMovePreviewTitle: 'Prévia da transferência das linhas selecionadas',
     rowMovePreviewOnly: 'Esta é apenas uma prévia de compatibilidade: nenhuma linha será movida ou alterada.',
     rowMoveSimpleOnly:
-      'Esta etapa pode mover uma linha Markdown compatível, sem links ou arquivos filhos que precisem de ajuste. As demais transferências continuam apenas como prévia; nenhuma linha será movida antes da confirmação.',
-    rowMoveConfirm: 'Mover esta linha',
+      'Esta etapa pode mover linhas Markdown compatíveis quando os links entre elas e os links que apontam para elas puderem ser comprovados e atualizados. Arquivos filhos e dependências ambíguas ficam apenas na prévia; nenhuma linha será movida.',
+    rowMoveConfirm: 'Mover linhas selecionadas',
     rowMoveConfirming: 'Movendo…',
-    rowMoveComplete: 'Linha movida para a tabela de destino.',
+    rowMoveComplete: 'Seleção movida para a tabela de destino.',
     rowMovePreviewDestination: 'Tabela de destino',
     rowMovePreviewNoDestinations: 'Não há tabelas de destino disponíveis para edição.',
     rowMovePreviewMapTo: 'Mapear {name} para',

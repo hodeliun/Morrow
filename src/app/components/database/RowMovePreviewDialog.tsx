@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { RowMoveValueKind } from '../../../core/rowMovePreview';
 import {
-  isSimpleRowMovePreview,
+  isRecoverableRowMovePreview,
   isRowMovePreviewDatabaseAvailable,
   planRowMovePreview,
   PRESERVE_ROW_PROPERTY,
@@ -75,7 +75,7 @@ export function RowMovePreviewDialog({
       ? planRowMovePreview(state, sourceDatabaseId, destinationDatabaseId, rowIds, mappings, protectedIds)
       : null;
   const plan = planned?.ok ? planned.value : null;
-  const simpleMoveSupported = Boolean(!stale && canConfirm && plan && isSimpleRowMovePreview(state, plan));
+  const simpleMoveSupported = Boolean(!stale && canConfirm && plan && isRecoverableRowMovePreview(state, plan));
   const simpleMoveEnabled = simpleMoveSupported && !confirming;
 
   const confirmMove = async () => {

@@ -46,7 +46,7 @@ import {
   resolveFile,
   resolveMarkdownPageLink,
 } from '../core/vault/load';
-import type { LoadedVault, RegistryEntry, Resolver } from '../core/vault/load';
+import type { LoadedVault, RegistryEntry, Resolver, ScannedFile } from '../core/vault/load';
 import {
   composeFrontmatter,
   impliedTitle,
@@ -131,6 +131,23 @@ import {
   validateSimpleRowMoveJournalIdentity,
 } from './simpleRowMoveRecovery';
 import type { SimpleRowMoveJournal } from './simpleRowMoveRecovery';
+import {
+  createBatchRowMoveInventory,
+  classifyBatchRowMoveStage,
+  batchRowMoveJournalByteLength,
+  discoverBatchRowMoveReferences,
+  expectedBatchRowMoveTexts,
+  MAX_BATCH_ROW_MOVE_REFERENCES,
+  MAX_BATCH_ROW_MOVE_ROWS,
+  parseBatchRowMoveJournal,
+  serializeBatchRowMoveJournal,
+  validateBatchRowMoveGuardBudget,
+  validateBatchRowMoveInventory,
+  validateBatchRowMoveInventoryBounds,
+  validateBatchRowMoveJournalIdentity,
+  validateBatchRowMoveReferenceCoverage,
+} from './batchRowMoveRecovery';
+import type { BatchRowMoveCurrent, BatchRowMoveFile, BatchRowMoveJournal } from './batchRowMoveRecovery';
 
 interface RenderedPage {
   text: string | null;
@@ -146,6 +163,42 @@ interface SimpleRowMoveDiskState {
   source: string | null;
   destination: string | null;
   registry: string | null;
+}
+
+interface PreparedBatchRowMove {
+  journal: BatchRowMoveJournal;
+  liveGuards: Array<{ path: string; text: string }>;
+  duplicateReceiptText: string | null;
+}
+
+function batchRowMoveLiveGuards(
+  files: readonly ScannedFile[],
+  journal: BatchRowMoveJournal,
+): Array<{ path: string; text: string }> {
+  const excluded = new Set([
+    ...journal.rows.flatMap((row) => [row.sourcePath, row.destinationPath]),
+    ...journal.references.map((reference) => reference.path),
+    journal.sourceDatabasePath,
+    journal.destinationDatabasePath,
+  ]);
+  return files
+    .filter((file) => file.path.toLocaleLowerCase().endsWith('.md') && !excluded.has(file.path))
+    .map((file) => ({ path: file.path, text: file.text }));
+}
+
+function batchRowMoveGuardPayloadBytes(
+  guards: readonly { path: string; expect: string | null }[],
+): number {
+  const encoder = new TextEncoder();
+  return guards.reduce(
+    (total, guard) => total + encoder.encode(guard.path).byteLength +
+      (guard.expect === null ? 0 : encoder.encode(guard.expect).byteLength),
+    0,
+  );
+}
+
+function rowMoveIds(intent: NonNullable<WriteBatch['rowMoveRecovery']>): PageId[] {
+  return intent.rowIds ? [...intent.rowIds] : intent.rowId ? [intent.rowId] : [];
 }
 
 interface PendingLinkRetarget {
@@ -355,6 +408,7 @@ function affectedPlacements(layout: Map<PageId, Placement>, from: string): Map<P
 
 export const REGISTRY_PATH = `${MORROW_DIR}/workspace.json`;
 export const RECENT_PATH = `${MORROW_DIR}/recent.json`;
+const ROW_DUPLICATE_RECOVERY_PATH = `${MORROW_DIR}/${ROW_DUPLICATE_RECOVERY_META}`;
 const HISTORY_DIR = `${MORROW_DIR}/history`;
 const MAX_RECENT = 300;
 const MAX_ACTIVITY_DAYS = 400;
@@ -483,6 +537,104 @@ export class VaultRepository implements WorkspaceRepository {
   // lets edits made elsewhere be read against the live workspace, not the last saved one
   attachState(getState: () => WorkspaceState): void {
     this.currentState = getState;
+  }
+
+  async preflightRowMoveBatch(input: {
+    state: WorkspaceState;
+    rowIds: readonly PageId[];
+    sourceDatabaseId: PageId;
+    destinationDatabaseId: PageId;
+  }): Promise<string | null> {
+    const duplicateReceiptBefore = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
+    if (duplicateReceiptBefore)
+      return 'A sequenced row duplication is awaiting recovery. Reopen the vault before transferring rows.';
+    const [registryBefore, recentBefore] = await Promise.all([
+      this.bridge.readText(REGISTRY_PATH),
+      this.bridge.readText(RECENT_PATH),
+    ]);
+    if (registryBefore === null || registryBefore !== this.registryText || recentBefore !== this.recentText)
+      return 'Workspace metadata changed outside Morrow. Reopen the vault before transferring rows.';
+
+    const scan = await this.bridge.scan();
+    const [duplicateReceiptAfter, registryAfter, recentAfter] = await Promise.all([
+      this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH),
+      this.bridge.readText(REGISTRY_PATH),
+      this.bridge.readText(RECENT_PATH),
+    ]);
+    if (duplicateReceiptAfter || duplicateReceiptAfter !== duplicateReceiptBefore)
+      return 'The sequenced duplicate recovery receipt changed during transfer preflight. No rows were staged.';
+    if (registryAfter !== registryBefore || recentAfter !== recentBefore)
+      return 'Workspace metadata changed during transfer preflight. No rows were staged.';
+
+    const markdown = new Map(
+      scan.files
+        .filter((file) => file.path.toLocaleLowerCase().endsWith('.md'))
+        .map((file) => [file.path, file.text]),
+    );
+    const idByPath = new Map(
+      [...this.layout].flatMap(([id, placement]) => placement.file ? [[placement.file, id] as const] : []),
+    );
+    for (const [path, text] of markdown) {
+      const id = idByPath.get(path);
+      if (!id || this.texts.get(id) !== text)
+        return `“${path}” changed or appeared outside Morrow. No rows were staged.`;
+    }
+    for (const [id, placement] of this.layout) {
+      if (
+        placement.file?.toLocaleLowerCase().endsWith('.md') &&
+        this.texts.has(id) &&
+        !markdown.has(placement.file)
+      )
+        return `“${placement.file}” disappeared outside Morrow. No rows were staged.`;
+    }
+
+    const sourceDatabasePath = this.layout.get(input.sourceDatabaseId)?.file;
+    const destinationDatabasePath = this.layout.get(input.destinationDatabaseId)?.file;
+    if (!sourceDatabasePath || !destinationDatabasePath)
+      return 'Both databases need readable Markdown notes before a batch transfer.';
+    const sourceFolder = stripExtension(sourceDatabasePath);
+    const destinationFolder = stripExtension(destinationDatabasePath);
+    const rows: BatchRowMoveFile[] = [];
+    const rowTitles = new Map<PageId, string>();
+    for (const rowId of input.rowIds) {
+      const sourcePath = this.layout.get(rowId)?.file;
+      const beforeText = this.texts.get(rowId);
+      const page = input.state.pages[rowId];
+      if (
+        !sourcePath || beforeText === undefined || !page || page.parentId !== input.sourceDatabaseId ||
+        !sourcePath.toLocaleLowerCase().endsWith('.md') || dirname(sourcePath) !== sourceFolder
+      )
+        return 'Every selected row must remain a readable Markdown leaf in the source database.';
+      const destinationPath = joinPath(destinationFolder, basename(sourcePath));
+      if (markdown.get(sourcePath) !== beforeText || markdown.has(destinationPath))
+        return 'A selected row changed or a destination path became occupied. No rows were staged.';
+      if ((await this.bridge.listFiles(stripExtension(sourcePath))).length > 0 ||
+          await this.bridge.exists(stripExtension(destinationPath)))
+        return 'Rows with child files or occupied destination folders cannot use this batch transfer.';
+      rows.push({ rowId, sourcePath, destinationPath, beforeText, afterText: beforeText });
+      rowTitles.set(rowId, displayTitle(page));
+    }
+
+    const inventoryBounds = validateBatchRowMoveInventoryBounds(
+      scan.files,
+      new Set([...rows.map((row) => row.sourcePath), sourceDatabasePath, destinationDatabasePath]),
+    );
+    if (!inventoryBounds.ok) return inventoryBounds.error;
+    const references = discoverBatchRowMoveReferences(scan.files, registryBefore, rows, rowTitles);
+    if (!references.ok) return references.error;
+    if (references.value.length > MAX_BATCH_ROW_MOVE_REFERENCES)
+      return 'Too many link referrers can be safely retargeted in one batch.';
+
+    const [duplicateReceiptFinal, registryFinal, recentFinal] = await Promise.all([
+      this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH),
+      this.bridge.readText(REGISTRY_PATH),
+      this.bridge.readText(RECENT_PATH),
+    ]);
+    if (duplicateReceiptFinal || duplicateReceiptFinal !== duplicateReceiptBefore)
+      return 'The sequenced duplicate recovery receipt changed during transfer preflight. No rows were staged.';
+    if (registryFinal !== registryBefore || recentFinal !== recentBefore)
+      return 'Workspace metadata changed during transfer preflight. No rows were staged.';
+    return null;
   }
 
   async load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>> {
@@ -1028,14 +1180,19 @@ export class VaultRepository implements WorkspaceRepository {
       ops.push({ op: 'check', path: source.file, expect: baseline, id });
     }
     if (batch.rowMoveRecovery) {
-      const destinationPath = next.get(batch.rowMoveRecovery.rowId)?.file;
-      if (!destinationPath)
-        throw new WorkspaceWriteError(
-          'row-move-unsupported',
-          'The row move has no destination Markdown file and was not written.',
-          false,
-        );
-      ops.push({ op: 'check', path: destinationPath, expect: null });
+      const movingRows = rowMoveIds(batch.rowMoveRecovery);
+      if (movingRows.length === 0)
+        throw new WorkspaceWriteError('row-move-unsupported', 'The row move has no selected rows.', false);
+      for (const rowId of movingRows) {
+        const destinationPath = next.get(rowId)?.file;
+        if (!destinationPath)
+          throw new WorkspaceWriteError(
+            'row-move-unsupported',
+            'A selected row has no destination Markdown file and was not written.',
+            false,
+          );
+        ops.push({ op: 'check', path: destinationPath, expect: null });
+      }
     }
     for (const id of linkReferrers) {
       const file = previous.get(id)?.file;
@@ -1215,18 +1372,27 @@ export class VaultRepository implements WorkspaceRepository {
 
     let transactionOps = ops;
     if (batch.rowMoveRecovery) {
-      const sourceFile = previous.get(batch.rowMoveRecovery.rowId)?.file;
-      const destinationFile = next.get(batch.rowMoveRecovery.rowId)?.file;
-      if (!sourceFile || !destinationFile)
+      const movingRows = rowMoveIds(batch.rowMoveRecovery);
+      const movedFolders = new Set<string>();
+      for (const rowId of movingRows) {
+        const sourceFile = previous.get(rowId)?.file;
+        const destinationFile = next.get(rowId)?.file;
+        if (!sourceFile || !destinationFile)
+          throw new WorkspaceWriteError(
+            'row-move-unsupported',
+            'A selected row has no canonical Markdown paths.',
+            false,
+          );
+        movedFolders.add(`${stripExtension(sourceFile)}\0${stripExtension(destinationFile)}`);
+      }
+      if (movingRows.length === 0)
         throw new WorkspaceWriteError(
           'row-move-unsupported',
-          'The row move has no canonical file paths.',
+          'The row move has no selected rows.',
           false,
         );
-      const sourceFolder = stripExtension(sourceFile);
-      const destinationFolder = stripExtension(destinationFile);
       const optionalFolderMove = ops.filter(
-        (op) => op.op === 'rename' && op.from === sourceFolder && op.to === destinationFolder,
+        (op) => op.op === 'rename' && movedFolders.has(`${op.from}\0${op.to}`),
       );
       if (optionalFolderMove.some((op) => op.op !== 'rename' || op.optional !== true))
         throw new WorkspaceWriteError(
@@ -1254,68 +1420,165 @@ export class VaultRepository implements WorkspaceRepository {
           );
       }
       transactionOps = ops.filter((op) => {
-        if (
-          op.op === 'rename' &&
-          op.from === sourceFolder &&
-          op.to === destinationFolder &&
-          op.optional === true
-        )
-          return false;
+        if (optionalFolderMove.includes(op)) return false;
         return !(op.op === 'write' && op.path === RECENT_PATH);
       });
     }
-    const rowMoveJournal = batch.rowMoveRecovery
-      ? await this.prepareSimpleRowMoveJournal(batch, transactionOps, previous, next)
-      : null;
-    let journalText: string | null = null;
-    if (rowMoveJournal) journalText = await this.writeSimpleRowMoveJournal(rowMoveJournal);
-    try {
-      if (rowMoveJournal && journalText) {
-        transactionOps = [
-          { op: 'check', path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
-          ...transactionOps.map((op) =>
-            op.op === 'write' && op.path === REGISTRY_PATH
-              ? { ...op, expect: rowMoveJournal.registryBefore }
-              : op,
-          ),
-        ];
-        transactionOps = this.guardSimpleRowMoveMutations(rowMoveJournal, journalText, transactionOps, {
-          source: rowMoveJournal.beforeText,
-          destination: null,
-          registry: rowMoveJournal.registryBefore,
-        });
-      }
-      await this.run(
-        transactionOps,
-        next,
-        linkReferrers,
-        guardedCheckPages,
-        plannedSources,
-        plannedLinkRetargets,
-        replacedPendingRetargets,
-        plannedFileRetargets,
-        rowMoveJournal?.rowId,
-      );
-      if (rowMoveJournal && journalText) await this.completeSimpleRowMoveJournal(rowMoveJournal, journalText);
-      if (batch.fileRetargets?.length && this.pendingResourceRename)
-        await this.completePendingVaultResourceRename();
-    } catch (error) {
-      if (rowMoveJournal && journalText) {
-        const unmoved = await this.isUnmovedSimpleRowMove(rowMoveJournal, journalText);
-        if (unmoved) {
-          await this.deleteSimpleRowMoveJournal(rowMoveJournal, journalText, 'ready');
-        } else {
-          this.requiresRowMoveReopen = true;
+    const movingRows = batch.rowMoveRecovery ? rowMoveIds(batch.rowMoveRecovery) : [];
+    if (batch.rowMoveRecovery && movingRows.length > 1) {
+      const prepared = await this.prepareBatchRowMoveJournal(batch, transactionOps, previous, next);
+      const journal = prepared.journal;
+      // Keep watcher events buffered until all file edits, the registry update, and journal cleanup
+      // have completed. A failed partial replay requires reopening before the live client can sync.
+      this.saving++;
+      try {
+        const journalWrite = await this.writeBatchRowMoveJournal(journal, prepared.duplicateReceiptText);
+        const journalText = journalWrite.journalText;
+        const duplicateReceiptText = journalWrite.duplicateReceiptText;
+        try {
+          transactionOps = [
+            { op: 'check', path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
+            ...transactionOps.map((op) =>
+              op.op === 'write' && op.path === REGISTRY_PATH
+                ? { ...op, expect: journal.registryBefore }
+                : op,
+            ),
+          ];
+          transactionOps = this.guardBatchRowMoveMutations(journal, journalText, transactionOps, {
+            rows: journal.rows.map((row) => ({ source: row.beforeText, destination: null })),
+            references: journal.references.map((reference) => reference.beforeText),
+            registry: journal.registryBefore,
+          }, prepared.liveGuards, duplicateReceiptText);
+          const registryIndex = transactionOps.findIndex(
+            (op) => op.op === 'write' && op.path === REGISTRY_PATH,
+          );
+          const registryOperation = transactionOps[registryIndex];
+          if (registryIndex < 0 || registryOperation?.op !== 'write')
+            throw new WorkspaceWriteError('row-move-unsupported', 'The guarded workspace index update is missing.', false);
+          const beforeRegistryOps = transactionOps.filter((_, index) => index !== registryIndex);
+          await this.run(
+            beforeRegistryOps,
+            next,
+            linkReferrers,
+            guardedCheckPages,
+            plannedSources,
+            plannedLinkRetargets,
+            replacedPendingRetargets,
+            plannedFileRetargets,
+            movingRows[0],
+          );
+          const beforeRegistryCurrent = await this.currentBatchRowMoveState(journal);
+          if (!beforeRegistryCurrent || beforeRegistryCurrent.registry !== journal.registryBefore)
+            throw new WorkspaceWriteError('row-move-recovery-conflict', 'The batch changed before the workspace index update.', false);
+          const allRowsWritten = beforeRegistryCurrent.rows.every((row, index) =>
+            !row.sourceExists && row.destinationExists && row.source === null && row.destination === journal.rows[index]!.afterText,
+          );
+          const allReferencesWritten = beforeRegistryCurrent.references.every((reference, index) =>
+            reference.text === journal.references[index]!.afterText,
+          );
+          if (!allRowsWritten || !allReferencesWritten)
+            throw new WorkspaceWriteError('row-move-recovery-conflict', 'The batch files are incomplete before the workspace index update.', false);
+          const beforeRegistryScan = await this.bridge.scan();
+          const inventory = await validateBatchRowMoveInventory(journal, beforeRegistryScan.files, beforeRegistryCurrent);
+          if (!inventory.ok) throw new WorkspaceWriteError('row-move-recovery-conflict', inventory.error, false);
+          const coverage = validateBatchRowMoveReferenceCoverage(journal, beforeRegistryScan.files);
+          if (!coverage.ok) throw new WorkspaceWriteError('row-move-recovery-conflict', coverage.error, false);
+          const registryGuards = [
+            ...this.batchRowMoveMutationGuards(journal, journalText, {
+              rows: beforeRegistryCurrent.rows.map((row) => ({ source: row.source, destination: row.destination })),
+              references: beforeRegistryCurrent.references.map((reference) => reference.text),
+              registry: beforeRegistryCurrent.registry,
+            }, duplicateReceiptText),
+            ...batchRowMoveLiveGuards(beforeRegistryScan.files, journal).map((guard) => ({
+              path: guard.path,
+              expect: guard.text,
+            })),
+          ];
+          const registryResults = await this.bridge.apply([{ ...registryOperation, guards: registryGuards }]);
+          const registryResult = registryResults[0];
+          const registryFailure = registryResult && !registryResult.ok ? registryResult : undefined;
+          if (registryResults.length !== 1 || !registryResult?.ok)
+            throw new WorkspaceWriteError(
+              registryFailure?.code === 'conflict' ? 'row-move-recovery-conflict' : 'row-move-recovery-required',
+              registryFailure?.message ?? 'The workspace index update stopped before completion.',
+              false,
+            );
+          await this.completeBatchRowMoveJournal(journal, journalText, duplicateReceiptText);
+          this.registryText = registryOperation.text;
+        } catch (error) {
+          const unmoved = await this.isUnmovedBatchRowMove(journal, journalText);
+          if (unmoved) await this.deleteBatchRowMoveJournal(journal, journalText, 'ready', duplicateReceiptText);
+          else this.requiresRowMoveReopen = true;
+          throw new WorkspaceWriteError(
+            'row-move-recovery-required',
+            unmoved
+              ? `The row batch was stopped before any file moved: ${errorMessage(error)}`
+              : `The row batch stopped partway through: ${errorMessage(error)} Its journal is saved; reopen the vault to recover safely.`,
+            false,
+          );
         }
-        throw new WorkspaceWriteError(
-          'row-move-recovery-required',
-          unmoved
-            ? `The row move was stopped before any file moved: ${errorMessage(error)}`
-            : 'The row move stopped partway through. Its journal is saved; reopen the vault to recover safely.',
-          false,
-        );
+      } finally {
+        this.saving--;
+        if (this.saving === 0 && this.held.length > 0) {
+          const held = this.held;
+          this.held = [];
+          if (!this.requiresRowMoveReopen) this.onChanges(held);
+        }
       }
-      throw error;
+    } else {
+      const rowMoveJournal = batch.rowMoveRecovery
+        ? await this.prepareSimpleRowMoveJournal(batch, transactionOps, previous, next)
+        : null;
+      let journalText: string | null = null;
+      if (rowMoveJournal) journalText = await this.writeSimpleRowMoveJournal(rowMoveJournal);
+      try {
+        if (rowMoveJournal && journalText) {
+          transactionOps = [
+            { op: 'check', path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
+            ...transactionOps.map((op) =>
+              op.op === 'write' && op.path === REGISTRY_PATH
+                ? { ...op, expect: rowMoveJournal.registryBefore }
+                : op,
+            ),
+          ];
+          transactionOps = this.guardSimpleRowMoveMutations(rowMoveJournal, journalText, transactionOps, {
+            source: rowMoveJournal.beforeText,
+            destination: null,
+            registry: rowMoveJournal.registryBefore,
+          });
+        }
+        await this.run(
+          transactionOps,
+          next,
+          linkReferrers,
+          guardedCheckPages,
+          plannedSources,
+          plannedLinkRetargets,
+          replacedPendingRetargets,
+          plannedFileRetargets,
+          rowMoveJournal?.rowId,
+        );
+        if (rowMoveJournal && journalText) await this.completeSimpleRowMoveJournal(rowMoveJournal, journalText);
+        if (batch.fileRetargets?.length && this.pendingResourceRename)
+          await this.completePendingVaultResourceRename();
+      } catch (error) {
+        if (rowMoveJournal && journalText) {
+          const unmoved = await this.isUnmovedSimpleRowMove(rowMoveJournal, journalText);
+          if (unmoved) {
+            await this.deleteSimpleRowMoveJournal(rowMoveJournal, journalText, 'ready');
+          } else {
+            this.requiresRowMoveReopen = true;
+          }
+          throw new WorkspaceWriteError(
+            'row-move-recovery-required',
+            unmoved
+              ? `The row move was stopped before any file moved: ${errorMessage(error)}`
+              : 'The row move stopped partway through. Its journal is saved; reopen the vault to recover safely.',
+            false,
+          );
+        }
+        throw error;
+      }
     }
     for (const id of nonQuietMetaChanged) this.pendingDatabaseChildren.delete(id);
     for (const id of removed) this.pendingDatabaseChildren.delete(id);
@@ -1337,6 +1600,9 @@ export class VaultRepository implements WorkspaceRepository {
     next: Map<PageId, Placement>,
   ): Promise<SimpleRowMoveJournal> {
     const intent = batch.rowMoveRecovery!;
+    const rowId = intent.rowId ?? intent.rowIds?.[0];
+    if (!rowId)
+      throw new WorkspaceWriteError('row-move-unsupported', 'The row move has no row identity.', false);
     const changedIds = new Set(batch.pages.map((page) => page.id));
     const previousState = this.lastState;
     const onlyOrderChanged = (before: PageMeta, after: PageMeta): boolean => {
@@ -1349,7 +1615,7 @@ export class VaultRepository implements WorkspaceRepository {
       );
     };
     const allowedOrderChanges = batch.pages.every((page) => {
-      if (page.id === intent.rowId) return true;
+      if (page.id === rowId) return true;
       const before = previousState?.pages[page.id];
       const placement = previous.get(page.id);
       const isSibling =
@@ -1369,7 +1635,7 @@ export class VaultRepository implements WorkspaceRepository {
       );
     });
     if (
-      !changedIds.has(intent.rowId) ||
+      !changedIds.has(rowId) ||
       !allowedOrderChanges ||
       batch.docs.length !== 0 ||
       batch.removed.length !== 0 ||
@@ -1381,11 +1647,11 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
 
-    const source = previous.get(intent.rowId);
-    const destination = next.get(intent.rowId);
+    const source = previous.get(rowId);
+    const destination = next.get(rowId);
     const sourceDatabasePath = this.layout.get(intent.sourceDatabaseId)?.file;
     const destinationDatabasePath = this.layout.get(intent.destinationDatabaseId)?.file;
-    const row = batch.state?.pages[intent.rowId];
+    const row = batch.state?.pages[rowId];
     if (
       !source?.file ||
       !destination?.file ||
@@ -1402,7 +1668,7 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
 
-    const beforeText = this.texts.get(intent.rowId);
+    const beforeText = this.texts.get(rowId);
     const sourceOnDisk = await this.bridge.readText(source.file);
     const destinationOnDisk = await this.bridge.readText(destination.file);
     if (beforeText === undefined || sourceOnDisk !== beforeText || destinationOnDisk !== null)
@@ -1430,7 +1696,7 @@ export class VaultRepository implements WorkspaceRepository {
     const checks = ops.filter((op) => op.op === 'check');
     const rowWrite = writes.find(
       (op): op is Extract<VaultOp, { op: 'write' }> =>
-        op.op === 'write' && op.id === intent.rowId && op.path === destination.file,
+        op.op === 'write' && op.id === rowId && op.path === destination.file,
     );
     const registryWrite = writes.find(
       (op): op is Extract<VaultOp, { op: 'write' }> => op.op === 'write' && op.path === REGISTRY_PATH,
@@ -1512,7 +1778,7 @@ export class VaultRepository implements WorkspaceRepository {
     const journal: SimpleRowMoveJournal = {
       version: 1,
       id: this.newId(),
-      rowId: intent.rowId,
+      rowId,
       sourceDatabaseId: intent.sourceDatabaseId,
       destinationDatabaseId: intent.destinationDatabaseId,
       sourceDatabasePath,
@@ -1559,6 +1825,336 @@ export class VaultRepository implements WorkspaceRepository {
     return journal;
   }
 
+  private async prepareBatchRowMoveJournal(
+    batch: WriteBatch,
+    ops: VaultOp[],
+    previous: Map<PageId, Placement>,
+    next: Map<PageId, Placement>,
+  ): Promise<PreparedBatchRowMove> {
+    const intent = batch.rowMoveRecovery!;
+    const duplicateReceiptText = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
+    if (duplicateReceiptText)
+      throw new WorkspaceWriteError(
+        'save-conflict',
+        'A sequenced row duplication is awaiting recovery. Reopen the vault before transferring rows; no files were changed.',
+        false,
+        true,
+      );
+    const rowIds = rowMoveIds(intent);
+    const selected = new Set(rowIds);
+    if (rowIds.length < 2 || rowIds.length > MAX_BATCH_ROW_MOVE_ROWS || selected.size !== rowIds.length)
+      throw new WorkspaceWriteError('row-move-unsupported', 'The selected row batch exceeds its safe limit.', false);
+
+    const previousState = this.lastState;
+    const onlyOrderChanged = (before: PageMeta, after: PageMeta): boolean => {
+      const { order: _beforeOrder, ...beforeFields } = before;
+      const { order: _afterOrder, ...afterFields } = after;
+      return stableJson(beforeFields) === stableJson(afterFields) &&
+        Number.isFinite(before.order) && Number.isFinite(after.order);
+    };
+    const changedIds = new Set(batch.pages.map((page) => page.id));
+    const allowedChanges = batch.pages.every((page) => {
+      if (selected.has(page.id)) return true;
+      const before = previousState?.pages[page.id];
+      const placement = previous.get(page.id);
+      const isSibling =
+        page.parentId === intent.sourceDatabaseId || page.parentId === intent.destinationDatabaseId;
+      const databasePath = page.parentId === intent.sourceDatabaseId
+        ? this.layout.get(intent.sourceDatabaseId)?.file
+        : page.parentId === intent.destinationDatabaseId
+          ? this.layout.get(intent.destinationDatabaseId)?.file
+          : null;
+      return !!before && !!placement?.file && !!databasePath && isSibling && onlyOrderChanged(before, page) &&
+        placement.file.startsWith(`${stripExtension(databasePath)}/`) &&
+        !placement.file.slice(stripExtension(databasePath).length + 1).includes('/');
+    });
+    if (
+      rowIds.some((id) => !changedIds.has(id)) ||
+      !allowedChanges ||
+      batch.docs.length !== 0 ||
+      batch.removed.length !== 0 ||
+      (batch.snapshots?.length ?? 0) !== 0
+    )
+      throw new WorkspaceWriteError(
+        'row-move-unsupported',
+        'Only selected rows and source/destination sibling order can change during a batch transfer.',
+        false,
+      );
+
+    const sourceDatabasePath = this.layout.get(intent.sourceDatabaseId)?.file;
+    const destinationDatabasePath = this.layout.get(intent.destinationDatabaseId)?.file;
+    if (!sourceDatabasePath || !destinationDatabasePath)
+      throw new WorkspaceWriteError('row-move-unsupported', 'Both database notes must have Markdown files.', false);
+
+    const rowFiles: Array<{ rowId: PageId; sourcePath: string; destinationPath: string; beforeText: string; afterText: string }> = [];
+    for (const rowId of rowIds) {
+      const source = previous.get(rowId);
+      const destination = next.get(rowId);
+      const row = batch.state?.pages[rowId];
+      if (
+        !source?.file ||
+        !destination?.file ||
+        source.file === destination.file ||
+        !source.file.toLocaleLowerCase().endsWith('.md') ||
+        !destination.file.toLocaleLowerCase().endsWith('.md') ||
+        dirname(source.file) !== stripExtension(sourceDatabasePath) ||
+        dirname(destination.file) !== stripExtension(destinationDatabasePath) ||
+        basename(source.file) !== basename(destination.file) ||
+        row?.parentId !== intent.destinationDatabaseId
+      )
+        throw new WorkspaceWriteError(
+          'row-move-unsupported',
+          'Every row must remain a direct Markdown leaf with its existing filename.',
+          false,
+        );
+
+      const beforeText = this.texts.get(rowId);
+      const [sourceOnDisk, destinationOnDisk, sourceChildren, destinationFolderExists] = await Promise.all([
+        this.bridge.readText(source.file),
+        this.bridge.readText(destination.file),
+        this.bridge.listFiles(stripExtension(source.file)),
+        this.bridge.exists(stripExtension(destination.file)),
+      ]);
+      if (beforeText === undefined || sourceOnDisk !== beforeText || destinationOnDisk !== null)
+        throw new WorkspaceWriteError(
+          'save-conflict',
+          'A selected row changed or a destination already exists. No row files were moved.',
+          false,
+        );
+      if (sourceChildren.length > 0 || destinationFolderExists)
+        throw new WorkspaceWriteError(
+          'row-move-unsupported',
+          'Rows with child files or occupied destination folders cannot be transferred in this batch.',
+          false,
+        );
+      rowFiles.push({
+        rowId,
+        sourcePath: source.file,
+        destinationPath: destination.file,
+        beforeText,
+        afterText: beforeText,
+      });
+    }
+
+    const checks = ops.filter((op) => op.op === 'check');
+    const writes = ops.filter((op) => op.op === 'write');
+    const renames = ops.filter((op) => op.op === 'rename');
+    const checkByPath = new Map(checks.flatMap((op) => op.op === 'check' ? [[op.path, op.expect] as const] : []));
+    const expectedRenames = new Set(rowFiles.map((row) => `${row.sourcePath}\0${row.destinationPath}`));
+    const rowRenames = renames.filter((op) => op.op === 'rename' && expectedRenames.has(`${op.from}\0${op.to}`));
+    if (
+      rowRenames.length !== rowFiles.length ||
+      renames.length !== rowFiles.length ||
+      rowRenames.some((op) => op.op !== 'rename' || op.optional === true) ||
+      ops.some((op) => !['check', 'rename', 'write'].includes(op.op))
+    )
+      throw new WorkspaceWriteError(
+        'row-move-unsupported',
+        'The batch requires extra filesystem operations outside the recoverable transfer.',
+        false,
+      );
+
+    const registryWrite = writes.find(
+      (op): op is Extract<VaultOp, { op: 'write' }> => op.op === 'write' && op.path === REGISTRY_PATH,
+    );
+    if (!registryWrite || writes.filter((op) => op.op === 'write' && op.path === REGISTRY_PATH).length !== 1)
+      throw new WorkspaceWriteError('row-move-unsupported', 'The batch has no single guarded workspace index update.', false);
+
+    const rowPaths = new Set(rowFiles.flatMap((row) => [row.sourcePath, row.destinationPath]));
+    for (const row of rowFiles) {
+      if (checkByPath.get(row.sourcePath) !== row.beforeText || checkByPath.get(row.destinationPath) !== null)
+        throw new WorkspaceWriteError('row-move-unsupported', 'A row is missing its source or destination safety check.', false);
+    }
+    for (const databaseId of [intent.sourceDatabaseId, intent.destinationDatabaseId]) {
+      const placement = this.layout.get(databaseId);
+      const expected = this.texts.get(databaseId);
+      if (!placement?.file || expected === undefined || checkByPath.get(placement.file) !== expected)
+        throw new WorkspaceWriteError('row-move-unsupported', 'Both databases must be guarded before transfer.', false);
+    }
+
+    const references: BatchRowMoveJournal['references'] = [];
+    const referencePaths = new Set<string>();
+    for (const op of writes) {
+      if (op.op !== 'write' || op.path === REGISTRY_PATH) continue;
+      if (rowPaths.has(op.path)) {
+        const row = rowFiles.find((entry) => entry.destinationPath === op.path);
+        if (!row || op.id !== row.rowId || op.expect !== row.beforeText || op.text === row.beforeText)
+          throw new WorkspaceWriteError('row-move-unsupported', 'A moved row write does not match its source bytes.', false);
+        row.afterText = op.text;
+        continue;
+      }
+      if (!op.id || selected.has(op.id) || referencePaths.has(op.path))
+        throw new WorkspaceWriteError('row-move-unsupported', 'A link retarget write has no unique page identity.', false);
+      const beforeText = this.texts.get(op.id);
+      const sourcePath = previous.get(op.id)?.file;
+      if (!sourcePath || sourcePath !== op.path || next.get(op.id)?.file !== sourcePath || beforeText === undefined || op.expect !== beforeText)
+        throw new WorkspaceWriteError('row-move-unsupported', 'A link referrer changed or moved during the batch transfer.', false);
+      if (checkByPath.get(sourcePath) !== beforeText)
+        throw new WorkspaceWriteError('row-move-unsupported', 'A link referrer is missing its external-change guard.', false);
+      referencePaths.add(sourcePath);
+      references.push({ pageId: op.id, path: sourcePath, beforeText, afterText: op.text });
+    }
+    if (references.length > 512)
+      throw new WorkspaceWriteError('row-move-too-large', 'Too many link referrers can be safely retargeted in one batch.', false);
+    for (const write of writes) {
+      if (write.op !== 'write') continue;
+      if (
+        write.path !== REGISTRY_PATH &&
+        !rowFiles.some((row) => row.destinationPath === write.path) &&
+        !references.some((reference) => reference.path === write.path)
+      )
+        throw new WorkspaceWriteError('row-move-unsupported', 'The batch would write an unrelated file.', false);
+    }
+
+    const registryBefore = await this.bridge.readText(REGISTRY_PATH);
+    if (registryBefore === null || registryBefore !== this.registryText)
+      throw new WorkspaceWriteError('save-conflict', 'The workspace index changed before the batch transfer.', false);
+    if ((await this.bridge.readText(RECENT_PATH)) !== this.recentText)
+      throw new WorkspaceWriteError('save-conflict', 'Recent workspace metadata changed before the batch transfer.', false);
+    const sourceDatabaseText = checkByPath.get(sourceDatabasePath);
+    const destinationDatabaseText = checkByPath.get(destinationDatabasePath);
+    if (typeof sourceDatabaseText !== 'string' || typeof destinationDatabaseText !== 'string')
+      throw new WorkspaceWriteError('row-move-unsupported', 'Both database files must be readable and guarded.', false);
+    for (const text of [sourceDatabaseText, destinationDatabaseText]) {
+      const parsed = readPageText(text);
+      if (parsed.kind !== 'database' || !parsed.database)
+        throw new WorkspaceWriteError('row-move-unsupported', 'Both database files must contain readable schemas.', false);
+    }
+
+    const scan = await this.bridge.scan();
+    const [freshRegistry, freshRecent] = await Promise.all([
+      this.bridge.readText(REGISTRY_PATH),
+      this.bridge.readText(RECENT_PATH),
+    ]);
+    if (freshRegistry !== registryBefore || freshRecent !== this.recentText)
+      throw new WorkspaceWriteError('save-conflict', 'Workspace metadata changed during the batch link scan.', false);
+    const scannedMarkdown = new Map(
+      scan.files
+        .filter((file) => file.path.toLocaleLowerCase().endsWith('.md'))
+        .map((file) => [file.path, file.text]),
+    );
+    const idByPath = new Map(
+      [...this.layout].flatMap(([id, placement]) => placement.file ? [[placement.file, id] as const] : []),
+    );
+    for (const file of scannedMarkdown.keys()) {
+      const id = idByPath.get(file);
+      if (!id || this.texts.get(id) !== scannedMarkdown.get(file))
+        throw new WorkspaceWriteError(
+          'save-conflict',
+          `“${file}” changed or appeared outside Morrow during the batch link scan. No files were changed.`,
+          false,
+        );
+    }
+    for (const [id, placement] of this.layout) {
+      if (
+        placement.file?.toLocaleLowerCase().endsWith('.md') &&
+        this.texts.has(id) &&
+        !scannedMarkdown.has(placement.file)
+      )
+        throw new WorkspaceWriteError(
+          'save-conflict',
+          `“${placement.file}” disappeared outside Morrow during the batch link scan. No files were changed.`,
+          false,
+        );
+    }
+    for (const row of rowFiles) {
+      if (scannedMarkdown.get(row.sourcePath) !== row.beforeText || scannedMarkdown.has(row.destinationPath))
+        throw new WorkspaceWriteError('save-conflict', 'A selected row changed during the batch link scan.', false);
+    }
+    const inventory = await createBatchRowMoveInventory(
+      scan.files,
+      new Set([...rowFiles.map((row) => row.sourcePath), sourceDatabasePath, destinationDatabasePath]),
+    );
+    if (!inventory.ok) throw new WorkspaceWriteError('row-move-too-large', inventory.error, false);
+
+    const rowTitles = new Map<PageId, string>();
+    for (const row of rowFiles) {
+      const page = batch.state?.pages[row.rowId];
+      if (!page) throw new WorkspaceWriteError('row-move-unsupported', 'A selected row has no preview title.', false);
+      rowTitles.set(row.rowId, displayTitle(page));
+    }
+    const discovered = discoverBatchRowMoveReferences(scan.files, registryBefore, rowFiles, rowTitles);
+    if (!discovered.ok)
+      throw new WorkspaceWriteError('row-move-unsupported', discovered.error, false);
+    const discoveredByPath = new Map(discovered.value.map((reference) => [reference.path, reference]));
+    if (
+      discoveredByPath.size !== references.length ||
+      references.some((reference) => {
+        const found = discoveredByPath.get(reference.path);
+        return !found || found.pageId !== reference.pageId || found.beforeText !== reference.beforeText ||
+          readPageText(found.afterText).body !== readPageText(reference.afterText).body;
+      })
+    )
+      throw new WorkspaceWriteError(
+        'row-move-unsupported',
+        'The fresh Markdown scan found link paths that the staged batch cannot retarget exactly. No files were changed.',
+        false,
+      );
+    const guards = checks
+      .filter((op) => op.op === 'check')
+      .filter((op) =>
+        !rowPaths.has(op.path) &&
+        !referencePaths.has(op.path) &&
+        op.path !== REGISTRY_PATH &&
+        op.path !== sourceDatabasePath &&
+        op.path !== destinationDatabasePath,
+      )
+      .map((op) => ({ path: op.path, text: op.expect }));
+    const journal: BatchRowMoveJournal = {
+      version: 2,
+      id: this.newId(),
+      sourceDatabaseId: intent.sourceDatabaseId,
+      destinationDatabaseId: intent.destinationDatabaseId,
+      sourceDatabasePath,
+      destinationDatabasePath,
+      sourceDatabaseText,
+      destinationDatabaseText,
+      mappings: intent.mappings,
+      rows: rowFiles,
+      references,
+      inventory: inventory.value,
+      registryBefore,
+      registryAfter: registryWrite.text,
+      guards,
+    };
+    const identity = validateBatchRowMoveJournalIdentity(journal, registryBefore);
+    if (!identity.ok || identity.value !== 'before')
+      throw new WorkspaceWriteError('row-move-unsupported', identity.ok ? 'The workspace index is already moved.' : identity.error, false);
+    if (batchRowMoveJournalByteLength(journal) > 2_000_000)
+      throw new WorkspaceWriteError('row-move-too-large', 'This row batch is too large for the bounded recovery journal.', false);
+    const expected = expectedBatchRowMoveTexts(journal);
+    if (
+      !expected.ok ||
+      expected.value.rows.some((text, index) => text !== journal.rows[index]?.afterText) ||
+      expected.value.references.some((text, index) => text !== journal.references[index]?.afterText)
+    )
+      throw new WorkspaceWriteError(
+        'row-move-unsupported',
+        expected.ok ? 'A row or link retarget does not match its guarded, representable mapping.' : expected.error,
+        false,
+      );
+    const serialized = serializeBatchRowMoveJournal(journal);
+    if (!serialized.ok) throw new WorkspaceWriteError('row-move-too-large', serialized.error, false);
+    const liveGuards = batchRowMoveLiveGuards(scan.files, journal);
+    const firstMutationGuards = this.batchRowMoveMutationGuards(journal, serialized.value, {
+      rows: rowFiles.map((row) => ({ source: row.beforeText, destination: null })),
+      references: references.map((reference) => reference.beforeText),
+      registry: registryBefore,
+    }, duplicateReceiptText);
+    const guardBytesPerRename = batchRowMoveGuardPayloadBytes([
+      ...firstMutationGuards,
+      ...liveGuards.map((guard) => ({ path: guard.path, expect: guard.text })),
+    ]);
+    const guardBudget = validateBatchRowMoveGuardBudget(guardBytesPerRename, rowFiles.length);
+    if (!guardBudget.ok)
+      throw new WorkspaceWriteError('row-move-too-large', guardBudget.error, false);
+    return {
+      journal,
+      liveGuards,
+      duplicateReceiptText,
+    };
+  }
+
   private async writeSimpleRowMoveJournal(journal: SimpleRowMoveJournal): Promise<string> {
     const serialized = serializeSimpleRowMoveJournal(journal);
     if (!serialized.ok) throw new WorkspaceWriteError('row-move-too-large', serialized.error, false);
@@ -1591,6 +2187,283 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
     return serialized.value;
+  }
+
+  private async writeBatchRowMoveJournal(
+    journal: BatchRowMoveJournal,
+    expectedDuplicateReceiptText: string | null,
+  ): Promise<{ journalText: string; duplicateReceiptText: string | null }> {
+    const serialized = serializeBatchRowMoveJournal(journal);
+    if (!serialized.ok) throw new WorkspaceWriteError('row-move-too-large', serialized.error, false);
+    const existing = await this.bridge.readText(SIMPLE_ROW_MOVE_JOURNAL_PATH);
+    if (existing !== null)
+      throw new WorkspaceWriteError(
+        'row-move-recovery-required',
+        'An earlier row move journal must be recovered before another transfer can start.',
+        false,
+      );
+    const duplicateReceiptText = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
+    if (duplicateReceiptText !== expectedDuplicateReceiptText || duplicateReceiptText)
+      throw new WorkspaceWriteError(
+        'save-conflict',
+        'The sequenced duplicate recovery receipt appeared or changed before the transfer journal was saved; no files were changed.',
+        false,
+        true,
+      );
+    const guards = this.batchRowMoveMutationGuards(
+      journal,
+      null,
+      {
+        rows: journal.rows.map((row) => ({ source: row.beforeText, destination: null })),
+        references: journal.references.map((reference) => reference.beforeText),
+        registry: journal.registryBefore,
+      },
+      duplicateReceiptText,
+    );
+    const [result] = await this.bridge.apply([
+      {
+        op: 'write',
+        path: SIMPLE_ROW_MOVE_JOURNAL_PATH,
+        text: serialized.value,
+        expect: null,
+        guards,
+      },
+    ]);
+    if (!result?.ok) {
+      const conflict = result?.code === 'conflict';
+      throw new WorkspaceWriteError(
+        conflict ? 'save-conflict' : 'row-move-journal-failed',
+        conflict
+          ? result?.message ?? 'The vault changed before the batch journal was saved; no rows were changed.'
+          : 'The batch journal could not be saved, so no rows were changed.',
+        false,
+        conflict,
+      );
+    }
+    return { journalText: serialized.value, duplicateReceiptText };
+  }
+
+  private async currentBatchRowMoveState(journal: BatchRowMoveJournal): Promise<BatchRowMoveCurrent | null> {
+    try {
+      for (const guard of journal.guards)
+        if ((await this.bridge.readText(guard.path)) !== guard.text) return null;
+      for (const [path, text] of [
+        [journal.sourceDatabasePath, journal.sourceDatabaseText],
+        [journal.destinationDatabasePath, journal.destinationDatabaseText],
+      ] as const) {
+        if ((await this.bridge.readText(path)) !== text) return null;
+        const database = readPageText(text);
+        if (database.kind !== 'database' || !database.database) return null;
+      }
+
+      const rows = await Promise.all(
+        journal.rows.map(async (row) => {
+          const [sourceExists, destinationExists, source, destination] = await Promise.all([
+            this.bridge.exists(row.sourcePath),
+            this.bridge.exists(row.destinationPath),
+            this.bridge.readText(row.sourcePath),
+            this.bridge.readText(row.destinationPath),
+          ]);
+          if (sourceExists !== (source !== null) || destinationExists !== (destination !== null)) return null;
+          return { sourceExists, destinationExists, source, destination };
+        }),
+      );
+      if (rows.some((row) => row === null)) return null;
+      const references = await Promise.all(
+        journal.references.map(async (reference) => ({ text: await this.bridge.readText(reference.path) })),
+      );
+      const registry = await this.bridge.readText(REGISTRY_PATH);
+      const identity = validateBatchRowMoveJournalIdentity(journal, registry);
+      if (!identity.ok) return null;
+      return {
+        registry,
+        rows: rows as NonNullable<(typeof rows)[number]>[],
+        references,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private batchRowMoveChecks(
+    journal: BatchRowMoveJournal,
+    journalText: string,
+    current: BatchRowMoveCurrent,
+    duplicateReceiptText: string | null,
+  ): VaultOp[] {
+    return [
+      { op: 'check', path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
+      { op: 'check', path: ROW_DUPLICATE_RECOVERY_PATH, expect: duplicateReceiptText },
+      ...journal.guards.map((guard) => ({ op: 'check' as const, path: guard.path, expect: guard.text })),
+      { op: 'check', path: journal.sourceDatabasePath, expect: journal.sourceDatabaseText },
+      { op: 'check', path: journal.destinationDatabasePath, expect: journal.destinationDatabaseText },
+      ...journal.rows.flatMap((row, index) => [
+        { op: 'check' as const, path: row.sourcePath, expect: current.rows[index]!.source },
+        { op: 'check' as const, path: row.destinationPath, expect: current.rows[index]!.destination },
+      ]),
+      ...journal.references.map((reference, index) => ({
+        op: 'check' as const,
+        path: reference.path,
+        expect: current.references[index]!.text,
+      })),
+      { op: 'check', path: REGISTRY_PATH, expect: current.registry },
+    ];
+  }
+
+  private batchRowMoveMutationGuards(
+    journal: BatchRowMoveJournal,
+    journalText: string | null,
+    current: {
+      rows: Array<{ source: string | null; destination: string | null }>;
+      references: Array<string | null>;
+      registry: string | null;
+    },
+    duplicateReceiptText: string | null,
+  ): VaultOpGuard[] {
+    return [
+      { path: SIMPLE_ROW_MOVE_JOURNAL_PATH, expect: journalText },
+      { path: ROW_DUPLICATE_RECOVERY_PATH, expect: duplicateReceiptText },
+      ...journal.guards.map((guard) => ({ path: guard.path, expect: guard.text })),
+      { path: journal.sourceDatabasePath, expect: journal.sourceDatabaseText },
+      { path: journal.destinationDatabasePath, expect: journal.destinationDatabaseText },
+      ...journal.rows.flatMap((row, index) => [
+        { path: row.sourcePath, expect: current.rows[index]!.source },
+        { path: row.destinationPath, expect: current.rows[index]!.destination },
+      ]),
+      ...journal.references.map((reference, index) => ({ path: reference.path, expect: current.references[index]! })),
+      { path: REGISTRY_PATH, expect: current.registry },
+    ];
+  }
+
+  private guardBatchRowMoveMutations(
+    journal: BatchRowMoveJournal,
+    journalText: string,
+    operations: VaultOp[],
+    initial: {
+      rows: Array<{ source: string | null; destination: string | null }>;
+      references: Array<string | null>;
+      registry: string | null;
+    },
+    liveGuards: readonly { path: string; text: string }[],
+    duplicateReceiptText: string | null,
+  ): VaultOp[] {
+    const current = {
+      rows: initial.rows.map((row) => ({ ...row })),
+      references: [...initial.references],
+      registry: initial.registry,
+    };
+    return operations.map((operation) => {
+      if (operation.op !== 'write' && operation.op !== 'rename' && operation.op !== 'delete') return operation;
+      const guards = [
+        ...this.batchRowMoveMutationGuards(journal, journalText, current, duplicateReceiptText),
+        ...(operation.op === 'rename'
+          ? liveGuards.map((guard) => ({ path: guard.path, expect: guard.text }))
+          : []),
+      ];
+      if (operation.op === 'rename') {
+        const index = journal.rows.findIndex(
+          (row) => row.sourcePath === operation.from && row.destinationPath === operation.to,
+        );
+        if (index >= 0) {
+          current.rows[index]!.source = null;
+          current.rows[index]!.destination = journal.rows[index]!.beforeText;
+        }
+        return { ...operation, guards };
+      }
+      if (operation.op === 'write') {
+        if (operation.path === REGISTRY_PATH) current.registry = operation.text;
+        const rowIndex = journal.rows.findIndex((row) => row.destinationPath === operation.path);
+        if (rowIndex >= 0) current.rows[rowIndex]!.destination = operation.text;
+        const referenceIndex = journal.references.findIndex((reference) => reference.path === operation.path);
+        if (referenceIndex >= 0) current.references[referenceIndex] = operation.text;
+      }
+      return { ...operation, guards };
+    });
+  }
+
+  private async isUnmovedBatchRowMove(journal: BatchRowMoveJournal, journalText: string): Promise<boolean> {
+    if ((await this.bridge.readText(SIMPLE_ROW_MOVE_JOURNAL_PATH)) !== journalText) return false;
+    const current = await this.currentBatchRowMoveState(journal);
+    const stage = current ? classifyBatchRowMoveStage(journal, current) : null;
+    return !!stage?.ok && stage.value === 'replay' &&
+      current?.registry === journal.registryBefore &&
+      current.rows.every((row, index) =>
+        row.sourceExists && !row.destinationExists &&
+        row.source === journal.rows[index]!.beforeText && row.destination === null,
+      ) &&
+      current.references.every((reference, index) => reference.text === journal.references[index]!.beforeText);
+  }
+
+  private async completeBatchRowMoveJournal(
+    journal: BatchRowMoveJournal,
+    journalText: string,
+    duplicateReceiptText: string | null,
+  ): Promise<void> {
+    const current = await this.currentBatchRowMoveState(journal);
+    const stage = current ? classifyBatchRowMoveStage(journal, current) : null;
+    if (!stage?.ok || stage.value !== 'complete') {
+      this.requiresRowMoveReopen = true;
+      throw new WorkspaceWriteError(
+        'row-move-recovery-required',
+        'The row batch could not be verified after writing; reopen the vault to recover it safely.',
+        false,
+      );
+    }
+    await this.deleteBatchRowMoveJournal(journal, journalText, 'complete', duplicateReceiptText);
+  }
+
+  private async deleteBatchRowMoveJournal(
+    journal: BatchRowMoveJournal,
+    journalText: string,
+    requiredStage: 'ready' | 'complete',
+    duplicateReceiptText: string | null,
+  ): Promise<void> {
+    const current = await this.currentBatchRowMoveState(journal);
+    const stage = current ? classifyBatchRowMoveStage(journal, current) : null;
+    const atRequiredStage = requiredStage === 'ready'
+      ? !!current && current.registry === journal.registryBefore &&
+        current.rows.every((row, index) => row.sourceExists && !row.destinationExists &&
+          row.source === journal.rows[index]!.beforeText && row.destination === null) &&
+        current.references.every((reference, index) => reference.text === journal.references[index]!.beforeText)
+      : stage?.ok === true && stage.value === 'complete';
+    if (
+      !current || !atRequiredStage ||
+      (await this.bridge.readText(SIMPLE_ROW_MOVE_JOURNAL_PATH)) !== journalText
+    )
+      throw new WorkspaceWriteError(
+        'row-move-recovery-conflict',
+        'The row files, workspace index, or journal changed before the batch journal could be cleared; it was preserved.',
+        false,
+      );
+    const scan = await this.bridge.scan();
+    const inventory = await validateBatchRowMoveInventory(journal, scan.files, current);
+    if (!inventory.ok)
+      throw new WorkspaceWriteError('row-move-recovery-conflict', inventory.error, false);
+    const coverage = validateBatchRowMoveReferenceCoverage(journal, scan.files);
+    if (!coverage.ok)
+      throw new WorkspaceWriteError('row-move-recovery-conflict', coverage.error, false);
+    const operations: VaultOp[] = [
+      ...this.batchRowMoveChecks(journal, journalText, current, duplicateReceiptText),
+      {
+        op: 'delete',
+        path: SIMPLE_ROW_MOVE_JOURNAL_PATH,
+        guards: [
+          ...this.batchRowMoveMutationGuards(journal, journalText, {
+            rows: current.rows.map((row) => ({ source: row.source, destination: row.destination })),
+            references: current.references.map((reference) => reference.text),
+            registry: current.registry,
+          }, duplicateReceiptText),
+          ...batchRowMoveLiveGuards(scan.files, journal).map((guard) => ({ path: guard.path, expect: guard.text })),
+        ],
+      },
+    ];
+    const results = await this.bridge.apply(operations);
+    if (results.length !== operations.length || results.some((result) => !result.ok))
+      throw new WorkspaceWriteError(
+        'row-move-recovery-required',
+        'The row batch is verified but its journal could not be cleared; reopen the vault to finish recovery.',
+        false,
+      );
   }
 
   private async currentSimpleRowMoveState(
@@ -1760,6 +2633,18 @@ export class VaultRepository implements WorkspaceRepository {
   private async recoverPendingSimpleRowMove(): Promise<void> {
     const text = await this.bridge.readText(SIMPLE_ROW_MOVE_JOURNAL_PATH);
     if (text === null) return;
+    let journalVersion: unknown;
+    try {
+      journalVersion = (JSON.parse(text) as { version?: unknown }).version;
+    } catch {
+      // The v1 parser below returns the established malformed-journal message.
+    }
+    if (journalVersion === 2) {
+      const batch = parseBatchRowMoveJournal(text);
+      if (!batch.ok) throw new WorkspaceWriteError('row-move-journal-invalid', batch.error, false);
+      await this.recoverPendingBatchRowMove(batch.value, text);
+      return;
+    }
     const decoded = parseSimpleRowMoveJournal(text);
     if (!decoded.ok) throw new WorkspaceWriteError('row-move-journal-invalid', decoded.error, false);
     const journal = decoded.value;
@@ -1834,6 +2719,159 @@ export class VaultRepository implements WorkspaceRepository {
         false,
       );
     await this.deleteSimpleRowMoveJournal(journal, text, 'complete');
+  }
+
+  private async recoverPendingBatchRowMove(journal: BatchRowMoveJournal, journalText: string): Promise<void> {
+    const duplicateReceiptText = await this.bridge.readText(ROW_DUPLICATE_RECOVERY_PATH);
+    if (duplicateReceiptText)
+      throw new WorkspaceWriteError(
+        'row-move-recovery-conflict',
+        'A sequenced row duplication is awaiting recovery. The batch transfer journal and duplicate receipt were preserved; reopen after duplicate recovery.',
+        false,
+      );
+    const current = await this.currentBatchRowMoveState(journal);
+    if (!current)
+      throw new WorkspaceWriteError(
+        'row-move-recovery-conflict',
+        'The batch journal does not match the current row/database identities or a guarded file changed. Its bytes and journal were preserved.',
+        false,
+      );
+    const scan = await this.bridge.scan();
+    const inventory = await validateBatchRowMoveInventory(journal, scan.files, current);
+    if (!inventory.ok)
+      throw new WorkspaceWriteError('row-move-recovery-conflict', inventory.error, false);
+    const coverage = validateBatchRowMoveReferenceCoverage(journal, scan.files);
+    if (!coverage.ok)
+      throw new WorkspaceWriteError('row-move-recovery-conflict', coverage.error, false);
+    const expected = expectedBatchRowMoveTexts(journal);
+    if (
+      !expected.ok ||
+      expected.value.rows.some((value, index) => value !== journal.rows[index]?.afterText) ||
+      expected.value.references.some((value, index) => value !== journal.references[index]?.afterText)
+    )
+      throw new WorkspaceWriteError(
+        'row-move-journal-invalid',
+        expected.ok
+          ? 'The batch destination text does not match guarded row bytes and link proofs; no files were changed.'
+          : `The pending batch cannot be reconstructed safely: ${expected.error}`,
+        false,
+      );
+    const classified = classifyBatchRowMoveStage(journal, current);
+    if (!classified.ok) throw new WorkspaceWriteError('row-move-recovery-conflict', classified.error, false);
+    if (classified.value === 'complete') {
+      await this.deleteBatchRowMoveJournal(journal, journalText, 'complete', duplicateReceiptText);
+      return;
+    }
+
+    const operations = this.batchRowMoveChecks(journal, journalText, current, duplicateReceiptText);
+    for (const [index, row] of journal.rows.entries()) {
+      const state = current.rows[index]!;
+      if (state.sourceExists) operations.push({ op: 'rename', from: row.sourcePath, to: row.destinationPath });
+      if (row.afterText !== row.beforeText && state.destination !== row.afterText)
+        operations.push({
+          op: 'write',
+          path: row.destinationPath,
+          text: row.afterText,
+          expect: row.beforeText,
+        });
+    }
+    for (const [index, reference] of journal.references.entries()) {
+      if (current.references[index]!.text !== reference.afterText)
+        operations.push({
+          op: 'write',
+          path: reference.path,
+          text: reference.afterText,
+          expect: reference.beforeText,
+        });
+    }
+    if (current.registry === journal.registryBefore)
+      operations.push({
+        op: 'write',
+        path: REGISTRY_PATH,
+        text: journal.registryAfter,
+        expect: journal.registryBefore,
+      });
+    const guarded = this.guardBatchRowMoveMutations(journal, journalText, operations, {
+      rows: current.rows.map((row) => ({ source: row.source, destination: row.destination })),
+      references: current.references.map((reference) => reference.text),
+      registry: current.registry,
+    }, batchRowMoveLiveGuards(scan.files, journal), duplicateReceiptText);
+    const remainingRowRenameBytes = guarded
+      .filter((operation) => operation.op === 'rename')
+      .reduce((total, operation) => total + batchRowMoveGuardPayloadBytes(operation.guards ?? []), 0);
+    const guardBudget = validateBatchRowMoveGuardBudget(remainingRowRenameBytes, 1);
+    if (!guardBudget.ok)
+      throw new WorkspaceWriteError('row-move-too-large', guardBudget.error, false);
+    const registryIndex = guarded.findIndex((op) => op.op === 'write' && op.path === REGISTRY_PATH);
+    const registryOperation = guarded[registryIndex];
+    if (registryIndex >= 0 && registryOperation?.op !== 'write')
+      throw new WorkspaceWriteError('row-move-recovery-interrupted', 'The workspace index update is missing.', false);
+    const dataOps = guarded.filter((_, index) => index !== registryIndex);
+    const dataResults = dataOps.length > 0 ? await this.bridge.apply(dataOps) : [];
+    const dataFailure = dataResults.find((result) => !result.ok);
+    if (dataFailure?.code === 'conflict')
+      throw new WorkspaceWriteError(
+        'row-move-recovery-conflict',
+        'A guarded row, link referrer, database, metadata, or workspace index changed during replay. Its bytes and journal were preserved.',
+        false,
+      );
+    if (dataResults.length !== dataOps.length || dataFailure)
+      throw new WorkspaceWriteError(
+        'row-move-recovery-interrupted',
+        'Batch row recovery was interrupted. Its journal remains for a safe retry.',
+        false,
+      );
+    if (registryIndex >= 0) {
+      const beforeRegistry = await this.currentBatchRowMoveState(journal);
+      const beforeRegistryScan = await this.bridge.scan();
+      if (!beforeRegistry || beforeRegistry.registry !== journal.registryBefore)
+        throw new WorkspaceWriteError('row-move-recovery-conflict', 'The workspace index changed before batch replay could finish.', false);
+      const freshInventory = await validateBatchRowMoveInventory(journal, beforeRegistryScan.files, beforeRegistry);
+      const freshCoverage = validateBatchRowMoveReferenceCoverage(journal, beforeRegistryScan.files);
+      const allRowsWritten = beforeRegistry.rows.every((row, index) =>
+        !row.sourceExists && row.destinationExists && row.destination === journal.rows[index]!.afterText,
+      );
+      const allReferencesWritten = beforeRegistry.references.every((reference, index) =>
+        reference.text === journal.references[index]!.afterText,
+      );
+      if (!freshInventory.ok || !freshCoverage.ok || !allRowsWritten || !allReferencesWritten)
+        throw new WorkspaceWriteError(
+          'row-move-recovery-conflict',
+          !freshInventory.ok ? freshInventory.error : !freshCoverage.ok ? freshCoverage.error :
+            'The batch files are incomplete before the workspace index update.',
+          false,
+        );
+      const registryGuards = [
+        ...this.batchRowMoveMutationGuards(journal, journalText, {
+          rows: beforeRegistry.rows.map((row) => ({ source: row.source, destination: row.destination })),
+          references: beforeRegistry.references.map((reference) => reference.text),
+          registry: beforeRegistry.registry,
+        }, duplicateReceiptText),
+        ...batchRowMoveLiveGuards(beforeRegistryScan.files, journal).map((guard) => ({
+          path: guard.path,
+          expect: guard.text,
+        })),
+      ];
+      const registryWrite = registryOperation as Extract<VaultOp, { op: 'write' }>;
+      const registryResults = await this.bridge.apply([{ ...registryWrite, guards: registryGuards }]);
+      const registryResult = registryResults[0];
+      const registryFailure = registryResult && !registryResult.ok ? registryResult : undefined;
+      if (registryResults.length !== 1 || !registryResult?.ok)
+        throw new WorkspaceWriteError(
+          registryFailure?.code === 'conflict' ? 'row-move-recovery-conflict' : 'row-move-recovery-interrupted',
+          registryFailure?.message ?? 'Batch replay stopped before the workspace index update.',
+          false,
+        );
+    }
+    const recovered = await this.currentBatchRowMoveState(journal);
+    const final = recovered ? classifyBatchRowMoveStage(journal, recovered) : null;
+    if (!final?.ok || final.value !== 'complete')
+      throw new WorkspaceWriteError(
+        'row-move-recovery-conflict',
+        'The recovered batch did not match its journal; no further files were changed.',
+        false,
+      );
+    await this.deleteBatchRowMoveJournal(journal, journalText, 'complete', duplicateReceiptText);
   }
 
   private async resourceRenameVersions(journal: VaultResourceRenameJournal) {

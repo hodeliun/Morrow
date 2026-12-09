@@ -122,7 +122,7 @@ export class SaveQueue {
   }
 
   /** Drop an isolated staged batch only when its guarded preflight failed before any mutation. */
-  discardPreMutationConflict(): boolean {
+  discardPreMutationConflict(beforeSaved?: () => void): boolean {
     if (
       this.inFlight !== null ||
       this.writing.size > 0 ||
@@ -140,6 +140,7 @@ export class SaveQueue {
     this.rowMoveRecovery = null;
     this.retryBlocked = false;
     this.lastFailureBeforeMutation = false;
+    beforeSaved?.();
     this.setStatus({
       ...this.current,
       state: 'saved',

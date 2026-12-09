@@ -29,9 +29,12 @@ export interface WriteBatch {
   noteStylePages?: PageId[];
   /** One isolated conditional inverse for the most recent style batch. */
   noteStyleRestore?: NoteStyleRestore;
-  /** One simple cross-database row move that requires a durable replay journal. */
+  /** A cross-database row move that requires a durable replay journal. */
   rowMoveRecovery?: {
-    rowId: PageId;
+    /** Legacy #439 one-row intent. Kept readable by existing storage and journal v1. */
+    rowId?: PageId;
+    /** #440 bounded batch intent. Rows are ordered as they should appear in the destination. */
+    rowIds?: PageId[];
     sourceDatabaseId: PageId;
     destinationDatabaseId: PageId;
     mappings: Record<string, string>;
@@ -107,6 +110,13 @@ export interface WorkspaceRepository {
   load(): Promise<Result<LoadedWorkspace & { firstRun: boolean }>>;
   // an optional synchronous preflight lets file storage reject indirect path changes before state commits
   validateWrite?(batch: WriteBatch): string | null;
+  /** Rejects deterministic batch row-transfer conflicts before the session stages its optimistic state. */
+  preflightRowMoveBatch?(input: {
+    state: WorkspaceState;
+    rowIds: readonly PageId[];
+    sourceDatabaseId: PageId;
+    destinationDatabaseId: PageId;
+  }): Promise<string | null>;
   // resolves only after the transaction commits, rejects on any failure
   write(batch: WriteBatch): Promise<void>;
   /** Performs an isolated style write and may capture a private source receipt for conditional undo. */

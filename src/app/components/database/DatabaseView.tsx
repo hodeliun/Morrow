@@ -119,7 +119,7 @@ import {
   getState,
   getWorkspaceSessionGeneration,
   isCurrentWorkspaceSession,
-  confirmSimpleRowMove,
+  confirmRecoverableRowMove,
   contextualHistoryOwner,
   run,
   stepDatabaseViewHistory,
@@ -1692,7 +1692,9 @@ export function DatabaseView({
             movePreview.session.supportsSimpleRowMoveRecovery &&
             movePreview.session.unreadable.size === 0 &&
             movePreview.session.protectedReasons.size === 0 &&
-            Boolean(movePreview.session.pathOf(movePreview.rowIds[0] ?? '')?.toLocaleLowerCase().endsWith('.md'))
+            movePreview.rowIds.every((id) =>
+              movePreview.session.pathOf(id)?.toLocaleLowerCase().endsWith('.md'),
+            )
           }
           onConfirm={async (destinationDatabaseId, mappings) => {
             if (!hasRenderedRows(movePreview.rowIds)) {
@@ -1710,13 +1712,13 @@ export function DatabaseView({
               toast(problem, { tone: 'error' });
               return false;
             }
-            const result = await confirmSimpleRowMove({
+            const result = await confirmRecoverableRowMove({
               session: movePreview.session,
               generation: movePreview.generation,
               expectedState: movePreview.state,
               sourceDatabaseId: page.id,
               destinationDatabaseId,
-              rowId: movePreview.rowIds[0]!,
+              rowIds: movePreview.rowIds,
               mappings,
               isEditable: () => editableRef.current,
             });

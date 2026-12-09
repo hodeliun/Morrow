@@ -17,6 +17,8 @@ import { validateNumericConstraint } from '../core/numberFormatting';
 import type { Command } from '../core/commands';
 import { isDocEmpty, isRecord } from '../core/doc';
 import { snapshotDue } from '../core/history';
+import { isRecoverableRowMovePreview, planRowMovePreview } from '../core/rowMovePreview';
+import type { RowPropertyMapping } from '../core/rowMovePreview';
 import { emptyWorkspace } from '../core/model';
 import type {
   DatabaseDef,
@@ -3439,6 +3441,177 @@ export class WorkspaceSession {
           this.queue.status.error ??
             'The row move needs vault recovery. Reopen the vault before making more changes.',
         );
+      this.setMutationFenced(false);
+      return ok(this.state);
+    } catch (error) {
+      if (!staged) this.setMutationFenced(false);
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /** Moves a previewed batch in source order through the durable row-move journal. */
+  async moveSimpleDatabaseRows(input: {
+    expectedState: WorkspaceState;
+    rowIds: readonly PageId[];
+    sourceDatabaseId: PageId;
+    destinationDatabaseId: PageId;
+    mappings: RowPropertyMapping;
+    isCurrent?: () => boolean;
+  }): Promise<Result<WorkspaceState>> {
+    if (input.rowIds.length < 2) return fail('A batch transfer needs at least two selected rows.');
+    if (this.closed) return fail('The workspace session is closed.');
+    if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+    if (!this.supportsSimpleRowMoveRecovery)
+      return fail('This storage cannot safely recover a row move after the vault is reopened.');
+    if (input.sourceDatabaseId === input.destinationDatabaseId)
+      return fail('Choose a different destination table.');
+    if (this.state !== input.expectedState)
+      return fail('The workspace changed after this preview. Reopen it and review the row move.');
+
+    this.setMutationFenced(true);
+    let staged = false;
+    try {
+      if (!(await this.queue.flush())) {
+        this.setMutationFenced(false);
+        return fail(this.queue.status.error ?? 'Pending changes could not be saved before the row move.');
+      }
+      if (input.isCurrent && !input.isCurrent()) {
+        this.setMutationFenced(false);
+        return fail('The workspace changed while pending saves finished. Reopen the preview.');
+      }
+      if (this.state !== input.expectedState) {
+        this.setMutationFenced(false);
+        return fail('The workspace changed while pending saves finished. Reopen the preview.');
+      }
+      if (this.queue.status.errorCode === 'save-conflict') {
+        this.setMutationFenced(false);
+        return fail(this.queue.status.error ?? 'The vault changed outside Morrow. Reopen it before moving rows.');
+      }
+
+      const source = ownPage(this.state.pages, input.sourceDatabaseId);
+      const destination = ownPage(this.state.pages, input.destinationDatabaseId);
+      if (!source || source.kind !== 'database' || !source.database || !destination || destination.kind !== 'database' || !destination.database) {
+        this.setMutationFenced(false);
+        return fail('The source or destination table is no longer available.');
+      }
+      if (this.unreadable.size > 0 || this.protectedReasons.size > 0) {
+        this.setMutationFenced(false);
+        return fail('A protected page prevents checking all references to this row batch.');
+      }
+
+      const selectedIds = new Set(input.rowIds);
+      if (selectedIds.size !== input.rowIds.length) {
+        this.setMutationFenced(false);
+        return fail('A row was selected more than once.');
+      }
+      const rowIds = childrenOf(this.state.pages, source.id)
+        .filter((page) => selectedIds.has(page.id))
+        .map((page) => page.id);
+      if (rowIds.length !== selectedIds.size || rowIds.length !== input.rowIds.length) {
+        this.setMutationFenced(false);
+        return fail('A selected row is no longer in the source table. Refresh the selection and try again.');
+      }
+      if (rowIds.some((id) => !this.pathOf(id)?.toLocaleLowerCase().endsWith('.md'))) {
+        this.setMutationFenced(false);
+        return fail('Only Markdown rows can use this recoverable batch transfer.');
+      }
+
+      const protectedIds = new Set<PageId>(this.unreadable);
+      for (const id of this.protectedReasons.keys()) protectedIds.add(id);
+      const planned = planRowMovePreview(
+        this.state,
+        source.id,
+        destination.id,
+        rowIds,
+        input.mappings,
+        protectedIds,
+      );
+      if (!planned.ok) {
+        this.setMutationFenced(false);
+        return planned;
+      }
+      if (!planned.value.compatible || !isRecoverableRowMovePreview(this.state, planned.value)) {
+        this.setMutationFenced(false);
+        return fail(planned.value.issues.join('\n') || 'This preview is outside the supported recoverable batch case.');
+      }
+      const preflightError = await this.repository.preflightRowMoveBatch?.({
+        state: this.state,
+        rowIds,
+        sourceDatabaseId: source.id,
+        destinationDatabaseId: destination.id,
+      });
+      if (this.closed || !this.mutationFenced) {
+        this.setMutationFenced(false);
+        return fail('The batch transfer lost its session fence during verification. No rows were staged.');
+      }
+      if (input.isCurrent && !input.isCurrent()) {
+        this.setMutationFenced(false);
+        return fail('The batch transfer lost its editing permission during verification. No rows were staged.');
+      }
+      if (this.state !== input.expectedState) {
+        this.setMutationFenced(false);
+        return fail('The workspace changed while the batch transfer was being verified. Review the selection and try again.');
+      }
+      if (preflightError) {
+        this.setMutationFenced(false);
+        return fail(preflightError);
+      }
+
+      const commands: Command[] = [];
+      let index = childrenOf(this.state.pages, destination.id).length;
+      for (const row of planned.value.rows) {
+        commands.push(
+          {
+            type: 'page.move',
+            id: row.id,
+            parentId: destination.id,
+            index: index++,
+          },
+          {
+            type: 'page.setFields',
+            id: row.id,
+            properties: row.properties,
+            extra: row.extra,
+            now: Date.now(),
+          },
+        );
+      }
+
+      const stagedResult = this.executeBatch(
+        commands,
+        undefined,
+        undefined,
+        {
+          rowMoveRecovery: {
+            rowIds,
+            sourceDatabaseId: source.id,
+            destinationDatabaseId: destination.id,
+            mappings: input.mappings,
+          },
+          checkPages: [
+            ...rowIds,
+            ...Object.values(this.state.pages)
+              .filter((page) => page.kind === 'database')
+              .map((page) => page.id),
+          ],
+          allowWhenFenced: true,
+        },
+      );
+      if (!stagedResult.ok) {
+        this.setMutationFenced(false);
+        return stagedResult;
+      }
+      staged = true;
+      if (!(await this.queue.flush())) {
+        const saveError = this.queue.status.error ??
+          'The row batch needs vault recovery. Reopen the vault before making more changes.';
+        if (this.queue.failedBeforeMutation)
+          this.queue.discardPreMutationConflict(() => this.restoreUnwrittenBatch(input.expectedState, this.state));
+        this.setMutationFenced(false);
+        return fail(
+          saveError,
+        );
+      }
       this.setMutationFenced(false);
       return ok(this.state);
     } catch (error) {

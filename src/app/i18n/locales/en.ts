@@ -2806,10 +2806,10 @@ export const en = {
     rowMovePreviewTitle: 'Preview moving selected rows',
     rowMovePreviewOnly: 'Compatibility preview only: no rows will be moved or changed.',
     rowMoveSimpleOnly:
-      'This step can move one compatible Markdown leaf with no links or child files to retarget. Other transfers remain preview only; no rows will be moved before you confirm.',
-    rowMoveConfirm: 'Move this row',
+      'This step can move compatible Markdown rows when links between them and links that point to them can be proven and updated. Child files and ambiguous dependencies remain preview only; no rows will be moved.',
+    rowMoveConfirm: 'Move selected rows',
     rowMoveConfirming: 'Moving…',
-    rowMoveComplete: 'Row moved to the destination table.',
+    rowMoveComplete: 'Selection moved to the destination table.',
     rowMovePreviewDestination: 'Destination table',
     rowMovePreviewNoDestinations: 'No writable destination tables are available.',
     rowMovePreviewMapTo: 'Map {name} to',
