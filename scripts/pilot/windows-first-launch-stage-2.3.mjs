@@ -544,8 +544,17 @@ async function discoverEdgeDriver(stageRoot, runtime, { fetchImpl = globalThis.f
   await writeFile(driverPath, extracted.driverBytes, { flag: 'wx', mode: 0o700 });
   await writeFile(archivePath, archiveBytes, { flag: 'wx', mode: 0o600 });
   const systemRoot = process.env.SystemRoot;
-  if (!systemRoot || !path.win32.isAbsolute(systemRoot)) fail('SystemRoot is required for the bounded EdgeDriver version-only probe.');
-  const probe = await processRunner(driverPath, ['--version'], {
+  if (!systemRoot || !path.win32.isAbsolute(systemRoot)) fail('SystemRoot is required for the static EdgeDriver version probe.');
+  const powershell = path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // FileVersionInfo reads a resource from the pinned PE. Do not execute msedgedriver in Stage.
+  const readVersion = [
+    "$ErrorActionPreference = 'Stop'",
+    '$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:MORROW_FIRST_LAUNCH_EDGE_PE)',
+    "$version = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart",
+    "if ($info.FileDescription -cne 'Microsoft Edge WebDriver' -or $info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw 'Unexpected EdgeDriver file identity.' }",
+    '[Console]::WriteLine($version)',
+  ].join('; ');
+  const probe = await processRunner(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', readVersion], {
     cwd: path.join(stageRoot, 'drivers'),
     env: {
       SystemRoot: systemRoot,
@@ -553,14 +562,14 @@ async function discoverEdgeDriver(stageRoot, runtime, { fetchImpl = globalThis.f
       PATH: [path.join(systemRoot, 'System32'), systemRoot].join(path.delimiter),
       TEMP: path.join(stageRoot, 'drivers'),
       TMP: path.join(stageRoot, 'drivers'),
-      MSEDGEDRIVER_TELEMETRY_OPTOUT: '1',
+      MORROW_FIRST_LAUNCH_EDGE_PE: driverPath,
     },
     timeoutMs: 15_000,
     outputLimitBytes: 8192,
   });
-  const versionMatch = /^MSEdgeDriver (\d+\.\d+\.\d+\.\d+)(?: [^\r\n]*)?\r?\n?$/.exec(probe.stdout);
+  const versionMatch = /^(\d+\.\d+\.\d+\.\d+)\r?\n?$/.exec(probe.stdout);
   if (probe.exitCode !== 0 || !versionMatch || versionMatch[1] !== selection.version) {
-    fail('EdgeDriver version-only probe differs from the selected official version.');
+    fail('EdgeDriver PE file version differs from the selected official version.');
   }
   const archivePathCheck = await readFile(archivePath);
   const driverPathCheck = await readFile(driverPath);
@@ -575,7 +584,7 @@ async function discoverEdgeDriver(stageRoot, runtime, { fetchImpl = globalThis.f
     path: 'drivers/msedgedriver.exe',
     executableSizeBytes: extracted.driverSizeBytes,
     executableSha256: extracted.driverSha256,
-    versionProbe: `MSEdgeDriver ${selection.version}`,
+    versionProbe: `PE FileVersion ${selection.version}`,
     versionProbeExitCode: probe.exitCode,
     serviceStarted: false,
   });
@@ -723,7 +732,7 @@ export function validateRuntimeStage(stage, { pin, runner, now = Date.now() } = 
       edge.sourcePageUrl !== EDGE_SOURCE_PAGE_URL || edge.sourceCatalogUrl !== EDGE_CATALOG_URL ||
       edge.downloadUrl !== `${EDGE_ROOT_URL}/${edge.version}/edgedriver_win64.zip` ||
       edge.path !== 'drivers/msedgedriver.exe' || edge.archivePath !== 'drivers/edgedriver_win64.zip' ||
-      edge.versionProbe !== `MSEdgeDriver ${edge.version}` || edge.versionProbeExitCode !== 0 || edge.serviceStarted !== false) {
+      edge.versionProbe !== `PE FileVersion ${edge.version}` || edge.versionProbeExitCode !== 0 || edge.serviceStarted !== false) {
     fail('EdgeDriver provenance is not the official x64 build paired to WebView2.');
   }
   for (const [field, label] of [['catalogSha256', 'EdgeDriver catalog'], ['archiveSha256', 'EdgeDriver archive'], ['executableSha256', 'EdgeDriver executable']]) {

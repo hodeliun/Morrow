@@ -279,10 +279,13 @@ test('Stage uses only injected registry, catalog, archive, Cargo and version pro
     };
   };
   const cargoPath = path.win32.join(root, 'fake', 'cargo.exe');
-  const processRunner = async (executablePath, args) => {
-    if (executablePath.endsWith('msedgedriver.exe')) {
-      assert.deepEqual(args, ['--version']);
-      return { exitCode: 0, stdout: 'MSEdgeDriver 134.0.2.25\n', stderr: '' };
+  const processRunner = async (executablePath, args, options) => {
+    assert.ok(!executablePath.endsWith('msedgedriver.exe'));
+    if (executablePath.endsWith('powershell.exe')) {
+      assert.deepEqual(args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
+      assert.match(args[4], /FileVersionInfo/);
+      assert.equal(options.env.MORROW_FIRST_LAUNCH_EDGE_PE, path.join(stageRoot, 'drivers', 'msedgedriver.exe'));
+      return { exitCode: 0, stdout: '134.0.2.25\n', stderr: '' };
     }
     assert.equal(executablePath, cargoPath);
     if (args[0] === '--version') return { exitCode: 0, stdout: 'cargo 1.92.0\n', stderr: '' };
@@ -465,7 +468,7 @@ function minimalStage(pin) {
         path: 'drivers/msedgedriver.exe',
         executableSizeBytes: 256,
         executableSha256: 'e'.repeat(64),
-        versionProbe: `MSEdgeDriver ${edgeVersion}`,
+        versionProbe: `PE FileVersion ${edgeVersion}`,
         versionProbeExitCode: 0,
         serviceStarted: false,
       },
