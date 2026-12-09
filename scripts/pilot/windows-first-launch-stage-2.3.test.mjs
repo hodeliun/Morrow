@@ -279,6 +279,7 @@ test('Stage uses only injected registry, catalog, archive, Cargo and version pro
     };
   };
   const cargoPath = path.win32.join(root, 'fake', 'cargo.exe');
+  let cargoToolRoot;
   const processRunner = async (executablePath, args, options) => {
     assert.ok(!executablePath.endsWith('msedgedriver.exe'));
     if (executablePath.endsWith('powershell.exe')) {
@@ -289,12 +290,16 @@ test('Stage uses only injected registry, catalog, archive, Cargo and version pro
     }
     assert.equal(executablePath, cargoPath);
     if (args[0] === '--version') return { exitCode: 0, stdout: 'cargo 1.92.0\n', stderr: '' };
-    const toolRoot = path.join(stageRoot, 'tool-stage');
+    const toolRoot = path.join(path.dirname(options.cwd), 'tool-stage');
+    assert.equal(path.dirname(path.dirname(toolRoot)), temp);
+    assert.match(path.basename(path.dirname(toolRoot)), /^morrow-g81-cargo-/);
+    assert.notEqual(path.dirname(toolRoot), stageRoot);
     if (args[1] === '--list') {
       assert.deepEqual(args, ['install', '--list', '--root', toolRoot]);
       return { exitCode: 0, stdout: 'tauri-driver v2.1.0:\n', stderr: '' };
     }
     assert.deepEqual(args, ['install', 'tauri-driver', '--version', '2.1.0', '--locked', '--root', toolRoot]);
+    cargoToolRoot = toolRoot;
     await mkdir(path.join(toolRoot, 'bin'));
     await writeFile(path.join(toolRoot, 'bin', 'tauri-driver.exe'), fakePe64('synthetic tauri driver'));
     return { exitCode: 0, stdout: '', stderr: '' };
@@ -330,6 +335,8 @@ test('Stage uses only injected registry, catalog, archive, Cargo and version pro
   assert.deepEqual(runtime.stage.noLaunch, { appLaunched: false, driverServiceStarted: false, guiTested: false });
   assert.equal(runtime.stage.webView2.version, runtimeVersion);
   assert.equal(runtime.stage.drivers.tauriDriver.sha256, sha256(fakePe64('synthetic tauri driver')));
+  assert.deepEqual(await readFile(path.join(cargoToolRoot, 'bin', 'tauri-driver.exe')), fakePe64('synthetic tauri driver'));
+  assert.ok(runtime.stage.files.every((entry) => !entry.path.includes('cargo-') && !entry.path.includes('tool-stage')));
   assert.equal(runtime.stage.drivers.edgeDriver.executableSha256, sha256(fakePe64('synthetic edge driver')));
   assert.equal(runtime.stage.fixture.opened, false);
   assert.equal(requestUrls.length, 2);

@@ -3,11 +3,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   copyFile,
   lstat,
+  mkdtemp,
   mkdir,
   readFile,
   readdir,
   realpath,
-  rm,
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -464,7 +464,7 @@ function windowsEnvironmentForStage(stageRoot, cargoBin) {
   return { env, cargoHome, targetDir, workDir };
 }
 
-async function prepareTauriDriver(stageRoot, { cargoPath, processRunner = runBoundedProcess }) {
+async function prepareTauriDriver(stageRoot, { cargoScratchRoot, cargoPath, processRunner = runBoundedProcess }) {
   let cargo = cargoPath;
   if (!cargo) {
     const where = spawnSync('where.exe', ['cargo.exe'], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 32 * 1024 });
@@ -473,9 +473,9 @@ async function prepareTauriDriver(stageRoot, { cargoPath, processRunner = runBou
   }
   const cargoFull = path.win32.resolve(cargo);
   if (path.win32.basename(cargoFull).toLowerCase() !== 'cargo.exe') fail('Cargo path is not a canonical cargo.exe.');
-  const toolRoot = path.join(stageRoot, 'tool-stage');
+  const toolRoot = path.join(cargoScratchRoot, 'tool-stage');
   const cargoBin = path.win32.dirname(cargoFull);
-  const scoped = windowsEnvironmentForStage(stageRoot, cargoBin);
+  const scoped = windowsEnvironmentForStage(cargoScratchRoot, cargoBin);
   await Promise.all([toolRoot, scoped.cargoHome, scoped.targetDir, scoped.workDir].map((target) => mkdir(target, { recursive: false })));
   const cargoVersion = await processRunner(cargoFull, ['--version'], {
     cwd: scoped.workDir,
@@ -856,24 +856,10 @@ export async function stageWindowsRuntime({
   const archiveBytes = await readFile(path.join(candidateRoot, ...candidate.installerPath.split('/'))).catch(() => null);
   if (!archiveBytes || sha256(archiveBytes) !== candidate.installerSha256) fail('Candidate installer changed before runtime Stage.');
   const edge = await discoverEdgeDriver(root, runtime, { fetchImpl, processRunner });
-  const tauri = await tauriDriverInstaller(root, { cargoPath, processRunner });
-  for (const childName of ['tool-stage', 'cargo-home', 'cargo-target', 'cargo-work']) {
-    const ownedPath = path.join(root, childName);
-    let stat;
-    try { stat = await lstat(ownedPath); } catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) fail('Cargo staging cleanup refused a non-owned path.');
-    const walk = async (current) => {
-      for (const item of await readdir(current, { withFileTypes: true })) {
-        const child = path.join(current, item.name);
-        const childStat = await lstat(child);
-        if (childStat.isSymbolicLink()) fail('Cargo staging cleanup refused a reparse point.');
-        if (childStat.isDirectory()) await walk(child);
-        else if (!childStat.isFile()) fail('Cargo staging cleanup refused a special filesystem entry.');
-      }
-    };
-    await walk(ownedPath);
-    await rm(ownedPath, { recursive: true, force: false });
-  }
+  // Cargo can create filesystem links in its own cache. Leave all build scratch to
+  // the disposable runner and seal only the verified driver copied into the Stage.
+  const cargoScratchRoot = await mkdtemp(path.join(temp, 'morrow-g81-cargo-'));
+  const tauri = await tauriDriverInstaller(root, { cargoScratchRoot, cargoPath, processRunner });
   const stageFiles = await shaFiles(root, await enumerateRegularFiles(root));
   const fixtureFiles = stageFiles.filter((entry) => entry.path.startsWith('candidate-artifact/DemoVault/'));
   if (!fixtureFiles.length) fail('Candidate artifact does not contain the synthetic DemoVault fixture.');
