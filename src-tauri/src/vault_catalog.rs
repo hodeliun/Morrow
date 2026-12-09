@@ -879,6 +879,7 @@ fn rename_without_replacing(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source name."))?;
     let target = std::ffi::CString::new(target_name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid target name."))?;
+    #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::renameat2(
             directory.as_raw_fd(),
@@ -886,6 +887,20 @@ fn rename_without_replacing(
             directory.as_raw_fd(),
             target.as_ptr(),
             libc::RENAME_NOREPLACE,
+        )
+    };
+    // Android supports API 26, while Bionic only exports renameat2 from API 30.
+    // Keep the same atomic no-replace operation without linking that newer symbol.
+    // If the kernel or filesystem does not support it, propagate the error below.
+    #[cfg(target_os = "android")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            directory.as_raw_fd() as libc::c_long,
+            source.as_ptr(),
+            directory.as_raw_fd() as libc::c_long,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_ulong,
         )
     };
     if result == 0 {
