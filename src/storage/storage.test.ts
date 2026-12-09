@@ -84,6 +84,19 @@ describe('persistence', () => {
     expect(second.firstRun).toBe(false);
     await second.close();
   });
+
+  it('compares and swaps durable recovery metadata', async () => {
+    const session = await open(freshName());
+    try {
+      await session.writeMeta('row-duplicate-recovery.json', 'receipt', null);
+      expect(await session.readMeta('row-duplicate-recovery.json')).toBe('receipt');
+      await expect(session.writeMeta('row-duplicate-recovery.json', 'stale', null)).rejects.toThrow(/changed/i);
+      await session.writeMeta('row-duplicate-recovery.json', 'complete', 'receipt');
+      expect(await session.readMeta('row-duplicate-recovery.json')).toBe('complete');
+    } finally {
+      await session.close();
+    }
+  });
 });
 
 describe('save queue', () => {

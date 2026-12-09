@@ -706,6 +706,35 @@ describe('database row actions (#378)', () => {
     expect(session.getState().pages[copies[0]!.id]?.trashedAt).not.toBeNull();
   });
 
+  it('duplicates multiple sequenced rows through durable reservations and keeps one guarded Undo', async () => {
+    const session = await openDatabase(true);
+    await mountDatabase();
+    await act(async () => {
+      selectRow('Alpha');
+      selectRow('Gamma');
+    });
+    const menu = await openActionsMenu();
+    await chooseMenuItem(menu, 'Duplicate rows');
+
+    const copies = rowsOf(session.getState(), 'db-actions').filter((row) => row.title.endsWith('copy'));
+    expect(copies.map((row) => row.title)).toEqual(['Alpha copy', 'Gamma copy']);
+    expect(copies.map((row) => row.properties.serial)).toEqual([101, 102]);
+    expect(copies[0]?.properties.label).toBe('A');
+    expect(copies[0]?.extra).toEqual({ source: 'synthetic', nested: { keep: true } });
+    expect(session.getState().docs[copies[0]!.id]?.content?.[0]?.content?.[0]).toMatchObject({ text: 'Alpha note' });
+    expect(host?.querySelector<HTMLInputElement>('input[aria-label="Select Alpha copy"]')?.checked).toBe(true);
+    expect(getUi().toasts.at(-1)?.action?.label).toBe('Undo');
+    expect(getUi().toasts.filter((toast) => toast.action)).toHaveLength(1);
+    expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+      .toBe(103);
+
+    await act(async () => getUi().toasts.at(-1)?.action?.run());
+    expect(session.getState().pages[copies[0]!.id]?.trashedAt).not.toBeNull();
+    expect(liveIds(session.getState())).toEqual(['row-alpha', 'row-beta', 'row-gamma', 'row-delta']);
+    expect(session.getState().pages['db-actions']?.database?.properties.find((property) => property.id === 'serial')?.sequenceNext)
+      .toBe(103);
+  });
+
   it('refuses duplicate Undo when a child page was added to a copied row', async () => {
     const session = await openDatabase();
     await mountDatabase();

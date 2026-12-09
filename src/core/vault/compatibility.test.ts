@@ -383,6 +383,22 @@ describe('vault representability guard for Morrow 2.3.0', () => {
         }),
       ),
     ).toBe(true);
+    expect(
+      hasUnrepresentableDatabaseSchema(
+        databaseNote({
+          properties: [
+            {
+              id: 'serial',
+              name: 'Serial',
+              type: 'number',
+              fillMode: 'default',
+              defaultSequence: { start: 2, increment: -1 },
+            },
+          ],
+          views: [],
+        }),
+      ),
+    ).toBe(true);
   });
 
   it('accepts official 2.3.0 codecs: synced blocks, anchors, toggle headings, 2-5 columns, RTL, and official comments', () => {

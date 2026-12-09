@@ -92,6 +92,10 @@ import { movedPath, planMoves, replayRename, withFolderMove } from '../core/vaul
 import type { FolderMoves, VaultOp, VaultOpGuard, VaultOpResult } from '../core/vault/plan';
 import type { LoadedWorkspace } from '../core/migrations';
 import { WorkspaceWriteError } from './repository';
+import {
+  parseRowDuplicateRecoveryJournal,
+  ROW_DUPLICATE_RECOVERY_META,
+} from './rowDuplicateRecovery';
 import type {
   ExternalPatch,
   FilePlace,
@@ -437,6 +441,11 @@ export class VaultRepository implements WorkspaceRepository {
     return placement ? (placement.file ?? placement.folder) : null;
   }
 
+  previewPagePaths(state: WorkspaceState): ReadonlyMap<PageId, string | null> {
+    const placements = placePages(state, this.layout, this.folderOnly, this.reserved);
+    return new Map([...placements].map(([id, placement]) => [id, placement.file]));
+  }
+
   canWriteNoteStyleSource(pageId: PageId, style: NoteStyle): boolean {
     const state = this.currentState() ?? this.lastState;
     const page = state?.pages[pageId];
@@ -480,10 +489,11 @@ export class VaultRepository implements WorkspaceRepository {
     try {
       await this.recoverPendingSimpleRowMove();
       await this.recoverPendingVaultResourceRename();
-      const [scan, registryText, recentText] = await Promise.all([
+      const [scan, registryText, recentText, duplicateJournalText] = await Promise.all([
         this.bridge.scan(),
         this.bridge.readText(REGISTRY_PATH),
         this.bridge.readText(RECENT_PATH),
+        this.bridge.readText(`${MORROW_DIR}/${ROW_DUPLICATE_RECOVERY_META}`),
       ]);
       const parseMetadata = (
         text: string | null,
@@ -513,11 +523,49 @@ export class VaultRepository implements WorkspaceRepository {
           `${registry.problem ?? recent.problem} Opening this vault was stopped before any file could be changed.`,
         );
       }
-      const guardedScan = { ...scan, registry: registry.value, recent: recent.value };
+      let effectiveRegistry = registry.value;
+      let duplicateIdentityInjected = false;
+      const duplicateJournal = duplicateJournalText
+        ? parseRowDuplicateRecoveryJournal(duplicateJournalText)
+        : null;
+      if (duplicateJournal) {
+        const rawRegistry = isRecord(effectiveRegistry) ? effectiveRegistry : {};
+        const rawPages = isRecord(rawRegistry.pages) ? rawRegistry.pages : {};
+        const registryEntries = readRegistry(effectiveRegistry);
+        const scannedPaths = new Set(scan.files.map((file) => file.path));
+        const registryPathById = new Map([...registryEntries].map(([path, entry]) => [entry.id, { path, entry }]));
+        const assignedIds = new Set(registryPathById.keys());
+        const entries = { ...rawPages };
+        for (const id of duplicateJournal.rowIds) {
+          const path = duplicateJournal.targetPathsByRowId[id];
+          if (!path) continue;
+          const assigned = registryPathById.get(id);
+          if (
+            assigned && assigned.path !== path &&
+            !(assigned.entry.trashed !== undefined && assigned.entry.parent === duplicateJournal.databaseId)
+          )
+            return fail('A pending duplicate row id is registered at a different path. Opening this vault was stopped before files or metadata could be changed.');
+          const pathEntry = registryEntries.get(path);
+          if (pathEntry && pathEntry.id !== id)
+            return fail('A pending duplicate destination is assigned to another row id. Opening this vault was stopped before files or metadata could be changed.');
+          if (Object.hasOwn(rawPages, path) && (!isRecord(rawPages[path]) || rawPages[path].id !== id))
+            return fail('A pending duplicate destination has conflicting workspace identity metadata. Opening this vault was stopped before files or metadata could be changed.');
+          if (!scannedPaths.has(path) || pathEntry) continue;
+          if (assignedIds.has(id)) continue;
+          entries[path] = { id, order: duplicateJournal.orderByRowId[id] };
+          assignedIds.add(id);
+          duplicateIdentityInjected = true;
+        }
+        if (duplicateIdentityInjected) effectiveRegistry = { ...rawRegistry, version: rawRegistry.version ?? 1, pages: entries };
+      }
+      const guardedScan = { ...scan, registry: effectiveRegistry, recent: recent.value };
       const loaded = loadVault(guardedScan, this.newId);
+      if (duplicateIdentityInjected) loaded.registryChanged = true;
       this.adopt(loaded);
       this.others = new Set(scan.others);
-      this.registryText = registryText ?? (registry.value === null ? null : JSON.stringify(registry.value));
+      this.registryText = duplicateIdentityInjected
+        ? registryText
+        : registryText ?? (registry.value === null ? null : JSON.stringify(registry.value));
       this.recentText = recentText ?? (recent.value === null ? null : JSON.stringify(recent.value));
       const activity = (recent.value as { activity?: unknown } | null)?.activity;
       if (activity && typeof activity === 'object') {
@@ -2622,10 +2670,15 @@ export class VaultRepository implements WorkspaceRepository {
     return this.bridge.readText(`${MORROW_DIR}/${name}`);
   }
 
-  async writeMeta(name: string, text: string): Promise<void> {
+  async writeMeta(name: string, text: string, expect?: string | null): Promise<void> {
     if (!/^[\w-]+\.(json|css)$/.test(name)) return;
-    const [result] = await this.bridge.apply([{ op: 'write', path: `${MORROW_DIR}/${name}`, text }]);
-    if (result && !result.ok) throw new Error(result.message);
+    const [result] = await this.bridge.apply([{
+      op: 'write',
+      path: `${MORROW_DIR}/${name}`,
+      text,
+      ...(expect === undefined ? {} : { expect }),
+    }]);
+    if (!result || !result.ok) throw new Error(result?.message ?? 'The recovery metadata write did not complete.');
   }
 
   activity(): Record<string, number> {

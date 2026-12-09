@@ -360,8 +360,6 @@ export function planDuplicateRows(
 ): Result<RowOperationPlan> {
   const database = validateTable(state, databaseId, protectedIds);
   if (!database.ok) return database;
-  if (databaseHasSequenceDefaults(database.value))
-    return fail('Batch duplication is unavailable while this table has a numeric sequence. Insert rows one at a time.');
   const sourceRows = validateRows(state, databaseId, rowIds, protectedIds);
   if (!sourceRows.ok) return sourceRows;
   const entries: Array<{ page: PageMeta; doc: DocNode }> = [];
@@ -458,6 +456,27 @@ export function planDuplicateRows(
     ...createCommands,
     ...relationPlan.commands,
   ]);
+}
+
+/** Rebuilds a duplicate plan after its sequence values have been durably reserved. */
+export function planDuplicateRowsWithSequenceValues(
+  state: WorkspaceState,
+  plan: RowOperationPlan,
+  valuesByRowId: ReadonlyMap<PageId, Readonly<Record<string, PropValue>>>,
+  indexByRowId: ReadonlyMap<PageId, number> = new Map(),
+): Result<RowOperationPlan> {
+  if (plan.kind !== 'duplicate') return fail('Only duplicate row plans can receive sequence values.');
+  const commands = plan.commands.map((command): Command => {
+    if (command.type !== 'page.create') return command;
+    const values = valuesByRowId.get(command.id);
+    const index = indexByRowId.get(command.id);
+    return {
+      ...command,
+      ...(values ? { properties: { ...(command.properties ?? {}), ...values } } : {}),
+      ...(index === undefined ? {} : { index }),
+    };
+  });
+  return makePlan(state, 'duplicate', plan.databaseId, plan.rowIds, commands);
 }
 
 /** Includes synchronous automation changes in the state fingerprint used by a contextual Undo action. */

@@ -144,9 +144,11 @@ export interface WorkspaceRepository {
   attachState?(getState: () => WorkspaceState): void;
   // where a page's file lives, relative to the storage location
   pathOf?(id: PageId): string | null;
+  /** previews file paths for a state without writing it, when this storage has a file layout */
+  previewPagePaths?(state: WorkspaceState): ReadonlyMap<PageId, string | null>;
   // small files of morrow's own beside the pages, such as flashcard progress
   readMeta?(name: string): Promise<string | null>;
-  writeMeta?(name: string, text: string): Promise<void>;
+  writeMeta?(name: string, text: string, expect?: string | null): Promise<void>;
   // how many saves happened on each day, keyed yyyy-mm-dd
   activity?(): Record<string, number>;
   // password protected pages, only storage that writes files supports them
@@ -290,6 +292,31 @@ class IndexedDbRepository implements WorkspaceRepository {
     const found = await Promise.all(ids.map(async (id) => (await tx.store.getKey(id)) === id ? id : null));
     await tx.done;
     return found.filter((id): id is FileId => id !== null);
+  }
+
+  async readMeta(name: string): Promise<string | null> {
+    const tx = this.db.transaction('meta', 'readonly');
+    const value = await tx.store.get(name);
+    await tx.done;
+    return typeof value === 'string' ? value : null;
+  }
+
+  async writeMeta(name: string, text: string, expect?: string | null): Promise<void> {
+    const tx = this.db.transaction('meta', 'readwrite');
+    const store = tx.store;
+    const current = await store.get(name);
+    const currentText = current === undefined ? null : typeof current === 'string' ? current : null;
+    if (expect !== undefined && currentText !== expect) {
+      tx.abort();
+      try {
+        await tx.done;
+      } catch {
+        // The aborted transaction is the compare-and-swap failure result.
+      }
+      throw new Error('The recovery metadata changed before it could be updated.');
+    }
+    await store.put(text, name);
+    await tx.done;
   }
 
   async deleteFiles(ids: FileId[]): Promise<void> {

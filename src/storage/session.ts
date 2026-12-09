@@ -1,6 +1,12 @@
 import { applyCommand, databaseHasSequenceDefaults } from '../core/commands';
 import { planRelationBatchUpdate } from '../core/relations';
 import {
+  observeRowOperation,
+  planDuplicateRows,
+  planDuplicateRowsWithSequenceValues,
+} from '../core/rowOperations';
+import type { RowOperationPlan } from '../core/rowOperations';
+import {
   isValidCivilDate,
   isValidIsoDateTime,
   validateDurationValue,
@@ -12,7 +18,18 @@ import type { Command } from '../core/commands';
 import { isDocEmpty, isRecord } from '../core/doc';
 import { snapshotDue } from '../core/history';
 import { emptyWorkspace } from '../core/model';
-import type { DocNode, FileId, FileMeta, PageId, PageMeta, PropType, PropValue, Snapshot, WorkspaceState } from '../core/model';
+import type {
+  DatabaseDef,
+  DocNode,
+  FileId,
+  FileMeta,
+  PageId,
+  PageMeta,
+  PropType,
+  PropValue,
+  Snapshot,
+  WorkspaceState,
+} from '../core/model';
 import {
   isValidNoteStyleInput,
   matchesAppliedNoteStyleValues,
@@ -24,9 +41,10 @@ import {
 import type { NoteStyle, StoredNoteStyle } from '../core/noteStyle';
 import { decodeExplicitMorrowNoteStyleSnapshot } from '../core/vault/frontmatter';
 import { normalizeExtra } from '../core/vault/frontmatter';
-import { sameValue } from '../core/vault/pageFile';
+import { managedFrontmatter, sameValue } from '../core/vault/pageFile';
 import { fail, ok } from '../core/result';
 import type { Result } from '../core/result';
+import { dirname } from '../core/vault/paths';
 import { childrenOf, descendantsOf, isEffectivelyTrashed } from '../core/tree';
 import { isPilotDataHistoryBatch, PilotDataHistory } from './pilotDataHistory';
 import type {
@@ -51,10 +69,18 @@ import { SaveQueue } from './saveQueue';
 import type { SaveQueueOptions, SaveStatus } from './saveQueue';
 import { SessionHistoryBudget } from './historyBudget';
 import type { VaultCatalogFileVersion } from './vaultBridge';
+import {
+  duplicateSourceFingerprint,
+  parseRowDuplicateRecoveryJournal,
+  ROW_DUPLICATE_RECOVERY_META,
+  serializeRowDuplicateRecoveryJournal,
+} from './rowDuplicateRecovery';
+import type { RowDuplicateRecoveryJournal } from './rowDuplicateRecovery';
 
 const PILOT_DATA_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PILOT_DATA_REVISION_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:r\d+$/i;
 const MUTATION_FENCE_MESSAGE = 'The workspace is preparing to close; changes are disabled.';
+const MAX_CACHED_SEQUENCED_DUPLICATES = 32;
 
 export interface NoteStyleSnapshot {
   pageId: PageId;
@@ -104,6 +130,11 @@ export interface TemplateBatchInput {
   commands: Command[];
 }
 
+interface CachedSequencedDuplicate {
+  plan: RowOperationPlan;
+  journalText: string;
+}
+
 export type DefaultRelationBatchResult =
   | { ok: true; value: WorkspaceState; staged: true }
   | { ok: false; error: string; staged: boolean };
@@ -146,6 +177,310 @@ function appliesDefaultRelationRows(state: WorkspaceState, command: Command): co
   ));
 }
 
+function duplicateSequenceSnapshot(database: DatabaseDef): string {
+  return JSON.stringify(database.properties
+    .filter((property) =>
+      property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+    )
+    .map((property) => ({
+      id: property.id,
+      sequence: property.defaultSequence,
+      next: property.sequenceNext,
+      min: property.min,
+      max: property.max,
+      step: property.step,
+    })));
+}
+
+function duplicateSequenceDefinitions(database: DatabaseDef): string {
+  return JSON.stringify(database.properties
+    .filter((property) =>
+      property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+    )
+    .map((property) => ({
+      id: property.id,
+      sequence: property.defaultSequence,
+      min: property.min,
+      max: property.max,
+      step: property.step,
+    })));
+}
+
+function duplicateDatabaseSchemaSnapshot(database: DatabaseDef): string {
+  return JSON.stringify(database.properties.map((property) => {
+    const schema: Record<string, unknown> = { ...property };
+    delete schema.sequenceNext;
+    return schema;
+  }));
+}
+
+function duplicatePageMatches(actual: PageMeta, expected: PageMeta): boolean {
+  return JSON.stringify({
+    parentId: actual.parentId,
+    title: actual.title,
+    icon: actual.icon,
+    kind: actual.kind,
+    tags: actual.tags,
+    hideTasks: actual.hideTasks,
+    properties: actual.properties,
+    extra: actual.extra,
+    cover: actual.cover,
+    coverPosition: actual.coverPosition,
+    calculatedResultBackground: actual.calculatedResultBackground,
+  }) === JSON.stringify({
+    parentId: expected.parentId,
+    title: expected.title,
+    icon: expected.icon,
+    kind: expected.kind,
+    tags: expected.tags,
+    hideTasks: expected.hideTasks,
+    properties: expected.properties,
+    extra: expected.extra,
+    cover: expected.cover,
+    coverPosition: expected.coverPosition,
+    calculatedResultBackground: expected.calculatedResultBackground,
+  });
+}
+
+function duplicatePageContentMatches(actual: PageMeta, expected: PageMeta): boolean {
+  return JSON.stringify({
+    title: actual.title,
+    icon: actual.icon,
+    kind: actual.kind,
+    tags: actual.tags,
+    hideTasks: actual.hideTasks,
+    properties: actual.properties,
+    extra: actual.extra,
+    cover: actual.cover,
+    coverPosition: actual.coverPosition,
+    calculatedResultBackground: actual.calculatedResultBackground,
+  }) === JSON.stringify({
+    title: expected.title,
+    icon: expected.icon,
+    kind: expected.kind,
+    tags: expected.tags,
+    hideTasks: expected.hideTasks,
+    properties: expected.properties,
+    extra: expected.extra,
+    cover: expected.cover,
+    coverPosition: expected.coverPosition,
+    calculatedResultBackground: expected.calculatedResultBackground,
+  });
+}
+
+function duplicateMovedPageContentMatches(
+  actual: PageMeta,
+  expected: PageMeta,
+  database: DatabaseDef,
+): boolean {
+  const metadataMatches = JSON.stringify({
+    title: actual.title,
+    icon: actual.icon,
+    kind: actual.kind,
+    tags: actual.tags,
+    hideTasks: actual.hideTasks,
+    cover: actual.cover,
+    coverPosition: actual.coverPosition,
+    calculatedResultBackground: actual.calculatedResultBackground,
+  }) === JSON.stringify({
+    title: expected.title,
+    icon: expected.icon,
+    kind: expected.kind,
+    tags: expected.tags,
+    hideTasks: expected.hideTasks,
+    cover: expected.cover,
+    coverPosition: expected.coverPosition,
+    calculatedResultBackground: expected.calculatedResultBackground,
+  });
+  if (!metadataMatches) return false;
+
+  const expectedManaged = managedFrontmatter(expected, '', database);
+  const actualManaged = managedFrontmatter(actual, '', database);
+  const storedPropertyNames = new Set<string>();
+  for (const property of database.properties) {
+    const expectedKey = [...expectedManaged.keys()].find((key) => key.toLocaleLowerCase() === property.name.toLocaleLowerCase());
+    if (expectedKey === undefined) continue;
+    storedPropertyNames.add(property.name.toLocaleLowerCase());
+    const actualKey = [...actualManaged.keys()].find((key) => key.toLocaleLowerCase() === property.name.toLocaleLowerCase());
+    const extraKey = Object.keys(actual.extra).find((key) => key.toLocaleLowerCase() === property.name.toLocaleLowerCase());
+    const actualValue = actualKey !== undefined
+      ? actualManaged.get(actualKey)
+      : extraKey !== undefined ? actual.extra[extraKey] : undefined;
+    if (!sameValue(actualValue, expectedManaged.get(expectedKey))) return false;
+  }
+
+  const unownedExtra = Object.fromEntries(Object.entries(actual.extra).filter(([key]) =>
+    !storedPropertyNames.has(key.toLocaleLowerCase()),
+  ));
+  return sameValue(unownedExtra, expected.extra);
+}
+
+function valuesMapFromJournal(
+  journal: RowDuplicateRecoveryJournal,
+  rowIds: readonly PageId[] = journal.rowIds,
+): Map<PageId, Record<string, number>> {
+  return new Map(rowIds.map((id) => [id, { ...(journal.sequenceValuesByRowId[id] ?? {}) }]));
+}
+
+function duplicateJournalSequenceProblem(
+  database: DatabaseDef,
+  journal: RowDuplicateRecoveryJournal,
+  rowIds: readonly PageId[],
+): string | null {
+  const sequences = database.properties.filter((property) =>
+    property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+  );
+  const seenByProperty = new Map(sequences.map((property) => [property.id, new Set<number>()]));
+  for (const rowId of rowIds) {
+    const values = journal.sequenceValuesByRowId[rowId];
+    if (!values || Object.keys(values).length !== sequences.length || Object.keys(values).some((id) =>
+      !sequences.some((property) => property.id === id),
+    )) return 'A partial duplicate row has an incomplete sequence receipt.';
+    for (const property of sequences) {
+      const value = values[property.id];
+      if (typeof value !== 'number' || validateNumericConstraint(property, value))
+        return `A partial duplicate row has an invalid number for ${property.name}.`;
+      const increment = property.defaultSequence!.increment;
+      const next = value + increment;
+      if (!Number.isFinite(next) || next <= value)
+        return `A partial duplicate row has an unsafe sequence receipt for ${property.name}.`;
+      const seen = seenByProperty.get(property.id)!;
+      if (seen.has(value)) return `A partial duplicate batch repeats a reserved number for ${property.name}.`;
+      seen.add(value);
+    }
+  }
+  return null;
+}
+
+function duplicateSequenceReceiptHighWater(
+  database: DatabaseDef,
+  journal: RowDuplicateRecoveryJournal,
+): Result<DatabaseDef> {
+  const problem = duplicateJournalSequenceProblem(database, journal, journal.rowIds);
+  if (problem) return fail(problem);
+  let changed = false;
+  const properties = database.properties.map((property) => {
+    const sequence = property.type === 'number' && property.fillMode === 'default'
+      ? property.defaultSequence
+      : undefined;
+    if (!sequence) return property;
+    const receiptHighWater = Math.max(
+      sequence.start,
+      ...journal.rowIds.map((id) => journal.sequenceValuesByRowId[id]![property.id]! + sequence.increment),
+    );
+    const highWater = Math.max(property.sequenceNext ?? sequence.start, receiptHighWater);
+    if (property.sequenceNext === highWater) return property;
+    changed = true;
+    return { ...property, sequenceNext: highWater };
+  });
+  return ok(changed ? { ...database, properties } : database);
+}
+
+function rowOperationAfterMatches(state: WorkspaceState, plan: RowOperationPlan): boolean {
+  return plan.rowIds.every((id) => {
+    const row = state.pages[id];
+    return row?.parentId === plan.databaseId && !isEffectivelyTrashed(state.pages, id);
+  }) && plan.records.every((record) =>
+    JSON.stringify(state.pages[record.id] ?? null) === JSON.stringify(record.after) &&
+    JSON.stringify(state.docs[record.id] ?? null) === JSON.stringify(record.afterDoc),
+  );
+}
+
+function rowOperationResultState(plan: RowOperationPlan): WorkspaceState {
+  const pages = { ...plan.baseState.pages };
+  const docs = { ...plan.baseState.docs };
+  for (const record of plan.records) {
+    if (record.after) pages[record.id] = record.after;
+    else delete pages[record.id];
+    if (record.afterDoc) docs[record.id] = record.afterDoc;
+    else delete docs[record.id];
+  }
+  return { pages, docs };
+}
+
+function allocateDuplicateSequenceValues(
+  database: DatabaseDef,
+  occupiedRows: readonly PageMeta[],
+  rowIds: readonly PageId[],
+  existingValuesByRowId?: ReadonlyMap<PageId, Readonly<Record<string, number>>>,
+  allReservedValuesByRowId?: ReadonlyMap<PageId, Readonly<Record<string, number>>>,
+): Result<{ properties: DatabaseDef['properties']; valuesByRowId: Map<PageId, Record<string, number>> }> {
+  const valuesByRowId = new Map(rowIds.map((id) => [id, {} as Record<string, number>]));
+  let error: string | null = null;
+  const properties = database.properties.map((property) => {
+    const sequence = property.defaultSequence;
+    if (property.type !== 'number' || property.fillMode !== 'default' || !sequence) return property;
+
+    const occupied = new Set<number>();
+    for (const row of occupiedRows) {
+      const value = row.properties[property.id];
+      if (typeof value === 'number' && Number.isFinite(value)) occupied.add(value);
+    }
+
+    let candidate = Math.max(property.sequenceNext ?? sequence.start, sequence.start);
+    if (existingValuesByRowId) {
+      const receipts = rowIds.map((rowId) => existingValuesByRowId.get(rowId)?.[property.id]);
+      if (receipts.some((value) => typeof value !== 'number' || !Number.isFinite(value) || validateNumericConstraint(property, value))) {
+        error = `The saved sequence receipt for ${property.name} is invalid.`;
+        return property;
+      }
+      const reservedValues = [...(allReservedValuesByRowId ?? existingValuesByRowId).values()]
+        .map((values) => values[property.id])
+        .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+      const reservationHighWater = Math.max(
+        sequence.start,
+        ...reservedValues.map((value) => value + sequence.increment),
+      );
+      if (receipts.every((value) => !occupied.has(value!))) {
+        for (const [index, rowId] of rowIds.entries()) {
+          const receipt = receipts[index]!;
+          valuesByRowId.get(rowId)![property.id] = receipt;
+          occupied.add(receipt);
+        }
+        candidate = Math.max(candidate, reservationHighWater);
+        return { ...property, sequenceNext: Math.max(property.sequenceNext ?? sequence.start, candidate) };
+      }
+      // If another row acquired a receipt number, abandon the whole remaining sequence slice.
+      // Start beyond every journaled number so a fresh row never inherits a different clone's receipt.
+      candidate = Math.max(candidate, reservationHighWater);
+    }
+    for (const rowId of rowIds) {
+      let found = false;
+      for (let attempt = 0; attempt <= occupied.size; attempt++) {
+        if (!Number.isFinite(candidate)) break;
+        if (!occupied.has(candidate)) {
+          found = true;
+          break;
+        }
+        const next = candidate + sequence.increment;
+        if (!Number.isFinite(next) || next <= candidate) break;
+        candidate = next;
+      }
+      if (!found) {
+        error = `The sequence for ${property.name} has exceeded the supported numeric range.`;
+        return property;
+      }
+      const validation = validateNumericConstraint(property, candidate);
+      if (validation) {
+        error = validation.message;
+        return property;
+      }
+      const next = candidate + sequence.increment;
+      if (!Number.isFinite(next) || next <= candidate) {
+        error = `The sequence for ${property.name} has exceeded the supported numeric range.`;
+        return property;
+      }
+      valuesByRowId.get(rowId)![property.id] = candidate;
+      occupied.add(candidate);
+      candidate = next;
+    }
+    return { ...property, sequenceNext: Math.max(property.sequenceNext ?? sequence.start, candidate) };
+  });
+  if (!databaseHasSequenceDefaults(database)) return fail('That database has no active numeric sequence default.');
+  if (error) return fail(error);
+  return ok({ properties, valuesByRowId });
+}
+
 function randomSessionId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
@@ -178,6 +513,7 @@ export class WorkspaceSession {
   private historyQueueUnsubscribe: () => void = () => {};
   private readonly sequenceHighWater = new Map<string, number>();
   private readonly activeSequenceReservations = new Set<PageId>();
+  private readonly sequencedDuplicatePlans = new Map<string, CachedSequencedDuplicate>();
   private sequenceCreationTail: Promise<void> = Promise.resolve();
   private readonly lastSnapshot = new Map<PageId, number>();
   // what each page held when it was last kept as a version, or when it was opened. a page saved with
@@ -946,8 +1282,8 @@ export class WorkspaceSession {
     }
   }
 
-  async writeMeta(name: string, text: string): Promise<void> {
-    await this.repository.writeMeta?.(name, text);
+  async writeMeta(name: string, text: string, expect?: string | null): Promise<void> {
+    await this.repository.writeMeta?.(name, text, expect);
   }
 
   activity(): Record<string, number> {
@@ -1076,6 +1412,12 @@ export class WorkspaceSession {
       options,
     );
     repo.attachState?.(session.getState);
+    const recoveredDuplicates = await session.recoverRowDuplicateAfterOpen();
+    if (!recoveredDuplicates.ok) {
+      session.queue.dispose();
+      repo.close();
+      return fail(recoveredDuplicates.error);
+    }
     return ok(session);
   }
 
@@ -2173,6 +2515,580 @@ export class WorkspaceSession {
     }
   }
 
+  /** Persists one reservation for every copied row before staging a sequenced duplicate batch. */
+  async duplicateSequencedDatabaseRows(input: {
+    plan: RowOperationPlan;
+    sourceRowIds: readonly PageId[];
+    copySuffix: string;
+    protectedIds: ReadonlySet<PageId>;
+    validateBeforeStage?: () => Promise<string | null>;
+    onStaged?: (plan: RowOperationPlan) => void;
+  }): Promise<Result<RowOperationPlan>> {
+    const { plan, sourceRowIds, copySuffix } = input;
+    const databaseId = plan.databaseId;
+    const previous = this.sequenceCreationTail;
+    let release!: () => void;
+    this.sequenceCreationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      if (this.closed) return fail('The workspace session is closed.');
+      if (this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+      if (plan.kind !== 'duplicate' || sourceRowIds.length !== plan.rowIds.length)
+        return fail('The duplicate row plan is invalid. Refresh the selection and try again.');
+
+      this.activeSequenceReservations.add(databaseId);
+      try {
+        if (!(await this.queue.flush())) {
+          return fail(
+            this.queue.status.error ??
+              'The previous save could not be recovered. The rows were not duplicated; retry after the save recovers.',
+          );
+        }
+
+        const initialGuardError = await input.validateBeforeStage?.();
+        if (initialGuardError) return fail(initialGuardError);
+        if (this.closed || this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+
+        const replayKey = JSON.stringify([databaseId, sourceRowIds, plan.rowIds]);
+        const replay = this.sequencedDuplicatePlans.get(replayKey);
+        if (replay) {
+          if (!rowOperationAfterMatches(this.state, replay.plan))
+            return fail('These duplicated rows changed after the interrupted operation. Refresh the table before retrying.');
+          const journalText = await this.readMeta(ROW_DUPLICATE_RECOVERY_META);
+          if (journalText && journalText !== replay.journalText)
+            return fail('A different row duplication is awaiting recovery. Reopen the workspace before retrying.');
+          if (journalText) {
+            try {
+              await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, '', journalText);
+            } catch (error) {
+              return fail(`The duplicate rows are saved, but their recovery record could not be cleared: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          return ok(replay.plan);
+        }
+
+        if (!this.repository.readMeta || !this.repository.writeMeta)
+          return fail('This storage cannot keep a durable recovery record for a sequenced duplicate batch.');
+        const previousJournal = await this.readMeta(ROW_DUPLICATE_RECOVERY_META);
+        if (previousJournal)
+          return fail('An earlier row duplication is awaiting recovery. Reopen the workspace before starting another.');
+
+        const internalProtectedIds = () => new Set([
+          ...input.protectedIds,
+          ...this.unreadable,
+          ...this.protectedReasons.keys(),
+        ]);
+        const sourceTime = plan.commands.find((command) => command.type === 'page.create')?.now ?? Date.now();
+        const replan = (state: WorkspaceState): Result<RowOperationPlan> => {
+          let idIndex = 0;
+          const rebuilt = planDuplicateRows(
+            state,
+            databaseId,
+            sourceRowIds,
+            () => plan.rowIds[idIndex++] ?? '',
+            sourceTime,
+            copySuffix,
+            internalProtectedIds(),
+          );
+          if (rebuilt.ok && idIndex !== plan.rowIds.length)
+            return fail('The duplicate row ids no longer match the selection. Refresh the table and try again.');
+          return rebuilt;
+        };
+
+        const parent = this.state.pages[databaseId];
+        const database = parent?.kind === 'database' ? parent.database : null;
+        if (!parent || !database || !databaseHasSequenceDefaults(database))
+          return fail('That database has no active numeric sequence default.');
+        if (
+          parent.encrypted ||
+          this.unreadable.has(parent.id) ||
+          this.protectedReasons.has(parent.id) ||
+          isEffectivelyTrashed(this.state.pages, parent.id)
+        ) return fail(this.protectionMessage(parent.id));
+
+        const initialPlan = replan(this.state);
+        if (!initialPlan.ok) return fail(initialPlan.error);
+        const allocated = allocateDuplicateSequenceValues(
+          database,
+          childrenOf(this.state.pages, databaseId, true),
+          initialPlan.value.rowIds,
+        );
+        if (!allocated.ok) return fail(allocated.error);
+        const databaseWithReservation = { ...database, properties: allocated.value.properties };
+        const reservedSnapshot = duplicateSequenceSnapshot(databaseWithReservation);
+        const preflightPlan = planDuplicateRowsWithSequenceValues(
+          this.state,
+          initialPlan.value,
+          allocated.value.valuesByRowId,
+        );
+        if (!preflightPlan.ok) return fail(preflightPlan.error);
+
+        const reserved = this.executeCommand(
+          { type: 'database.set', id: databaseId, database: databaseWithReservation, now: Date.now() },
+          undefined,
+          undefined,
+          { checkPages: [databaseId], allowSequenceSchemaWrite: true },
+        );
+        if (!reserved.ok) return fail(reserved.error);
+        if (!(await this.queue.flush())) {
+          return fail(
+            this.queue.status.error ??
+              'The sequence reservation could not be saved. No rows were duplicated; retry after the save recovers.',
+          );
+        }
+
+        const postReservationGuardError = await input.validateBeforeStage?.();
+        if (postReservationGuardError) return fail(postReservationGuardError);
+        if (this.closed || this.isMutationFenced) return fail(MUTATION_FENCE_MESSAGE);
+
+        const currentDatabase = this.state.pages[databaseId]?.database;
+        if (!currentDatabase || duplicateSequenceSnapshot(currentDatabase) !== reservedSnapshot)
+          return fail('The database sequence changed while the rows were being duplicated. Reopen the database and retry.');
+        const reservedSchemaSnapshot = duplicateDatabaseSchemaSnapshot(currentDatabase);
+
+        const finalPlan = replan(this.state);
+        if (!finalPlan.ok) return fail(finalPlan.error);
+        const activeSequencePropertyIds = new Set(currentDatabase.properties
+          .filter((property) =>
+            property.type === 'number' && property.fillMode === 'default' && property.defaultSequence,
+          )
+          .map((property) => property.id));
+        const occupiedRows = childrenOf(this.state.pages, databaseId, true);
+        for (const values of allocated.value.valuesByRowId.values()) {
+          for (const propertyId of activeSequencePropertyIds) {
+            const value = values[propertyId];
+            if (typeof value === 'number' && occupiedRows.some((row) => row.properties[propertyId] === value))
+              return fail('A reserved sequence number was used while the rows were being duplicated. Retry the operation.');
+          }
+        }
+        const plannedWithNumbers = planDuplicateRowsWithSequenceValues(
+          this.state,
+          finalPlan.value,
+          allocated.value.valuesByRowId,
+        );
+        if (!plannedWithNumbers.ok) return fail(plannedWithNumbers.error);
+        const predictedState = rowOperationResultState(plannedWithNumbers.value);
+        const predictedPaths = this.repository.previewPagePaths?.(predictedState);
+        const orderByRowId: Record<PageId, number> = {};
+        for (const id of plannedWithNumbers.value.rowIds) {
+          const order = plannedWithNumbers.value.records.find((record) => record.id === id)?.after?.order;
+          if (!Number.isInteger(order) || order! < 0)
+            return fail('The duplicate row order could not be recorded for safe recovery. No rows were duplicated.');
+          orderByRowId[id] = order!;
+        }
+
+        const sourceFingerprints: Record<PageId, string> = {};
+        const sourcePaths: Record<PageId, string | null> = {};
+        for (const id of sourceRowIds) {
+          const fingerprint = duplicateSourceFingerprint(this.state, id);
+          if (fingerprint === null) return fail('A selected row is no longer available for duplication.');
+          sourceFingerprints[id] = fingerprint;
+          sourcePaths[id] = this.pathOf(id);
+        }
+        const sourcePathValues = Object.values(sourcePaths).filter((path): path is string => path !== null);
+        const expectedFolder = sourcePathValues.length > 0 ? dirname(sourcePathValues[0]!) : null;
+        if (sourcePathValues.some((path) => dirname(path) !== expectedFolder))
+          return fail('The selected rows no longer share a safe storage folder. Refresh the selection and try again.');
+        const journal: RowDuplicateRecoveryJournal = {
+          version: 1,
+          databaseId,
+          sourceRowIds: [...sourceRowIds],
+          rowIds: [...plan.rowIds],
+          copySuffix,
+          now: sourceTime,
+          sourceFingerprints,
+          sourcePaths,
+          targetPathsByRowId: Object.fromEntries(
+            plan.rowIds.map((id) => [id, predictedPaths?.get(id) ?? null]),
+          ),
+          orderByRowId,
+          expectedFolder,
+          databaseSchemaSnapshot: duplicateDatabaseSchemaSnapshot(currentDatabase),
+          sequenceDefinitions: duplicateSequenceDefinitions(currentDatabase),
+          sequenceValuesByRowId: Object.fromEntries(
+            [...allocated.value.valuesByRowId].map(([id, values]) => [id, { ...values }]),
+          ),
+        };
+        const serializedJournal = serializeRowDuplicateRecoveryJournal(journal);
+        if (serializedJournal === null)
+          return fail('The selected rows are too large for safe durable batch recovery. No rows were duplicated.');
+        try {
+          await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, serializedJournal, previousJournal);
+        } catch (error) {
+          return fail(`The duplicate recovery record could not be saved, so no rows were duplicated: ${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        const abortBeforeCopies = async (reason: string): Promise<Result<RowOperationPlan>> => {
+          try {
+            await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, '', serializedJournal);
+            return fail(`${reason} The reserved numbers remain consumed; no duplicate files were started.`);
+          } catch (error) {
+            return fail(`${reason} The reserved numbers remain consumed and the recovery record was preserved because it could not be safely cleared: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        };
+        let postJournalProblem: string | null = null;
+        try {
+          postJournalProblem = await input.validateBeforeStage?.() ?? null;
+        } catch (error) {
+          postJournalProblem = error instanceof Error ? error.message : String(error);
+        }
+        if (postJournalProblem) return await abortBeforeCopies(postJournalProblem);
+        if (this.closed || this.isMutationFenced)
+          return await abortBeforeCopies(MUTATION_FENCE_MESSAGE);
+
+        const postJournalParent = this.state.pages[databaseId];
+        const postJournalDatabase = postJournalParent?.kind === 'database' ? postJournalParent.database : null;
+        if (!postJournalParent || !postJournalDatabase || !databaseHasSequenceDefaults(postJournalDatabase))
+          return await abortBeforeCopies('The table changed after the duplicate recovery record was saved.');
+        if (
+          postJournalParent.encrypted || this.unreadable.has(databaseId) || this.protectedReasons.has(databaseId) ||
+          isEffectivelyTrashed(this.state.pages, databaseId)
+        ) return await abortBeforeCopies(`${this.protectionMessage(databaseId)} The duplicate was not started.`);
+        if (
+          duplicateDatabaseSchemaSnapshot(postJournalDatabase) !== reservedSchemaSnapshot ||
+          duplicateSequenceSnapshot(postJournalDatabase) !== reservedSnapshot
+        ) return await abortBeforeCopies('The table schema or sequence changed after the duplicate recovery record was saved.');
+        for (const id of sourceRowIds) {
+          if (
+            duplicateSourceFingerprint(this.state, id) !== sourceFingerprints[id] ||
+            this.pathOf(id) !== sourcePaths[id]
+          ) return await abortBeforeCopies('A selected row changed or moved after the duplicate recovery record was saved.');
+        }
+        const postJournalPlan = replan(this.state);
+        if (!postJournalPlan.ok) return await abortBeforeCopies(postJournalPlan.error);
+        const postJournalNumberedPlan = planDuplicateRowsWithSequenceValues(
+          this.state,
+          postJournalPlan.value,
+          allocated.value.valuesByRowId,
+        );
+        if (!postJournalNumberedPlan.ok) return await abortBeforeCopies(postJournalNumberedPlan.error);
+        const postJournalPredictedPaths = this.repository.previewPagePaths?.(
+          rowOperationResultState(postJournalNumberedPlan.value),
+        );
+        const postJournalOrders = new Map(postJournalNumberedPlan.value.records.map((record) => [record.id, record.after?.order]));
+        if (plan.rowIds.some((id) =>
+          (postJournalPredictedPaths?.get(id) ?? null) !== journal.targetPathsByRowId[id] ||
+          postJournalOrders.get(id) !== journal.orderByRowId[id],
+        )) return await abortBeforeCopies('A duplicate destination or row order changed after the recovery record was saved.');
+        const postJournalOccupied = childrenOf(this.state.pages, databaseId, true);
+        for (const values of allocated.value.valuesByRowId.values()) {
+          for (const property of postJournalDatabase.properties.filter((candidate) =>
+            candidate.type === 'number' && candidate.fillMode === 'default' && candidate.defaultSequence,
+          )) {
+            const value = values[property.id];
+            if (typeof value === 'number' && postJournalOccupied.some((row) => row.properties[property.id] === value))
+              return await abortBeforeCopies('A reserved sequence number was used after the duplicate recovery record was saved.');
+          }
+        }
+
+        const planToStage = postJournalNumberedPlan.value;
+        const staged = this.executeBatch(planToStage.commands, undefined, undefined, {
+          checkPages: [databaseId, ...sourceRowIds],
+          allowSequenceCreate: true,
+        });
+        if (!staged.ok) return fail(staged.error);
+        const observed = observeRowOperation(planToStage, staged.value);
+        if (this.sequencedDuplicatePlans.size >= MAX_CACHED_SEQUENCED_DUPLICATES) {
+          const oldestKey = this.sequencedDuplicatePlans.keys().next().value;
+          if (oldestKey !== undefined) this.sequencedDuplicatePlans.delete(oldestKey);
+        }
+        this.sequencedDuplicatePlans.set(replayKey, { plan: observed, journalText: serializedJournal });
+        try {
+          input.onStaged?.(observed);
+        } catch {
+          // A failed observer must not undo or interrupt the staged duplicate batch.
+        }
+        if (!(await this.queue.flush())) {
+          const saveError = this.queue.status.error ?? 'The duplicated rows could not all be saved.';
+          return fail(`${saveError} The numbers were reserved; retry this same operation to finish saving the rows.`);
+        }
+        try {
+          await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, '', serializedJournal);
+        } catch (error) {
+          return fail(`The duplicate rows are saved, but their recovery record could not be cleared: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return ok(observed);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      } finally {
+        this.activeSequenceReservations.delete(databaseId);
+      }
+    } finally {
+      release();
+    }
+  }
+
+  private async recoverRowDuplicateAfterOpen(expectedJournalText?: string): Promise<Result<void>> {
+    if (!this.repository.readMeta || !this.repository.writeMeta) return ok(undefined);
+    let journalText: string | null;
+    try {
+      journalText = await this.readMeta(ROW_DUPLICATE_RECOVERY_META);
+    } catch (error) {
+      return fail(`The pending row duplication recovery record could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (expectedJournalText !== undefined && journalText !== expectedJournalText)
+      return fail('A concurrent duplicate recovery changed or cleared its journal. Close and reopen the workspace to load the complete recovery state.');
+    if (!journalText) return ok(undefined);
+    const journal = parseRowDuplicateRecoveryJournal(journalText);
+    if (!journal)
+      return fail('The pending row duplication recovery record is invalid. Its files were preserved.');
+
+    const state = this.state;
+    const presentIds = journal.rowIds.filter((id) => Boolean(state.pages[id]));
+    for (const id of presentIds) {
+      if (state.pages[id]?.parentId !== journal.databaseId)
+        return fail('A row id from the pending duplicate batch now belongs elsewhere. Its files and recovery record were preserved.');
+    }
+    const parent = state.pages[journal.databaseId];
+    const database = parent?.kind === 'database' ? parent.database : null;
+    if (!parent || !database || !databaseHasSequenceDefaults(database))
+      return fail('The table for the pending duplicate batch is unavailable. Its partial rows and recovery record were preserved.');
+    if (
+      parent.encrypted || this.unreadable.has(parent.id) || this.protectedReasons.has(parent.id) ||
+      isEffectivelyTrashed(state.pages, parent.id)
+    ) return fail(`${this.protectionMessage(parent.id)} The partial duplicate batch and its recovery record were preserved.`);
+    if (duplicateSequenceDefinitions(database) !== journal.sequenceDefinitions)
+      return fail('The sequence definition changed while a duplicate batch was pending. Its files and recovery record were preserved.');
+    if (
+      journal.databaseSchemaSnapshot !== undefined &&
+      duplicateDatabaseSchemaSnapshot(database) !== journal.databaseSchemaSnapshot
+    ) return fail('The table schema changed while a duplicate batch was pending. Its files and recovery record were preserved.');
+
+    const sourceProblem = (): string | null => {
+      for (const id of journal.sourceRowIds) {
+        if (duplicateSourceFingerprint(this.state, id) !== journal.sourceFingerprints[id])
+          return 'A source row changed while the duplicate batch was pending.';
+        if (this.pathOf(id) !== journal.sourcePaths[id])
+          return 'A source row moved while the duplicate batch was pending.';
+      }
+      return null;
+    };
+    const changedSource = sourceProblem();
+    if (changedSource)
+      return fail(`${changedSource} The partial rows and recovery record were preserved; no copy was overwritten.`);
+
+    const receiptFloor = duplicateSequenceReceiptHighWater(database, journal);
+    if (!receiptFloor.ok)
+      return fail(`${receiptFloor.error} Its files and recovery record were preserved.`);
+    if (duplicateSequenceSnapshot(receiptFloor.value) !== duplicateSequenceSnapshot(database)) {
+      const reservation = this.executeCommand(
+        { type: 'database.set', id: journal.databaseId, database: receiptFloor.value, now: Date.now() },
+        undefined,
+        undefined,
+        { checkPages: [journal.databaseId], allowSequenceSchemaWrite: true },
+      );
+      if (!reservation.ok)
+        return fail(`The saved duplicate sequence floor could not be restored: ${reservation.error} Its recovery record was preserved.`);
+      if (!(await this.queue.flush()))
+        return fail(`${this.queue.status.error ?? 'The saved duplicate sequence floor could not be persisted.'} Its recovery record was preserved.`);
+      // This optimistic check catches changed journals; it is not a process-wide recovery lock.
+      let currentJournalText: string | null;
+      try {
+        currentJournalText = await this.readMeta(ROW_DUPLICATE_RECOVERY_META);
+      } catch (error) {
+        return fail(`The duplicate recovery journal could not be rechecked after saving the sequence floor: ${error instanceof Error ? error.message : String(error)} Close and reopen the workspace before retrying.`);
+      }
+      if (currentJournalText !== journalText)
+        return fail('A concurrent duplicate recovery changed or cleared its journal while the sequence floor was saved. Close and reopen the workspace to load the complete recovery state.');
+      // Re-enter against the durably updated state so all recovery branches share the receipt floor.
+      return await this.recoverRowDuplicateAfterOpen(journalText);
+    }
+
+    if (journal.expectedFolder !== null) {
+      for (const id of presentIds) {
+        const row = state.pages[id]!;
+        if (row.trashedAt !== null) continue;
+        const path = this.pathOf(id);
+        if (
+          !path || dirname(path) !== journal.expectedFolder || !path.toLocaleLowerCase().endsWith('.md') ||
+          (journal.targetPathsByRowId[id] !== null && path !== journal.targetPathsByRowId[id])
+        )
+          return fail('A partial duplicate row moved outside its expected folder. Its files and recovery record were preserved.');
+      }
+    }
+
+    const pages = { ...state.pages };
+    const docs = { ...state.docs };
+    for (const id of journal.rowIds) {
+      delete pages[id];
+      delete docs[id];
+    }
+    const planningState: WorkspaceState = { pages, docs };
+    const protectedIds = new Set([...this.unreadable, ...this.protectedReasons.keys()]);
+    let idIndex = 0;
+    const completePlan = planDuplicateRows(
+      planningState,
+      journal.databaseId,
+      journal.sourceRowIds,
+      () => journal.rowIds[idIndex++] ?? '',
+      journal.now,
+      journal.copySuffix,
+      protectedIds,
+    );
+    if (!completePlan.ok || idIndex !== journal.rowIds.length)
+      return fail(`The pending duplicate batch is no longer safe to replay: ${completePlan.ok ? 'its ids changed' : completePlan.error} The journal was preserved.`);
+    const expectedAssignments = valuesMapFromJournal(journal);
+    const expectedPlan = planDuplicateRowsWithSequenceValues(planningState, completePlan.value, expectedAssignments);
+    if (!expectedPlan.ok)
+      return fail(`The pending duplicate rows failed preflight: ${expectedPlan.error} The journal was preserved.`);
+    const replayPaths = this.repository.previewPagePaths?.(rowOperationResultState(expectedPlan.value));
+    if (replayPaths && journal.rowIds.some((id) =>
+      journal.targetPathsByRowId[id] !== null && replayPaths.get(id) !== journal.targetPathsByRowId[id],
+    )) return fail('A destination path for the pending duplicate batch changed or became occupied. Its files and recovery record were preserved.');
+    const duplicateIds = new Set(journal.rowIds);
+    for (const id of journal.rowIds.filter((candidate) => !state.pages[candidate])) {
+      const expectedRecord = expectedPlan.value.records.find((record) => record.id === id);
+      const expectedPage = expectedRecord?.after;
+      if (!expectedPage) continue;
+      const expectedPath = journal.targetPathsByRowId[id];
+      const orphan = Object.values(state.pages).find((page) =>
+        !duplicateIds.has(page.id) && (
+          duplicatePageContentMatches(page, expectedPage) || duplicateMovedPageContentMatches(page, expectedPage, database)
+        ) &&
+        JSON.stringify(state.docs[page.id] ?? { type: 'doc' }) === JSON.stringify(expectedRecord.afterDoc ?? { type: 'doc' }) &&
+        expectedPath !== null && this.pathOf(page.id) !== expectedPath,
+      );
+      if (orphan)
+        return fail('A pending duplicate row was moved or assigned a different id. Its file and recovery record were preserved.');
+    }
+    for (const id of presentIds) {
+      const actual = state.pages[id]!;
+      if (
+        actual.encrypted || this.unreadable.has(id) || this.protectedReasons.has(id)
+      ) return fail(`${this.protectionMessage(id)} The partial duplicate row and recovery record were preserved.`);
+      const expected = expectedPlan.value.records.find((record) => record.id === id)?.after;
+      if (
+        !expected || !duplicatePageMatches(actual, expected) ||
+        JSON.stringify(state.docs[id] ?? { type: 'doc' }) !== JSON.stringify(expectedPlan.value.records.find((record) => record.id === id)?.afterDoc ?? { type: 'doc' })
+      ) return fail('A partial duplicate row was edited after the interruption. Its files and recovery record were preserved.');
+    }
+
+    if (presentIds.some((id) => state.pages[id]?.trashedAt !== null)) {
+      const restoreCandidates = presentIds.filter((id) => state.pages[id]?.trashedAt === null);
+      const trashCommands: Command[] = restoreCandidates.map((id) => ({ type: 'page.trash', id, now: Date.now() }));
+      if (trashCommands.length > 0) {
+        const staged = this.executeBatch(trashCommands, undefined, undefined, { checkPages: [journal.databaseId, ...journal.sourceRowIds] });
+        if (!staged.ok) return fail(`The canceled duplicate batch could not be safely compensated: ${staged.error} Its journal was preserved.`);
+        if (!(await this.queue.flush()))
+          return fail(`${this.queue.status.error ?? 'The canceled duplicate batch could not be saved to the trash.'} Its journal was preserved for retry.`);
+      }
+      try {
+        await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, '', journalText);
+        return ok(undefined);
+      } catch (error) {
+        return fail(`The partial duplicate rows were compensated, but their recovery record could not be cleared: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    const missingIndices = journal.rowIds
+      .map((id, index) => (state.pages[id] ? -1 : index))
+      .filter((index) => index >= 0);
+    const missingIds = missingIndices.map((index) => journal.rowIds[index]!);
+    const missingSources = missingIndices.map((index) => journal.sourceRowIds[index]!);
+    if (missingIds.length === 0) {
+      try {
+        await this.repository.markInitialized();
+        await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, '', journalText);
+        return ok(undefined);
+      } catch (error) {
+        return fail(`All duplicated rows are present, but their recovery record could not be cleared: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const currentDatabase = state.pages[journal.databaseId]!.database!;
+    const allocated = allocateDuplicateSequenceValues(
+      currentDatabase,
+      childrenOf(state.pages, journal.databaseId, true),
+      missingIds,
+      valuesMapFromJournal(journal, missingIds),
+      valuesMapFromJournal(journal),
+    );
+    if (!allocated.ok) return fail(`The remaining duplicate rows could not reserve new numbers: ${allocated.error} The journal was preserved.`);
+
+    const databaseWithReservation = { ...currentDatabase, properties: allocated.value.properties };
+    const reservedSnapshot = duplicateSequenceSnapshot(databaseWithReservation);
+    if (duplicateSequenceSnapshot(databaseWithReservation) !== duplicateSequenceSnapshot(currentDatabase)) {
+      const reservation = this.executeCommand(
+        { type: 'database.set', id: journal.databaseId, database: databaseWithReservation, now: Date.now() },
+        undefined,
+        undefined,
+        { checkPages: [journal.databaseId], allowSequenceSchemaWrite: true },
+      );
+      if (!reservation.ok) return fail(`The remaining duplicate sequence could not be reserved: ${reservation.error} The journal was preserved.`);
+      if (!(await this.queue.flush()))
+        return fail(`${this.queue.status.error ?? 'The remaining duplicate sequence reservation could not be saved.'} The journal was preserved.`);
+    }
+
+    const afterReservationSourceProblem = sourceProblem();
+    if (afterReservationSourceProblem)
+      return fail(`${afterReservationSourceProblem} The reserved numbers remain consumed; the partial rows and journal were preserved.`);
+    const reservedDatabase = this.state.pages[journal.databaseId]?.database;
+    if (!reservedDatabase || duplicateSequenceSnapshot(reservedDatabase) !== reservedSnapshot)
+      return fail('The sequence changed during duplicate recovery. The reserved numbers remain consumed and the journal was preserved.');
+
+    const journalWithNewNumbers: RowDuplicateRecoveryJournal = {
+      ...journal,
+      sequenceValuesByRowId: {
+        ...journal.sequenceValuesByRowId,
+        ...Object.fromEntries([...allocated.value.valuesByRowId].map(([id, values]) => [id, { ...values }])),
+      },
+    };
+    const updatedJournalText = serializeRowDuplicateRecoveryJournal(journalWithNewNumbers);
+    if (updatedJournalText === null)
+      return fail('The recovery record could not hold the additional sequence receipts. The reserved numbers and journal were preserved.');
+    try {
+      await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, updatedJournalText, journalText);
+    } catch (error) {
+      return fail(`The remaining numbers were reserved but their recovery record could not be updated: ${error instanceof Error ? error.message : String(error)} The journal was preserved.`);
+    }
+
+    const missingPlan = planDuplicateRows(
+      this.state,
+      journal.databaseId,
+      missingSources,
+      (() => {
+        let next = 0;
+        return () => missingIds[next++] ?? '';
+      })(),
+      journal.now,
+      journal.copySuffix,
+      protectedIds,
+    );
+    if (!missingPlan.ok)
+      return fail(`The remaining duplicate rows failed relation or permission checks: ${missingPlan.error} The updated journal was preserved.`);
+    const siblings = childrenOf(this.state.pages, journal.databaseId);
+    const anchorIndex = siblings.findIndex((row) => row.id === journal.sourceRowIds.at(-1));
+    if (anchorIndex < 0)
+      return fail('The selected insertion anchor moved while recovering the duplicate batch. The updated journal was preserved.');
+    const indexByRowId = new Map(missingIndices.map((sourceIndex, missingIndex) => [
+      missingIds[missingIndex]!,
+      anchorIndex + 1 + sourceIndex,
+    ]));
+    const finalPlan = planDuplicateRowsWithSequenceValues(
+      this.state,
+      missingPlan.value,
+      allocated.value.valuesByRowId,
+      indexByRowId,
+    );
+    if (!finalPlan.ok)
+      return fail(`The remaining duplicate rows failed final preflight: ${finalPlan.error} The updated journal was preserved.`);
+    const duplicateRows = this.executeBatch(finalPlan.value.commands, undefined, undefined, {
+      checkPages: [journal.databaseId, ...journal.sourceRowIds],
+      allowSequenceCreate: true,
+    });
+    if (!duplicateRows.ok)
+      return fail(`The remaining duplicate rows could not be staged: ${duplicateRows.error} The updated journal was preserved.`);
+    if (!(await this.queue.flush()))
+      return fail(`${this.queue.status.error ?? 'The remaining duplicate rows could not be saved.'} Their journal remains for another safe retry.`);
+    try {
+      await this.writeMeta(ROW_DUPLICATE_RECOVERY_META, '', updatedJournalText);
+      return ok(undefined);
+    } catch (error) {
+      return fail(`The duplicate rows are recovered, but their journal could not be cleared: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   execute(command: Command, options: { preservePilotDataHistory?: boolean } = {}): Result<WorkspaceState> {
     return this.executeCommand(command, undefined, undefined, options);
   }
@@ -2541,6 +3457,7 @@ export class WorkspaceSession {
       templateFields?: TemplateBatchInput['templateFields'];
       checkPages?: PageId[];
       rowMoveRecovery?: NonNullable<WriteBatch['rowMoveRecovery']>;
+      allowSequenceCreate?: boolean;
       allowWhenFenced?: boolean;
       preservePilotDataHistory?: boolean;
     } = {},
@@ -2573,7 +3490,8 @@ export class WorkspaceSession {
       if (
         command.type === 'page.create' &&
         command.parentId &&
-        databaseHasSequenceDefaults(draft.pages[command.parentId]?.database)
+        databaseHasSequenceDefaults(draft.pages[command.parentId]?.database) &&
+        !options.allowSequenceCreate
       ) {
         return fail('This database uses sequential defaults. Create the row through the database row creation flow.');
       }

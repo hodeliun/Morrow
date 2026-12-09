@@ -516,7 +516,7 @@ describe('row operation planners', () => {
     expect(withChild.pages['copy-child']?.parentId).toBe('copy-a');
   });
 
-  it('refuses batch duplication in a sequence table without changing the state', () => {
+  it('plans duplicate rows in a sequence table for the durable session route without changing state', () => {
     const sequence: PropDef = {
       id: 'serial',
       name: 'Serial',
@@ -527,7 +527,11 @@ describe('row operation planners', () => {
     };
     const { state } = makeTableState({ properties: [textProperty, sequence] });
     const result = planDuplicateRows(state, 'db-main', ['row-a'], () => 'copy-1', 50, 'copy');
-    expect(result.ok).toBe(false);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.kind).toBe('duplicate');
+      expect(result.value.rowIds).toEqual(['copy-1']);
+    }
     expect(state.pages['row-a']?.trashedAt).toBeNull();
     expect(rowsOf(state, 'db-main')).toHaveLength(4);
   });
@@ -537,6 +541,29 @@ describe('row operation planners', () => {
       const reciprocal = relationState(limit);
       const rejected = planDuplicateRows(reciprocal, 'db-main', ['row-source'], () => 'copy-source', 50, 'copy');
       expect(rejected).toMatchObject({ ok: false, error: expect.stringContaining('reciprocal link') });
+      const sourcePage = reciprocal.pages['db-main']!;
+      const withSequence = applyAll(reciprocal, [{
+        type: 'database.set',
+        id: 'db-main',
+        now: 51,
+        database: {
+          ...sourcePage.database!,
+          properties: [
+            ...sourcePage.database!.properties,
+            {
+              id: 'serial', name: 'Serial', type: 'number', options: [], fillMode: 'default',
+              defaultSequence: { start: 1, increment: 1 },
+            },
+          ],
+        },
+      }]);
+      const rejectedWithSequence = planDuplicateRows(
+        withSequence, 'db-main', ['row-source'], () => 'copy-sequenced', 52, 'copy',
+      );
+      expect(rejectedWithSequence).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('reciprocal link'),
+      });
       expect(rowsOf(reciprocal, 'db-main')).toHaveLength(1);
       expect(reciprocal.pages['row-source']?.properties.links).toEqual(['Target row']);
       expect(reciprocal.pages['row-target']?.properties.back).toEqual(['Alpha']);

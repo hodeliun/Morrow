@@ -36,6 +36,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dateKey } from '../../../core/daily';
+import { databaseHasSequenceDefaults } from '../../../core/commands';
 import { conditionalFormatCssStyle, resolveConditionalFormatForCell, resolveConditionalFormatForRow } from '../../../core/conditionalFormatEvaluation';
 import { dateTimeCalendarDay, isValidCivilDate, parseDateTimeInput } from '../../../core/dateTimeDuration';
 import {
@@ -1033,30 +1034,14 @@ export function DatabaseView({
     currentState: WorkspaceState = state,
   ) => canReorderRowsWithView(page.id, visibleIds, displayedView, currentState);
 
-  const applyRowPlan = (
-    plan: RowOperationPlan,
+  const presentRowPlan = (
+    observed: RowOperationPlan,
     session: ReturnType<typeof getSession>,
     generation: number,
-    sourceIds: readonly PageId[],
-    successMessage: string,
+    message: string,
+    tone?: 'error',
     afterApply?: () => void,
-  ): boolean => {
-    if (!hasRenderedRows(sourceIds)) {
-      toast(t('database.rowActionStale'), { tone: 'error' });
-      return false;
-    }
-    const problem = rowActionProblem(editable, session, generation, page.id, sourceIds);
-    if (problem) {
-      toast(problem, { tone: 'error' });
-      return false;
-    }
-    if (session.getState() !== plan.baseState) {
-      toast(t('database.rowActionStale'), { tone: 'error' });
-      return false;
-    }
-    const applied = runRowCommands(plan.commands);
-    if (!applied.ok) return false;
-    const observed = observeRowOperation(plan, applied.value);
+  ): void => {
     const undo = () => {
       const current = session.getState();
       if (
@@ -1090,8 +1075,35 @@ export function DatabaseView({
       }
       runRowCommands(commands.value);
     };
-    toast(successMessage, { action: { label: t('toasts.undo'), run: undo } });
+    toast(message, { ...(tone ? { tone } : {}), action: { label: t('toasts.undo'), run: undo } });
     afterApply?.();
+  };
+
+  const applyRowPlan = (
+    plan: RowOperationPlan,
+    session: ReturnType<typeof getSession>,
+    generation: number,
+    sourceIds: readonly PageId[],
+    successMessage: string,
+    afterApply?: () => void,
+  ): boolean => {
+    if (!hasRenderedRows(sourceIds)) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return false;
+    }
+    const problem = rowActionProblem(editable, session, generation, page.id, sourceIds);
+    if (problem) {
+      toast(problem, { tone: 'error' });
+      return false;
+    }
+    if (session.getState() !== plan.baseState) {
+      toast(t('database.rowActionStale'), { tone: 'error' });
+      return false;
+    }
+    const applied = runRowCommands(plan.commands);
+    if (!applied.ok) return false;
+    const observed = observeRowOperation(plan, applied.value);
+    presentRowPlan(observed, session, generation, successMessage, undefined, afterApply);
     return true;
   };
 
@@ -1220,21 +1232,59 @@ export function DatabaseView({
       toast(plan.error, { tone: 'error' });
       return;
     }
+    const successMessage = t(plan.value.rowIds.length === 1 ? 'database.rowDuplicatedOne' : 'database.rowsDuplicated', {
+      count: plan.value.rowIds.length,
+    });
+    const afterDuplicate = (resultPlan: RowOperationPlan) => {
+      const ids = new Set(resultPlan.rowIds);
+      setSelection({ scope: selectionScope, ids });
+      const first = resultPlan.rowIds[0]!;
+      lastSelectedRef.current = { scope: selectionScope, id: first };
+      requestRowFocus(first);
+    };
+
+    if (databaseHasSequenceDefaults(prepared.state.pages[page.id]?.database)) {
+      let stagedPlan: RowOperationPlan | null = null;
+      void prepared.session.duplicateSequencedDatabaseRows({
+        plan: plan.value,
+        sourceRowIds: selectedRowIds,
+        copySuffix: t('database.rowCopySuffix'),
+        protectedIds: protectedRowIds(prepared.session),
+        validateBeforeStage: async () => {
+          if (!isCurrentWorkspaceSession(prepared.session, prepared.generation))
+            return t('database.rowActionUnavailable');
+          if (!hasRenderedRows(selectedRowIds)) return t('database.rowActionStale');
+          return rowActionProblem(editable, prepared.session, prepared.generation, page.id, selectedRowIds);
+        },
+        onStaged: (observed) => {
+          stagedPlan = observed;
+        },
+      }).then((result) => {
+        if (!isCurrentWorkspaceSession(prepared.session, prepared.generation)) return;
+        if (!result.ok) {
+          if (stagedPlan) {
+            presentRowPlan(stagedPlan, prepared.session, prepared.generation, result.error, 'error', () =>
+              afterDuplicate(stagedPlan!),
+            );
+          } else {
+            toast(result.error, { tone: 'error' });
+          }
+          return;
+        }
+        presentRowPlan(result.value, prepared.session, prepared.generation, successMessage, undefined, () =>
+          afterDuplicate(result.value),
+        );
+      });
+      return;
+    }
+
     applyRowPlan(
       plan.value,
       prepared.session,
       prepared.generation,
       selectedRowIds,
-      t(plan.value.rowIds.length === 1 ? 'database.rowDuplicatedOne' : 'database.rowsDuplicated', {
-        count: plan.value.rowIds.length,
-      }),
-      () => {
-        const ids = new Set(plan.value.rowIds);
-        setSelection({ scope: selectionScope, ids });
-        const first = plan.value.rowIds[0]!;
-        lastSelectedRef.current = { scope: selectionScope, id: first };
-        requestRowFocus(first);
-      },
+      successMessage,
+      () => afterDuplicate(plan.value),
     );
   };
 
